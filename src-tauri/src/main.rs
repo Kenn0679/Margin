@@ -1,11 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod appbar;
+mod config;
 mod focus;
 mod guard;
 mod island;
 mod logger;
 mod monitor;
+mod theme;
 
 use tauri::{Manager, RunEvent};
 use windows::Win32::Foundation::HWND;
@@ -20,6 +22,16 @@ fn set_island_pill_rect(x: f64, y: f64, width: f64, height: f64) {
     });
 }
 
+#[tauri::command]
+fn get_config_state() -> config::ConfigPayload {
+    config::current_payload()
+}
+
+#[tauri::command]
+fn ack_config_applied(window: String, revision: u64) {
+    config::ack_applied(&window, revision);
+}
+
 fn main() {
     logger::init("core.log");
     std::panic::set_hook(Box::new(|info| {
@@ -28,9 +40,16 @@ fn main() {
     }));
     logger::info(format!("margin-core starting (pid={})", std::process::id()));
 
+    let initial_cfg = config::init_and_load();
+    monitor::set_bar_logical_height(initial_cfg.bar.height);
+
     let app = match tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![set_island_pill_rect])
-        .setup(|app| {
+        .invoke_handler(tauri::generate_handler![
+            set_island_pill_rect,
+            get_config_state,
+            ack_config_applied
+        ])
+        .setup(move |app| {
             let Some(bar_window) = app.get_webview_window("bar") else {
                 logger::error("Failed to get 'bar' webview window");
                 return Ok(());
@@ -61,6 +80,9 @@ fn main() {
             } else {
                 logger::error("Failed to get 'island' webview window");
             }
+
+            theme::apply_window_effects(app.handle(), &initial_cfg);
+            config::start_watcher(app.handle().clone());
 
             Ok(())
         })
