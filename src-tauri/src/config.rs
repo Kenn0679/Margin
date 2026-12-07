@@ -32,16 +32,17 @@ accent = "#E2A03F"
 
 [backdrop]                # applies to whichever theme is active
 preset = "paper"          # paper | frosted | mist | smoke | clear
-# Presets:
-#   paper   : effect = "none",    opacity = 1.00, tint = "auto",    border = "auto"       (solid, default look)
-#   frosted : effect = "acrylic", opacity = 0.55, tint = "auto",    border = "auto"       (macOS-like frosted glass)
-#   mist    : effect = "blur",    opacity = 0.35, tint = "auto",    border = "auto"       (light blur, wallpaper visible)
-#   smoke   : effect = "acrylic", opacity = 0.70, tint = "#1C1C1E", border = "#FFFFFF22"  (dark smoked glass)
-#   clear   : effect = "none",    opacity = 0.00, tint = "auto",    border = "none"       (no background, text only)
+# Presets own their color scheme (tint, ink, border, shadow, halo):
+#   paper   : effect = "none",    opacity = 1.00, theme colors as-is
+#   frosted : effect = "acrylic", opacity = 0.72, tint = "#F5F5F7", ink = "#1D1D1F" (light glass)
+#   mist    : effect = "blur",    opacity = 0.58, tint = "#FFFFFF", ink = "#1D1D1F" (airy light blur)
+#   smoke   : effect = "acrylic", opacity = 0.72, tint = "#1C1C1E", ink = "#F5F5F7" (dark smoked glass)
+#   clear   : effect = "none",    opacity = 0.00, ink = "#FFFFFF" + dark halo       (text only)
 # Any key below overrides the preset. Leave them out to use the preset values.
 # effect  = "acrylic"     # none | blur | acrylic (bar only; none + opacity < 1 = plain see-through)
-# opacity = 0.55          # 0.0..1.0, alpha of the backdrop surface color
+# opacity = 0.72          # 0.0..1.0, alpha of the backdrop surface color
 # tint    = "auto"        # auto (= theme surface) | "#RRGGBB"
+# ink     = "#1D1D1F"     # "#RRGGBB" (also derives ink-muted at 65% alpha)
 # border  = "auto"        # auto | none | "#RRGGBBAA" (auto = theme default)
 
 [bar]
@@ -88,6 +89,7 @@ pub struct BackdropConfig {
     pub effect: Option<BackdropEffect>,
     pub opacity: Option<f64>,
     pub tint: Option<String>,
+    pub ink: Option<String>,
     pub border: Option<String>,
 }
 
@@ -98,6 +100,7 @@ impl Default for BackdropConfig {
             effect: None,
             opacity: None,
             tint: None,
+            ink: None,
             border: None,
         }
     }
@@ -109,7 +112,12 @@ pub struct ResolvedBackdrop {
     pub effect: BackdropEffect,
     pub opacity: f64,
     pub tint: String,
+    pub ink: String,
+    pub ink_muted: String,
     pub border: String,
+    pub border_top: String,
+    pub shadow_color: String,
+    pub text_halo: String,
 }
 
 impl BackdropPreset {
@@ -120,35 +128,60 @@ impl BackdropPreset {
                 effect: BackdropEffect::None,
                 opacity: 1.0,
                 tint: "auto".to_string(),
+                ink: "auto".to_string(),
+                ink_muted: "auto".to_string(),
                 border: "auto".to_string(),
+                border_top: "none".to_string(),
+                shadow_color: "auto".to_string(),
+                text_halo: "none".to_string(),
             },
             Self::Frosted => ResolvedBackdrop {
                 preset: self,
                 effect: BackdropEffect::Acrylic,
-                opacity: 0.55,
-                tint: "auto".to_string(),
-                border: "auto".to_string(),
+                opacity: 0.72,
+                tint: "#F5F5F7".to_string(),
+                ink: "#1D1D1F".to_string(),
+                ink_muted: "#1D1D1FA6".to_string(),
+                border: "#0000001A".to_string(),
+                border_top: "#FFFFFF73".to_string(),
+                shadow_color: "#00000026".to_string(),
+                text_halo: "none".to_string(),
             },
             Self::Mist => ResolvedBackdrop {
                 preset: self,
                 effect: BackdropEffect::Blur,
-                opacity: 0.35,
-                tint: "auto".to_string(),
-                border: "auto".to_string(),
+                opacity: 0.58,
+                tint: "#FFFFFF".to_string(),
+                ink: "#1D1D1F".to_string(),
+                ink_muted: "#1D1D1FA6".to_string(),
+                border: "#FFFFFF66".to_string(),
+                border_top: "none".to_string(),
+                shadow_color: "#0000001F".to_string(),
+                text_halo: "0 0 6px #FFFFFFB3".to_string(),
             },
             Self::Smoke => ResolvedBackdrop {
                 preset: self,
                 effect: BackdropEffect::Acrylic,
-                opacity: 0.70,
+                opacity: 0.72,
                 tint: "#1C1C1E".to_string(),
-                border: "#FFFFFF22".to_string(),
+                ink: "#F5F5F7".to_string(),
+                ink_muted: "#F5F5F7A6".to_string(),
+                border: "#FFFFFF1F".to_string(),
+                border_top: "none".to_string(),
+                shadow_color: "#00000059".to_string(),
+                text_halo: "none".to_string(),
             },
             Self::Clear => ResolvedBackdrop {
                 preset: self,
                 effect: BackdropEffect::None,
                 opacity: 0.0,
                 tint: "auto".to_string(),
+                ink: "#FFFFFF".to_string(),
+                ink_muted: "#FFFFFFB3".to_string(),
                 border: "none".to_string(),
+                border_top: "none".to_string(),
+                shadow_color: "none".to_string(),
+                text_halo: "0 1px 3px #000000B3, 0 0 8px #00000066".to_string(),
             },
         }
     }
@@ -165,6 +198,11 @@ impl BackdropConfig {
         }
         if let Some(ref tint) = self.tint {
             resolved.tint = tint.clone();
+        }
+        if let Some(ref ink) = self.ink {
+            resolved.ink = ink.clone();
+            // Derive ink-muted at 65% alpha (0xA6 = 166/255 ≈ 65.1%).
+            resolved.ink_muted = format!("{ink}A6");
         }
         if let Some(ref border) = self.border {
             resolved.border = border.clone();
@@ -426,6 +464,14 @@ pub fn parse_and_validate(raw: &str) -> Result<MarginConfig, String> {
         if t != "auto" && (t.len() != 7 || validate_hex_color(t, "backdrop.tint").is_err()) {
             return Err(format!(
                 "invalid backdrop.tint: '{t}' (expected auto or #RRGGBB)"
+            ));
+        }
+    }
+    if let Some(ref ink) = cfg.backdrop.ink {
+        let i = ink.as_str();
+        if i.len() != 7 || validate_hex_color(i, "backdrop.ink").is_err() {
+            return Err(format!(
+                "invalid backdrop.ink: '{i}' (expected #RRGGBB)"
             ));
         }
     }
@@ -781,6 +827,8 @@ mod tests {
             ("opacity = nan", "backdrop.opacity"),
             ("tint = '#11223344'", "backdrop.tint"),
             ("tint = 'blue'", "backdrop.tint"),
+            ("ink = '#11223344'", "backdrop.ink"),
+            ("ink = 'auto'", "backdrop.ink"),
             ("border = '#FFFFFF'", "backdrop.border"),
             ("border = 'red'", "backdrop.border"),
             ("effect = 'mica'", "mica"),
@@ -800,6 +848,7 @@ mod tests {
             "opacity = 0.0",
             "tint = 'auto'",
             "tint = '#1C1C1E'",
+            "ink = '#1D1D1F'",
             "border = 'none'",
             "border = '#FFFFFF2E'",
         ] {
@@ -810,13 +859,73 @@ mod tests {
     #[test]
     fn each_preset_resolves_to_expected_values() {
         let cases = [
-            ("paper", BackdropPreset::Paper, BackdropEffect::None, 1.0, "auto", "auto"),
-            ("frosted", BackdropPreset::Frosted, BackdropEffect::Acrylic, 0.55, "auto", "auto"),
-            ("mist", BackdropPreset::Mist, BackdropEffect::Blur, 0.35, "auto", "auto"),
-            ("smoke", BackdropPreset::Smoke, BackdropEffect::Acrylic, 0.70, "#1C1C1E", "#FFFFFF22"),
-            ("clear", BackdropPreset::Clear, BackdropEffect::None, 0.0, "auto", "none"),
+            (
+                "paper",
+                BackdropPreset::Paper,
+                BackdropEffect::None,
+                1.0,
+                "auto",
+                "auto",
+                "auto",
+                "auto",
+                "none",
+                "auto",
+                "none",
+            ),
+            (
+                "frosted",
+                BackdropPreset::Frosted,
+                BackdropEffect::Acrylic,
+                0.72,
+                "#F5F5F7",
+                "#1D1D1F",
+                "#1D1D1FA6",
+                "#0000001A",
+                "#FFFFFF73",
+                "#00000026",
+                "none",
+            ),
+            (
+                "mist",
+                BackdropPreset::Mist,
+                BackdropEffect::Blur,
+                0.58,
+                "#FFFFFF",
+                "#1D1D1F",
+                "#1D1D1FA6",
+                "#FFFFFF66",
+                "none",
+                "#0000001F",
+                "0 0 6px #FFFFFFB3",
+            ),
+            (
+                "smoke",
+                BackdropPreset::Smoke,
+                BackdropEffect::Acrylic,
+                0.72,
+                "#1C1C1E",
+                "#F5F5F7",
+                "#F5F5F7A6",
+                "#FFFFFF1F",
+                "none",
+                "#00000059",
+                "none",
+            ),
+            (
+                "clear",
+                BackdropPreset::Clear,
+                BackdropEffect::None,
+                0.0,
+                "auto",
+                "#FFFFFF",
+                "#FFFFFFB3",
+                "none",
+                "none",
+                "none",
+                "0 1px 3px #000000B3, 0 0 8px #00000066",
+            ),
         ];
-        for (name, preset, effect, opacity, tint, border) in cases {
+        for (name, preset, effect, opacity, tint, ink, ink_muted, border, border_top, shadow_color, text_halo) in cases {
             let cfg = parse_and_validate(&format!("[backdrop]\npreset = '{name}'"))
                 .unwrap_or_else(|e| panic!("preset {name} failed: {e}"));
             let r = cfg.backdrop.resolve();
@@ -824,7 +933,12 @@ mod tests {
             assert_eq!(r.effect, effect);
             assert_eq!(r.opacity, opacity);
             assert_eq!(r.tint, tint);
+            assert_eq!(r.ink, ink);
+            assert_eq!(r.ink_muted, ink_muted);
             assert_eq!(r.border, border);
+            assert_eq!(r.border_top, border_top);
+            assert_eq!(r.shadow_color, shadow_color);
+            assert_eq!(r.text_halo, text_halo);
         }
     }
 
@@ -842,23 +956,89 @@ mod tests {
         assert_eq!(r.preset, BackdropPreset::Frosted);
         assert_eq!(r.effect, BackdropEffect::Acrylic);
         assert_eq!(r.opacity, 0.3);
-        assert_eq!(r.tint, "auto");
-        assert_eq!(r.border, "auto");
+        assert_eq!(r.tint, "#F5F5F7");
+        assert_eq!(r.ink, "#1D1D1F");
+        assert_eq!(r.border, "#0000001A");
 
-        let smoke = parse_and_validate(
+        let ink_override = parse_and_validate(
             r##"
             [backdrop]
             preset = "smoke"
-            tint = "#102030"
+            ink = "#AABBCC"
             "##,
         )
-        .expect("smoke with tint override should be valid");
-        let sr = smoke.backdrop.resolve();
-        assert_eq!(sr.preset, BackdropPreset::Smoke);
-        assert_eq!(sr.effect, BackdropEffect::Acrylic);
-        assert_eq!(sr.opacity, 0.70);
-        assert_eq!(sr.tint, "#102030");
-        assert_eq!(sr.border, "#FFFFFF22");
+        .expect("smoke with ink override should be valid");
+        let ir = ink_override.backdrop.resolve();
+        assert_eq!(ir.ink, "#AABBCC");
+        assert_eq!(ir.ink_muted, "#AABBCCA6");
+        assert_eq!(ir.tint, "#1C1C1E");
+    }
+
+    #[test]
+    fn preset_wcag_contrast_meets_aa_over_worst_case_backgrounds() {
+        fn parse_rgb(hex: &str) -> (u8, u8, u8) {
+            (
+                u8::from_str_radix(&hex[1..3], 16).unwrap(),
+                u8::from_str_radix(&hex[3..5], 16).unwrap(),
+                u8::from_str_radix(&hex[5..7], 16).unwrap(),
+            )
+        }
+        fn linear(c: u8) -> f64 {
+            let v = c as f64 / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        fn luminance(rgb: (u8, u8, u8)) -> f64 {
+            0.2126 * linear(rgb.0) + 0.7152 * linear(rgb.1) + 0.0722 * linear(rgb.2)
+        }
+        fn contrast(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+            let la = luminance(a);
+            let lb = luminance(b);
+            let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+            (hi + 0.05) / (lo + 0.05)
+        }
+        fn composite(fg: (u8, u8, u8), alpha: f64, bg: (u8, u8, u8)) -> (u8, u8, u8) {
+            let mix = |f: u8, b: u8| -> u8 {
+                ((f as f64 * alpha) + (b as f64 * (1.0 - alpha)))
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            (mix(fg.0, bg.0), mix(fg.1, bg.1), mix(fg.2, bg.2))
+        }
+
+        let backgrounds = [(0u8, 0u8, 0u8), (255, 255, 255), (128, 128, 128)];
+        let defaults = MarginConfig::default();
+
+        // Paper: opacity 1.0 vs its own theme surface (both cozy and glass themes).
+        for (name, surface, ink) in [
+            ("paper/cozy", &defaults.theme.cozy.surface, &defaults.theme.cozy.ink),
+            ("paper/glass", &defaults.theme.glass.surface, &defaults.theme.glass.ink),
+        ] {
+            let ratio = contrast(parse_rgb(ink), parse_rgb(surface));
+            assert!(ratio >= 4.5, "{name} contrast {ratio:.2} < 4.5");
+        }
+
+        // Translucent presets: ink vs tint composited at preset opacity over black, white, mid-gray.
+        // (`clear` is exempt because opacity is 0.0 and legibility relies on its dark text halo.)
+        for preset in [BackdropPreset::Frosted, BackdropPreset::Mist, BackdropPreset::Smoke] {
+            let r = preset.defaults();
+            let fg = parse_rgb(&r.ink);
+            let tint = parse_rgb(&r.tint);
+            for bg in backgrounds {
+                let comp = composite(tint, r.opacity, bg);
+                let ratio = contrast(fg, comp);
+                assert!(
+                    ratio >= 4.5,
+                    "preset {:?} over {:?}: contrast {:.2} < 4.5",
+                    preset,
+                    bg,
+                    ratio
+                );
+            }
+        }
     }
 
     #[test]
