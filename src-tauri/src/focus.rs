@@ -1,9 +1,9 @@
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE,
-    MA_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    WM_CREATE, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_PARENTNOTIFY, WS_EX_NOACTIVATE,
+    EnumChildWindows, GetClassNameW, GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos,
+    GWL_EXSTYLE, MA_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, WM_CREATE, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_PARENTNOTIFY, WS_EX_NOACTIVATE,
 };
 
 use crate::logger;
@@ -52,26 +52,53 @@ pub fn apply_no_activate(hwnd: HWND) {
         }
     }
 
-    let child_count = subclass_children(hwnd);
+    let stats = subclass_children(hwnd);
     logger::info(format!(
-        "apply_no_activate installed on HWND {:#x} (subclassed {} child HWNDs)",
-        hwnd.0 as usize, child_count
+        "apply_no_activate installed on HWND {:#x} (subclassed {} child HWNDs, failed={})",
+        hwnd.0 as usize,
+        stats.succeeded,
+        stats.failed_classes.len()
     ));
+    if !stats.failed_classes.is_empty() {
+        logger::warn(format!(
+            "apply_no_activate: {} child HWND(s) failed to subclass on HWND {:#x}: [{}]",
+            stats.failed_classes.len(),
+            hwnd.0 as usize,
+            stats.failed_classes.join(", ")
+        ));
+    }
 }
 
-pub fn subclass_children(parent: HWND) -> usize {
-    let mut count: usize = 0;
+#[derive(Default)]
+struct SubclassStats {
+    succeeded: usize,
+    failed_classes: Vec<String>,
+}
+
+fn window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len > 0 {
+        String::from_utf16_lossy(&buf[..len as usize])
+    } else {
+        "<unknown>".to_string()
+    }
+}
+
+fn subclass_children(parent: HWND) -> SubclassStats {
+    let mut stats = SubclassStats::default();
     unsafe {
         let _ = EnumChildWindows(
             parent,
             Some(enum_child_callback),
-            LPARAM(&mut count as *mut usize as isize),
+            LPARAM(&mut stats as *mut SubclassStats as isize),
         );
     }
-    count
+    stats
 }
 
 unsafe extern "system" fn enum_child_callback(child: HWND, lparam: LPARAM) -> BOOL {
+    let stats_ptr = lparam.0 as *mut SubclassStats;
     let ok = SetWindowSubclass(
         child,
         Some(child_no_activate_subclass_proc),
@@ -79,10 +106,12 @@ unsafe extern "system" fn enum_child_callback(child: HWND, lparam: LPARAM) -> BO
         0,
     )
     .as_bool();
-    if ok {
-        let count_ptr = lparam.0 as *mut usize;
-        if !count_ptr.is_null() {
-            *count_ptr += 1;
+    if !stats_ptr.is_null() {
+        let stats = &mut *stats_ptr;
+        if ok {
+            stats.succeeded += 1;
+        } else {
+            stats.failed_classes.push(window_class_name(child));
         }
     }
     BOOL(1)

@@ -13,7 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 #[tauri::command]
-fn toggle_test_window(app: AppHandle) -> Result<bool, String> {
+async fn toggle_test_window(app: AppHandle) -> Result<bool, String> {
     if let Some(existing) = app.get_webview_window("testpop") {
         logger::info("Destroying 'testpop' window");
         if let Err(e) = existing.destroy() {
@@ -45,7 +45,7 @@ fn toggle_test_window(app: AppHandle) -> Result<bool, String> {
         msg
     })?;
 
-    match window.hwnd() {
+    app.run_on_main_thread(move || match window.hwnd() {
         Ok(raw_hwnd) => {
             let hwnd = HWND(raw_hwnd.0 as *mut std::ffi::c_void);
             focus::apply_no_activate(hwnd);
@@ -93,7 +93,12 @@ fn toggle_test_window(app: AppHandle) -> Result<bool, String> {
         Err(e) => {
             logger::error(format!("Failed to get HWND for 'testpop': {e}"));
         }
-    }
+    })
+    .map_err(|e| {
+        let msg = format!("Failed to dispatch 'testpop' setup to main thread: {e}");
+        logger::error(&msg);
+        msg
+    })?;
 
     Ok(true)
 }
