@@ -63,6 +63,12 @@ body,
   background: transparent;
   color: var(--ink);
   user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 /* Top bar */
@@ -72,14 +78,28 @@ body,
   justify-content: space-between;
   width: 100%;
   height: 100%;
-  padding: 0 12px;
+  padding: 0 14px;
   background-color: color-mix(in srgb, var(--surface) calc(var(--surface-alpha) * 100%), transparent);
   color: var(--ink);
   border-bottom: var(--border-w) solid var(--border-color, var(--ink));
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+html[data-theme="cozy"][data-backdrop="acrylic"] .bar,
+html[data-theme="cozy"][data-backdrop="blur"] .bar {
+  border-bottom: 1px solid var(--border-color, color-mix(in srgb, var(--ink) 22%, transparent));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  text-shadow: 0 0 8px color-mix(in srgb, var(--surface) 85%, transparent), 0 1px 1px color-mix(in srgb, var(--surface) 70%, transparent);
 }
 
 html[data-theme="glass"] .bar {
-  border-bottom: 1px solid var(--border-color, rgba(255, 255, 255, 0.16));
+  border-bottom: 1px solid var(--border-color, rgba(255, 255, 255, 0.14));
+}
+
+html[data-theme="glass"][data-backdrop="acrylic"] .bar,
+html[data-theme="glass"][data-backdrop="blur"] .bar {
+  box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.08);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
 }
 
 html[data-theme="cozy"][data-low-opacity="true"] .bar,
@@ -92,12 +112,12 @@ html[data-backdrop-preset="clear"] .bar {
 .bar-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
 }
 
 .brand {
   font-weight: 700;
-  letter-spacing: 0.01em;
+  letter-spacing: -0.01em;
 }
 
 .bar-btn {
@@ -113,6 +133,7 @@ html[data-backdrop-preset="clear"] .bar {
   line-height: 1;
   box-shadow: calc(var(--shadow) * 0.67) calc(var(--shadow) * 0.67) 0 var(--ink);
   cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, transform 80ms ease;
 }
 
 .bar-btn:hover {
@@ -124,8 +145,22 @@ html[data-backdrop-preset="clear"] .bar {
   box-shadow: none;
 }
 
+/* Soften cozy button chrome when sitting on blurred/translucent glass */
+html[data-theme="cozy"][data-backdrop="acrylic"] .bar-btn,
+html[data-theme="cozy"][data-backdrop="blur"] .bar-btn {
+  border: 1px solid color-mix(in srgb, var(--ink) 28%, transparent);
+  background-color: color-mix(in srgb, var(--surface) 78%, transparent);
+  box-shadow: 0 1px 2px rgba(43, 36, 29, 0.12);
+}
+
+html[data-theme="cozy"][data-backdrop="acrylic"] .bar-btn:hover,
+html[data-theme="cozy"][data-backdrop="blur"] .bar-btn:hover {
+  background-color: var(--accent);
+  border-color: var(--ink);
+}
+
 html[data-theme="glass"] .bar-btn {
-  border: 1px solid rgba(255, 255, 255, 0.18);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: 6px;
   background-color: rgba(255, 255, 255, 0.08);
   color: var(--ink);
@@ -155,13 +190,17 @@ html[data-theme="glass"] .config-error-dot {
 .clock {
   font-variant-numeric: tabular-nums;
   font-weight: 600;
+  letter-spacing: 0.01em;
 }
 
-/* Dynamic Island */
+/* Dynamic Island
+ * The island window has no OS backdrop blur yet, so it enforces a high legibility floor
+ * (`--island-alpha`) instead of dropping to raw translucent `--surface-alpha` over busy windows.
+ */
 .island-stage {
   width: 100%;
   height: 100%;
-  padding-top: 4px;
+  padding-top: 6px;
   display: flex;
   justify-content: center;
   align-items: flex-start;
@@ -169,31 +208,62 @@ html[data-theme="glass"] .config-error-dot {
 }
 
 .island-pill {
+  --island-alpha: max(var(--surface-alpha), 0.92);
   position: relative;
-  width: 220px;
+  width: 224px;
   height: 34px;
   border-radius: 17px;
-  background-color: color-mix(in srgb, var(--surface) calc(var(--surface-alpha) * 100%), transparent);
+  background-color: color-mix(in srgb, var(--surface) calc(var(--island-alpha) * 100%), transparent);
   color: var(--ink);
   border: var(--border-w) solid var(--border-color, var(--ink));
   box-shadow: var(--shadow) var(--shadow) 0 var(--ink);
   overflow: hidden;
   cursor: pointer;
   transition:
-    width 300ms cubic-bezier(0.22, 1.28, 0.36, 1),
-    height 300ms cubic-bezier(0.22, 1.28, 0.36, 1),
-    border-radius 300ms cubic-bezier(0.22, 1.28, 0.36, 1);
+    width 280ms cubic-bezier(0.22, 1.24, 0.36, 1),
+    height 280ms cubic-bezier(0.22, 1.24, 0.36, 1),
+    border-radius 280ms cubic-bezier(0.22, 1.24, 0.36, 1),
+    background-color 180ms ease,
+    box-shadow 220ms ease;
+}
+
+html[data-theme="cozy"][data-backdrop="acrylic"] .island-pill,
+html[data-theme="cozy"][data-backdrop="blur"] .island-pill {
+  border: 1px solid var(--border-color, color-mix(in srgb, var(--ink) 26%, transparent));
+  box-shadow:
+    0 6px 18px rgba(43, 36, 29, 0.18),
+    0 1px 3px rgba(43, 36, 29, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.65);
 }
 
 html[data-theme="glass"] .island-pill {
-  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.18));
-  box-shadow: none;
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.16));
+  box-shadow:
+    0 6px 20px rgba(0, 0, 0, 0.42),
+    0 1px 3px rgba(0, 0, 0, 0.32),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
 }
 
 .island-pill.expanded {
+  --island-alpha: max(var(--surface-alpha), 0.97);
   width: 440px;
   height: 170px;
-  border-radius: 24px;
+  border-radius: 22px;
+}
+
+html[data-theme="cozy"][data-backdrop="acrylic"] .island-pill.expanded,
+html[data-theme="cozy"][data-backdrop="blur"] .island-pill.expanded {
+  box-shadow:
+    0 12px 30px rgba(43, 36, 29, 0.24),
+    0 2px 6px rgba(43, 36, 29, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.75);
+}
+
+html[data-theme="glass"] .island-pill.expanded {
+  box-shadow:
+    0 14px 36px rgba(0, 0, 0, 0.56),
+    0 2px 8px rgba(0, 0, 0, 0.36),
+    inset 0 1px 0 rgba(255, 255, 255, 0.15);
 }
 
 .pill-compact {
@@ -216,14 +286,14 @@ html[data-theme="glass"] .island-pill {
 .pill-art-mini {
   width: 16px;
   height: 16px;
-  border-radius: 4px;
+  border-radius: 5px;
   background-color: var(--accent);
-  border: 1px solid var(--ink);
+  border: 1px solid color-mix(in srgb, var(--ink) 50%, transparent);
   flex-shrink: 0;
 }
 
 html[data-theme="glass"] .pill-art-mini {
-  border-color: rgba(255, 255, 255, 0.25);
+  border-color: rgba(255, 255, 255, 0.24);
 }
 
 .pill-compact-title {
@@ -237,7 +307,7 @@ html[data-theme="glass"] .pill-art-mini {
 
 .pill-compact-meta {
   font-size: 11px;
-  color: color-mix(in srgb, var(--ink) 68%, transparent);
+  color: color-mix(in srgb, var(--ink) 70%, transparent);
   font-variant-numeric: tabular-nums;
 }
 
@@ -250,7 +320,7 @@ html[data-theme="glass"] .pill-art-mini {
   justify-content: space-between;
   opacity: 0;
   pointer-events: none;
-  transition: opacity 180ms ease 60ms;
+  transition: opacity 180ms ease 55ms;
 }
 
 .island-pill.expanded .pill-expanded {
@@ -265,18 +335,24 @@ html[data-theme="glass"] .pill-art-mini {
 }
 
 .album-art {
-  width: 56px;
-  height: 56px;
-  border-radius: 10px;
-  background-color: var(--accent);
+  width: 54px;
+  height: 54px;
+  border-radius: 12px;
+  background: linear-gradient(145deg, var(--accent), color-mix(in srgb, var(--accent) 72%, var(--ink)));
   color: var(--ink);
   border: var(--border-w) solid var(--ink);
   font-size: 14px;
   font-weight: 700;
+  letter-spacing: 0.02em;
   display: flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+}
+
+html[data-theme="cozy"][data-backdrop="acrylic"] .album-art,
+html[data-theme="cozy"][data-backdrop="blur"] .album-art {
+  border: 1px solid color-mix(in srgb, var(--ink) 28%, transparent);
 }
 
 html[data-theme="glass"] .album-art {
@@ -292,6 +368,7 @@ html[data-theme="glass"] .album-art {
 .track-title {
   font-size: 15px;
   font-weight: 700;
+  letter-spacing: -0.01em;
   color: var(--ink);
   white-space: nowrap;
   overflow: hidden;
@@ -301,7 +378,7 @@ html[data-theme="glass"] .album-art {
 .track-artist {
   margin-top: 2px;
   font-size: 12px;
-  color: color-mix(in srgb, var(--ink) 68%, transparent);
+  color: color-mix(in srgb, var(--ink) 72%, transparent);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -322,22 +399,22 @@ html[data-theme="glass"] .album-art {
 
 .time-label {
   font-size: 11px;
-  color: color-mix(in srgb, var(--ink) 68%, transparent);
+  color: color-mix(in srgb, var(--ink) 72%, transparent);
   font-variant-numeric: tabular-nums;
 }
 
 .progress-track {
   flex: 1;
   height: 5px;
-  border-radius: 3px;
-  background-color: color-mix(in srgb, var(--ink) 18%, transparent);
+  border-radius: 999px;
+  background-color: color-mix(in srgb, var(--ink) 16%, transparent);
   overflow: hidden;
 }
 
 .progress-fill {
   width: 42%;
   height: 100%;
-  border-radius: 3px;
+  border-radius: 999px;
   background-color: var(--accent);
 }
 
@@ -353,16 +430,22 @@ html[data-theme="glass"] .album-art {
   padding: 0 14px;
   border: var(--border-w) solid var(--ink);
   border-radius: 14px;
-  background-color: var(--surface);
+  background-color: color-mix(in srgb, var(--ink) 6%, var(--surface));
   color: var(--ink);
   font-family: var(--font);
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, filter 120ms ease;
 }
 
 .media-btn:hover {
-  background-color: color-mix(in srgb, var(--ink) 10%, var(--surface));
+  background-color: color-mix(in srgb, var(--ink) 13%, var(--surface));
+}
+
+html[data-theme="cozy"][data-backdrop="acrylic"] .media-btn,
+html[data-theme="cozy"][data-backdrop="blur"] .media-btn {
+  border: 1px solid color-mix(in srgb, var(--ink) 26%, transparent);
 }
 
 .media-btn-primary {
@@ -372,11 +455,11 @@ html[data-theme="glass"] .album-art {
 }
 
 .media-btn-primary:hover {
-  filter: brightness(0.95);
+  filter: brightness(0.94);
 }
 
 html[data-theme="glass"] .media-btn {
-  border: 1px solid rgba(255, 255, 255, 0.18);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   background-color: rgba(255, 255, 255, 0.08);
   color: var(--ink);
 }
