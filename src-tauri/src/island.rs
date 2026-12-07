@@ -8,8 +8,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowLongPtrW, KillTimer, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    GWL_EXSTYLE, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, WM_NCDESTROY, WM_TIMER,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+    ShowWindow, GWL_EXSTYLE, HWND_TOPMOST, SW_HIDE, WM_NCDESTROY, WM_TIMER, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
 };
 
 use crate::{appbar, focus, logger, monitor};
@@ -116,7 +116,7 @@ pub fn reposition() {
             y,
             width_px,
             height_px,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            appbar::show_flags(),
         )
     } {
         logger::error(format!("island::reposition: SetWindowPos failed: {e}"));
@@ -139,6 +139,39 @@ pub fn reposition() {
         "Island positioned: rect=({}, {}, {}, {}) size={}x{} dpi={}",
         new_rect.left, new_rect.top, new_rect.right, new_rect.bottom, width_px, height_px, mon.dpi
     ));
+}
+
+/// Hides the island and stops cursor polling while a fullscreen app is up.
+/// Showing it again is done by `reposition`; this only restarts the timer.
+pub fn set_suspended(suspend: bool) {
+    let raw = ISLAND_HWND.load(Ordering::SeqCst);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut std::ffi::c_void);
+
+    if !suspend {
+        if unsafe { SetTimer(hwnd, ISLAND_TIMER_ID, POLL_FAR_MS, None) } == 0 {
+            logger::warn("island::set_suspended: SetTimer failed");
+        }
+        return;
+    }
+
+    unsafe {
+        let _ = KillTimer(hwnd, ISLAND_TIMER_ID);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    if let Ok(mut state) = STATE.lock() {
+        state.is_near = false;
+        state.hovered = false;
+        state.click_through = true;
+    }
+    set_click_through(hwnd, true);
+    if let Some(app) = APP_HANDLE.get() {
+        if let Err(e) = app.emit_to("island", "island-hover", false) {
+            logger::warn(format!("island: emit_to('island-hover') failed: {e}"));
+        }
+    }
 }
 
 pub fn update_pill_rect(rect: PillRect) {

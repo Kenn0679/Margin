@@ -10,9 +10,9 @@ use windows::Win32::UI::Shell::{
     ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABN_FULLSCREENAPP, ABN_POSCHANGED, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, RegisterWindowMessageW, SetWindowPos, HWND_TOPMOST, SPI_SETWORKAREA,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCDESTROY,
-    WM_SETTINGCHANGE,
+    GetWindowRect, RegisterWindowMessageW, SetWindowPos, ShowWindow, HWND_TOPMOST,
+    SET_WINDOW_POS_FLAGS, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_NCDESTROY, WM_SETTINGCHANGE,
 };
 
 use crate::logger;
@@ -23,6 +23,7 @@ const APPBAR_SUBCLASS_ID: usize = 1001;
 static BAR_HWND: AtomicIsize = AtomicIsize::new(0);
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 static REPOSITIONING: AtomicBool = AtomicBool::new(false);
+static FULLSCREEN: AtomicBool = AtomicBool::new(false);
 static CALLBACK_MSG: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static LAST_RECT: Mutex<Option<RECT>> = Mutex::new(None);
@@ -160,7 +161,7 @@ fn reposition_inner(hwnd: HWND, force: bool) -> Result<(), String> {
             abd.rc.top,
             width,
             height,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            show_flags(),
         )
     } {
         return Err(format!("SetWindowPos failed: {e}"));
@@ -188,6 +189,27 @@ fn reposition_inner(hwnd: HWND, force: bool) -> Result<(), String> {
     ));
 
     Ok(())
+}
+
+/// SetWindowPos flags for bar and island: never re-show them while a fullscreen app is up.
+pub fn show_flags() -> SET_WINDOW_POS_FLAGS {
+    if FULLSCREEN.load(Ordering::SeqCst) {
+        SWP_NOACTIVATE
+    } else {
+        SWP_NOACTIVATE | SWP_SHOWWINDOW
+    }
+}
+
+fn set_fullscreen(hwnd: HWND, entering: bool) {
+    FULLSCREEN.store(entering, Ordering::SeqCst);
+    crate::island::set_suspended(entering);
+    if entering {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    } else {
+        reposition(hwnd, true);
+    }
 }
 
 pub fn last_bar_rect() -> Option<RECT> {
@@ -242,6 +264,7 @@ unsafe extern "system" fn appbar_subclass_proc(
             ABN_FULLSCREENAPP => {
                 let entering = lparam.0 != 0;
                 logger::info(format!("ABN_FULLSCREENAPP received: entering={entering}"));
+                set_fullscreen(hwnd, entering);
             }
             other => {
                 logger::info(format!("AppBar callback notification: {other}"));
@@ -256,7 +279,8 @@ unsafe extern "system" fn appbar_subclass_proc(
             *guard = None;
         }
         register_abm_new(hwnd);
-        reposition(hwnd, true);
+        // A restarted shell will not send the matching "leaving fullscreen" notification.
+        set_fullscreen(hwnd, false);
         return LRESULT(0);
     }
 
