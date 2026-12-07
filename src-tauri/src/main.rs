@@ -2,6 +2,7 @@
 
 mod appbar;
 mod focus;
+mod guard;
 mod logger;
 mod monitor;
 
@@ -114,6 +115,7 @@ fn main() {
                     let hwnd = HWND(raw_hwnd.0 as *mut std::ffi::c_void);
                     focus::apply_no_activate(hwnd);
                     appbar::register_and_install(hwnd);
+                    guard::spawn(hwnd);
                 }
                 Err(e) => {
                     logger::error(format!("Failed to get HWND for 'bar': {e}"));

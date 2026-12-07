@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:tauri": "cargo build -p margin-guard && vite",
     "build": "tsc && vite build",
+    "build:tauri": "tsc && vite build && cargo build --release -p margin-guard",
     "tauri": "tauri"
   },
   "dependencies": {
