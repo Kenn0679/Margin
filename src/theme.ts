@@ -92,7 +92,9 @@ function themeCss({ general, theme }: MarginConfig, backdrop: ResolvedBackdrop):
     backdrop.border_top === "none" ? "transparent" : backdrop.border_top;
   const shadowColor =
     backdrop.shadow_color === "auto"
-      ? ink
+      ? isCozy
+        ? ink
+        : "rgba(0, 0, 0, 0.48)"
       : backdrop.shadow_color === "none"
         ? "transparent"
         : backdrop.shadow_color;
