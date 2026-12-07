@@ -6,7 +6,32 @@ function formatClock(date: Date): string {
   return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
+function isTestPopup(): boolean {
+  return new URLSearchParams(window.location.search).get("view") === "testpop";
+}
+
+function TestPopupView() {
+  return (
+    <div className="testpop">
+      <div className="testpop-title">Margin M0 — Test Window</div>
+      <p className="testpop-body">
+        Second WebView2 window (360x240 logical px) sharing the default WebView2
+        environment. Click inside this window while typing in Notepad to verify
+        it does not steal keyboard focus.
+      </p>
+    </div>
+  );
+}
+
 export default function App() {
+  if (isTestPopup()) {
+    return <TestPopupView />;
+  }
+
+  return <TopBarView />;
+}
+
+function TopBarView() {
   const [count, setCount] = useState(0);
   const [clock, setClock] = useState(() => formatClock(new Date()));
 

@@ -20,7 +20,11 @@ pub struct PrimaryMonitorInfo {
 
 impl PrimaryMonitorInfo {
     pub fn bar_height_px(&self) -> i32 {
-        ((BAR_LOGICAL_HEIGHT * self.dpi as f64) / 96.0).round().max(1.0) as i32
+        self.scale_logical(BAR_LOGICAL_HEIGHT)
+    }
+
+    pub fn scale_logical(&self, logical: f64) -> i32 {
+        ((logical * self.dpi as f64) / 96.0).round().max(1.0) as i32
     }
 }
 

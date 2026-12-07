@@ -175,6 +175,10 @@ fn reposition_inner(hwnd: HWND, force: bool) -> Result<(), String> {
     Ok(())
 }
 
+pub fn last_bar_rect() -> Option<RECT> {
+    LAST_RECT.lock().ok().and_then(|g| *g)
+}
+
 pub fn unregister() {
     if !REGISTERED.swap(false, Ordering::SeqCst) {
         return;
