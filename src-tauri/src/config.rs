@@ -200,6 +200,16 @@ impl ConfigState {
         }
     }
 
+    /// Applies a `user.css` read. A missing file clears the styles; any other error (such as the
+    /// editor holding a lock while saving) keeps the last successfully read content.
+    pub fn apply_user_css(&mut self, read: std::io::Result<String>) {
+        match read {
+            Ok(css) => self.user_css = css,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.user_css.clear(),
+            Err(e) => logger::warn(format!("Failed to read user.css (keeping last good): {e}")),
+        }
+    }
+
     pub fn payload(&self) -> ConfigPayload {
         ConfigPayload {
             revision: self.revision,
@@ -278,6 +288,8 @@ pub fn parse_and_validate(raw: &str) -> Result<MarginConfig, String> {
         || font.contains(';')
         || font.contains('{')
         || font.contains('}')
+        || font.contains('"')
+        || font.contains('\\')
     {
         return Err(format!(
             "invalid theme.cozy.font_family: '{}'",
@@ -318,18 +330,6 @@ fn read_file_with_retry(path: &Path) -> std::io::Result<String> {
     Err(last_err.unwrap_or_else(|| std::io::Error::other("failed to read file")))
 }
 
-fn read_optional_user_css(dir: &Path) -> String {
-    let path = dir.join("user.css");
-    match read_file_with_retry(&path) {
-        Ok(css) => css,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            logger::warn(format!("Failed to read {}: {e}", path.display()));
-            String::new()
-        }
-    }
-}
-
 pub fn init_and_load() -> MarginConfig {
     let dir = config_dir();
     if let Err(e) = fs::create_dir_all(&dir) {
@@ -360,10 +360,10 @@ pub fn init_and_load() -> MarginConfig {
             None
         }
     };
-    let user_css = read_optional_user_css(&dir);
+    let user_css = read_file_with_retry(&dir.join("user.css"));
 
     let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-    guard.user_css = user_css;
+    guard.apply_user_css(user_css);
     if let Some(raw) = raw_toml {
         if let Err(err) = guard.apply_toml(&raw) {
             logger::error(format!("Config validation failed on startup: {err}"));
@@ -425,11 +425,11 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
         Ok(s) => Ok(s),
         Err(e) => Err(format!("Failed to read config.toml: {e}")),
     };
-    let user_css = read_optional_user_css(dir);
+    let user_css = read_file_with_retry(&dir.join("user.css"));
 
     let (payload, height_changed) = {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-        guard.user_css = user_css;
+        guard.apply_user_css(user_css);
 
         let height_changed = match raw_toml {
             Ok(raw) => match guard.apply_toml(&raw) {
@@ -610,6 +610,27 @@ mod tests {
         )
         .unwrap_err();
         assert!(err_low.contains("bar.height"));
+    }
+
+    #[test]
+    fn user_css_survives_transient_read_errors() {
+        use std::io::{Error, ErrorKind};
+        let mut state = ConfigState::new();
+        state.apply_user_css(Ok(".bar {}".to_string()));
+        state.apply_user_css(Err(Error::from(ErrorKind::PermissionDenied)));
+        assert_eq!(state.user_css, ".bar {}");
+        state.apply_user_css(Err(Error::from(ErrorKind::NotFound)));
+        assert_eq!(state.user_css, "");
+    }
+
+    #[test]
+    fn font_family_that_breaks_the_css_list_is_rejected() {
+        // TOML literal strings, so the quote and backslash reach the validator unescaped.
+        for bad in [r#"a"b"#, r"a\b"] {
+            let toml = format!("[theme.cozy]\nfont_family = '{bad}'");
+            let err = parse_and_validate(&toml).unwrap_err();
+            assert!(err.contains("font_family"), "{bad}: {err}");
+        }
     }
 
     #[test]
