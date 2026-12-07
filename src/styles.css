@@ -36,6 +36,7 @@
 
 :root {
   --surface: #FAF5EB;
+  --surface-alpha: 1;
   --ink: #2B241D;
   --accent: #E2A03F;
   --border-w: 2px;
@@ -72,13 +73,13 @@ body,
   width: 100%;
   height: 100%;
   padding: 0 12px;
-  background-color: var(--surface);
+  background-color: color-mix(in srgb, var(--surface) calc(var(--surface-alpha) * 100%), transparent);
   color: var(--ink);
-  border-bottom: var(--border-w) solid var(--ink);
+  border-bottom: var(--border-w) solid var(--border-color, var(--ink));
 }
 
 html[data-theme="glass"] .bar {
-  border-bottom: 1px solid rgba(255, 255, 255, 0.16);
+  border-bottom: 1px solid var(--border-color, rgba(255, 255, 255, 0.16));
 }
 
 .bar-left,
@@ -167,9 +168,9 @@ html[data-theme="glass"] .config-error-dot {
   width: 220px;
   height: 34px;
   border-radius: 17px;
-  background-color: var(--surface);
+  background-color: color-mix(in srgb, var(--surface) calc(var(--surface-alpha) * 100%), transparent);
   color: var(--ink);
-  border: var(--border-w) solid var(--ink);
+  border: var(--border-w) solid var(--border-color, var(--ink));
   box-shadow: var(--shadow) var(--shadow) 0 var(--ink);
   overflow: hidden;
   cursor: pointer;
@@ -180,7 +181,7 @@ html[data-theme="glass"] .config-error-dot {
 }
 
 html[data-theme="glass"] .island-pill {
-  border: 1px solid rgba(255, 255, 255, 0.18);
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.18));
   box-shadow: none;
 }
 

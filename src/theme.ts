@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 export type ThemeKind = "cozy" | "glass";
-export type GlassBackdrop = "acrylic" | "mica" | "none";
+export type BackdropEffect = "none" | "acrylic" | "mica";
 
 export interface MarginConfig {
   general: {
@@ -19,11 +19,15 @@ export interface MarginConfig {
       font_family: string;
     };
     glass: {
-      backdrop: GlassBackdrop;
-      tint: string;
+      surface: string;
       ink: string;
       accent: string;
     };
+  };
+  backdrop: {
+    effect: BackdropEffect;
+    opacity: number;
+    border: string; // "auto" | "none" | "#RRGGBBAA"
   };
   bar: {
     height: number;
@@ -37,50 +41,58 @@ export interface ConfigPayload {
   error: string | null;
 }
 
+const THEME_CSS_ELEMENT_ID = "margin-theme-css";
 const USER_CSS_ELEMENT_ID = "margin-user-css";
 
-function injectUserCss(css: string) {
-  let el = document.getElementById(USER_CSS_ELEMENT_ID) as HTMLStyleElement | null;
-  if (!el) {
-    el = document.createElement("style");
-    el.id = USER_CSS_ELEMENT_ID;
-    document.head.appendChild(el);
-  } else if (document.head.lastElementChild !== el) {
-    // Keep user.css last in <head> so it can override theme rules.
-    document.head.appendChild(el);
-  }
+// Appending an existing node moves it, so call order is the order in <head>.
+function setStyle(id: string, css: string) {
+  const el = document.getElementById(id) ?? document.createElement("style");
+  el.id = id;
   el.textContent = css;
+  document.head.appendChild(el);
+}
+
+// Variables go in a stylesheet, not inline on <html>, so that user.css (which comes later with
+// equal specificity) can override any of them.
+function themeCss({ general, theme, backdrop }: MarginConfig): string {
+  const vars: Record<string, string> =
+    general.theme === "cozy"
+      ? {
+          surface: theme.cozy.surface,
+          ink: theme.cozy.ink,
+          accent: theme.cozy.accent,
+          "border-w": `${theme.cozy.border_width}px`,
+          shadow: `${theme.cozy.shadow_offset}px`,
+          font: `"${theme.cozy.font_family}", "Playpen Sans", "Baloo 2", "Segoe UI", system-ui, sans-serif`,
+        }
+      : {
+          surface: theme.glass.surface,
+          ink: theme.glass.ink,
+          accent: theme.glass.accent,
+          "border-w": "1px",
+          shadow: "0px",
+          font: `"Segoe UI", system-ui, sans-serif`,
+        };
+  vars["surface-alpha"] = String(backdrop.opacity);
+  // "auto" leaves --border-color unset, so each theme's own fallback applies.
+  if (backdrop.border !== "auto") {
+    vars["border-color"] = backdrop.border === "none" ? "transparent" : backdrop.border;
+  }
+  const body = Object.entries(vars)
+    .map(([name, value]) => `--${name}: ${value};`)
+    .join(" ");
+  return `:root { ${body} }`;
 }
 
 export function applyConfigPayload(payload: ConfigPayload) {
   const root = document.documentElement;
   const { config } = payload;
-  const activeTheme = config.general.theme;
 
-  root.dataset.theme = activeTheme;
+  root.dataset.theme = config.general.theme;
+  root.dataset.backdrop = config.backdrop.effect;
 
-  if (activeTheme === "cozy") {
-    const cozy = config.theme.cozy;
-    root.style.setProperty("--surface", cozy.surface);
-    root.style.setProperty("--ink", cozy.ink);
-    root.style.setProperty("--accent", cozy.accent);
-    root.style.setProperty("--border-w", `${cozy.border_width}px`);
-    root.style.setProperty("--shadow", `${cozy.shadow_offset}px`);
-    root.style.setProperty(
-      "--font",
-      `"${cozy.font_family}", "Playpen Sans", "Baloo 2", "Segoe UI", system-ui, sans-serif`
-    );
-  } else {
-    const glass = config.theme.glass;
-    root.style.setProperty("--surface", glass.tint);
-    root.style.setProperty("--ink", glass.ink);
-    root.style.setProperty("--accent", glass.accent);
-    root.style.setProperty("--border-w", "1px");
-    root.style.setProperty("--shadow", "0px");
-    root.style.setProperty("--font", `"Segoe UI", system-ui, sans-serif`);
-  }
-
-  injectUserCss(payload.user_css);
+  setStyle(THEME_CSS_ELEMENT_ID, themeCss(config));
+  setStyle(USER_CSS_ELEMENT_ID, payload.user_css);
 }
 
 export function useMarginConfig(windowLabel: "bar" | "island") {

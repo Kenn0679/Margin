@@ -25,11 +25,15 @@ border_width = 2          # px, 0..6
 shadow_offset = 3         # px, 0..8
 font_family = "Playpen Sans"
 
-[theme.glass]
-backdrop = "acrylic"      # acrylic | mica | none
-tint = "#20202080"        # #RRGGBBAA
+[theme.glass]             # light-on-dark palette
+surface = "#202020"
 ink = "#F5F5F5"
 accent = "#E2A03F"
+
+[backdrop]                # applies to whichever theme is active
+effect = "none"           # none | acrylic | mica (bar only; none + opacity < 1 = plain see-through)
+opacity = 1.0             # 0.0..1.0, alpha of the theme surface color
+border = "auto"           # auto | none | "#RRGGBBAA" (auto = theme default)
 
 [bar]
 height = 38               # logical px, 24..64
@@ -48,25 +52,39 @@ impl Default for ThemeKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum GlassBackdrop {
+pub enum BackdropEffect {
+    #[default]
+    None,
     Acrylic,
     Mica,
-    None,
 }
 
-impl Default for GlassBackdrop {
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BackdropConfig {
+    pub effect: BackdropEffect,
+    pub opacity: f64,
+    pub border: String,
+}
+
+impl Default for BackdropConfig {
     fn default() -> Self {
-        Self::Acrylic
+        Self {
+            effect: BackdropEffect::None,
+            opacity: 1.0,
+            border: "auto".to_string(),
+        }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MarginConfig {
     pub general: GeneralConfig,
     pub theme: ThemeConfig,
+    pub backdrop: BackdropConfig,
     pub bar: BarConfig,
 }
 
@@ -75,6 +93,7 @@ impl Default for MarginConfig {
         Self {
             general: GeneralConfig::default(),
             theme: ThemeConfig::default(),
+            backdrop: BackdropConfig::default(),
             bar: BarConfig::default(),
         }
     }
@@ -137,8 +156,7 @@ impl Default for CozyThemeConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GlassThemeConfig {
-    pub backdrop: GlassBackdrop,
-    pub tint: String,
+    pub surface: String,
     pub ink: String,
     pub accent: String,
 }
@@ -146,8 +164,7 @@ pub struct GlassThemeConfig {
 impl Default for GlassThemeConfig {
     fn default() -> Self {
         Self {
-            backdrop: GlassBackdrop::Acrylic,
-            tint: "#20202080".to_string(),
+            surface: "#202020".to_string(),
             ink: "#F5F5F5".to_string(),
             accent: "#E2A03F".to_string(),
         }
@@ -297,9 +314,24 @@ pub fn parse_and_validate(raw: &str) -> Result<MarginConfig, String> {
         ));
     }
 
-    validate_hex_color(&cfg.theme.glass.tint, "theme.glass.tint")?;
+    validate_hex_color(&cfg.theme.glass.surface, "theme.glass.surface")?;
     validate_hex_color(&cfg.theme.glass.ink, "theme.glass.ink")?;
     validate_hex_color(&cfg.theme.glass.accent, "theme.glass.accent")?;
+
+    if !(0.0..=1.0).contains(&cfg.backdrop.opacity) {
+        return Err(format!(
+            "backdrop.opacity must be in 0.0..=1.0 (got {})",
+            cfg.backdrop.opacity
+        ));
+    }
+    let border = cfg.backdrop.border.as_str();
+    if !matches!(border, "auto" | "none")
+        && (border.len() != 9 || validate_hex_color(border, "backdrop.border").is_err())
+    {
+        return Err(format!(
+            "invalid backdrop.border: '{border}' (expected auto, none or #RRGGBBAA)"
+        ));
+    }
 
     if !(24..=64).contains(&cfg.bar.height) {
         return Err(format!(
@@ -558,8 +590,8 @@ mod tests {
         assert_eq!(cfg.theme.cozy.border_width, 2);
         assert_eq!(cfg.theme.cozy.shadow_offset, 3);
         assert_eq!(cfg.theme.cozy.font_family, "Playpen Sans");
-        assert_eq!(cfg.theme.glass.backdrop, GlassBackdrop::Acrylic);
-        assert_eq!(cfg.theme.glass.tint, "#20202080");
+        assert_eq!(cfg.theme.glass.surface, "#202020");
+        assert_eq!(cfg.backdrop, BackdropConfig::default());
         assert_eq!(cfg.bar.height, 38);
     }
 
@@ -630,6 +662,31 @@ mod tests {
             let toml = format!("[theme.cozy]\nfont_family = '{bad}'");
             let err = parse_and_validate(&toml).unwrap_err();
             assert!(err.contains("font_family"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn bad_backdrop_values_are_rejected() {
+        for (line, field) in [
+            ("opacity = 1.5", "backdrop.opacity"),
+            ("opacity = -0.1", "backdrop.opacity"),
+            ("opacity = nan", "backdrop.opacity"),
+            ("border = '#FFFFFF'", "backdrop.border"),
+            ("border = 'red'", "backdrop.border"),
+        ] {
+            let err = parse_and_validate(&format!("[backdrop]\n{line}")).unwrap_err();
+            assert!(err.contains(field), "{line}: {err}");
+        }
+        for line in ["opacity = 0.0", "border = 'none'", "border = '#FFFFFF2E'"] {
+            assert!(parse_and_validate(&format!("[backdrop]\n{line}")).is_ok(), "{line}");
+        }
+    }
+
+    #[test]
+    fn removed_glass_keys_are_rejected() {
+        for line in ["backdrop = 'acrylic'", "tint = '#20202080'"] {
+            let err = parse_and_validate(&format!("[theme.glass]\n{line}")).unwrap_err();
+            assert!(err.contains("unknown field"), "{line}: {err}");
         }
     }
 
