@@ -15,6 +15,9 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
 };
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_REMOVE, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageTimeoutW, SystemParametersInfoW, HWND_BROADCAST, SMTO_ABORTIFHUNG, SPI_GETWORKAREA,
@@ -139,6 +142,13 @@ fn read_primary_monitor_bounds() -> Option<RECT> {
 
 fn main() {
     let mut log = GuardLogger::open();
+
+    if let Err(e) = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) } {
+        log.warn(format!(
+            "SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2) failed: {e}"
+        ));
+    }
+
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {

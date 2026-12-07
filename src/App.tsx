@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { useMarginConfig } from "./theme";
 
 function formatClock(date: Date): string {
   const pad = (n: number) => String(n).padStart(2, "0");
@@ -12,6 +13,8 @@ function isIslandView(): boolean {
 }
 
 function IslandView() {
+  useMarginConfig("island");
+
   const pillRef = useRef<HTMLDivElement | null>(null);
   const rafRef = useRef<number | null>(null);
   const lastReportRef = useRef<number>(0);
@@ -148,7 +151,10 @@ function IslandView() {
             <button
               type="button"
               className="media-btn media-btn-primary"
-              onClick={() => setPlaying((p) => !p)}
+              onClick={(e) => {
+                e.stopPropagation();
+                setPlaying((p) => !p);
+              }}
             >
               {playing ? "Pause" : "Play"}
             </button>
@@ -171,6 +177,7 @@ export default function App() {
 }
 
 function TopBarView() {
+  const { configError } = useMarginConfig("bar");
   const [count, setCount] = useState(0);
   const [clock, setClock] = useState(() => formatClock(new Date()));
 
@@ -184,7 +191,7 @@ function TopBarView() {
   return (
     <div className="bar">
       <div className="bar-left">
-        <span className="brand">Margin M0b</span>
+        <span className="brand">Margin</span>
       </div>
       <div className="bar-controls">
         <button
@@ -196,6 +203,14 @@ function TopBarView() {
         </button>
       </div>
       <div className="bar-right">
+        {configError !== null && (
+          <span
+            className="config-error-dot"
+            title={configError}
+            role="status"
+            aria-label={`Config error: ${configError}`}
+          />
+        )}
         <span className="clock">{clock}</span>
       </div>
     </div>

@@ -102,11 +102,16 @@ pub fn reposition() {
 
     let width_px = mon.scale_logical(ISLAND_LOGICAL_WIDTH);
     let height_px = mon.scale_logical(ISLAND_LOGICAL_HEIGHT);
-    let mon_width = mon.bounds.right - mon.bounds.left;
-    let x = mon.bounds.left + (mon_width - width_px) / 2;
-    let y = appbar::last_bar_rect()
-        .map(|r| r.bottom)
-        .unwrap_or(mon.bounds.top + mon.bar_height_px());
+    let (x, y) = if let Some(bar_rect) = appbar::last_bar_rect() {
+        let bar_center_x = bar_rect.left + (bar_rect.right - bar_rect.left) / 2;
+        (bar_center_x - width_px / 2, bar_rect.bottom)
+    } else {
+        let mon_width = mon.bounds.right - mon.bounds.left;
+        (
+            mon.bounds.left + (mon_width - width_px) / 2,
+            mon.bounds.top + mon.bar_height_px(),
+        )
+    };
 
     if let Err(e) = unsafe {
         SetWindowPos(

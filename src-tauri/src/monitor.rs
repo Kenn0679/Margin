@@ -1,4 +1,5 @@
 use std::mem::size_of;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -10,7 +11,16 @@ use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 
 use crate::logger;
 
-pub const BAR_LOGICAL_HEIGHT: f64 = 38.0;
+pub const DEFAULT_BAR_LOGICAL_HEIGHT: u32 = 38;
+static BAR_LOGICAL_HEIGHT: AtomicU32 = AtomicU32::new(DEFAULT_BAR_LOGICAL_HEIGHT);
+
+pub fn set_bar_logical_height(height: u32) {
+    BAR_LOGICAL_HEIGHT.store(height, Ordering::SeqCst);
+}
+
+pub fn bar_logical_height() -> f64 {
+    BAR_LOGICAL_HEIGHT.load(Ordering::SeqCst) as f64
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct PrimaryMonitorInfo {
@@ -20,7 +30,7 @@ pub struct PrimaryMonitorInfo {
 
 impl PrimaryMonitorInfo {
     pub fn bar_height_px(&self) -> i32 {
-        self.scale_logical(BAR_LOGICAL_HEIGHT)
+        self.scale_logical(bar_logical_height())
     }
 
     pub fn scale_logical(&self, logical: f64) -> i32 {

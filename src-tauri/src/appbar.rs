@@ -1,18 +1,23 @@
+use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use windows::core::w;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{
     DefSubclassProc, RemoveWindowSubclass, SHAppBarMessage, SetWindowSubclass, ABE_TOP, ABM_NEW,
     ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABN_FULLSCREENAPP, ABN_POSCHANGED, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, RegisterWindowMessageW, SetWindowPos, ShowWindow, HWND_TOPMOST,
-    SET_WINDOW_POS_FLAGS, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_NCDESTROY, WM_SETTINGCHANGE,
+    GetClassNameW, GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible,
+    RegisterWindowMessageW, SetWindowPos, ShowWindow, EVENT_SYSTEM_FOREGROUND, HWND_TOPMOST,
+    SET_WINDOW_POS_FLAGS, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCDESTROY,
+    WM_SETTINGCHANGE,
 };
 
 use crate::logger;
@@ -26,6 +31,7 @@ static REPOSITIONING: AtomicBool = AtomicBool::new(false);
 static FULLSCREEN: AtomicBool = AtomicBool::new(false);
 static CALLBACK_MSG: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+static FOREGROUND_HOOK: AtomicIsize = AtomicIsize::new(0);
 static LAST_RECT: Mutex<Option<RECT>> = Mutex::new(None);
 
 fn make_abd(hwnd: HWND) -> APPBARDATA {
@@ -65,7 +71,24 @@ pub fn register_and_install(hwnd: HWND) {
 
     register_abm_new(hwnd);
     reposition(hwnd, true);
+    install_foreground_hook();
     install_ctrl_c_handler();
+}
+
+pub fn bar_hwnd() -> Option<HWND> {
+    let raw = BAR_HWND.load(Ordering::SeqCst);
+    if raw == 0 {
+        None
+    } else {
+        Some(HWND(raw as *mut c_void))
+    }
+}
+
+pub fn update_bar_height(logical_height: u32) {
+    monitor::set_bar_logical_height(logical_height);
+    if let Some(hwnd) = bar_hwnd() {
+        reposition(hwnd, true);
+    }
 }
 
 fn register_abm_new(hwnd: HWND) {
@@ -217,6 +240,7 @@ pub fn last_bar_rect() -> Option<RECT> {
 }
 
 pub fn unregister() {
+    uninstall_foreground_hook();
     if !REGISTERED.swap(false, Ordering::SeqCst) {
         return;
     }
@@ -224,12 +248,124 @@ pub fn unregister() {
     if raw == 0 {
         return;
     }
-    let hwnd = HWND(raw as *mut std::ffi::c_void);
+    let hwnd = HWND(raw as *mut c_void);
     let mut abd = make_abd(hwnd);
     unsafe {
         SHAppBarMessage(ABM_REMOVE, &mut abd);
     }
     logger::info(format!("ABM_REMOVE called for HWND {:#x}", raw as usize));
+}
+
+fn install_foreground_hook() {
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(foreground_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    if hook.is_invalid() {
+        logger::warn("SetWinEventHook(EVENT_SYSTEM_FOREGROUND) failed");
+    } else {
+        FOREGROUND_HOOK.store(hook.0 as isize, Ordering::SeqCst);
+        logger::info("Installed EVENT_SYSTEM_FOREGROUND WinEvent hook");
+    }
+}
+
+fn uninstall_foreground_hook() {
+    let raw = FOREGROUND_HOOK.swap(0, Ordering::SeqCst);
+    if raw != 0 {
+        let hook = HWINEVENTHOOK(raw as *mut c_void);
+        let _ = unsafe { UnhookWinEvent(hook) };
+    }
+}
+
+fn window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len > 0 {
+        String::from_utf16_lossy(&buf[..len as usize])
+    } else {
+        String::new()
+    }
+}
+
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    let res = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            size_of::<u32>() as u32,
+        )
+    };
+    res.is_ok() && cloaked != 0
+}
+
+fn is_window_fullscreen_on_primary(target: HWND, bar_hwnd: HWND) -> bool {
+    if target.0.is_null() || target == bar_hwnd {
+        return false;
+    }
+    if !unsafe { IsWindowVisible(target).as_bool() } || unsafe { IsIconic(target).as_bool() } {
+        return false;
+    }
+    let class = window_class_name(target);
+    if matches!(
+        class.as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    ) {
+        return false;
+    }
+    if is_window_cloaked(target) {
+        return false;
+    }
+    let Some(mon) = monitor::resolve_primary_monitor(bar_hwnd) else {
+        return false;
+    };
+    let mut rc = RECT::default();
+    if unsafe { GetWindowRect(target, &mut rc) }.is_err() {
+        return false;
+    }
+    rc.left <= mon.bounds.left
+        && rc.top <= mon.bounds.top
+        && rc.right >= mon.bounds.right
+        && rc.bottom >= mon.bounds.bottom
+}
+
+unsafe extern "system" fn foreground_event_proc(
+    _h_win_event_hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    if event != EVENT_SYSTEM_FOREGROUND {
+        return;
+    }
+    if !FULLSCREEN.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(bar_hwnd) = bar_hwnd() else {
+        return;
+    };
+
+    let fg = GetForegroundWindow();
+    let target = if !fg.0.is_null() { fg } else { hwnd };
+
+    if !is_window_fullscreen_on_primary(target, bar_hwnd) {
+        logger::info(format!(
+            "EVENT_SYSTEM_FOREGROUND fallback: foreground HWND {:#x} is not fullscreen on primary; leaving fullscreen state",
+            target.0 as usize
+        ));
+        set_fullscreen(bar_hwnd, false);
+    }
 }
 
 fn install_ctrl_c_handler() {
