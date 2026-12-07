@@ -8,12 +8,52 @@ function formatClock(date: Date): string {
   return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
+function formatShortClock(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 function isIslandView(): boolean {
   return new URLSearchParams(window.location.search).get("view") === "island";
 }
 
+function PrevIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+      <rect x="2.5" y="3" width="1.8" height="10" rx="0.9" />
+      <path d="M13.2 3.4a.8.8 0 0 0-1.22-.68L5.4 7.32a.8.8 0 0 0 0 1.36l6.58 4.6a.8.8 0 0 0 1.22-.68V3.4z" />
+    </svg>
+  );
+}
+
+function NextIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+      <rect x="11.7" y="3" width="1.8" height="10" rx="0.9" />
+      <path d="M2.8 3.4a.8.8 0 0 1 1.22-.68l6.58 4.6a.8.8 0 0 1 0 1.36l-6.58 4.6A.8.8 0 0 1 2.8 12.6V3.4z" />
+    </svg>
+  );
+}
+
+function PlayIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+      <path d="M4.2 2.9a.9.9 0 0 1 1.38-.76l8.1 5.1a.9.9 0 0 1 0 1.52l-8.1 5.1A.9.9 0 0 1 4.2 13.1V2.9z" />
+    </svg>
+  );
+}
+
+function PauseIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+      <rect x="3.5" y="2.8" width="3.2" height="10.4" rx="1.1" />
+      <rect x="9.3" y="2.8" width="3.2" height="10.4" rx="1.1" />
+    </svg>
+  );
+}
+
 function IslandView() {
-  useMarginConfig("island");
+  const { revision } = useMarginConfig("island");
 
   const pillRef = useRef<HTMLDivElement | null>(null);
   const rafRef = useRef<number | null>(null);
@@ -21,6 +61,14 @@ function IslandView() {
 
   const [expanded, setExpanded] = useState(false);
   const [playing, setPlaying] = useState(false);
+  const [shortClock, setShortClock] = useState(() => formatShortClock(new Date()));
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setShortClock(formatShortClock(new Date()));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
 
   const reportPillRect = useCallback(() => {
     const el = pillRef.current;
@@ -35,6 +83,11 @@ function IslandView() {
       console.error("set_island_pill_rect failed:", err);
     });
   }, []);
+
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(() => reportPillRect());
+    return () => window.cancelAnimationFrame(frame);
+  }, [revision, reportPillRect]);
 
   const stopRaf = useCallback(() => {
     if (rafRef.current !== null) {
@@ -115,9 +168,16 @@ function IslandView() {
         className={expanded ? "island-pill expanded" : "island-pill"}
       >
         <div className="pill-compact">
-          <div className="pill-art-mini" />
-          <span className="pill-compact-title">Midnight City</span>
-          <span className="pill-compact-meta">1:42</span>
+          <div className="pill-art-mini" aria-hidden="true" />
+          <div className="pill-compact-center">
+            <span className="pill-compact-time">{shortClock}</span>
+            {playing && <span className="pill-playing-dot" aria-hidden="true" />}
+          </div>
+          <span className={playing ? "pill-eq playing" : "pill-eq"} aria-hidden="true">
+            <i />
+            <i />
+            <i />
+          </span>
         </div>
 
         <div className="pill-expanded">
@@ -140,21 +200,19 @@ function IslandView() {
           </div>
 
           <div className="media-controls">
-            <button type="button" className="media-btn">
-              Prev
+            <button type="button" className="media-btn" aria-label="Previous track">
+              <PrevIcon />
             </button>
             <button
               type="button"
               className="media-btn media-btn-primary"
-              onClick={(e) => {
-                e.stopPropagation();
-                setPlaying((p) => !p);
-              }}
+              aria-label={playing ? "Pause" : "Play"}
+              onClick={() => setPlaying((p) => !p)}
             >
-              {playing ? "Pause" : "Play"}
+              {playing ? <PauseIcon /> : <PlayIcon />}
             </button>
-            <button type="button" className="media-btn">
-              Next
+            <button type="button" className="media-btn" aria-label="Next track">
+              <NextIcon />
             </button>
           </div>
         </div>

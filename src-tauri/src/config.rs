@@ -9,7 +9,7 @@ use notify::{Config as NotifyConfig, Event, EventKind, RecommendedWatcher, Recur
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
-use crate::{appbar, logger, theme, tray};
+use crate::{appbar, island, logger, theme, tray};
 
 pub const DEFAULT_CONFIG_TOML: &str = r##"# Margin configuration
 # Changes to this file are hot-reloaded automatically.
@@ -28,7 +28,7 @@ font_family = "Playpen Sans"
 [theme.glass]             # light-on-dark palette
 surface = "#202020"
 ink = "#F5F5F5"
-accent = "#E2A03F"
+accent = "#0A84FF"
 
 [backdrop]                # applies to whichever theme is active
 preset = "paper"          # paper | frosted | mist | smoke | clear
@@ -298,7 +298,7 @@ impl Default for GlassThemeConfig {
         Self {
             surface: "#202020".to_string(),
             ink: "#F5F5F5".to_string(),
-            accent: "#E2A03F".to_string(),
+            accent: "#0A84FF".to_string(),
         }
     }
 }
@@ -698,6 +698,7 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
     if let Err(e) = app.run_on_main_thread(move || {
         theme::apply_window_effects(&app_for_main, &cfg_for_main);
         tray::sync_with_config(&cfg_for_main);
+        island::set_notch_mode(cfg_for_main.general.theme == ThemeKind::Glass);
         if height_changed {
             appbar::update_bar_height(cfg_for_main.bar.height);
         }
@@ -795,6 +796,7 @@ mod tests {
         assert_eq!(cfg.theme.cozy.shadow_offset, 3);
         assert_eq!(cfg.theme.cozy.font_family, "Playpen Sans");
         assert_eq!(cfg.theme.glass.surface, "#202020");
+        assert_eq!(cfg.theme.glass.accent, "#0A84FF");
         assert_eq!(cfg.backdrop, BackdropConfig::default());
         assert_eq!(cfg.bar.height, 38);
     }

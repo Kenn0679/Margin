@@ -71,7 +71,7 @@ function withAlphaHex(hex: string, alphaHex: string): string {
 
 // Variables go in a stylesheet, not inline on <html>, so that user.css (which comes later with
 // equal specificity) can override any of them.
-function themeCss({ general, theme }: MarginConfig, backdrop: ResolvedBackdrop): string {
+function themeCss({ general, theme, bar }: MarginConfig, backdrop: ResolvedBackdrop): string {
   const isCozy = general.theme === "cozy";
   const themeSurface = isCozy ? theme.cozy.surface : theme.glass.surface;
   const themeInk = isCozy ? theme.cozy.ink : theme.glass.ink;
@@ -100,6 +100,7 @@ function themeCss({ general, theme }: MarginConfig, backdrop: ResolvedBackdrop):
         : backdrop.shadow_color;
 
   const vars: Record<string, string> = {
+    "bar-h": `${bar.height}px`,
     surface,
     "surface-alpha": String(backdrop.opacity),
     ink,
@@ -113,7 +114,7 @@ function themeCss({ general, theme }: MarginConfig, backdrop: ResolvedBackdrop):
     "text-halo": backdrop.text_halo,
     font: isCozy
       ? `"${theme.cozy.font_family}", "Playpen Sans", "Baloo 2", "Segoe UI", system-ui, sans-serif`
-      : `"Segoe UI", system-ui, sans-serif`,
+      : `"Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif`,
   };
 
   const body = Object.entries(vars)
@@ -136,6 +137,7 @@ export function applyConfigPayload(payload: ConfigPayload) {
 
 export function useMarginConfig(windowLabel: "bar" | "island") {
   const [configError, setConfigError] = useState<string | null>(null);
+  const [revision, setRevision] = useState<number>(0);
 
   useEffect(() => {
     let disposed = false;
@@ -145,6 +147,7 @@ export function useMarginConfig(windowLabel: "bar" | "island") {
       if (disposed) return;
       applyConfigPayload(payload);
       setConfigError(payload.error);
+      setRevision(payload.revision);
       if (ack) {
         void invoke("ack_config_applied", {
           window: windowLabel,
@@ -179,5 +182,5 @@ export function useMarginConfig(windowLabel: "bar" | "island") {
     };
   }, [windowLabel]);
 
-  return { configError };
+  return { configError, revision };
 }

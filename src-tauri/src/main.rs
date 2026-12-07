@@ -72,6 +72,7 @@ fn main() {
                 match island_window.hwnd() {
                     Ok(raw_hwnd) => {
                         let hwnd = HWND(raw_hwnd.0 as *mut std::ffi::c_void);
+                        island::set_notch_mode(initial_cfg.general.theme == config::ThemeKind::Glass);
                         island::init(app.handle().clone(), hwnd);
                     }
                     Err(e) => {

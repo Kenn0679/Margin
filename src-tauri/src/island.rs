@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use serde::Deserialize;
@@ -42,6 +42,7 @@ struct IslandState {
 }
 
 static ISLAND_HWND: AtomicIsize = AtomicIsize::new(0);
+static NOTCH_MODE: AtomicBool = AtomicBool::new(false);
 static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 static STATE: Mutex<IslandState> = Mutex::new(IslandState {
     window_rect: RECT {
@@ -88,6 +89,13 @@ pub fn init(app: AppHandle, hwnd: HWND) {
     }
 }
 
+pub fn set_notch_mode(enabled: bool) {
+    let prev = NOTCH_MODE.swap(enabled, Ordering::SeqCst);
+    if prev != enabled {
+        reposition();
+    }
+}
+
 pub fn reposition() {
     let raw = ISLAND_HWND.load(Ordering::SeqCst);
     if raw == 0 {
@@ -102,15 +110,19 @@ pub fn reposition() {
 
     let width_px = mon.scale_logical(ISLAND_LOGICAL_WIDTH);
     let height_px = mon.scale_logical(ISLAND_LOGICAL_HEIGHT);
+    let notch = NOTCH_MODE.load(Ordering::SeqCst);
     let (x, y) = if let Some(bar_rect) = appbar::last_bar_rect() {
         let bar_center_x = bar_rect.left + (bar_rect.right - bar_rect.left) / 2;
-        (bar_center_x - width_px / 2, bar_rect.bottom)
+        let y = if notch { bar_rect.top } else { bar_rect.bottom };
+        (bar_center_x - width_px / 2, y)
     } else {
         let mon_width = mon.bounds.right - mon.bounds.left;
-        (
-            mon.bounds.left + (mon_width - width_px) / 2,
-            mon.bounds.top + mon.bar_height_px(),
-        )
+        let y = if notch {
+            mon.bounds.top
+        } else {
+            mon.bounds.top + mon.bar_height_px()
+        };
+        (mon.bounds.left + (mon_width - width_px) / 2, y)
     };
 
     if let Err(e) = unsafe {
