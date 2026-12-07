@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod appbar;
+mod focus;
 mod logger;
 mod monitor;
 
@@ -28,6 +29,7 @@ fn main() {
             match bar_window.hwnd() {
                 Ok(raw_hwnd) => {
                     let hwnd = HWND(raw_hwnd.0 as *mut std::ffi::c_void);
+                    focus::apply_no_activate(hwnd);
                     appbar::register_and_install(hwnd);
                 }
                 Err(e) => {
