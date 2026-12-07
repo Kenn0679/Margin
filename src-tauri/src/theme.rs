@@ -8,7 +8,7 @@ use windows::core::{s, w};
 use windows::Win32::Foundation::{BOOL, HWND};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
-use crate::config::{BackdropEffect, MarginConfig, ThemeKind};
+use crate::config::{BackdropEffect, MarginConfig, ResolvedBackdrop, ThemeKind};
 use crate::logger;
 
 const WCA_ACCENT_POLICY: u32 = 19;
@@ -69,16 +69,20 @@ fn parse_rgb_hex(hex: &str) -> (u8, u8, u8) {
     (r, g, b)
 }
 
-fn build_gradient_color(cfg: &MarginConfig) -> u32 {
-    let surface_hex = match cfg.general.theme {
-        ThemeKind::Cozy => &cfg.theme.cozy.surface,
-        ThemeKind::Glass => &cfg.theme.glass.surface,
+fn build_gradient_color(cfg: &MarginConfig, resolved: &ResolvedBackdrop) -> u32 {
+    let surface_hex = if resolved.tint == "auto" {
+        match cfg.general.theme {
+            ThemeKind::Cozy => cfg.theme.cozy.surface.as_str(),
+            ThemeKind::Glass => cfg.theme.glass.surface.as_str(),
+        }
+    } else {
+        resolved.tint.as_str()
     };
     let (r, g, b) = parse_rgb_hex(surface_hex);
     // Keep the accent gradient alpha low (0x01..=0x10, scaled by backdrop.opacity) so Acrylic
     // always gets a non-zero alpha to blur while CSS `--surface-alpha` carries the visible tint
     // without double-tinting.
-    let alpha = ((cfg.backdrop.opacity.clamp(0.0, 1.0) * 16.0).round() as u8).max(0x01);
+    let alpha = ((resolved.opacity.clamp(0.0, 1.0) * 16.0).round() as u8).max(0x01);
     ((alpha as u32) << 24) | ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
 }
 
@@ -98,11 +102,15 @@ pub fn apply_window_effects(app: &AppHandle, cfg: &MarginConfig) {
         }
     };
     let hwnd = HWND(raw_hwnd.0 as *mut c_void);
+    let resolved = cfg.backdrop.resolve();
 
-    let (state, gradient_color) = match cfg.backdrop.effect {
+    let (state, gradient_color) = match resolved.effect {
         BackdropEffect::None => (ACCENT_DISABLED, 0),
-        BackdropEffect::Blur => (ACCENT_ENABLE_BLURBEHIND, build_gradient_color(cfg)),
-        BackdropEffect::Acrylic => (ACCENT_ENABLE_ACRYLICBLURBEHIND, build_gradient_color(cfg)),
+        BackdropEffect::Blur => (ACCENT_ENABLE_BLURBEHIND, build_gradient_color(cfg, &resolved)),
+        BackdropEffect::Acrylic => (
+            ACCENT_ENABLE_ACRYLICBLURBEHIND,
+            build_gradient_color(cfg, &resolved),
+        ),
     };
 
     let Some(set_wca) = load_set_wca() else {
@@ -143,15 +151,20 @@ mod tests {
         cfg.general.theme = ThemeKind::Cozy;
         cfg.theme.cozy.surface = "#112233".to_string();
 
-        cfg.backdrop.opacity = 0.0;
-        assert_eq!(build_gradient_color(&cfg), 0x0133_2211);
+        cfg.backdrop.opacity = Some(0.0);
+        assert_eq!(build_gradient_color(&cfg, &cfg.backdrop.resolve()), 0x0133_2211);
 
-        cfg.backdrop.opacity = 1.0;
-        assert_eq!(build_gradient_color(&cfg), 0x1033_2211);
+        cfg.backdrop.opacity = Some(1.0);
+        assert_eq!(build_gradient_color(&cfg, &cfg.backdrop.resolve()), 0x1033_2211);
 
         cfg.general.theme = ThemeKind::Glass;
         cfg.theme.glass.surface = "#204060".to_string();
-        cfg.backdrop.opacity = 0.5;
-        assert_eq!(build_gradient_color(&cfg), 0x0860_4020);
+        cfg.backdrop.opacity = Some(0.5);
+        assert_eq!(build_gradient_color(&cfg, &cfg.backdrop.resolve()), 0x0860_4020);
+
+        // Explicit tint (e.g. smoke preset) overrides theme surface color.
+        cfg.backdrop.tint = Some("#1C1C1E".to_string());
+        cfg.backdrop.opacity = Some(0.70);
+        assert_eq!(build_gradient_color(&cfg, &cfg.backdrop.resolve()), 0x0B1E_1C1C);
     }
 }
