@@ -35,14 +35,14 @@ preset = "paper"          # paper | frosted | mist | smoke | clear
 # Presets own their color scheme (tint, ink, border, shadow, halo):
 #   paper   : effect = "none",    opacity = 1.00, theme colors as-is
 #   frosted : effect = "acrylic", opacity = 0.72, tint = "#F5F5F7", ink = "#1D1D1F" (light glass)
-#   mist    : effect = "blur",    opacity = 0.58, tint = "#FFFFFF", ink = "#1D1D1F" (airy light blur)
+#   mist    : effect = "blur",    opacity = 0.58, tint = "#FFFFFF", ink = "auto"    (airy light blur)
 #   smoke   : effect = "acrylic", opacity = 0.72, tint = "#1C1C1E", ink = "#F5F5F7" (dark smoked glass)
-#   clear   : effect = "none",    opacity = 0.00, ink = "#FFFFFF" + dark halo       (text only)
+#   clear   : effect = "none",    opacity = 0.00, ink = "auto"                      (wallpaper-adaptive + halo)
 # Any key below overrides the preset. Leave them out to use the preset values.
 # effect  = "acrylic"     # none | blur | acrylic (bar only; none + opacity < 1 = plain see-through)
 # opacity = 0.72          # 0.0..1.0, alpha of the backdrop surface color
 # tint    = "auto"        # auto (= theme surface) | "#RRGGBB"
-# ink     = "#1D1D1F"     # "#RRGGBB" (also derives ink-muted at 65% alpha)
+# ink     = "auto"        # auto (= wallpaper-adaptive + halo) | "#RRGGBB" (derives ink-muted at 65% alpha)
 # border  = "auto"        # auto | none | "#RRGGBBAA" (auto = theme default)
 
 [bar]
@@ -383,8 +383,12 @@ pub struct ConfigPayload {
 struct PendingAck {
     revision: u64,
     started_at: Instant,
-    bar_acked: bool,
-    island_acked: bool,
+    read_ms: u128,
+    parse_ms: u128,
+    emit_started_at: Instant,
+    emit_ms: Option<u128>,
+    bar_ack_ms: Option<u128>,
+    island_ack_ms: Option<u128>,
 }
 
 pub struct ConfigState {
@@ -701,17 +705,28 @@ pub fn ack_applied(window: &str, revision: u64) {
         return;
     }
 
+    let ack_ms = pending.started_at.elapsed().as_millis();
     match window {
-        "bar" => pending.bar_acked = true,
-        "island" => pending.island_acked = true,
+        "bar" => pending.bar_ack_ms = Some(ack_ms),
+        "island" => pending.island_ack_ms = Some(ack_ms),
         _ => return,
     }
 
-    if pending.bar_acked && pending.island_acked {
+    if let (Some(bar_ms), Some(island_ms)) = (pending.bar_ack_ms, pending.island_ack_ms) {
         let elapsed_ms = pending.started_at.elapsed().as_millis();
-        logger::info(format!(
-            "config applied in {elapsed_ms} ms (rev={revision})"
-        ));
+        if elapsed_ms > 300 {
+            let emit_ms = pending
+                .emit_ms
+                .unwrap_or_else(|| pending.emit_started_at.elapsed().as_millis());
+            logger::info(format!(
+                "config applied in {elapsed_ms} ms (rev={revision}; read={} ms, parse={} ms, emit={emit_ms} ms, bar ack={bar_ms} ms, island ack={island_ms} ms)",
+                pending.read_ms, pending.parse_ms
+            ));
+        } else {
+            logger::info(format!(
+                "config applied in {elapsed_ms} ms (rev={revision})"
+            ));
+        }
         guard.pending_ack = None;
     }
 }
@@ -735,14 +750,17 @@ fn is_relevant_event(event: &Event) -> bool {
 }
 
 fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
+    let read_start = Instant::now();
     let config_path = dir.join("config.toml");
     let raw_toml = match read_file_with_retry(&config_path) {
         Ok(s) => Ok(s),
         Err(e) => Err(format!("Failed to read config.toml: {e}")),
     };
     let user_css = read_file_with_retry(&dir.join("user.css"));
+    let read_ms = read_start.elapsed().as_millis();
 
-    let (payload, height_changed) = {
+    let parse_start = Instant::now();
+    let (payload, height_changed, rev) = {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         guard.apply_user_css(user_css);
 
@@ -761,18 +779,24 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
             }
         };
 
+        let parse_ms = parse_start.elapsed().as_millis();
         guard.revision += 1;
         let rev = guard.revision;
         guard.pending_ack = Some(PendingAck {
             revision: rev,
             started_at,
-            bar_acked: false,
-            island_acked: false,
+            read_ms,
+            parse_ms,
+            emit_started_at: Instant::now(),
+            emit_ms: None,
+            bar_ack_ms: None,
+            island_ack_ms: None,
         });
 
-        (guard.payload(), height_changed)
+        (guard.payload(), height_changed, rev)
     };
 
+    let emit_start = Instant::now();
     let cfg_for_main = payload.config.clone();
     let app_for_main = app.clone();
     if let Err(e) = app.run_on_main_thread(move || {
@@ -791,6 +815,15 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
     }
     if let Err(e) = app.emit_to("island", "config-updated", &payload) {
         logger::warn(format!("config reload: emit_to('island') failed: {e}"));
+    }
+    let emit_ms = emit_start.elapsed().as_millis();
+    {
+        let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(pending) = guard.pending_ack.as_mut() {
+            if pending.revision == rev {
+                pending.emit_ms = Some(emit_ms);
+            }
+        }
     }
 }
 
