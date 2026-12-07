@@ -18,11 +18,15 @@ pub fn init(file_name: &str) {
     });
 }
 
-fn log_path(file_name: &str) -> PathBuf {
+pub fn logs_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("margin").join("logs").join(file_name)
+    base.join("margin").join("logs")
+}
+
+fn log_path(file_name: &str) -> PathBuf {
+    logs_dir().join(file_name)
 }
 
 pub fn timestamp_iso() -> String {

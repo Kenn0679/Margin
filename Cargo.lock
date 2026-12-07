@@ -1820,6 +1820,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "toml",
+ "toml_edit",
  "windows 0.58.0",
 ]
 
@@ -3482,6 +3483,7 @@ dependencies = [
  "indexmap 2.14.2",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

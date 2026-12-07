@@ -9,7 +9,7 @@ use notify::{Config as NotifyConfig, Event, EventKind, RecommendedWatcher, Recur
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
-use crate::{appbar, logger, theme};
+use crate::{appbar, logger, theme, tray};
 
 pub const DEFAULT_CONFIG_TOML: &str = r##"# Margin configuration
 # Changes to this file are hot-reloaded automatically.
@@ -562,6 +562,56 @@ pub fn current_payload() -> ConfigPayload {
     guard.payload()
 }
 
+pub fn reload_now(app: &AppHandle) {
+    let dir = config_dir();
+    reload_from_disk(app, &dir, Instant::now());
+}
+
+pub fn patch_toml_value(raw: &str, section: &str, key: &str, value: &str) -> Result<String, String> {
+    let mut doc = raw
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| format!("TOML edit parse error: {e}"))?;
+
+    if !doc.contains_key(section) {
+        doc[section] = toml_edit::table();
+    }
+    let table = doc[section]
+        .as_table_mut()
+        .ok_or_else(|| format!("section [{section}] is not a table"))?;
+
+    if let Some(toml_edit::Item::Value(existing)) = table.get_mut(key) {
+        let decor = existing.decor().clone();
+        let mut replacement = toml_edit::Value::from(value);
+        *replacement.decor_mut() = decor;
+        *existing = replacement;
+    } else {
+        table[key] = toml_edit::value(value);
+    }
+
+    let updated = doc.to_string();
+    parse_and_validate(&updated)?;
+    Ok(updated)
+}
+
+pub fn update_config_key(section: &str, key: &str, value: &str) -> Result<(), String> {
+    // Do not overwrite config.toml while it currently has a validation error.
+    {
+        let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ref err) = guard.error {
+            return Err(format!("refusing to edit invalid config.toml: {err}"));
+        }
+    }
+
+    let path = config_dir().join("config.toml");
+    let raw = read_file_with_retry(&path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    parse_and_validate(&raw)?;
+
+    let updated = patch_toml_value(&raw, section, key, value)?;
+    fs::write(&path, updated).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    Ok(())
+}
+
 pub fn ack_applied(window: &str, revision: u64) {
     let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
     let Some(pending) = guard.pending_ack.as_mut() else {
@@ -647,6 +697,7 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
     let app_for_main = app.clone();
     if let Err(e) = app.run_on_main_thread(move || {
         theme::apply_window_effects(&app_for_main, &cfg_for_main);
+        tray::sync_with_config(&cfg_for_main);
         if height_changed {
             appbar::update_bar_height(cfg_for_main.bar.height);
         }
@@ -1096,5 +1147,23 @@ mod tests {
         assert!(state.apply_toml("[bar]\nheight = 38").is_ok());
         assert_eq!(state.current.bar.height, 38);
         assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn toml_edit_preserves_comments_and_formatting() {
+        let updated = patch_toml_value(DEFAULT_CONFIG_TOML, "general", "theme", "glass")
+            .expect("theme patch should succeed");
+        let updated = patch_toml_value(&updated, "backdrop", "preset", "smoke")
+            .expect("preset patch should succeed");
+
+        assert!(updated.contains("# Margin configuration"));
+        assert!(updated.contains("# cozy | glass"));
+        assert!(updated.contains("# paper | frosted | mist | smoke | clear"));
+        assert!(updated.contains("# Presets own their color scheme"));
+        assert!(updated.contains("# effect  = \"acrylic\""));
+
+        let parsed = parse_and_validate(&updated).expect("patched TOML should validate");
+        assert_eq!(parsed.general.theme, ThemeKind::Glass);
+        assert_eq!(parsed.backdrop.preset, BackdropPreset::Smoke);
     }
 }
