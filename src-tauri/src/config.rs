@@ -106,6 +106,46 @@ impl Default for BackdropConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AutoInk {
+    Dark,
+    #[default]
+    Light,
+}
+
+impl AutoInk {
+    pub const DARK_INK: &'static str = "#1D1D1F";
+    pub const LIGHT_INK: &'static str = "#FFFFFF";
+    pub const LIGHT_HALO: &'static str = "0 0 6px #FFFFFFB3";
+    pub const DARK_HALO: &'static str = "0 1px 3px #000000B3, 0 0 8px #00000066";
+
+    pub fn from_luminance(luminance: f64) -> Self {
+        if luminance > 0.45 {
+            Self::Dark
+        } else {
+            Self::Light
+        }
+    }
+
+    pub fn ink(self) -> &'static str {
+        match self {
+            Self::Dark => Self::DARK_INK,
+            Self::Light => Self::LIGHT_INK,
+        }
+    }
+
+    pub fn ink_muted(self) -> String {
+        format!("{}A6", self.ink())
+    }
+
+    pub fn text_halo(self) -> &'static str {
+        match self {
+            Self::Dark => Self::LIGHT_HALO,
+            Self::Light => Self::DARK_HALO,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ResolvedBackdrop {
     pub preset: BackdropPreset,
@@ -152,12 +192,12 @@ impl BackdropPreset {
                 effect: BackdropEffect::Blur,
                 opacity: 0.58,
                 tint: "#FFFFFF".to_string(),
-                ink: "#1D1D1F".to_string(),
-                ink_muted: "#1D1D1FA6".to_string(),
+                ink: "auto".to_string(),
+                ink_muted: "auto".to_string(),
                 border: "#FFFFFF66".to_string(),
                 border_top: "none".to_string(),
                 shadow_color: "#0000001F".to_string(),
-                text_halo: "0 0 6px #FFFFFFB3".to_string(),
+                text_halo: AutoInk::DARK_HALO.to_string(),
             },
             Self::Smoke => ResolvedBackdrop {
                 preset: self,
@@ -176,19 +216,31 @@ impl BackdropPreset {
                 effect: BackdropEffect::None,
                 opacity: 0.0,
                 tint: "auto".to_string(),
-                ink: "#FFFFFF".to_string(),
-                ink_muted: "#FFFFFFB3".to_string(),
+                ink: "auto".to_string(),
+                ink_muted: "auto".to_string(),
                 border: "none".to_string(),
                 border_top: "none".to_string(),
                 shadow_color: "none".to_string(),
-                text_halo: "0 1px 3px #000000B3, 0 0 8px #00000066".to_string(),
+                text_halo: AutoInk::DARK_HALO.to_string(),
             },
         }
     }
 }
 
 impl BackdropConfig {
+    pub fn uses_auto_ink(&self) -> bool {
+        match self.ink.as_deref() {
+            Some("auto") => true,
+            Some(_) => false,
+            None => matches!(self.preset, BackdropPreset::Clear | BackdropPreset::Mist),
+        }
+    }
+
     pub fn resolve(&self) -> ResolvedBackdrop {
+        self.resolve_with_auto_ink(AutoInk::default())
+    }
+
+    pub fn resolve_with_auto_ink(&self, auto_ink: AutoInk) -> ResolvedBackdrop {
         let mut resolved = self.preset.defaults();
         if let Some(effect) = self.effect {
             resolved.effect = effect;
@@ -199,7 +251,11 @@ impl BackdropConfig {
         if let Some(ref tint) = self.tint {
             resolved.tint = tint.clone();
         }
-        if let Some(ref ink) = self.ink {
+        if self.uses_auto_ink() {
+            resolved.ink = auto_ink.ink().to_string();
+            resolved.ink_muted = auto_ink.ink_muted();
+            resolved.text_halo = auto_ink.text_halo().to_string();
+        } else if let Some(ref ink) = self.ink {
             resolved.ink = ink.clone();
             // Derive ink-muted at 65% alpha (0xA6 = 166/255 ≈ 65.1%).
             resolved.ink_muted = format!("{ink}A6");
@@ -333,6 +389,7 @@ struct PendingAck {
 
 pub struct ConfigState {
     pub current: MarginConfig,
+    pub auto_ink: AutoInk,
     pub user_css: String,
     pub error: Option<String>,
     pub revision: u64,
@@ -343,6 +400,7 @@ impl ConfigState {
     pub fn new() -> Self {
         Self {
             current: MarginConfig::default(),
+            auto_ink: AutoInk::default(),
             user_css: String::new(),
             error: None,
             revision: 1,
@@ -364,7 +422,7 @@ impl ConfigState {
         ConfigPayload {
             revision: self.revision,
             config: self.current.clone(),
-            backdrop: self.current.backdrop.resolve(),
+            backdrop: self.current.backdrop.resolve_with_auto_ink(self.auto_ink),
             user_css: self.user_css.clone(),
             error: self.error.clone(),
         }
@@ -469,9 +527,9 @@ pub fn parse_and_validate(raw: &str) -> Result<MarginConfig, String> {
     }
     if let Some(ref ink) = cfg.backdrop.ink {
         let i = ink.as_str();
-        if i.len() != 7 || validate_hex_color(i, "backdrop.ink").is_err() {
+        if i != "auto" && (i.len() != 7 || validate_hex_color(i, "backdrop.ink").is_err()) {
             return Err(format!(
-                "invalid backdrop.ink: '{i}' (expected #RRGGBB)"
+                "invalid backdrop.ink: '{i}' (expected auto or #RRGGBB)"
             ));
         }
     }
@@ -565,6 +623,28 @@ pub fn current_payload() -> ConfigPayload {
 pub fn reload_now(app: &AppHandle) {
     let dir = config_dir();
     reload_from_disk(app, &dir, Instant::now());
+}
+
+pub fn apply_auto_ink(app: &AppHandle, auto_ink: AutoInk) {
+    let payload = {
+        let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+        if guard.auto_ink == auto_ink {
+            return;
+        }
+        guard.auto_ink = auto_ink;
+        if !guard.current.backdrop.uses_auto_ink() {
+            return;
+        }
+        guard.revision += 1;
+        guard.payload()
+    };
+
+    if let Err(e) = app.emit_to("bar", "config-updated", &payload) {
+        logger::warn(format!("auto-ink update: emit_to('bar') failed: {e}"));
+    }
+    if let Err(e) = app.emit_to("island", "config-updated", &payload) {
+        logger::warn(format!("auto-ink update: emit_to('island') failed: {e}"));
+    }
 }
 
 pub fn patch_toml_value(raw: &str, section: &str, key: &str, value: &str) -> Result<String, String> {
@@ -881,7 +961,7 @@ mod tests {
             ("tint = '#11223344'", "backdrop.tint"),
             ("tint = 'blue'", "backdrop.tint"),
             ("ink = '#11223344'", "backdrop.ink"),
-            ("ink = 'auto'", "backdrop.ink"),
+            ("ink = 'green'", "backdrop.ink"),
             ("border = '#FFFFFF'", "backdrop.border"),
             ("border = 'red'", "backdrop.border"),
             ("effect = 'mica'", "mica"),
@@ -901,6 +981,7 @@ mod tests {
             "opacity = 0.0",
             "tint = 'auto'",
             "tint = '#1C1C1E'",
+            "ink = 'auto'",
             "ink = '#1D1D1F'",
             "border = 'none'",
             "border = '#FFFFFF2E'",
@@ -944,12 +1025,12 @@ mod tests {
                 BackdropEffect::Blur,
                 0.58,
                 "#FFFFFF",
-                "#1D1D1F",
-                "#1D1D1FA6",
+                "#FFFFFF",
+                "#FFFFFFA6",
                 "#FFFFFF66",
                 "none",
                 "#0000001F",
-                "0 0 6px #FFFFFFB3",
+                "0 1px 3px #000000B3, 0 0 8px #00000066",
             ),
             (
                 "smoke",
@@ -971,7 +1052,7 @@ mod tests {
                 0.0,
                 "auto",
                 "#FFFFFF",
-                "#FFFFFFB3",
+                "#FFFFFFA6",
                 "none",
                 "none",
                 "none",
@@ -1025,6 +1106,25 @@ mod tests {
         assert_eq!(ir.ink, "#AABBCC");
         assert_eq!(ir.ink_muted, "#AABBCCA6");
         assert_eq!(ir.tint, "#1C1C1E");
+
+        // Explicit ink = "auto" enables wallpaper-adaptive ink on any preset.
+        let auto_on_smoke = parse_and_validate(
+            r#"
+            [backdrop]
+            preset = "smoke"
+            ink = "auto"
+            "#,
+        )
+        .expect("smoke with ink = auto should be valid");
+        assert!(auto_on_smoke.backdrop.uses_auto_ink());
+        let dark = auto_on_smoke.backdrop.resolve_with_auto_ink(AutoInk::Dark);
+        assert_eq!(dark.ink, "#1D1D1F");
+        assert_eq!(dark.ink_muted, "#1D1D1FA6");
+        assert_eq!(dark.text_halo, "0 0 6px #FFFFFFB3");
+        let light = auto_on_smoke.backdrop.resolve_with_auto_ink(AutoInk::Light);
+        assert_eq!(light.ink, "#FFFFFF");
+        assert_eq!(light.ink_muted, "#FFFFFFA6");
+        assert_eq!(light.text_halo, "0 1px 3px #000000B3, 0 0 8px #00000066");
     }
 
     #[test]
@@ -1074,9 +1174,9 @@ mod tests {
             assert!(ratio >= 4.5, "{name} contrast {ratio:.2} < 4.5");
         }
 
-        // Translucent presets: ink vs tint composited at preset opacity over black, white, mid-gray.
-        // (`clear` is exempt because opacity is 0.0 and legibility relies on its dark text halo.)
-        for preset in [BackdropPreset::Frosted, BackdropPreset::Mist, BackdropPreset::Smoke] {
+        // Translucent presets with fixed ink: ink vs tint composited at preset opacity over
+        // black, white, mid-gray. (`mist` and `clear` use wallpaper-adaptive `auto` ink + halo.)
+        for preset in [BackdropPreset::Frosted, BackdropPreset::Smoke] {
             let r = preset.defaults();
             let fg = parse_rgb(&r.ink);
             let tint = parse_rgb(&r.tint);

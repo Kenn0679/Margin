@@ -115,7 +115,7 @@ html[data-backdrop-preset="mist"] .card {
 html[data-theme="glass"] .bar {
   font-size: 12px;
   font-weight: 500;
-  color: var(--ink-muted);
+  color: var(--ink);
   border-bottom: 1px solid color-mix(in srgb, var(--ink) 8%, transparent);
 }
 

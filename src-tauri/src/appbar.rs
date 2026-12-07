@@ -15,9 +15,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible,
     RegisterWindowMessageW, SetWindowPos, ShowWindow, EVENT_SYSTEM_FOREGROUND, HWND_TOPMOST,
-    SET_WINDOW_POS_FLAGS, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCDESTROY,
-    WM_SETTINGCHANGE,
+    SET_WINDOW_POS_FLAGS, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SW_HIDE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_NCDESTROY, WM_SETTINGCHANGE,
 };
 
 use crate::logger;
@@ -192,11 +192,18 @@ fn reposition_inner(hwnd: HWND, force: bool) -> Result<(), String> {
         return Err(format!("SetWindowPos failed: {e}"));
     }
 
-    if let Ok(mut guard) = LAST_RECT.lock() {
+    let rect_changed = if let Ok(mut guard) = LAST_RECT.lock() {
+        let changed = *guard != Some(abd.rc);
         *guard = Some(abd.rc);
-    }
+        changed
+    } else {
+        true
+    };
 
     crate::island::reposition();
+    if rect_changed {
+        crate::wallpaper::refresh_async();
+    }
 
     logger::info(format!(
         "AppBar positioned: rect=({}, {}, {}, {}) size={}x{} dpi={} primary_bounds=({}, {}, {}, {})",
@@ -495,6 +502,12 @@ unsafe extern "system" fn appbar_subclass_proc(
                 let res = DefSubclassProc(hwnd, msg, wparam, lparam);
                 logger::info("WM_SETTINGCHANGE(SPI_SETWORKAREA) received; verifying AppBar pos");
                 reposition(hwnd, false);
+                return res;
+            }
+            if wparam.0 == SPI_SETDESKWALLPAPER.0 as usize {
+                let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+                logger::info("WM_SETTINGCHANGE(SPI_SETDESKWALLPAPER) received; refreshing wallpaper auto-ink");
+                crate::wallpaper::refresh_async();
                 return res;
             }
         }
