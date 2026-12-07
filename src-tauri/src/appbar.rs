@@ -120,6 +120,19 @@ fn reposition_inner(hwnd: HWND, force: bool) -> Result<(), String> {
     }
     abd.rc.bottom = abd.rc.top + height_px;
 
+    if abd.rc.right <= abd.rc.left || abd.rc.bottom <= abd.rc.top {
+        logger::warn(format!(
+            "ABM_QUERYPOS returned degenerate rect ({}, {}, {}, {}); falling back to primary bounds",
+            abd.rc.left, abd.rc.top, abd.rc.right, abd.rc.bottom
+        ));
+        abd.rc = RECT {
+            left: mon.bounds.left,
+            top: mon.bounds.top,
+            right: mon.bounds.right,
+            bottom: mon.bounds.top + height_px,
+        };
+    }
+
     if !force {
         if let Ok(guard) = LAST_RECT.lock() {
             if let Some(prev) = *guard {
@@ -247,17 +260,24 @@ unsafe extern "system" fn appbar_subclass_proc(
 
     match msg {
         WM_DISPLAYCHANGE => {
-            logger::info("WM_DISPLAYCHANGE received; repositioning AppBar");
+            let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+            logger::info("WM_DISPLAYCHANGE received; repositioning AppBar on current primary");
             reposition(hwnd, true);
+            return res;
         }
         WM_DPICHANGED => {
-            logger::info("WM_DPICHANGED received; repositioning AppBar");
+            // Let tao/WebView2 update its internal scale factor first, then enforce our AppBar rect.
+            let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+            logger::info("WM_DPICHANGED received; repositioning AppBar for updated DPI");
             reposition(hwnd, true);
+            return res;
         }
         WM_SETTINGCHANGE => {
             if wparam.0 == SPI_SETWORKAREA.0 as usize {
+                let res = DefSubclassProc(hwnd, msg, wparam, lparam);
                 logger::info("WM_SETTINGCHANGE(SPI_SETWORKAREA) received; verifying AppBar pos");
                 reposition(hwnd, false);
+                return res;
             }
         }
         WM_NCDESTROY => {

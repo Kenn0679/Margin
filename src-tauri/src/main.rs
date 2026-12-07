@@ -100,6 +100,10 @@ fn toggle_test_window(app: AppHandle) -> Result<bool, String> {
 
 fn main() {
     logger::init("core.log");
+    std::panic::set_hook(Box::new(|info| {
+        logger::error(format!("PANIC: {info}"));
+        appbar::unregister();
+    }));
     logger::info(format!("margin-core starting (pid={})", std::process::id()));
 
     let app = match tauri::Builder::default()
