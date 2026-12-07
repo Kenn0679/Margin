@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capability for Margin M0 windows",
+  "windows": ["bar", "testpop"],
+  "permissions": [
+    "core:default"
+  ]
+}
