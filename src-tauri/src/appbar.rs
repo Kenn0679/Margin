@@ -32,6 +32,8 @@ static FULLSCREEN: AtomicBool = AtomicBool::new(false);
 static CALLBACK_MSG: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static FOREGROUND_HOOK: AtomicIsize = AtomicIsize::new(0);
+/// Last window seen covering the primary monitor.
+static FULLSCREEN_HWND: AtomicIsize = AtomicIsize::new(0);
 static LAST_RECT: Mutex<Option<RECT>> = Mutex::new(None);
 
 fn make_abd(hwnd: HWND) -> APPBARDATA {
@@ -337,6 +339,29 @@ fn is_window_fullscreen_on_primary(target: HWND, bar_hwnd: HWND) -> bool {
         && rc.bottom >= mon.bounds.bottom
 }
 
+/// The shell sends ABN_FULLSCREENAPP only when the fullscreen app appears, not when it
+/// regains focus, so focus changes have to hide as well as show.
+fn next_fullscreen(
+    current: bool,
+    fg_covers: bool,
+    fg_on_primary: bool,
+    remembered_covers: bool,
+) -> bool {
+    fg_covers || (!fg_on_primary && current && remembered_covers)
+}
+
+fn is_window_on_primary(target: HWND, bar_hwnd: HWND) -> bool {
+    let mut rc = RECT::default();
+    let Some(mon) = monitor::resolve_primary_monitor(bar_hwnd) else {
+        return false;
+    };
+    if unsafe { GetWindowRect(target, &mut rc) }.is_err() {
+        return false;
+    }
+    let (x, y) = ((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2);
+    x >= mon.bounds.left && x < mon.bounds.right && y >= mon.bounds.top && y < mon.bounds.bottom
+}
+
 unsafe extern "system" fn foreground_event_proc(
     _h_win_event_hook: HWINEVENTHOOK,
     event: u32,
@@ -349,22 +374,49 @@ unsafe extern "system" fn foreground_event_proc(
     if event != EVENT_SYSTEM_FOREGROUND {
         return;
     }
-    if !FULLSCREEN.load(Ordering::SeqCst) {
-        return;
-    }
     let Some(bar_hwnd) = bar_hwnd() else {
         return;
     };
 
     let fg = GetForegroundWindow();
     let target = if !fg.0.is_null() { fg } else { hwnd };
+    if target.0.is_null() {
+        return;
+    }
 
-    if !is_window_fullscreen_on_primary(target, bar_hwnd) {
+    let covers = is_window_fullscreen_on_primary(target, bar_hwnd);
+    if covers {
+        FULLSCREEN_HWND.store(target.0 as isize, Ordering::SeqCst);
+    }
+    let remembered = HWND(FULLSCREEN_HWND.load(Ordering::SeqCst) as *mut c_void);
+    let current = FULLSCREEN.load(Ordering::SeqCst);
+    let next = next_fullscreen(
+        current,
+        covers,
+        is_window_on_primary(target, bar_hwnd),
+        is_window_fullscreen_on_primary(remembered, bar_hwnd),
+    );
+    if next != current {
         logger::info(format!(
-            "EVENT_SYSTEM_FOREGROUND fallback: foreground HWND {:#x} is not fullscreen on primary; leaving fullscreen state",
+            "EVENT_SYSTEM_FOREGROUND: HWND {:#x} -> fullscreen={next}",
             target.0 as usize
         ));
-        set_fullscreen(bar_hwnd, false);
+        set_fullscreen(bar_hwnd, next);
+    }
+}
+
+/// A fullscreen app that was already in front at startup raises no focus event.
+pub fn check_foreground() {
+    unsafe {
+        foreground_event_proc(
+            HWINEVENTHOOK::default(),
+            EVENT_SYSTEM_FOREGROUND,
+            HWND::default(),
+            0,
+            0,
+            0,
+            0,
+        )
     }
 }
 
@@ -400,6 +452,10 @@ unsafe extern "system" fn appbar_subclass_proc(
             ABN_FULLSCREENAPP => {
                 let entering = lparam.0 != 0;
                 logger::info(format!("ABN_FULLSCREENAPP received: entering={entering}"));
+                let fg = GetForegroundWindow();
+                if entering && is_window_fullscreen_on_primary(fg, hwnd) {
+                    FULLSCREEN_HWND.store(fg.0 as isize, Ordering::SeqCst);
+                }
                 set_fullscreen(hwnd, entering);
             }
             other => {
@@ -450,4 +506,24 @@ unsafe extern "system" fn appbar_subclass_proc(
     }
 
     DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_fullscreen;
+
+    #[test]
+    fn fullscreen_follows_foreground_like_the_taskbar() {
+        // (current, fg covers primary, fg on primary, remembered app still covers) -> hidden
+        // game regains focus after we showed ourselves: hide again
+        assert!(next_fullscreen(false, true, true, true));
+        // normal window on primary: show
+        assert!(!next_fullscreen(true, false, true, true));
+        // click on the other monitor while the game is still up: stay hidden
+        assert!(next_fullscreen(true, false, false, true));
+        // game closed, focus lands on the other monitor: show
+        assert!(!next_fullscreen(true, false, false, false));
+        // already shown, click on the other monitor: stay shown
+        assert!(!next_fullscreen(false, false, false, true));
+    }
 }

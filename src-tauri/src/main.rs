@@ -86,6 +86,7 @@ fn main() {
             theme::apply_window_effects(app.handle(), &initial_cfg);
             tray::init(app.handle(), &initial_cfg);
             config::start_watcher(app.handle().clone());
+            appbar::check_foreground();
 
             Ok(())
         })
