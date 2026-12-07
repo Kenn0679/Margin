@@ -31,7 +31,7 @@ ink = "#F5F5F5"
 accent = "#E2A03F"
 
 [backdrop]                # applies to whichever theme is active
-effect = "none"           # none | acrylic | mica (bar only; none + opacity < 1 = plain see-through)
+effect = "none"           # none | blur | acrylic (bar only; none + opacity < 1 = plain see-through)
 opacity = 1.0             # 0.0..1.0, alpha of the theme surface color
 border = "auto"           # auto | none | "#RRGGBBAA" (auto = theme default)
 
@@ -57,8 +57,8 @@ impl Default for ThemeKind {
 pub enum BackdropEffect {
     #[default]
     None,
+    Blur,
     Acrylic,
-    Mica,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -673,11 +673,19 @@ mod tests {
             ("opacity = nan", "backdrop.opacity"),
             ("border = '#FFFFFF'", "backdrop.border"),
             ("border = 'red'", "backdrop.border"),
+            ("effect = 'mica'", "mica"),
         ] {
             let err = parse_and_validate(&format!("[backdrop]\n{line}")).unwrap_err();
             assert!(err.contains(field), "{line}: {err}");
         }
-        for line in ["opacity = 0.0", "border = 'none'", "border = '#FFFFFF2E'"] {
+        for line in [
+            "effect = 'none'",
+            "effect = 'blur'",
+            "effect = 'acrylic'",
+            "opacity = 0.0",
+            "border = 'none'",
+            "border = '#FFFFFF2E'",
+        ] {
             assert!(parse_and_validate(&format!("[backdrop]\n{line}")).is_ok(), "{line}");
         }
     }

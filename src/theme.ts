@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 export type ThemeKind = "cozy" | "glass";
-export type BackdropEffect = "none" | "acrylic" | "mica";
+export type BackdropEffect = "none" | "blur" | "acrylic";
 
 export interface MarginConfig {
   general: {
@@ -90,6 +90,7 @@ export function applyConfigPayload(payload: ConfigPayload) {
 
   root.dataset.theme = config.general.theme;
   root.dataset.backdrop = config.backdrop.effect;
+  root.dataset.lowOpacity = config.backdrop.opacity < 0.5 ? "true" : "false";
 
   setStyle(THEME_CSS_ELEMENT_ID, themeCss(config));
   setStyle(USER_CSS_ELEMENT_ID, payload.user_css);

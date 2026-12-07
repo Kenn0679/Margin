@@ -82,6 +82,10 @@ html[data-theme="glass"] .bar {
   border-bottom: 1px solid var(--border-color, rgba(255, 255, 255, 0.16));
 }
 
+html[data-theme="cozy"][data-low-opacity="true"] .bar {
+  text-shadow: 0 0 6px var(--surface), 0 1px 2px var(--surface);
+}
+
 .bar-left,
 .bar-controls,
 .bar-right {
