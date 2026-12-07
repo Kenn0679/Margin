@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "bar",
-        "title": "Margin M0",
+        "title": "Margin Bar",
         "width": 1920,
         "height": 38,
         "x": 0,
@@ -23,6 +23,7 @@
         "skipTaskbar": true,
         "alwaysOnTop": true,
         "focusable": false,
+        "transparent": true,
         "visible": false,
         "shadow": false
       },
