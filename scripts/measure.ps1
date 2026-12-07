@@ -4,9 +4,14 @@
     Measures Margin (margin-core, margin-guard, and all descendant processes such as msedgewebview2.exe):
     - Per-process Private Working Set and Private Bytes, plus totals in MB
     - DPI-aware monitor bounds and work areas (Screen.AllScreens)
-    - CPU % of the core process tree averaged over 10 seconds
+    - CPU % of the core process tree averaged over -Cpu seconds (default 10)
     Read-only, no admin required.
 #>
+
+param(
+    [ValidateRange(1, 3600)]
+    [int]$Cpu = 10
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
@@ -145,15 +150,15 @@ Write-Host ("TOTAL Private Working Set : {0:N2} MB" -f ($totalWsPrivate / 1MB))
 Write-Host ("TOTAL Private Bytes       : {0:N2} MB" -f ($totalPrivateBytes / 1MB))
 Write-Host ""
 
-# 3. CPU % of the core tree averaged over 10 seconds
+# 3. CPU % of the core tree averaged over $Cpu seconds
 $corePids = @($tree.CoreTree | ForEach-Object { [int]$_.ProcessId })
 if ($corePids.Count -eq 0) {
-    Write-Host "--- CPU (10s average) ---"
+    Write-Host ("--- CPU ({0}s average) ---" -f $Cpu)
     Write-Host "  margin-core.exe is not running; skipping CPU sample."
     exit 0
 }
 
-Write-Host "--- CPU % of margin-core tree (averaging over 10 seconds) ---"
+Write-Host ("--- CPU % of margin-core tree (averaging over {0} seconds) ---" -f $Cpu)
 $logicalCpus = [int]$env:NUMBER_OF_PROCESSORS
 if ($logicalCpus -le 0) { $logicalCpus = 1 }
 
@@ -172,7 +177,7 @@ function Get-TreeCpuSeconds([int[]]$Pids) {
 
 $t0 = Get-Date
 $cpuStart = Get-TreeCpuSeconds -Pids $corePids
-Start-Sleep -Seconds 10
+Start-Sleep -Seconds $Cpu
 $t1 = Get-Date
 
 # Re-discover tree in case children spawned during the 10s window

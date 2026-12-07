@@ -170,6 +170,8 @@ fn reposition_inner(hwnd: HWND, force: bool) -> Result<(), String> {
         *guard = Some(abd.rc);
     }
 
+    crate::island::reposition();
+
     logger::info(format!(
         "AppBar positioned: rect=({}, {}, {}, {}) size={}x{} dpi={} primary_bounds=({}, {}, {}, {})",
         abd.rc.left,

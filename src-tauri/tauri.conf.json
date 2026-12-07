@@ -25,6 +25,23 @@
         "focusable": false,
         "visible": false,
         "shadow": false
+      },
+      {
+        "label": "island",
+        "title": "Margin Island",
+        "url": "index.html?view=island",
+        "width": 480,
+        "height": 200,
+        "x": 0,
+        "y": 38,
+        "decorations": false,
+        "resizable": false,
+        "skipTaskbar": true,
+        "alwaysOnTop": true,
+        "focusable": false,
+        "transparent": true,
+        "visible": false,
+        "shadow": false
       }
     ],
     "security": {
