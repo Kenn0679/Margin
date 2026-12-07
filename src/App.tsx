@@ -20,8 +20,7 @@ function IslandView() {
   const lastReportRef = useRef<number>(0);
 
   const [expanded, setExpanded] = useState(false);
-  const [pillClicks, setPillClicks] = useState(0);
-  const [playing, setPlaying] = useState(true);
+  const [playing, setPlaying] = useState(false);
 
   const reportPillRect = useCallback(() => {
     const el = pillRef.current;
@@ -114,14 +113,11 @@ function IslandView() {
       <div
         ref={pillRef}
         className={expanded ? "island-pill expanded" : "island-pill"}
-        onClick={() => setPillClicks((c) => c + 1)}
       >
         <div className="pill-compact">
           <div className="pill-art-mini" />
           <span className="pill-compact-title">Midnight City</span>
-          <span className="pill-compact-meta">
-            {pillClicks > 0 ? `#${pillClicks}` : "1:42"}
-          </span>
+          <span className="pill-compact-meta">1:42</span>
         </div>
 
         <div className="pill-expanded">
@@ -133,7 +129,6 @@ function IslandView() {
               <div className="track-title">Midnight City</div>
               <div className="track-artist">M83 — Hurry Up, We&apos;re Dreaming</div>
             </div>
-            <span className="pill-click-count">Clicks: {pillClicks}</span>
           </div>
 
           <div className="progress-row">
@@ -178,7 +173,6 @@ export default function App() {
 
 function TopBarView() {
   const { configError } = useMarginConfig("bar");
-  const [count, setCount] = useState(0);
   const [clock, setClock] = useState(() => formatClock(new Date()));
 
   useEffect(() => {
@@ -190,18 +184,7 @@ function TopBarView() {
 
   return (
     <div className="bar">
-      <div className="bar-left">
-        <span className="brand">Margin</span>
-      </div>
-      <div className="bar-controls">
-        <button
-          type="button"
-          className="bar-btn"
-          onClick={() => setCount((c) => c + 1)}
-        >
-          Click me ({count})
-        </button>
-      </div>
+      <div className="bar-left" />
       <div className="bar-right">
         {configError !== null && (
           <span

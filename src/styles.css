@@ -92,55 +92,10 @@ button:focus-visible {
 }
 
 .bar-left,
-.bar-controls,
 .bar-right {
   display: flex;
   align-items: center;
   gap: 8px;
-}
-
-.brand {
-  font-weight: 700;
-  letter-spacing: 0.01em;
-}
-
-.bar-btn {
-  height: 24px;
-  padding: 0 10px;
-  border: var(--border-w) solid var(--border-color);
-  border-radius: 8px;
-  background-color: color-mix(in srgb, var(--surface) 88%, transparent);
-  color: var(--ink);
-  font-family: var(--font);
-  font-size: 12px;
-  font-weight: 600;
-  line-height: 1;
-  box-shadow: calc(var(--shadow) * 0.67) calc(var(--shadow) * 0.67) 0 var(--shadow-color);
-  text-shadow: var(--text-halo);
-  cursor: pointer;
-}
-
-.bar-btn:hover {
-  background-color: var(--accent);
-  color: #1D1D1F;
-  text-shadow: none;
-}
-
-.bar-btn:active {
-  transform: translate(1px, 1px);
-  box-shadow: none;
-}
-
-html[data-theme="glass"] .bar-btn {
-  border-radius: 6px;
-  background-color: color-mix(in srgb, var(--ink) 8%, transparent);
-  box-shadow: none;
-}
-
-html[data-theme="glass"] .bar-btn:hover {
-  background-color: color-mix(in srgb, var(--ink) 16%, transparent);
-  color: var(--ink);
-  border-color: var(--accent);
 }
 
 .config-error-dot {
@@ -329,13 +284,6 @@ html[data-backdrop-preset="clear"] .island-pill.expanded {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.pill-click-count {
-  font-size: 11px;
-  color: var(--ink-muted);
-  font-variant-numeric: tabular-nums;
-  align-self: flex-start;
 }
 
 .progress-row {
