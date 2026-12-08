@@ -722,7 +722,9 @@ unsafe extern "system" fn appbar_subclass_proc(
 
 #[cfg(test)]
 mod tests {
-    use super::{abn_should_show, is_foreground_window_move, next_fullscreen};
+    use super::{
+        abn_should_show, is_foreground_window_move, is_ordinary_maximized, next_fullscreen,
+    };
 
     #[test]
     fn fullscreen_follows_foreground_like_the_taskbar() {
@@ -737,6 +739,13 @@ mod tests {
         assert!(!next_fullscreen(true, false, false, false));
         // already shown, click on the other monitor: stay shown
         assert!(!next_fullscreen(false, false, false, true));
+    }
+
+    #[test]
+    fn only_captioned_maximized_windows_are_ordinary() {
+        assert!(is_ordinary_maximized(0x15CF0000)); // maximized, with title bar
+        assert!(!is_ordinary_maximized(0x95000000)); // maximized borderless popup
+        assert!(!is_ordinary_maximized(0x14CF0000)); // restored, with title bar
     }
 
     #[test]
