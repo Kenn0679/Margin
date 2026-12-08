@@ -2,16 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useMarginConfig } from "./theme";
-
-function formatClock(date: Date): string {
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
-}
-
-function formatShortClock(date: Date): string {
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
+import { useClock } from "./modules/clock";
 
 function isIslandView(): boolean {
   return new URLSearchParams(window.location.search).get("view") === "island";
@@ -68,14 +59,7 @@ function IslandView() {
 
   const [expanded, setExpanded] = useState(false);
   const [playing, setPlaying] = useState(false);
-  const [shortClock, setShortClock] = useState(() => formatShortClock(new Date()));
-
-  useEffect(() => {
-    const id = window.setInterval(() => {
-      setShortClock(formatShortClock(new Date()));
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, []);
+  const shortClock = useClock("%H:%M");
 
   const reportPillRect = useCallback(() => {
     const el = pillRef.current;
@@ -246,15 +230,9 @@ export default function App() {
 }
 
 function TopBarView() {
-  const { configError } = useMarginConfig("bar");
-  const [clock, setClock] = useState(() => formatClock(new Date()));
-
-  useEffect(() => {
-    const id = window.setInterval(() => {
-      setClock(formatClock(new Date()));
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, []);
+  const { config, configError } = useMarginConfig("bar");
+  const clockFormat = config?.modules.clock.format ?? "%H:%M";
+  const clock = useClock(clockFormat);
 
   return (
     <div className="bar">
