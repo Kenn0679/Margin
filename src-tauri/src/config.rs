@@ -1589,6 +1589,70 @@ mod tests {
     }
 
     #[test]
+    fn glass_presets_meet_wcag_aa_contrast_over_worst_case_backgrounds() {
+        let backgrounds = [
+            Rgb::new(0x00, 0x00, 0x00),
+            Rgb::new(0xFF, 0xFF, 0xFF),
+            Rgb::new(0x80, 0x80, 0x80),
+        ];
+        for name in ["paper", "frosted", "mist", "smoke"] {
+            let cfg = parse_and_validate(&format!(
+                "[general]\ntheme = 'glass'\n[backdrop]\npreset = '{name}'"
+            ))
+            .unwrap();
+            let (r, _) = cfg.resolve_backdrop(Rgb::default());
+            let fg = Rgb::from_hex(&r.bar_ink).unwrap();
+            let tint = Rgb::from_hex(&r.tint).unwrap();
+            assert_eq!(r.bar_ink, r.pill_ink, "glass/{name} bar and pill ink match");
+            for bg in backgrounds {
+                let comp = composite(tint, r.opacity, bg);
+                let ratio = contrast(relative_luminance(fg), relative_luminance(comp));
+                assert!(
+                    ratio >= 4.5,
+                    "glass/{name} over {}: contrast {ratio:.2} < 4.5",
+                    bg.to_hex()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_glass_preset_resolves_to_effect_none_or_solid_opacity() {
+        for name in ["paper", "frosted", "mist", "smoke", "clear"] {
+            let cfg = parse_and_validate(&format!(
+                "[general]\ntheme = 'glass'\n[backdrop]\npreset = '{name}'"
+            ))
+            .unwrap();
+            let (r, _) = cfg.resolve_backdrop(Rgb::new(0x20, 0x20, 0x20));
+            assert_ne!(r.effect, BackdropEffect::None, "glass/{name} must blur");
+            assert!(r.opacity < 1.0, "glass/{name} bar opacity must be < 1.0");
+            assert!(r.pill_opacity < 1.0, "glass/{name} pill opacity must be < 1.0");
+
+            // Explicit effect = "none" is ignored in Glass.
+            let cfg_none = parse_and_validate(&format!(
+                "[general]\ntheme = 'glass'\n[backdrop]\npreset = '{name}'\neffect = 'none'"
+            ))
+            .unwrap();
+            let (r_none, _) = cfg_none.resolve_backdrop(Rgb::new(0x20, 0x20, 0x20));
+            assert_ne!(
+                r_none.effect,
+                BackdropEffect::None,
+                "glass/{name} must ignore effect = none"
+            );
+        }
+    }
+
+    #[test]
+    fn cozy_paper_remains_solid_with_effect_none() {
+        let cfg = parse_and_validate("[general]\ntheme = 'cozy'\n[backdrop]\npreset = 'paper'")
+            .unwrap();
+        let (r, _) = cfg.resolve_backdrop(Rgb::new(0x20, 0x20, 0x20));
+        assert_eq!(r.effect, BackdropEffect::None);
+        assert_eq!(r.opacity, 1.0);
+        assert_eq!(r.pill_opacity, 1.0);
+    }
+
+    #[test]
     fn manual_ink_overrides_both_bar_and_pill() {
         let cfg = parse_and_validate(
             r##"
