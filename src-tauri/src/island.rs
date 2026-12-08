@@ -4,7 +4,9 @@ use std::sync::{Mutex, OnceLock};
 use serde::Deserialize;
 use tauri::{AppHandle, Emitter};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn, HRGN};
+use windows::Win32::Graphics::Gdi::{
+    CreateRoundRectRgn, DeleteObject, GetWindowRgnBox, SetWindowRgn, HRGN, NULLREGION, RGN_ERROR,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -81,6 +83,7 @@ struct IslandState {
 static ISLAND_HWND: AtomicIsize = AtomicIsize::new(0);
 static GLASS_MODE: AtomicBool = AtomicBool::new(false);
 static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+static LAST_REGION_LOG: Mutex<Option<String>> = Mutex::new(None);
 static STATE: Mutex<IslandState> = Mutex::new(IslandState {
     window_rect: RECT {
         left: 0,
@@ -188,7 +191,7 @@ pub fn reposition() {
     }
 
     if GLASS_MODE.load(Ordering::SeqCst) {
-        apply_current_region_now(hwnd);
+        reassert_region();
     }
 
     logger::info(format!(
@@ -221,6 +224,9 @@ pub fn set_glass_mode(enabled: bool) {
         unsafe {
             let _ = SetWindowRgn(hwnd, HRGN::default(), true);
         }
+        if let Ok(mut log_guard) = LAST_REGION_LOG.lock() {
+            *log_guard = None;
+        }
         let want_ct = if let Ok(mut guard) = STATE.lock() {
             guard.last_region = None;
             let ct = !guard.hovered;
@@ -231,6 +237,20 @@ pub fn set_glass_mode(enabled: bool) {
         };
         set_click_through(hwnd, want_ct);
     }
+}
+
+pub fn reassert_region() {
+    if !GLASS_MODE.load(Ordering::SeqCst) {
+        return;
+    }
+    let raw = ISLAND_HWND.load(Ordering::SeqCst);
+    if raw == 0 {
+        return;
+    }
+    if let Ok(mut guard) = STATE.lock() {
+        guard.last_region = None;
+    }
+    apply_current_region_now(HWND(raw as *mut std::ffi::c_void));
 }
 
 pub fn current_region_size() -> (i32, i32) {
@@ -262,6 +282,60 @@ fn apply_round_rect_region(hwnd: HWND, r: RegionBox) {
             "island: SetWindowRgn({}, {}, {}, {}, {}) failed",
             r.x1, r.y1, r.x2, r.y2, r.dia
         ));
+        return;
+    }
+
+    let mut box_rect = RECT::default();
+    let rgn_type = unsafe { GetWindowRgnBox(hwnd, &mut box_rect) };
+    let bad = rgn_type == RGN_ERROR
+        || rgn_type == NULLREGION
+        || (box_rect.left - r.x1).abs() > 1
+        || (box_rect.top - r.y1).abs() > 1
+        || (box_rect.right - r.x2).abs() > 1
+        || (box_rect.bottom - r.y2).abs() > 1;
+    let line = if bad {
+        format!(
+            "island region MISSING: type={} box=({},{},{},{}) expected=({},{},{},{})",
+            rgn_type.0,
+            box_rect.left,
+            box_rect.top,
+            box_rect.right,
+            box_rect.bottom,
+            r.x1,
+            r.y1,
+            r.x2,
+            r.y2
+        )
+    } else {
+        format!(
+            "island region ok: box=({},{},{},{}) expected=({},{},{},{}) dia={}",
+            box_rect.left,
+            box_rect.top,
+            box_rect.right,
+            box_rect.bottom,
+            r.x1,
+            r.y1,
+            r.x2,
+            r.y2,
+            r.dia
+        )
+    };
+    let should_log = if let Ok(mut guard) = LAST_REGION_LOG.lock() {
+        if guard.as_deref() == Some(line.as_str()) {
+            false
+        } else {
+            *guard = Some(line.clone());
+            true
+        }
+    } else {
+        true
+    };
+    if should_log {
+        if bad {
+            logger::warn(line);
+        } else {
+            logger::info(line);
+        }
     }
 }
 
