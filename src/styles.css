@@ -192,31 +192,6 @@ html[data-theme="glass"] .clock {
   border-radius: 22px;
 }
 
-/* Dynamic Island — Glass black notch (flush with top edge, overlapping bar) */
-html[data-theme="glass"] .island-stage {
-  padding-top: 0;
-}
-
-html[data-theme="glass"] .island-pill {
-  --pill-ink: #F5F5F7;
-  --pill-ink-muted: #F5F5F7A6;
-  width: 200px;
-  height: calc(var(--bar-h, 38px) - 4px);
-  border-radius: 0 0 calc((var(--bar-h, 38px) - 4px) / 2) calc((var(--bar-h, 38px) - 4px) / 2);
-  background-color: #000000;
-  color: var(--pill-ink);
-  border: none;
-  box-shadow: none;
-  text-shadow: none;
-}
-
-html[data-theme="glass"] .island-pill.expanded {
-  width: 420px;
-  height: 170px;
-  border-radius: 0 0 22px 22px;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
-}
-
 /* Collapsed pill content */
 .pill-compact {
   position: absolute;
@@ -409,14 +384,6 @@ html[data-theme="glass"] .island-pill.expanded {
   height: 100%;
   border-radius: 999px;
   background-color: color-mix(in srgb, var(--pill-ink) 85%, transparent);
-}
-
-html[data-theme="glass"] .progress-track {
-  background-color: rgba(255, 255, 255, 0.18);
-}
-
-html[data-theme="glass"] .progress-fill {
-  background-color: rgba(255, 255, 255, 0.85);
 }
 
 .media-controls {

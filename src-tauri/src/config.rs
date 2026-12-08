@@ -9,7 +9,7 @@ use notify::{Config as NotifyConfig, Event, EventKind, RecommendedWatcher, Recur
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
-use crate::{appbar, island, logger, theme, tray};
+use crate::{appbar, logger, theme, tray};
 
 pub const DEFAULT_CONFIG_TOML: &str = r##"# Margin configuration
 # Changes to this file are hot-reloaded automatically.
@@ -993,7 +993,6 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
     if let Err(e) = app.run_on_main_thread(move || {
         theme::apply_window_effects(&app_for_main, &cfg_for_main);
         tray::sync_with_config(&cfg_for_main);
-        island::set_notch_mode(cfg_for_main.general.theme == ThemeKind::Glass);
         if height_changed {
             appbar::update_bar_height(cfg_for_main.bar.height);
         }
