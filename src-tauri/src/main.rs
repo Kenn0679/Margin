@@ -47,6 +47,9 @@ fn main() {
     monitor::set_bar_logical_height(initial_cfg.bar.height);
 
     let app = match tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|_app, argv, _cwd| {
+            logger::info(format!("second instance blocked (argc={})", argv.len()));
+        }))
         .invoke_handler(tauri::generate_handler![
             set_island_pill_rect,
             get_config_state,
