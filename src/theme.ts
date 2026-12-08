@@ -12,6 +12,7 @@ export interface ResolvedBackdrop {
   opacity: number;
   pill_opacity: number;
   tint: string; // "auto" | "#RRGGBB"
+  pill_tint: string; // "auto" | "#RRGGBB"
   bar_ink: string; // "auto" | "#RRGGBB"
   bar_ink_muted: string; // "auto" | "#RRGGBBAA"
   bar_halo: string; // "none" | CSS text-shadow
@@ -90,6 +91,7 @@ function themeCss({ general, theme, bar }: MarginConfig, backdrop: ResolvedBackd
   const themeInk = isCozy ? theme.cozy.ink : theme.glass.ink;
 
   const surface = backdrop.tint === "auto" ? themeSurface : backdrop.tint;
+  const pillSurface = backdrop.pill_tint === "auto" ? surface : backdrop.pill_tint;
   const inkMutedDefault = withAlphaHex(themeInk, "B3");
   const barInk = backdrop.bar_ink === "auto" ? themeInk : backdrop.bar_ink;
   const barInkMuted =
@@ -124,6 +126,7 @@ function themeCss({ general, theme, bar }: MarginConfig, backdrop: ResolvedBackd
     "bar-h": `${bar.height}px`,
     surface,
     "surface-alpha": String(backdrop.opacity),
+    "pill-surface": pillSurface,
     "pill-alpha": String(pillAlpha),
     ink: themeInk,
     "ink-muted": inkMutedDefault,

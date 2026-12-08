@@ -38,6 +38,7 @@
   --bar-h: 38px;
   --surface: #FAF5EB;
   --surface-alpha: 1;
+  --pill-surface: var(--surface);
   --pill-alpha: 1;
   --ink: #2B241D;
   --ink-muted: #2B241DB3;
@@ -175,7 +176,7 @@ html[data-theme="glass"] .clock {
   width: 220px;
   height: 34px;
   border-radius: 17px;
-  background-color: color-mix(in srgb, var(--surface) calc(var(--pill-alpha) * 100%), transparent);
+  background-color: color-mix(in srgb, var(--pill-surface) calc(var(--pill-alpha) * 100%), transparent);
   color: var(--pill-ink);
   border: var(--border-w) solid var(--border-color);
   box-shadow:
@@ -200,7 +201,7 @@ html[data-theme="glass"] .clock {
 html[data-theme="glass"] .island-pill {
   height: 34px;
   border-radius: 17px;
-  background-color: color-mix(in srgb, var(--surface) calc(var(--pill-alpha) * 100%), transparent);
+  background-color: color-mix(in srgb, var(--pill-surface) calc(var(--pill-alpha) * 100%), transparent);
   color: var(--pill-ink);
   border: 1px solid var(--border-color);
   box-shadow:
@@ -214,6 +215,10 @@ html[data-theme="glass"][data-pill-tone="dark"] .island-pill {
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.12),
     inset 0 -1px 0 rgba(0, 0, 0, 0.12);
+}
+
+html[data-theme="glass"][data-backdrop-preset="clear"] .island-pill {
+  text-shadow: 0 1px 3px #000000B3, 0 0 8px #00000066;
 }
 
 html[data-theme="glass"] .island-pill.expanded {

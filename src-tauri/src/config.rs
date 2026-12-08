@@ -248,6 +248,7 @@ pub struct ResolvedBackdrop {
     pub opacity: f64,
     pub pill_opacity: f64,
     pub tint: String,
+    pub pill_tint: String,
     pub bar_ink: String,
     pub bar_ink_muted: String,
     pub bar_halo: String,
@@ -274,6 +275,7 @@ impl BackdropPreset {
                 opacity: 1.0,
                 pill_opacity: 1.0,
                 tint: "auto".to_string(),
+                pill_tint: "auto".to_string(),
                 bar_ink: "auto".to_string(),
                 bar_ink_muted: "auto".to_string(),
                 bar_halo: "none".to_string(),
@@ -289,6 +291,7 @@ impl BackdropPreset {
                 opacity: 0.72,
                 pill_opacity: COZY_PILL_MIN_ALPHA,
                 tint: "#F5F5F7".to_string(),
+                pill_tint: "#F5F5F7".to_string(),
                 bar_ink: "#1D1D1F".to_string(),
                 bar_ink_muted: "#1D1D1FA6".to_string(),
                 bar_halo: "none".to_string(),
@@ -304,6 +307,7 @@ impl BackdropPreset {
                 opacity: 0.58,
                 pill_opacity: COZY_PILL_MIN_ALPHA,
                 tint: "#FFFFFF".to_string(),
+                pill_tint: "#FFFFFF".to_string(),
                 bar_ink: "auto".to_string(),
                 bar_ink_muted: "auto".to_string(),
                 bar_halo: AutoInk::DARK_HALO.to_string(),
@@ -319,6 +323,7 @@ impl BackdropPreset {
                 opacity: 0.72,
                 pill_opacity: COZY_PILL_MIN_ALPHA,
                 tint: "#1C1C1E".to_string(),
+                pill_tint: "#1C1C1E".to_string(),
                 bar_ink: "#F5F5F7".to_string(),
                 bar_ink_muted: "#F5F5F7A6".to_string(),
                 bar_halo: "none".to_string(),
@@ -334,6 +339,7 @@ impl BackdropPreset {
                 opacity: 0.0,
                 pill_opacity: COZY_PILL_MIN_ALPHA,
                 tint: "auto".to_string(),
+                pill_tint: "auto".to_string(),
                 bar_ink: "auto".to_string(),
                 bar_ink_muted: "auto".to_string(),
                 bar_halo: AutoInk::DARK_HALO.to_string(),
@@ -354,6 +360,7 @@ impl BackdropPreset {
                 opacity: 0.60,
                 pill_opacity: 0.60,
                 tint: "#FAF5EB".to_string(),
+                pill_tint: "#FAF5EB".to_string(),
                 bar_ink: "#1D1D1F".to_string(),
                 bar_ink_muted: "#1D1D1FA6".to_string(),
                 bar_halo: "none".to_string(),
@@ -369,6 +376,7 @@ impl BackdropPreset {
                 opacity: 0.55,
                 pill_opacity: 0.55,
                 tint: "#F5F5F7".to_string(),
+                pill_tint: "#F5F5F7".to_string(),
                 bar_ink: "#1D1D1F".to_string(),
                 bar_ink_muted: "#1D1D1FA6".to_string(),
                 bar_halo: "none".to_string(),
@@ -384,6 +392,7 @@ impl BackdropPreset {
                 opacity: 0.55,
                 pill_opacity: 0.55,
                 tint: "#FFFFFF".to_string(),
+                pill_tint: "#FFFFFF".to_string(),
                 bar_ink: "#1D1D1F".to_string(),
                 bar_ink_muted: "#1D1D1FA6".to_string(),
                 bar_halo: "none".to_string(),
@@ -399,6 +408,7 @@ impl BackdropPreset {
                 opacity: 0.65,
                 pill_opacity: 0.65,
                 tint: "#1C1C1E".to_string(),
+                pill_tint: "#1C1C1E".to_string(),
                 bar_ink: "#F5F5F7".to_string(),
                 bar_ink_muted: "#F5F5F7A6".to_string(),
                 bar_halo: "none".to_string(),
@@ -408,14 +418,15 @@ impl BackdropPreset {
                 border_top: "none".to_string(),
                 shadow_color: "none".to_string(),
             },
-            // clear is the only Glass preset whose readability is not guaranteed by math;
-            // it relies on wallpaper auto ink, text halo, and bar legibility chips.
+            // Clear's bar relies on auto ink, text halo, and bar legibility chips;
+            // clear's pill uses a fixed smoked tint #1C1C1E at 0.55 so white text stays readable.
             Self::Clear => ResolvedBackdrop {
                 preset: self,
                 effect: BackdropEffect::Blur,
                 opacity: 0.18,
-                pill_opacity: 0.18,
+                pill_opacity: 0.55,
                 tint: "#808080".to_string(),
+                pill_tint: "#1C1C1E".to_string(),
                 bar_ink: "auto".to_string(),
                 bar_ink_muted: "auto".to_string(),
                 bar_halo: AutoInk::DARK_HALO.to_string(),
@@ -483,6 +494,7 @@ impl MarginConfig {
         }
         if let Some(ref tint) = self.backdrop.tint {
             resolved.tint = tint.clone();
+            resolved.pill_tint = tint.clone();
         }
         if let Some(ref border) = self.backdrop.border {
             resolved.border = border.clone();
@@ -490,7 +502,7 @@ impl MarginConfig {
 
         resolved.pill_opacity = match self.general.theme {
             ThemeKind::Cozy => resolved.opacity.max(COZY_PILL_MIN_ALPHA),
-            ThemeKind::Glass => resolved.opacity,
+            ThemeKind::Glass => self.backdrop.opacity.unwrap_or(resolved.pill_opacity),
         };
 
         let auto_info = if self.uses_auto_ink() {
@@ -504,12 +516,18 @@ impl MarginConfig {
                 Rgb::from_hex(&resolved.tint)
             }
             .unwrap_or_default();
+            let pill_tint_rgb = if resolved.pill_tint == "auto" {
+                Rgb::from_hex(active_theme_surface)
+            } else {
+                Rgb::from_hex(&resolved.pill_tint)
+            }
+            .unwrap_or_default();
 
             let bar_surface = composite(surface_tint, resolved.opacity, wallpaper);
             let bar_luminance = relative_luminance(bar_surface);
             let bar_ink = pick_ink(bar_surface);
 
-            let pill_surface = composite(surface_tint, resolved.pill_opacity, PILL_BEHIND_GRAY);
+            let pill_surface = composite(pill_tint_rgb, resolved.pill_opacity, PILL_BEHIND_GRAY);
             let pill_luminance = relative_luminance(pill_surface);
             let pill_ink = pick_ink(pill_surface);
 
@@ -1564,20 +1582,20 @@ mod tests {
 
     #[test]
     fn glass_pill_uses_preset_opacity_and_cozy_stays_0_85() {
-        for (preset, expected_glass, expected_cozy) in [
-            ("clear", 0.18, 0.85),
-            ("smoke", 0.65, 0.85),
-            ("mist", 0.55, 0.85),
-            ("frosted", 0.55, 0.85),
-            ("paper", 0.60, 1.0),
+        for (preset, expected_glass_bar, expected_glass_pill, expected_cozy) in [
+            ("clear", 0.18, 0.55, 0.85),
+            ("smoke", 0.65, 0.65, 0.85),
+            ("mist", 0.55, 0.55, 0.85),
+            ("frosted", 0.55, 0.55, 0.85),
+            ("paper", 0.60, 0.60, 1.0),
         ] {
             let glass_cfg = parse_and_validate(&format!(
                 "[general]\ntheme = 'glass'\n[backdrop]\npreset = '{preset}'"
             ))
             .unwrap();
             let (gr, _) = glass_cfg.resolve_backdrop(Rgb::new(0xF0, 0xF0, 0xF0));
-            assert_eq!(gr.pill_opacity, expected_glass, "glass/{preset}");
-            assert_eq!(gr.opacity, expected_glass, "glass/{preset} bar opacity");
+            assert_eq!(gr.opacity, expected_glass_bar, "glass/{preset} bar opacity");
+            assert_eq!(gr.pill_opacity, expected_glass_pill, "glass/{preset} pill opacity");
 
             let cozy_cfg = parse_and_validate(&format!(
                 "[general]\ntheme = 'cozy'\n[backdrop]\npreset = '{preset}'"
