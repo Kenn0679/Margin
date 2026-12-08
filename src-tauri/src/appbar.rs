@@ -1,7 +1,8 @@
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use windows::core::w;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -14,12 +15,13 @@ use windows::Win32::UI::Shell::{
     ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABN_FULLSCREENAPP, ABN_POSCHANGED, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, KillTimer, RegisterWindowMessageW, SetTimer, SetWindowPos, ShowWindow,
-    CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, HWND_TOPMOST, OBJID_WINDOW,
-    SET_WINDOW_POS_FLAGS, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SW_HIDE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_NCDESTROY, WM_SETTINGCHANGE, WM_TIMER,
+    GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, KillTimer, RegisterWindowMessageW, SetTimer, SetWindowPos,
+    ShowWindow, CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE,
+    GWL_STYLE, HWND_TOPMOST, OBJID_WINDOW, SET_WINDOW_POS_FLAGS, SPI_SETDESKWALLPAPER,
+    SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCDESTROY, WM_SETTINGCHANGE,
+    WM_TIMER,
 };
 
 use crate::logger;
@@ -42,6 +44,7 @@ static LOCATION_RECHECK_PENDING: AtomicBool = AtomicBool::new(false);
 /// Last window seen covering the primary monitor.
 static FULLSCREEN_HWND: AtomicIsize = AtomicIsize::new(0);
 static LAST_RECT: Mutex<Option<RECT>> = Mutex::new(None);
+static NEAR_FULLSCREEN_LOGGED: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
 
 fn make_abd(hwnd: HWND) -> APPBARDATA {
     APPBARDATA {
@@ -239,7 +242,41 @@ pub fn show_flags() -> SET_WINDOW_POS_FLAGS {
     }
 }
 
-fn set_fullscreen(hwnd: HWND, entering: bool) {
+fn set_fullscreen(hwnd: HWND, entering: bool, via: &'static str, subject: HWND) {
+    let class = if subject.0.is_null() {
+        String::new()
+    } else {
+        window_class_name(subject)
+    };
+    let (style, exstyle, rect) = if subject.0.is_null() {
+        (0usize, 0usize, RECT::default())
+    } else {
+        let s = unsafe { GetWindowLongPtrW(subject, GWL_STYLE) } as usize;
+        let ex = unsafe { GetWindowLongPtrW(subject, GWL_EXSTYLE) } as usize;
+        let mut rc = RECT::default();
+        let _ = unsafe { GetWindowRect(subject, &mut rc) };
+        (s, ex, rc)
+    };
+    let (mon_rc, work_rc) = monitor::resolve_primary_monitor(hwnd)
+        .map(|m| (m.bounds, m.work))
+        .unwrap_or_default();
+    logger::info(format!(
+        "fullscreen={entering} via={via} hwnd={:#x} class={class} style={style:#x} exstyle={exstyle:#x} rect=({},{},{},{}) mon=({},{},{},{}) work=({},{},{},{})",
+        subject.0 as usize,
+        rect.left,
+        rect.top,
+        rect.right,
+        rect.bottom,
+        mon_rc.left,
+        mon_rc.top,
+        mon_rc.right,
+        mon_rc.bottom,
+        work_rc.left,
+        work_rc.top,
+        work_rc.right,
+        work_rc.bottom,
+    ));
+
     FULLSCREEN.store(entering, Ordering::SeqCst);
     crate::island::set_suspended(entering);
     if entering {
@@ -463,6 +500,85 @@ fn is_window_on_primary(target: HWND, bar_hwnd: HWND) -> bool {
     x >= mon.bounds.left && x < mon.bounds.right && y >= mon.bounds.top && y < mon.bounds.bottom
 }
 
+fn log_near_fullscreen_once(target: HWND, bar_hwnd: HWND) {
+    if target.0.is_null() || target == bar_hwnd {
+        return;
+    }
+    if !unsafe { IsWindowVisible(target).as_bool() } || unsafe { IsIconic(target).as_bool() } {
+        return;
+    }
+    let class = window_class_name(target);
+    if matches!(
+        class.as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    ) {
+        return;
+    }
+    if is_window_cloaked(target) {
+        return;
+    }
+    let Some(mon) = monitor::resolve_primary_monitor(bar_hwnd) else {
+        return;
+    };
+    let mut rc = RECT::default();
+    if unsafe { GetWindowRect(target, &mut rc) }.is_err() {
+        return;
+    }
+    let covers_work = rc.left <= mon.work.left
+        && rc.top <= mon.work.top
+        && rc.right >= mon.work.right
+        && rc.bottom >= mon.work.bottom;
+    if !covers_work {
+        return;
+    }
+    let set = NEAR_FULLSCREEN_LOGGED.get_or_init(|| Mutex::new(HashSet::new()));
+    let newly_logged = set
+        .lock()
+        .map(|mut g| g.insert(target.0 as isize))
+        .unwrap_or(false);
+    if newly_logged {
+        let style = unsafe { GetWindowLongPtrW(target, GWL_STYLE) } as usize;
+        logger::info(format!(
+            "near-fullscreen not hidden: hwnd={:#x} class={class} style={style:#x} rect=({},{},{},{})",
+            target.0 as usize, rc.left, rc.top, rc.right, rc.bottom
+        ));
+    }
+}
+
+fn evaluate_foreground(hint: HWND, via: &'static str) {
+    let Some(bar_hwnd) = bar_hwnd() else {
+        return;
+    };
+
+    let fg = unsafe { GetForegroundWindow() };
+    let target = if !fg.0.is_null() { fg } else { hint };
+    // Explorer's helper window takes focus for a few ms during window switches; it says
+    // nothing about what is on screen.
+    if target.0.is_null() || window_class_name(target) == "ApplicationManager_DesktopShellWindow" {
+        return;
+    }
+
+    retarget_location_hook(target);
+
+    let covers = is_window_fullscreen_on_primary(target, bar_hwnd);
+    if covers {
+        FULLSCREEN_HWND.store(target.0 as isize, Ordering::SeqCst);
+    } else {
+        log_near_fullscreen_once(target, bar_hwnd);
+    }
+    let remembered = HWND(FULLSCREEN_HWND.load(Ordering::SeqCst) as *mut c_void);
+    let current = FULLSCREEN.load(Ordering::SeqCst);
+    let next = next_fullscreen(
+        current,
+        covers,
+        is_window_on_primary(target, bar_hwnd),
+        is_window_fullscreen_on_primary(remembered, bar_hwnd),
+    );
+    if next != current {
+        set_fullscreen(bar_hwnd, next, via, target);
+    }
+}
+
 unsafe extern "system" fn foreground_event_proc(
     _h_win_event_hook: HWINEVENTHOOK,
     event: u32,
@@ -475,54 +591,12 @@ unsafe extern "system" fn foreground_event_proc(
     if event != EVENT_SYSTEM_FOREGROUND {
         return;
     }
-    let Some(bar_hwnd) = bar_hwnd() else {
-        return;
-    };
-
-    let fg = GetForegroundWindow();
-    let target = if !fg.0.is_null() { fg } else { hwnd };
-    // Explorer's helper window takes focus for a few ms during window switches; it says
-    // nothing about what is on screen.
-    if target.0.is_null() || window_class_name(target) == "ApplicationManager_DesktopShellWindow" {
-        return;
-    }
-
-    retarget_location_hook(target);
-
-    let covers = is_window_fullscreen_on_primary(target, bar_hwnd);
-    if covers {
-        FULLSCREEN_HWND.store(target.0 as isize, Ordering::SeqCst);
-    }
-    let remembered = HWND(FULLSCREEN_HWND.load(Ordering::SeqCst) as *mut c_void);
-    let current = FULLSCREEN.load(Ordering::SeqCst);
-    let next = next_fullscreen(
-        current,
-        covers,
-        is_window_on_primary(target, bar_hwnd),
-        is_window_fullscreen_on_primary(remembered, bar_hwnd),
-    );
-    if next != current {
-        logger::info(format!(
-            "EVENT_SYSTEM_FOREGROUND: HWND {:#x} -> fullscreen={next}",
-            target.0 as usize
-        ));
-        set_fullscreen(bar_hwnd, next);
-    }
+    evaluate_foreground(hwnd, "foreground");
 }
 
 /// A fullscreen app that was already in front at startup raises no focus event.
 pub fn check_foreground() {
-    unsafe {
-        foreground_event_proc(
-            HWINEVENTHOOK::default(),
-            EVENT_SYSTEM_FOREGROUND,
-            HWND::default(),
-            0,
-            0,
-            0,
-            0,
-        )
-    }
+    evaluate_foreground(HWND::default(), "foreground");
 }
 
 fn install_ctrl_c_handler() {
@@ -563,9 +637,9 @@ unsafe extern "system" fn appbar_subclass_proc(
                     if fg_covers {
                         FULLSCREEN_HWND.store(fg.0 as isize, Ordering::SeqCst);
                     }
-                    set_fullscreen(hwnd, true);
+                    set_fullscreen(hwnd, true, "abn", fg);
                 } else if abn_should_show(entering, fg_covers) {
-                    set_fullscreen(hwnd, false);
+                    set_fullscreen(hwnd, false, "abn", fg);
                 } else {
                     logger::info(format!(
                         "ABN_FULLSCREENAPP(false) ignored: foreground HWND {:#x} still covers primary",
@@ -587,7 +661,7 @@ unsafe extern "system" fn appbar_subclass_proc(
         }
         register_abm_new(hwnd);
         // A restarted shell will not send the matching "leaving fullscreen" notification.
-        set_fullscreen(hwnd, false);
+        set_fullscreen(hwnd, false, "abn", GetForegroundWindow());
         return LRESULT(0);
     }
 
@@ -595,7 +669,7 @@ unsafe extern "system" fn appbar_subclass_proc(
         WM_TIMER if wparam.0 == FULLSCREEN_RECHECK_TIMER_ID => {
             let _ = KillTimer(hwnd, FULLSCREEN_RECHECK_TIMER_ID);
             LOCATION_RECHECK_PENDING.store(false, Ordering::SeqCst);
-            check_foreground();
+            evaluate_foreground(HWND::default(), "location");
             return LRESULT(0);
         }
         WM_DISPLAYCHANGE => {

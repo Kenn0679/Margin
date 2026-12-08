@@ -25,6 +25,7 @@ pub fn bar_logical_height() -> f64 {
 #[derive(Debug, Clone, Copy)]
 pub struct PrimaryMonitorInfo {
     pub bounds: RECT,
+    pub work: RECT,
     pub dpi: u32,
 }
 
@@ -116,6 +117,7 @@ pub fn resolve_primary_monitor(hwnd_fallback: HWND) -> Option<PrimaryMonitorInfo
 
     Some(PrimaryMonitorInfo {
         bounds: info.rcMonitor,
+        work: info.rcWork,
         dpi,
     })
 }
