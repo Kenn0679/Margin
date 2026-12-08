@@ -663,18 +663,10 @@ impl Default for BarConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ModulesConfig {
     pub clock: ClockConfig,
-}
-
-impl Default for ModulesConfig {
-    fn default() -> Self {
-        Self {
-            clock: ClockConfig::default(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2006,5 +1998,79 @@ mod tests {
         let parsed = parse_and_validate(&updated).expect("patched TOML should validate");
         assert_eq!(parsed.general.theme, ThemeKind::Glass);
         assert_eq!(parsed.backdrop.preset, BackdropPreset::Smoke);
+    }
+
+    #[test]
+    fn default_config_has_modules() {
+        let cfg = parse_and_validate("").expect("empty TOML should parse to defaults");
+        assert_eq!(cfg.bar.modules_left, vec!["active_window"]);
+        assert!(cfg.bar.modules_center.is_empty());
+        assert_eq!(cfg.bar.modules_right, vec!["clock"]);
+        assert_eq!(cfg.modules.clock.format, "%H:%M");
+        assert!(!cfg.general.autostart);
+    }
+
+    #[test]
+    fn unknown_module_is_error() {
+        let err = parse_and_validate(
+            r#"
+            [bar]
+            modules_left = ["cpu"]
+            "#,
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown module 'cpu'"), "got: {err}");
+    }
+
+    #[test]
+    fn duplicate_module_is_error() {
+        let err = parse_and_validate(
+            r#"
+            [bar]
+            modules_left = ["clock"]
+            modules_right = ["clock"]
+            "#,
+        )
+        .unwrap_err();
+        assert!(err.contains("listed twice"), "got: {err}");
+    }
+
+    #[test]
+    fn clock_format_tokens() {
+        for valid in ["%H:%M", "%a %d %b %H:%M:%S", "100%%"] {
+            let toml = format!("[modules.clock]\nformat = \"{valid}\"\n");
+            let cfg = parse_and_validate(&toml).unwrap_or_else(|e| panic!("{valid} failed: {e}"));
+            assert_eq!(cfg.modules.clock.format, valid);
+        }
+
+        let err = parse_and_validate("[modules.clock]\nformat = \"%Q\"\n").unwrap_err();
+        assert!(err.contains("unsupported clock token '%Q'"), "got: {err}");
+
+        assert!(parse_and_validate("[modules.clock]\nformat = \"\"\n").is_err());
+
+        let too_long = "a".repeat(33);
+        let toml = format!("[modules.clock]\nformat = \"{too_long}\"\n");
+        assert!(parse_and_validate(&toml).is_err());
+    }
+
+    #[test]
+    fn patch_toml_bool() {
+        let updated = patch_toml_value("[general]\ntheme = \"cozy\"\n", "general", "autostart", true)
+            .expect("bool patch should succeed");
+        let parsed = parse_and_validate(&updated).expect("patched TOML should validate");
+        assert!(parsed.general.autostart);
+        assert_eq!(parsed.general.theme, ThemeKind::Cozy);
+    }
+
+    #[test]
+    fn existing_config_without_new_keys_still_valid() {
+        let cfg = parse_and_validate("[general]\ntheme = \"glass\"\n[backdrop]\npreset = \"paper\"\n")
+            .expect("existing config without new keys should parse");
+        assert_eq!(cfg.general.theme, ThemeKind::Glass);
+        assert_eq!(cfg.backdrop.preset, BackdropPreset::Paper);
+        assert!(!cfg.general.autostart);
+        assert_eq!(cfg.bar.modules_left, vec!["active_window"]);
+        assert_eq!(cfg.bar.modules_right, vec!["clock"]);
+        assert_eq!(cfg.modules.clock.format, "%H:%M");
     }
 }
