@@ -2,6 +2,7 @@
 
 mod active_window;
 mod appbar;
+mod autostart;
 mod config;
 mod focus;
 mod guard;
@@ -99,6 +100,7 @@ fn main() {
 
             theme::apply_window_effects(app.handle(), &initial_cfg);
             tray::init(app.handle(), &initial_cfg);
+            autostart::apply(initial_cfg.general.autostart);
             config::start_watcher(app.handle().clone());
             wallpaper::start_worker(app.handle().clone());
             appbar::check_foreground();

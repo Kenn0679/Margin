@@ -23,6 +23,7 @@ struct TrayHandles {
     preset_mist: CheckMenuItem<Wry>,
     preset_smoke: CheckMenuItem<Wry>,
     preset_clear: CheckMenuItem<Wry>,
+    autostart: CheckMenuItem<Wry>,
 }
 
 static TRAY_HANDLES: OnceLock<Mutex<TrayHandles>> = OnceLock::new();
@@ -178,6 +179,21 @@ pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
         }
     };
 
+    let autostart = match CheckMenuItem::with_id(
+        app,
+        "autostart",
+        "Start with Windows",
+        true,
+        initial_cfg.general.autostart,
+        None::<&str>,
+    ) {
+        Ok(i) => i,
+        Err(e) => {
+            logger::error(format!("tray: failed to create autostart item: {e}"));
+            return;
+        }
+    };
+
     let menu_res = (|| -> tauri::Result<Menu<Wry>> {
         let theme_sub = Submenu::with_items(app, "Theme", true, &[&theme_cozy, &theme_glass])?;
         let bg_sub = Submenu::with_items(
@@ -204,6 +220,7 @@ pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
             &[
                 &theme_sub,
                 &bg_sub,
+                &autostart,
                 &open_config,
                 &open_user_css,
                 &open_logs,
@@ -243,6 +260,7 @@ pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
                 preset_mist,
                 preset_smoke,
                 preset_clear,
+                autostart,
             }));
             logger::info("System tray icon initialized");
         }
@@ -282,13 +300,18 @@ pub fn sync_with_config(cfg: &MarginConfig) {
     let _ = handles
         .preset_clear
         .set_checked(cfg.backdrop.preset == BackdropPreset::Clear);
+    let _ = handles.autostart.set_checked(cfg.general.autostart);
 
     let _ = handles.tray.set_tooltip(Some(tooltip_for(cfg)));
 }
 
-fn apply_config_edit(section: &str, key: &str, value: &str) {
-    if let Err(e) = config::update_config_key(section, key, value) {
-        logger::warn(format!("tray: failed to set {section}.{key} = '{value}': {e}"));
+fn apply_config_edit(section: &str, key: &str, value: impl Into<toml_edit::Value>) {
+    let val: toml_edit::Value = value.into();
+    let display = val.to_string();
+    if let Err(e) = config::update_config_key(section, key, val) {
+        logger::warn(format!(
+            "tray: failed to set {section}.{key} = {display}: {e}"
+        ));
         // Re-sync checkmarks so the menu reflects the actual last-good config.
         let payload = config::current_payload();
         sync_with_config(&payload.config);
@@ -304,6 +327,10 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
         "preset_mist" => apply_config_edit("backdrop", "preset", "mist"),
         "preset_smoke" => apply_config_edit("backdrop", "preset", "smoke"),
         "preset_clear" => apply_config_edit("backdrop", "preset", "clear"),
+        "autostart" => {
+            let next = !config::current_payload().config.general.autostart;
+            apply_config_edit("general", "autostart", next);
+        }
         "open_config" => {
             let path = config::config_dir().join("config.toml");
             open_with_shell(&path);

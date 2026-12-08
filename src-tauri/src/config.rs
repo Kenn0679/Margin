@@ -1159,22 +1159,22 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
     let read_ms = read_start.elapsed().as_millis();
 
     let parse_start = Instant::now();
-    let (payload, height_changed, rev, auto_ink_log) = {
+    let (payload, height_changed, reload_ok, rev, auto_ink_log) = {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         guard.apply_user_css(user_css);
 
-        let height_changed = match raw_toml {
+        let (height_changed, reload_ok) = match raw_toml {
             Ok(raw) => match guard.apply_toml(&raw) {
-                Ok(changed) => changed,
+                Ok(changed) => (changed, true),
                 Err(err) => {
                     logger::error(format!("Config reload error (keeping last good): {err}"));
-                    false
+                    (false, false)
                 }
             },
             Err(err) => {
                 logger::error(format!("{err} (keeping last good)"));
                 guard.error = Some(err);
-                false
+                (false, false)
             }
         };
 
@@ -1193,11 +1193,15 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
             island_ack_ms: None,
         });
 
-        (guard.payload(), height_changed, rev, auto_ink_log)
+        (guard.payload(), height_changed, reload_ok, rev, auto_ink_log)
     };
 
     if let Some(line) = auto_ink_log {
         logger::info(line);
+    }
+
+    if reload_ok {
+        crate::autostart::apply(payload.config.general.autostart);
     }
 
     let emit_start = Instant::now();
