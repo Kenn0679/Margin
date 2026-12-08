@@ -26,6 +26,7 @@ export interface ResolvedBackdrop {
 export interface MarginConfig {
   general: {
     theme: ThemeKind;
+    autostart: boolean;
   };
   theme: {
     cozy: {
@@ -44,6 +45,14 @@ export interface MarginConfig {
   };
   bar: {
     height: number;
+    modules_left: string[];
+    modules_center: string[];
+    modules_right: string[];
+  };
+  modules: {
+    clock: {
+      format: string;
+    };
   };
 }
 
@@ -167,6 +176,7 @@ export function applyConfigPayload(payload: ConfigPayload) {
 }
 
 export function useMarginConfig(windowLabel: "bar" | "island") {
+  const [config, setConfig] = useState<MarginConfig | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
   const [revision, setRevision] = useState<number>(0);
 
@@ -177,6 +187,7 @@ export function useMarginConfig(windowLabel: "bar" | "island") {
     const handlePayload = (payload: ConfigPayload, ack: boolean) => {
       if (disposed) return;
       applyConfigPayload(payload);
+      setConfig(payload.config);
       setConfigError(payload.error);
       setRevision(payload.revision);
       if (ack) {
@@ -213,5 +224,5 @@ export function useMarginConfig(windowLabel: "bar" | "island") {
     };
   }, [windowLabel]);
 
-  return { configError, revision };
+  return { config, configError, revision };
 }

@@ -17,6 +17,7 @@ pub const DEFAULT_CONFIG_TOML: &str = r##"# Margin configuration
 
 [general]
 theme = "cozy"            # cozy | glass
+autostart = false         # start Margin when you sign in to Windows
 
 [theme.cozy]
 surface = "#FAF5EB"
@@ -48,6 +49,12 @@ preset = "paper"          # paper | frosted | mist | smoke | clear
 
 [bar]
 height = 38               # logical px, 24..64
+modules_left = ["active_window"]
+modules_center = []
+modules_right = ["clock"]
+
+[modules.clock]
+format = "%H:%M"          # tokens: %H %M %S %d %m %Y %a %b %%
 "##;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -460,6 +467,7 @@ pub struct MarginConfig {
     pub theme: ThemeConfig,
     pub backdrop: BackdropConfig,
     pub bar: BarConfig,
+    pub modules: ModulesConfig,
 }
 
 impl Default for MarginConfig {
@@ -469,6 +477,7 @@ impl Default for MarginConfig {
             theme: ThemeConfig::default(),
             backdrop: BackdropConfig::default(),
             bar: BarConfig::default(),
+            modules: ModulesConfig::default(),
         }
     }
 }
@@ -564,12 +573,14 @@ impl MarginConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct GeneralConfig {
     pub theme: ThemeKind,
+    pub autostart: bool,
 }
 
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
             theme: ThemeKind::Cozy,
+            autostart: false,
         }
     }
 }
@@ -636,11 +647,47 @@ impl Default for GlassThemeConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct BarConfig {
     pub height: u32,
+    pub modules_left: Vec<String>,
+    pub modules_center: Vec<String>,
+    pub modules_right: Vec<String>,
 }
 
 impl Default for BarConfig {
     fn default() -> Self {
-        Self { height: 38 }
+        Self {
+            height: 38,
+            modules_left: vec!["active_window".to_string()],
+            modules_center: Vec::new(),
+            modules_right: vec!["clock".to_string()],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModulesConfig {
+    pub clock: ClockConfig,
+}
+
+impl Default for ModulesConfig {
+    fn default() -> Self {
+        Self {
+            clock: ClockConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClockConfig {
+    pub format: String,
+}
+
+impl Default for ClockConfig {
+    fn default() -> Self {
+        Self {
+            format: "%H:%M".to_string(),
+        }
     }
 }
 
@@ -855,6 +902,43 @@ pub fn parse_and_validate(raw: &str) -> Result<MarginConfig, String> {
         ));
     }
 
+    let mut seen_modules = std::collections::HashSet::new();
+    for (slot, list) in [
+        ("bar.modules_left", &cfg.bar.modules_left),
+        ("bar.modules_center", &cfg.bar.modules_center),
+        ("bar.modules_right", &cfg.bar.modules_right),
+    ] {
+        for name in list {
+            if !matches!(name.as_str(), "active_window" | "clock") {
+                return Err(format!("unknown module '{name}' in {slot}"));
+            }
+            if !seen_modules.insert(name.as_str()) {
+                return Err(format!("module '{name}' listed twice"));
+            }
+        }
+    }
+
+    let fmt_len = cfg.modules.clock.format.chars().count();
+    if !(1..=32).contains(&fmt_len) {
+        return Err(format!(
+            "modules.clock.format must be 1..=32 chars (got {fmt_len})"
+        ));
+    }
+    let mut chars = cfg.modules.clock.format.chars();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            match chars.next() {
+                Some('H' | 'M' | 'S' | 'd' | 'm' | 'Y' | 'a' | 'b' | '%') => {}
+                Some(other) => {
+                    return Err(format!("unsupported clock token '%{other}'"));
+                }
+                None => {
+                    return Err("unsupported clock token '%'".to_string());
+                }
+            }
+        }
+    }
+
     Ok(cfg)
 }
 
@@ -956,7 +1040,12 @@ pub fn apply_wallpaper_color(app: &AppHandle, rgb: Rgb) {
     }
 }
 
-pub fn patch_toml_value(raw: &str, section: &str, key: &str, value: &str) -> Result<String, String> {
+pub fn patch_toml_value(
+    raw: &str,
+    section: &str,
+    key: &str,
+    value: impl Into<toml_edit::Value>,
+) -> Result<String, String> {
     let mut doc = raw
         .parse::<toml_edit::DocumentMut>()
         .map_err(|e| format!("TOML edit parse error: {e}"))?;
@@ -968,13 +1057,14 @@ pub fn patch_toml_value(raw: &str, section: &str, key: &str, value: &str) -> Res
         .as_table_mut()
         .ok_or_else(|| format!("section [{section}] is not a table"))?;
 
+    let val: toml_edit::Value = value.into();
     if let Some(toml_edit::Item::Value(existing)) = table.get_mut(key) {
         let decor = existing.decor().clone();
-        let mut replacement = toml_edit::Value::from(value);
+        let mut replacement = val;
         *replacement.decor_mut() = decor;
         *existing = replacement;
     } else {
-        table[key] = toml_edit::value(value);
+        table[key] = toml_edit::Item::Value(val);
     }
 
     let updated = doc.to_string();
@@ -982,7 +1072,11 @@ pub fn patch_toml_value(raw: &str, section: &str, key: &str, value: &str) -> Res
     Ok(updated)
 }
 
-pub fn update_config_key(section: &str, key: &str, value: &str) -> Result<(), String> {
+pub fn update_config_key(
+    section: &str,
+    key: &str,
+    value: impl Into<toml_edit::Value>,
+) -> Result<(), String> {
     // Do not overwrite config.toml while it currently has a validation error.
     {
         let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
