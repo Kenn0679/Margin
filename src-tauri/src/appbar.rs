@@ -713,7 +713,7 @@ unsafe extern "system" fn appbar_subclass_proc(
 
 #[cfg(test)]
 mod tests {
-    use super::next_fullscreen;
+    use super::{abn_should_show, is_foreground_window_move, next_fullscreen};
 
     #[test]
     fn fullscreen_follows_foreground_like_the_taskbar() {
@@ -728,5 +728,21 @@ mod tests {
         assert!(!next_fullscreen(true, false, false, false));
         // already shown, click on the other monitor: stay shown
         assert!(!next_fullscreen(false, false, false, true));
+    }
+
+    #[test]
+    fn location_filter_only_matches_foreground_window_moves() {
+        assert!(is_foreground_window_move(0, 0, 0x100, 0x100));
+        assert!(!is_foreground_window_move(-9 /* OBJID_CURSOR */, 0, 0x100, 0x100));
+        assert!(!is_foreground_window_move(0, 3, 0x100, 0x100));
+        assert!(!is_foreground_window_move(0, 0, 0x100, 0x200));
+    }
+
+    #[test]
+    fn abn_should_show_only_when_leaving_and_foreground_not_covering() {
+        assert!(abn_should_show(false, false));
+        assert!(!abn_should_show(false, true));
+        assert!(!abn_should_show(true, false));
+        assert!(!abn_should_show(true, true));
     }
 }
