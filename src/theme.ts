@@ -72,6 +72,16 @@ function withAlphaHex(hex: string, alphaHex: string): string {
   return hex;
 }
 
+function isLightHex(hex: string): boolean {
+  if (!hex.startsWith("#") || hex.length < 7) return false;
+  const r = parseInt(hex.slice(1, 3), 16) / 255;
+  const g = parseInt(hex.slice(3, 5), 16) / 255;
+  const b = parseInt(hex.slice(5, 7), 16) / 255;
+  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return false;
+  const lin = (c: number) => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b) >= 0.5;
+}
+
 // Variables go in a stylesheet, not inline on <html>, so that user.css (which comes later with
 // equal specificity) can override any of them.
 function themeCss({ general, theme, bar }: MarginConfig, backdrop: ResolvedBackdrop): string {
@@ -108,6 +118,9 @@ function themeCss({ general, theme, bar }: MarginConfig, backdrop: ResolvedBackd
         ? "transparent"
         : backdrop.shadow_color;
 
+  const barChipBase = isLightHex(barInk) ? "#000000" : "#FFFFFF";
+  const barChip = `color-mix(in srgb, ${barChipBase} 35%, transparent)`;
+
   const vars: Record<string, string> = {
     "bar-h": `${bar.height}px`,
     surface,
@@ -118,6 +131,7 @@ function themeCss({ general, theme, bar }: MarginConfig, backdrop: ResolvedBackd
     "bar-ink": barInk,
     "bar-ink-muted": barInkMuted,
     "bar-halo": backdrop.bar_halo,
+    "bar-chip": barChip,
     "pill-ink": pillInk,
     "pill-ink-muted": pillInkMuted,
     accent: isCozy ? theme.cozy.accent : theme.glass.accent,
