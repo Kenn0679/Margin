@@ -387,7 +387,9 @@ unsafe extern "system" fn foreground_event_proc(
 
     let fg = GetForegroundWindow();
     let target = if !fg.0.is_null() { fg } else { hwnd };
-    if target.0.is_null() {
+    // Explorer's helper window takes focus for a few ms during window switches; it says
+    // nothing about what is on screen.
+    if target.0.is_null() || window_class_name(target) == "ApplicationManager_DesktopShellWindow" {
         return;
     }
 
