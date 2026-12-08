@@ -20,10 +20,10 @@ use windows::Win32::UI::Shell::{
     DesktopWallpaper, IDesktopWallpaper, DESKTOP_WALLPAPER_POSITION, DWPOS_FILL, DWPOS_SPAN,
 };
 
-use crate::config::{self, AutoInk};
+use crate::config::{self, Rgb};
 use crate::{logger, monitor};
 
-// shortcut: assumes Fill/Span wallpaper and samples once per change; does not see windows dragged under the bar
+// shortcut: bar ink follows the wallpaper, not windows dragged under the bar
 
 static WORKER_TX: OnceLock<mpsc::Sender<()>> = OnceLock::new();
 static WALLPAPER_WARNED: AtomicBool = AtomicBool::new(false);
@@ -76,52 +76,30 @@ impl Drop for CoTaskPwstr {
 
 #[derive(Debug, Clone)]
 pub struct WallpaperSample {
+    pub rgb: Rgb,
     pub luminance: f64,
-    pub ink: AutoInk,
     pub source: String,
 }
 
-fn srgb_to_linear(channel: u8) -> f64 {
-    let v = channel as f64 / 255.0;
-    if v <= 0.04045 {
-        v / 12.92
-    } else {
-        ((v + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-fn srgb_lut() -> &'static [f64; 256] {
-    static LUT: OnceLock<[f64; 256]> = OnceLock::new();
-    LUT.get_or_init(|| {
-        let mut table = [0.0f64; 256];
-        for (i, slot) in table.iter_mut().enumerate() {
-            *slot = srgb_to_linear(i as u8);
-        }
-        table
-    })
-}
-
-pub fn rgb_luminance(r: u8, g: u8, b: u8) -> f64 {
-    let lut = srgb_lut();
-    0.2126 * lut[r as usize] + 0.7152 * lut[g as usize] + 0.0722 * lut[b as usize]
-}
-
-fn average_bgra_luminance(bgra: &[u8]) -> f64 {
-    let lut = srgb_lut();
-    let mut sum = 0.0f64;
-    let mut count = 0usize;
+fn average_bgra_rgb(bgra: &[u8]) -> Rgb {
+    let mut sum_r = 0u64;
+    let mut sum_g = 0u64;
+    let mut sum_b = 0u64;
+    let mut count = 0u64;
     for px in bgra.chunks_exact(4) {
-        let b = lut[px[0] as usize];
-        let g = lut[px[1] as usize];
-        let r = lut[px[2] as usize];
-        sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        sum_b += px[0] as u64;
+        sum_g += px[1] as u64;
+        sum_r += px[2] as u64;
         count += 1;
     }
     if count == 0 {
-        0.0
-    } else {
-        sum / count as f64
+        return Rgb::new(0, 0, 0);
     }
+    Rgb::new(
+        ((sum_r as f64 / count as f64).round().clamp(0.0, 255.0)) as u8,
+        ((sum_g as f64 / count as f64).round().clamp(0.0, 255.0)) as u8,
+        ((sum_b as f64 / count as f64).round().clamp(0.0, 255.0)) as u8,
+    )
 }
 
 fn compute_strip_rect(
@@ -182,7 +160,7 @@ pub fn sample_image_file(
     mon_w: u32,
     mon_h: u32,
     bar_h: u32,
-) -> Result<f64, String> {
+) -> Result<Rgb, String> {
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     wide.push(0);
 
@@ -242,7 +220,7 @@ pub fn sample_image_file(
             .CopyPixels(&rect, stride, &mut buf)
             .map_err(|e| format!("WIC CopyPixels failed: {e}"))?;
 
-        Ok(average_bgra_luminance(&buf))
+        Ok(average_bgra_rgb(&buf))
     }
 }
 
@@ -310,11 +288,12 @@ pub fn sample_primary_wallpaper() -> Result<WallpaperSample, String> {
         let r = (colorref.0 & 0xFF) as u8;
         let g = ((colorref.0 >> 8) & 0xFF) as u8;
         let b = ((colorref.0 >> 16) & 0xFF) as u8;
-        let lum = rgb_luminance(r, g, b);
+        let rgb = Rgb::new(r, g, b);
+        let lum = config::relative_luminance(rgb);
         return Ok(WallpaperSample {
+            rgb,
             luminance: lum,
-            ink: AutoInk::from_luminance(lum),
-            source: format!("solid #{r:02X}{g:02X}{b:02X}"),
+            source: format!("solid {}", rgb.to_hex()),
         });
     }
 
@@ -326,10 +305,11 @@ pub fn sample_primary_wallpaper() -> Result<WallpaperSample, String> {
         .map(|m| m.bar_height_px().max(1) as u32)
         .unwrap_or(monitor::bar_logical_height().round().max(1.0) as u32);
 
-    let lum = sample_image_file(Path::new(&wp_path), pos, mon_w, mon_h, bar_h)?;
+    let rgb = sample_image_file(Path::new(&wp_path), pos, mon_w, mon_h, bar_h)?;
+    let lum = config::relative_luminance(rgb);
     Ok(WallpaperSample {
+        rgb,
         luminance: lum,
-        ink: AutoInk::from_luminance(lum),
         source: wp_path,
     })
 }
@@ -348,19 +328,18 @@ pub fn start_worker(app: AppHandle) {
                 match sample_primary_wallpaper() {
                     Ok(sample) => {
                         logger::info(format!(
-                            "wallpaper auto-ink: luminance={:.3} -> {:?} ({}, source={})",
+                            "wallpaper sampled: avg={} L={:.3} (source={})",
+                            sample.rgb.to_hex(),
                             sample.luminance,
-                            sample.ink,
-                            sample.ink.ink(),
                             sample.source
                         ));
-                        config::apply_auto_ink(&app, sample.ink);
+                        config::apply_wallpaper_color(&app, sample.rgb);
                     }
                     Err(err) => {
                         warn_once(format!(
                             "wallpaper auto-ink failed (falling back to white + dark halo): {err}"
                         ));
-                        config::apply_auto_ink(&app, AutoInk::Light);
+                        config::apply_wallpaper_color(&app, Rgb::new(0, 0, 0));
                     }
                 }
             }
@@ -438,20 +417,20 @@ mod tests {
     }
 
     #[test]
-    fn luminance_to_auto_ink_with_synthetic_white_and_black_strips() {
+    fn average_rgb_and_auto_ink_with_synthetic_white_and_black_strips() {
         let _com = ComGuard::init_sta();
 
         // 200x100 image matching 200x100 monitor with a 10px bar at the top.
         // Image 1: white top strip (10px) over black body -> must pick dark ink + light halo.
         let white_path = temp_bmp_path("white_strip");
         write_two_band_bmp(&white_path, 200, 100, 10, (255, 255, 255), (0, 0, 0));
-        let white_lum = sample_image_file(&white_path, DWPOS_FILL, 200, 100, 10)
+        let white_rgb = sample_image_file(&white_path, DWPOS_FILL, 200, 100, 10)
             .expect("white strip BMP should decode");
         let _ = fs::remove_file(&white_path);
 
-        assert!(white_lum > 0.99, "expected ~1.0 luminance, got {white_lum}");
-        let dark_ink = AutoInk::from_luminance(white_lum);
-        assert_eq!(dark_ink, AutoInk::Dark);
+        assert_eq!(white_rgb, Rgb::new(255, 255, 255));
+        let dark_ink = config::pick_ink(white_rgb);
+        assert_eq!(dark_ink, config::AutoInk::Dark);
         assert_eq!(dark_ink.ink(), "#1D1D1F");
         assert_eq!(dark_ink.ink_muted(), "#1D1D1FA6");
         assert_eq!(dark_ink.text_halo(), "0 0 6px #FFFFFFB3");
@@ -459,13 +438,13 @@ mod tests {
         // Image 2: black top strip (10px) over white body -> must pick white ink + dark halo.
         let black_path = temp_bmp_path("black_strip");
         write_two_band_bmp(&black_path, 200, 100, 10, (0, 0, 0), (255, 255, 255));
-        let black_lum = sample_image_file(&black_path, DWPOS_FILL, 200, 100, 10)
+        let black_rgb = sample_image_file(&black_path, DWPOS_FILL, 200, 100, 10)
             .expect("black strip BMP should decode");
         let _ = fs::remove_file(&black_path);
 
-        assert!(black_lum < 0.01, "expected ~0.0 luminance, got {black_lum}");
-        let light_ink = AutoInk::from_luminance(black_lum);
-        assert_eq!(light_ink, AutoInk::Light);
+        assert_eq!(black_rgb, Rgb::new(0, 0, 0));
+        let light_ink = config::pick_ink(black_rgb);
+        assert_eq!(light_ink, config::AutoInk::Light);
         assert_eq!(light_ink.ink(), "#FFFFFF");
         assert_eq!(light_ink.ink_muted(), "#FFFFFFA6");
         assert_eq!(

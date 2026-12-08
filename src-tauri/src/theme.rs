@@ -8,7 +8,7 @@ use windows::core::{s, w};
 use windows::Win32::Foundation::{BOOL, HWND};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
-use crate::config::{BackdropEffect, MarginConfig, ResolvedBackdrop, ThemeKind};
+use crate::config::{BackdropEffect, MarginConfig, ResolvedBackdrop, Rgb, ThemeKind};
 use crate::logger;
 
 const WCA_ACCENT_POLICY: u32 = 19;
@@ -102,7 +102,7 @@ pub fn apply_window_effects(app: &AppHandle, cfg: &MarginConfig) {
         }
     };
     let hwnd = HWND(raw_hwnd.0 as *mut c_void);
-    let resolved = cfg.backdrop.resolve();
+    let (resolved, _) = cfg.resolve_backdrop(Rgb::default());
 
     let (state, gradient_color) = match resolved.effect {
         BackdropEffect::None => (ACCENT_DISABLED, 0),
@@ -152,19 +152,19 @@ mod tests {
         cfg.theme.cozy.surface = "#112233".to_string();
 
         cfg.backdrop.opacity = Some(0.0);
-        assert_eq!(build_gradient_color(&cfg, &cfg.backdrop.resolve()), 0x0133_2211);
+        assert_eq!(build_gradient_color(&cfg, &cfg.resolve_backdrop(Rgb::default()).0), 0x0133_2211);
 
         cfg.backdrop.opacity = Some(1.0);
-        assert_eq!(build_gradient_color(&cfg, &cfg.backdrop.resolve()), 0x1033_2211);
+        assert_eq!(build_gradient_color(&cfg, &cfg.resolve_backdrop(Rgb::default()).0), 0x1033_2211);
 
         cfg.general.theme = ThemeKind::Glass;
         cfg.theme.glass.surface = "#204060".to_string();
         cfg.backdrop.opacity = Some(0.5);
-        assert_eq!(build_gradient_color(&cfg, &cfg.backdrop.resolve()), 0x0860_4020);
+        assert_eq!(build_gradient_color(&cfg, &cfg.resolve_backdrop(Rgb::default()).0), 0x0860_4020);
 
         // Explicit tint (e.g. smoke preset) overrides theme surface color.
         cfg.backdrop.tint = Some("#1C1C1E".to_string());
         cfg.backdrop.opacity = Some(0.70);
-        assert_eq!(build_gradient_color(&cfg, &cfg.backdrop.resolve()), 0x0B1E_1C1C);
+        assert_eq!(build_gradient_color(&cfg, &cfg.resolve_backdrop(Rgb::default()).0), 0x0B1E_1C1C);
     }
 }

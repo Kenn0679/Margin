@@ -10,13 +10,16 @@ export interface ResolvedBackdrop {
   preset: BackdropPreset;
   effect: BackdropEffect;
   opacity: number;
+  pill_opacity: number;
   tint: string; // "auto" | "#RRGGBB"
-  ink: string; // "auto" | "#RRGGBB"
-  ink_muted: string; // "auto" | "#RRGGBBAA"
+  bar_ink: string; // "auto" | "#RRGGBB"
+  bar_ink_muted: string; // "auto" | "#RRGGBBAA"
+  bar_halo: string; // "none" | CSS text-shadow
+  pill_ink: string; // "auto" | "#RRGGBB"
+  pill_ink_muted: string; // "auto" | "#RRGGBBAA"
   border: string; // "auto" | "none" | "#RRGGBBAA"
   border_top: string; // "none" | "#RRGGBBAA"
   shadow_color: string; // "auto" | "none" | "#RRGGBBAA"
-  text_halo: string; // "none" | CSS text-shadow
 }
 
 export interface MarginConfig {
@@ -77,13 +80,18 @@ function themeCss({ general, theme, bar }: MarginConfig, backdrop: ResolvedBackd
   const themeInk = isCozy ? theme.cozy.ink : theme.glass.ink;
 
   const surface = backdrop.tint === "auto" ? themeSurface : backdrop.tint;
-  const ink = backdrop.ink === "auto" ? themeInk : backdrop.ink;
-  const inkMuted =
-    backdrop.ink_muted === "auto" ? withAlphaHex(ink, "B3") : backdrop.ink_muted;
+  const inkMutedDefault = withAlphaHex(themeInk, "B3");
+  const barInk = backdrop.bar_ink === "auto" ? themeInk : backdrop.bar_ink;
+  const barInkMuted =
+    backdrop.bar_ink_muted === "auto" ? withAlphaHex(barInk, "B3") : backdrop.bar_ink_muted;
+  const pillInk = backdrop.pill_ink === "auto" ? themeInk : backdrop.pill_ink;
+  const pillInkMuted =
+    backdrop.pill_ink_muted === "auto" ? withAlphaHex(pillInk, "B3") : backdrop.pill_ink_muted;
+  const pillAlpha = Math.max(backdrop.pill_opacity, 0.85);
   const borderColor =
     backdrop.border === "auto"
       ? isCozy
-        ? ink
+        ? pillInk
         : "rgba(255, 255, 255, 0.16)"
       : backdrop.border === "none"
         ? "transparent"
@@ -93,7 +101,7 @@ function themeCss({ general, theme, bar }: MarginConfig, backdrop: ResolvedBackd
   const shadowColor =
     backdrop.shadow_color === "auto"
       ? isCozy
-        ? ink
+        ? pillInk
         : "rgba(0, 0, 0, 0.48)"
       : backdrop.shadow_color === "none"
         ? "transparent"
@@ -103,15 +111,20 @@ function themeCss({ general, theme, bar }: MarginConfig, backdrop: ResolvedBackd
     "bar-h": `${bar.height}px`,
     surface,
     "surface-alpha": String(backdrop.opacity),
-    ink,
-    "ink-muted": inkMuted,
+    "pill-alpha": String(pillAlpha),
+    ink: themeInk,
+    "ink-muted": inkMutedDefault,
+    "bar-ink": barInk,
+    "bar-ink-muted": barInkMuted,
+    "bar-halo": backdrop.bar_halo,
+    "pill-ink": pillInk,
+    "pill-ink-muted": pillInkMuted,
     accent: isCozy ? theme.cozy.accent : theme.glass.accent,
     "border-w": isCozy ? `${theme.cozy.border_width}px` : "1px",
     "border-color": borderColor,
     "border-top-color": borderTopColor,
     shadow: isCozy ? `${theme.cozy.shadow_offset}px` : "0px",
     "shadow-color": shadowColor,
-    "text-halo": backdrop.text_halo,
     font: isCozy
       ? `"${theme.cozy.font_family}", "Playpen Sans", "Baloo 2", "Segoe UI", system-ui, sans-serif`
       : `"Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif`,

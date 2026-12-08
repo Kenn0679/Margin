@@ -38,15 +38,20 @@
   --bar-h: 38px;
   --surface: #FAF5EB;
   --surface-alpha: 1;
+  --pill-alpha: 1;
   --ink: #2B241D;
   --ink-muted: #2B241DB3;
+  --bar-ink: var(--ink);
+  --bar-ink-muted: var(--ink-muted);
+  --bar-halo: none;
+  --pill-ink: var(--ink);
+  --pill-ink-muted: var(--ink-muted);
   --accent: #E2A03F;
   --border-w: 2px;
   --border-color: #2B241D;
   --border-top-color: transparent;
   --shadow: 3px;
   --shadow-color: #2B241D;
-  --text-halo: none;
   --font: "Playpen Sans", "Baloo 2", "Segoe UI", system-ui, sans-serif;
 }
 
@@ -106,17 +111,17 @@ html[data-backdrop-preset="mist"] .card {
   height: 100%;
   padding: 0 12px;
   background-color: color-mix(in srgb, var(--surface) calc(var(--surface-alpha) * 100%), transparent);
-  color: var(--ink);
+  color: var(--bar-ink);
   border-bottom: var(--border-w) solid var(--border-color);
   box-shadow: inset 0 1px 0 var(--border-top-color);
-  text-shadow: var(--text-halo);
+  text-shadow: var(--bar-halo);
 }
 
 html[data-theme="glass"] .bar {
   font-size: 12px;
   font-weight: 500;
-  color: var(--ink);
-  border-bottom: 1px solid color-mix(in srgb, var(--ink) 8%, transparent);
+  color: var(--bar-ink);
+  border-bottom: 1px solid color-mix(in srgb, var(--bar-ink) 8%, transparent);
 }
 
 html[data-theme="glass"][data-backdrop-preset="clear"] .bar {
@@ -135,7 +140,7 @@ html[data-theme="glass"][data-backdrop-preset="clear"] .bar {
   height: 9px;
   border-radius: 999px;
   background-color: var(--accent);
-  border: 1.5px solid var(--ink);
+  border: 1.5px solid var(--bar-ink);
   display: inline-block;
   flex-shrink: 0;
   cursor: help;
@@ -166,24 +171,19 @@ html[data-theme="glass"] .clock {
   width: 220px;
   height: 34px;
   border-radius: 17px;
-  background-color: var(--surface);
-  color: var(--ink);
+  background-color: color-mix(in srgb, var(--surface) calc(var(--pill-alpha) * 100%), transparent);
+  color: var(--pill-ink);
   border: var(--border-w) solid var(--border-color);
   box-shadow:
     var(--shadow) var(--shadow) 0 var(--shadow-color),
     inset 0 1px 0 var(--border-top-color);
-  text-shadow: var(--text-halo);
+  text-shadow: none;
   overflow: hidden;
   cursor: default;
   transition:
     width 280ms cubic-bezier(0.22, 1.24, 0.36, 1),
     height 280ms cubic-bezier(0.22, 1.24, 0.36, 1),
     border-radius 280ms cubic-bezier(0.22, 1.24, 0.36, 1);
-}
-
-html[data-theme="cozy"][data-backdrop-preset="clear"] .island-pill {
-  background-color: #1C1C1E;
-  border-color: rgba(255, 255, 255, 0.18);
 }
 
 .island-pill.expanded {
@@ -198,13 +198,13 @@ html[data-theme="glass"] .island-stage {
 }
 
 html[data-theme="glass"] .island-pill {
-  --ink: #F5F5F7;
-  --ink-muted: #F5F5F7A6;
+  --pill-ink: #F5F5F7;
+  --pill-ink-muted: #F5F5F7A6;
   width: 200px;
   height: calc(var(--bar-h, 38px) - 4px);
   border-radius: 0 0 calc((var(--bar-h, 38px) - 4px) / 2) calc((var(--bar-h, 38px) - 4px) / 2);
   background-color: #000000;
-  color: #F5F5F7;
+  color: var(--pill-ink);
   border: none;
   box-shadow: none;
   text-shadow: none;
@@ -241,7 +241,7 @@ html[data-theme="glass"] .island-pill.expanded {
   height: 18px;
   border-radius: 5px;
   background: linear-gradient(135deg, #3b4a6b 0%, #1d2436 100%);
-  border: 1px solid color-mix(in srgb, var(--ink) 18%, transparent);
+  border: 1px solid color-mix(in srgb, var(--pill-ink) 18%, transparent);
   flex-shrink: 0;
 }
 
@@ -256,7 +256,7 @@ html[data-theme="glass"] .island-pill.expanded {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.01em;
-  color: var(--ink);
+  color: var(--pill-ink);
 }
 
 .pill-playing-dot {
@@ -283,7 +283,7 @@ html[data-theme="glass"] .island-pill.expanded {
   width: 2px;
   height: 100%;
   border-radius: 1px;
-  background-color: var(--ink-muted);
+  background-color: var(--pill-ink-muted);
   transform-origin: bottom center;
   transform: scaleY(0.35);
 }
@@ -293,7 +293,7 @@ html[data-theme="glass"] .island-pill.expanded {
 }
 
 .pill-eq.playing i {
-  background-color: var(--ink);
+  background-color: var(--pill-ink);
   animation: margin-eq-bounce 760ms ease-in-out infinite alternate;
 }
 
@@ -369,7 +369,7 @@ html[data-theme="glass"] .island-pill.expanded {
 .track-title {
   font-size: 14px;
   font-weight: 600;
-  color: var(--ink);
+  color: var(--pill-ink);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -378,7 +378,7 @@ html[data-theme="glass"] .island-pill.expanded {
 .track-artist {
   margin-top: 2px;
   font-size: 12px;
-  color: var(--ink-muted);
+  color: var(--pill-ink-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -392,7 +392,7 @@ html[data-theme="glass"] .island-pill.expanded {
 
 .time-label {
   font-size: 11px;
-  color: var(--ink-muted);
+  color: var(--pill-ink-muted);
   font-variant-numeric: tabular-nums;
 }
 
@@ -400,7 +400,7 @@ html[data-theme="glass"] .island-pill.expanded {
   flex: 1;
   height: 3px;
   border-radius: 999px;
-  background-color: color-mix(in srgb, var(--ink) 18%, transparent);
+  background-color: color-mix(in srgb, var(--pill-ink) 18%, transparent);
   overflow: hidden;
 }
 
@@ -408,7 +408,7 @@ html[data-theme="glass"] .island-pill.expanded {
   width: 42%;
   height: 100%;
   border-radius: 999px;
-  background-color: color-mix(in srgb, var(--ink) 85%, transparent);
+  background-color: color-mix(in srgb, var(--pill-ink) 85%, transparent);
 }
 
 html[data-theme="glass"] .progress-track {
@@ -433,7 +433,7 @@ html[data-theme="glass"] .progress-fill {
   border: none;
   border-radius: 999px;
   background-color: transparent;
-  color: var(--ink-muted);
+  color: var(--pill-ink-muted);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -442,8 +442,8 @@ html[data-theme="glass"] .progress-fill {
 }
 
 .media-btn:hover {
-  background-color: color-mix(in srgb, var(--ink) 12%, transparent);
-  color: var(--ink);
+  background-color: color-mix(in srgb, var(--pill-ink) 12%, transparent);
+  color: var(--pill-ink);
 }
 
 .media-btn-primary {

@@ -107,6 +107,82 @@ impl Default for BackdropConfig {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl Rgb {
+    pub const fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+
+    pub fn from_hex(hex: &str) -> Option<Self> {
+        let bytes = hex.as_bytes();
+        if bytes.len() < 7 || bytes[0] != b'#' {
+            return None;
+        }
+        let r = u8::from_str_radix(&hex[1..3], 16).ok()?;
+        let g = u8::from_str_radix(&hex[3..5], 16).ok()?;
+        let b = u8::from_str_radix(&hex[5..7], 16).ok()?;
+        Some(Self { r, g, b })
+    }
+
+    pub fn to_hex(self) -> String {
+        format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
+    }
+}
+
+pub const COZY_PILL_MIN_ALPHA: f64 = 0.85;
+pub const PILL_BEHIND_GRAY: Rgb = Rgb::new(0x80, 0x80, 0x80);
+
+pub fn composite(tint: Rgb, alpha: f64, behind: Rgb) -> Rgb {
+    let a = alpha.clamp(0.0, 1.0);
+    let mix = |f: u8, b: u8| -> u8 {
+        ((f as f64 * a) + (b as f64 * (1.0 - a)))
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Rgb::new(
+        mix(tint.r, behind.r),
+        mix(tint.g, behind.g),
+        mix(tint.b, behind.b),
+    )
+}
+
+fn srgb_to_linear(channel: u8) -> f64 {
+    let v = channel as f64 / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub fn relative_luminance(rgb: Rgb) -> f64 {
+    0.2126 * srgb_to_linear(rgb.r)
+        + 0.7152 * srgb_to_linear(rgb.g)
+        + 0.0722 * srgb_to_linear(rgb.b)
+}
+
+pub fn contrast(l1: f64, l2: f64) -> f64 {
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+pub fn pick_ink(surface: Rgb) -> AutoInk {
+    let l_surface = relative_luminance(surface);
+    let l_dark = relative_luminance(Rgb::new(0x1D, 0x1D, 0x1F));
+    let l_light = relative_luminance(Rgb::new(0xFF, 0xFF, 0xFF));
+    if contrast(l_dark, l_surface) >= contrast(l_light, l_surface) {
+        AutoInk::Dark
+    } else {
+        AutoInk::Light
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AutoInk {
     Dark,
     #[default]
@@ -118,14 +194,6 @@ impl AutoInk {
     pub const LIGHT_INK: &'static str = "#FFFFFF";
     pub const LIGHT_HALO: &'static str = "0 0 6px #FFFFFFB3";
     pub const DARK_HALO: &'static str = "0 1px 3px #000000B3, 0 0 8px #00000066";
-
-    pub fn from_luminance(luminance: f64) -> Self {
-        if luminance > 0.45 {
-            Self::Dark
-        } else {
-            Self::Light
-        }
-    }
 
     pub fn ink(self) -> &'static str {
         match self {
@@ -146,18 +214,45 @@ impl AutoInk {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct AutoInkResolution {
+    pub bar_surface: Rgb,
+    pub bar_luminance: f64,
+    pub bar_ink: AutoInk,
+    pub pill_surface: Rgb,
+    pub pill_luminance: f64,
+    pub pill_ink: AutoInk,
+}
+
+impl AutoInkResolution {
+    pub fn log_line(&self) -> String {
+        format!(
+            "auto ink: bar surface={} L={:.2} -> {}; pill surface={} L={:.2} -> {}",
+            self.bar_surface.to_hex(),
+            self.bar_luminance,
+            self.bar_ink.ink(),
+            self.pill_surface.to_hex(),
+            self.pill_luminance,
+            self.pill_ink.ink(),
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ResolvedBackdrop {
     pub preset: BackdropPreset,
     pub effect: BackdropEffect,
     pub opacity: f64,
+    pub pill_opacity: f64,
     pub tint: String,
-    pub ink: String,
-    pub ink_muted: String,
+    pub bar_ink: String,
+    pub bar_ink_muted: String,
+    pub bar_halo: String,
+    pub pill_ink: String,
+    pub pill_ink_muted: String,
     pub border: String,
     pub border_top: String,
     pub shadow_color: String,
-    pub text_halo: String,
 }
 
 impl BackdropPreset {
@@ -167,61 +262,76 @@ impl BackdropPreset {
                 preset: self,
                 effect: BackdropEffect::None,
                 opacity: 1.0,
+                pill_opacity: 1.0,
                 tint: "auto".to_string(),
-                ink: "auto".to_string(),
-                ink_muted: "auto".to_string(),
+                bar_ink: "auto".to_string(),
+                bar_ink_muted: "auto".to_string(),
+                bar_halo: "none".to_string(),
+                pill_ink: "auto".to_string(),
+                pill_ink_muted: "auto".to_string(),
                 border: "auto".to_string(),
                 border_top: "none".to_string(),
                 shadow_color: "auto".to_string(),
-                text_halo: "none".to_string(),
             },
             Self::Frosted => ResolvedBackdrop {
                 preset: self,
                 effect: BackdropEffect::Acrylic,
                 opacity: 0.72,
+                pill_opacity: COZY_PILL_MIN_ALPHA,
                 tint: "#F5F5F7".to_string(),
-                ink: "#1D1D1F".to_string(),
-                ink_muted: "#1D1D1FA6".to_string(),
+                bar_ink: "#1D1D1F".to_string(),
+                bar_ink_muted: "#1D1D1FA6".to_string(),
+                bar_halo: "none".to_string(),
+                pill_ink: "#1D1D1F".to_string(),
+                pill_ink_muted: "#1D1D1FA6".to_string(),
                 border: "#0000001A".to_string(),
                 border_top: "#FFFFFF73".to_string(),
                 shadow_color: "#00000026".to_string(),
-                text_halo: "none".to_string(),
             },
             Self::Mist => ResolvedBackdrop {
                 preset: self,
                 effect: BackdropEffect::Blur,
                 opacity: 0.58,
+                pill_opacity: COZY_PILL_MIN_ALPHA,
                 tint: "#FFFFFF".to_string(),
-                ink: "auto".to_string(),
-                ink_muted: "auto".to_string(),
+                bar_ink: "auto".to_string(),
+                bar_ink_muted: "auto".to_string(),
+                bar_halo: AutoInk::DARK_HALO.to_string(),
+                pill_ink: "auto".to_string(),
+                pill_ink_muted: "auto".to_string(),
                 border: "#FFFFFF66".to_string(),
                 border_top: "none".to_string(),
                 shadow_color: "#0000001F".to_string(),
-                text_halo: AutoInk::DARK_HALO.to_string(),
             },
             Self::Smoke => ResolvedBackdrop {
                 preset: self,
                 effect: BackdropEffect::Acrylic,
                 opacity: 0.72,
+                pill_opacity: COZY_PILL_MIN_ALPHA,
                 tint: "#1C1C1E".to_string(),
-                ink: "#F5F5F7".to_string(),
-                ink_muted: "#F5F5F7A6".to_string(),
+                bar_ink: "#F5F5F7".to_string(),
+                bar_ink_muted: "#F5F5F7A6".to_string(),
+                bar_halo: "none".to_string(),
+                pill_ink: "#F5F5F7".to_string(),
+                pill_ink_muted: "#F5F5F7A6".to_string(),
                 border: "#FFFFFF1F".to_string(),
                 border_top: "none".to_string(),
                 shadow_color: "#00000059".to_string(),
-                text_halo: "none".to_string(),
             },
             Self::Clear => ResolvedBackdrop {
                 preset: self,
                 effect: BackdropEffect::None,
                 opacity: 0.0,
+                pill_opacity: COZY_PILL_MIN_ALPHA,
                 tint: "auto".to_string(),
-                ink: "auto".to_string(),
-                ink_muted: "auto".to_string(),
+                bar_ink: "auto".to_string(),
+                bar_ink_muted: "auto".to_string(),
+                bar_halo: AutoInk::DARK_HALO.to_string(),
+                pill_ink: "auto".to_string(),
+                pill_ink_muted: "auto".to_string(),
                 border: "none".to_string(),
                 border_top: "none".to_string(),
                 shadow_color: "none".to_string(),
-                text_halo: AutoInk::DARK_HALO.to_string(),
             },
         }
     }
@@ -234,36 +344,6 @@ impl BackdropConfig {
             Some(_) => false,
             None => matches!(self.preset, BackdropPreset::Clear | BackdropPreset::Mist),
         }
-    }
-
-    pub fn resolve(&self) -> ResolvedBackdrop {
-        self.resolve_with_auto_ink(AutoInk::default())
-    }
-
-    pub fn resolve_with_auto_ink(&self, auto_ink: AutoInk) -> ResolvedBackdrop {
-        let mut resolved = self.preset.defaults();
-        if let Some(effect) = self.effect {
-            resolved.effect = effect;
-        }
-        if let Some(opacity) = self.opacity {
-            resolved.opacity = opacity;
-        }
-        if let Some(ref tint) = self.tint {
-            resolved.tint = tint.clone();
-        }
-        if self.uses_auto_ink() {
-            resolved.ink = auto_ink.ink().to_string();
-            resolved.ink_muted = auto_ink.ink_muted();
-            resolved.text_halo = auto_ink.text_halo().to_string();
-        } else if let Some(ref ink) = self.ink {
-            resolved.ink = ink.clone();
-            // Derive ink-muted at 65% alpha (0xA6 = 166/255 ≈ 65.1%).
-            resolved.ink_muted = format!("{ink}A6");
-        }
-        if let Some(ref border) = self.border {
-            resolved.border = border.clone();
-        }
-        resolved
     }
 }
 
@@ -284,6 +364,80 @@ impl Default for MarginConfig {
             backdrop: BackdropConfig::default(),
             bar: BarConfig::default(),
         }
+    }
+}
+
+impl MarginConfig {
+    pub fn resolve_backdrop(&self, wallpaper: Rgb) -> (ResolvedBackdrop, Option<AutoInkResolution>) {
+        let mut resolved = self.backdrop.preset.defaults();
+        if let Some(effect) = self.backdrop.effect {
+            resolved.effect = effect;
+        }
+        if let Some(opacity) = self.backdrop.opacity {
+            resolved.opacity = opacity;
+        }
+        if let Some(ref tint) = self.backdrop.tint {
+            resolved.tint = tint.clone();
+        }
+        if let Some(ref border) = self.backdrop.border {
+            resolved.border = border.clone();
+        }
+
+        resolved.pill_opacity = resolved.opacity.max(COZY_PILL_MIN_ALPHA);
+
+        let auto_info = if self.backdrop.uses_auto_ink() {
+            let active_theme_surface = match self.general.theme {
+                ThemeKind::Cozy => self.theme.cozy.surface.as_str(),
+                ThemeKind::Glass => self.theme.glass.surface.as_str(),
+            };
+            let bar_tint = if resolved.tint == "auto" {
+                Rgb::from_hex(active_theme_surface)
+            } else {
+                Rgb::from_hex(&resolved.tint)
+            }
+            .unwrap_or_default();
+
+            let pill_tint = if resolved.tint == "auto" {
+                Rgb::from_hex(&self.theme.cozy.surface)
+            } else {
+                Rgb::from_hex(&resolved.tint)
+            }
+            .unwrap_or(Rgb::new(0xFA, 0xF5, 0xEB));
+
+            let bar_surface = composite(bar_tint, resolved.opacity, wallpaper);
+            let bar_luminance = relative_luminance(bar_surface);
+            let bar_ink = pick_ink(bar_surface);
+
+            let pill_surface = composite(pill_tint, resolved.pill_opacity, PILL_BEHIND_GRAY);
+            let pill_luminance = relative_luminance(pill_surface);
+            let pill_ink = pick_ink(pill_surface);
+
+            resolved.bar_ink = bar_ink.ink().to_string();
+            resolved.bar_ink_muted = bar_ink.ink_muted();
+            resolved.bar_halo = bar_ink.text_halo().to_string();
+            resolved.pill_ink = pill_ink.ink().to_string();
+            resolved.pill_ink_muted = pill_ink.ink_muted();
+
+            Some(AutoInkResolution {
+                bar_surface,
+                bar_luminance,
+                bar_ink,
+                pill_surface,
+                pill_luminance,
+                pill_ink,
+            })
+        } else {
+            if let Some(ref ink) = self.backdrop.ink {
+                resolved.bar_ink = ink.clone();
+                // Derive ink-muted at 65% alpha (0xA6 = 166/255 ≈ 65.1%).
+                resolved.bar_ink_muted = format!("{ink}A6");
+                resolved.pill_ink = ink.clone();
+                resolved.pill_ink_muted = format!("{ink}A6");
+            }
+            None
+        };
+
+        (resolved, auto_info)
     }
 }
 
@@ -393,7 +547,8 @@ struct PendingAck {
 
 pub struct ConfigState {
     pub current: MarginConfig,
-    pub auto_ink: AutoInk,
+    pub wallpaper_rgb: Option<Rgb>,
+    pub last_auto_ink_log: Option<String>,
     pub user_css: String,
     pub error: Option<String>,
     pub revision: u64,
@@ -404,7 +559,8 @@ impl ConfigState {
     pub fn new() -> Self {
         Self {
             current: MarginConfig::default(),
-            auto_ink: AutoInk::default(),
+            wallpaper_rgb: None,
+            last_auto_ink_log: None,
             user_css: String::new(),
             error: None,
             revision: 1,
@@ -423,12 +579,37 @@ impl ConfigState {
     }
 
     pub fn payload(&self) -> ConfigPayload {
+        let (backdrop, _) = self
+            .current
+            .resolve_backdrop(self.wallpaper_rgb.unwrap_or_default());
         ConfigPayload {
             revision: self.revision,
             config: self.current.clone(),
-            backdrop: self.current.backdrop.resolve_with_auto_ink(self.auto_ink),
+            backdrop,
             user_css: self.user_css.clone(),
             error: self.error.clone(),
+        }
+    }
+
+    /// Resolves the current backdrop and returns a new auto-ink log line if it changed.
+    fn take_auto_ink_log_if_changed(&mut self) -> Option<String> {
+        let (_, auto_info) = self
+            .current
+            .resolve_backdrop(self.wallpaper_rgb.unwrap_or_default());
+        match auto_info {
+            Some(info) => {
+                let line = info.log_line();
+                if self.last_auto_ink_log.as_deref() == Some(line.as_str()) {
+                    None
+                } else {
+                    self.last_auto_ink_log = Some(line.clone());
+                    Some(line)
+                }
+            }
+            None => {
+                self.last_auto_ink_log = None;
+                None
+            }
         }
     }
 
@@ -629,19 +810,24 @@ pub fn reload_now(app: &AppHandle) {
     reload_from_disk(app, &dir, Instant::now());
 }
 
-pub fn apply_auto_ink(app: &AppHandle, auto_ink: AutoInk) {
-    let payload = {
+pub fn apply_wallpaper_color(app: &AppHandle, rgb: Rgb) {
+    let (payload, log_line) = {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-        if guard.auto_ink == auto_ink {
+        if guard.wallpaper_rgb == Some(rgb) {
             return;
         }
-        guard.auto_ink = auto_ink;
+        guard.wallpaper_rgb = Some(rgb);
         if !guard.current.backdrop.uses_auto_ink() {
             return;
         }
+        let log_line = guard.take_auto_ink_log_if_changed();
         guard.revision += 1;
-        guard.payload()
+        (guard.payload(), log_line)
     };
+
+    if let Some(line) = log_line {
+        logger::info(line);
+    }
 
     if let Err(e) = app.emit_to("bar", "config-updated", &payload) {
         logger::warn(format!("auto-ink update: emit_to('bar') failed: {e}"));
@@ -760,7 +946,7 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
     let read_ms = read_start.elapsed().as_millis();
 
     let parse_start = Instant::now();
-    let (payload, height_changed, rev) = {
+    let (payload, height_changed, rev, auto_ink_log) = {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         guard.apply_user_css(user_css);
 
@@ -779,6 +965,7 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
             }
         };
 
+        let auto_ink_log = guard.take_auto_ink_log_if_changed();
         let parse_ms = parse_start.elapsed().as_millis();
         guard.revision += 1;
         let rev = guard.revision;
@@ -793,8 +980,12 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
             island_ack_ms: None,
         });
 
-        (guard.payload(), height_changed, rev)
+        (guard.payload(), height_changed, rev, auto_ink_log)
     };
+
+    if let Some(line) = auto_ink_log {
+        logger::info(line);
+    }
 
     let emit_start = Instant::now();
     let cfg_for_main = payload.config.clone();
@@ -1031,81 +1222,115 @@ mod tests {
                 BackdropPreset::Paper,
                 BackdropEffect::None,
                 1.0,
-                "auto",
+                1.0,
                 "auto",
                 "auto",
                 "auto",
                 "none",
                 "auto",
+                "auto",
+                "auto",
                 "none",
+                "auto",
             ),
             (
                 "frosted",
                 BackdropPreset::Frosted,
                 BackdropEffect::Acrylic,
                 0.72,
+                0.85,
                 "#F5F5F7",
+                "#1D1D1F",
+                "#1D1D1FA6",
+                "none",
                 "#1D1D1F",
                 "#1D1D1FA6",
                 "#0000001A",
                 "#FFFFFF73",
                 "#00000026",
-                "none",
             ),
             (
                 "mist",
                 BackdropPreset::Mist,
                 BackdropEffect::Blur,
                 0.58,
+                0.85,
                 "#FFFFFF",
-                "#FFFFFF",
-                "#FFFFFFA6",
+                "#1D1D1F",
+                "#1D1D1FA6",
+                "0 0 6px #FFFFFFB3",
+                "#1D1D1F",
+                "#1D1D1FA6",
                 "#FFFFFF66",
                 "none",
                 "#0000001F",
-                "0 1px 3px #000000B3, 0 0 8px #00000066",
             ),
             (
                 "smoke",
                 BackdropPreset::Smoke,
                 BackdropEffect::Acrylic,
                 0.72,
+                0.85,
                 "#1C1C1E",
+                "#F5F5F7",
+                "#F5F5F7A6",
+                "none",
                 "#F5F5F7",
                 "#F5F5F7A6",
                 "#FFFFFF1F",
                 "none",
                 "#00000059",
-                "none",
             ),
             (
                 "clear",
                 BackdropPreset::Clear,
                 BackdropEffect::None,
                 0.0,
+                0.85,
                 "auto",
                 "#FFFFFF",
                 "#FFFFFFA6",
-                "none",
-                "none",
-                "none",
                 "0 1px 3px #000000B3, 0 0 8px #00000066",
+                "#1D1D1F",
+                "#1D1D1FA6",
+                "none",
+                "none",
+                "none",
             ),
         ];
-        for (name, preset, effect, opacity, tint, ink, ink_muted, border, border_top, shadow_color, text_halo) in cases {
+        for (
+            name,
+            preset,
+            effect,
+            opacity,
+            pill_opacity,
+            tint,
+            bar_ink,
+            bar_ink_muted,
+            bar_halo,
+            pill_ink,
+            pill_ink_muted,
+            border,
+            border_top,
+            shadow_color,
+        ) in cases
+        {
             let cfg = parse_and_validate(&format!("[backdrop]\npreset = '{name}'"))
                 .unwrap_or_else(|e| panic!("preset {name} failed: {e}"));
-            let r = cfg.backdrop.resolve();
+            let (r, _) = cfg.resolve_backdrop(Rgb::default());
             assert_eq!(r.preset, preset);
             assert_eq!(r.effect, effect);
             assert_eq!(r.opacity, opacity);
+            assert_eq!(r.pill_opacity, pill_opacity);
             assert_eq!(r.tint, tint);
-            assert_eq!(r.ink, ink);
-            assert_eq!(r.ink_muted, ink_muted);
+            assert_eq!(r.bar_ink, bar_ink);
+            assert_eq!(r.bar_ink_muted, bar_ink_muted);
+            assert_eq!(r.bar_halo, bar_halo);
+            assert_eq!(r.pill_ink, pill_ink);
+            assert_eq!(r.pill_ink_muted, pill_ink_muted);
             assert_eq!(r.border, border);
             assert_eq!(r.border_top, border_top);
             assert_eq!(r.shadow_color, shadow_color);
-            assert_eq!(r.text_halo, text_halo);
         }
     }
 
@@ -1119,12 +1344,14 @@ mod tests {
             "#,
         )
         .expect("frosted with opacity override should be valid");
-        let r = cfg.backdrop.resolve();
+        let (r, _) = cfg.resolve_backdrop(Rgb::default());
         assert_eq!(r.preset, BackdropPreset::Frosted);
         assert_eq!(r.effect, BackdropEffect::Acrylic);
         assert_eq!(r.opacity, 0.3);
+        assert_eq!(r.pill_opacity, 0.85);
         assert_eq!(r.tint, "#F5F5F7");
-        assert_eq!(r.ink, "#1D1D1F");
+        assert_eq!(r.bar_ink, "#1D1D1F");
+        assert_eq!(r.pill_ink, "#1D1D1F");
         assert_eq!(r.border, "#0000001A");
 
         let ink_override = parse_and_validate(
@@ -1135,12 +1362,14 @@ mod tests {
             "##,
         )
         .expect("smoke with ink override should be valid");
-        let ir = ink_override.backdrop.resolve();
-        assert_eq!(ir.ink, "#AABBCC");
-        assert_eq!(ir.ink_muted, "#AABBCCA6");
+        let (ir, _) = ink_override.resolve_backdrop(Rgb::default());
+        assert_eq!(ir.bar_ink, "#AABBCC");
+        assert_eq!(ir.bar_ink_muted, "#AABBCCA6");
+        assert_eq!(ir.pill_ink, "#AABBCC");
+        assert_eq!(ir.pill_ink_muted, "#AABBCCA6");
         assert_eq!(ir.tint, "#1C1C1E");
 
-        // Explicit ink = "auto" enables wallpaper-adaptive ink on any preset.
+        // Explicit ink = "auto" enables contrast-based auto ink on any preset.
         let auto_on_smoke = parse_and_validate(
             r#"
             [backdrop]
@@ -1150,52 +1379,113 @@ mod tests {
         )
         .expect("smoke with ink = auto should be valid");
         assert!(auto_on_smoke.backdrop.uses_auto_ink());
-        let dark = auto_on_smoke.backdrop.resolve_with_auto_ink(AutoInk::Dark);
-        assert_eq!(dark.ink, "#1D1D1F");
-        assert_eq!(dark.ink_muted, "#1D1D1FA6");
-        assert_eq!(dark.text_halo, "0 0 6px #FFFFFFB3");
-        let light = auto_on_smoke.backdrop.resolve_with_auto_ink(AutoInk::Light);
-        assert_eq!(light.ink, "#FFFFFF");
-        assert_eq!(light.ink_muted, "#FFFFFFA6");
-        assert_eq!(light.text_halo, "0 1px 3px #000000B3, 0 0 8px #00000066");
+        let (resolved, _) = auto_on_smoke.resolve_backdrop(Rgb::new(0xFF, 0xFF, 0xFF));
+        // Smoke (#1C1C1E at 0.72 over white) is still dark (#5C5C5D) -> light ink.
+        assert_eq!(resolved.bar_ink, "#FFFFFF");
+        assert_eq!(resolved.bar_ink_muted, "#FFFFFFA6");
+        assert_eq!(resolved.bar_halo, AutoInk::DARK_HALO);
+        assert_eq!(resolved.pill_ink, "#FFFFFF");
+        assert_eq!(resolved.pill_ink_muted, "#FFFFFFA6");
+    }
+
+    #[test]
+    fn mist_over_dark_wallpaper_picks_dark_bar_ink() {
+        let cfg = parse_and_validate("[backdrop]\npreset = 'mist'").unwrap();
+        let (r, info) = cfg.resolve_backdrop(Rgb::new(0x20, 0x20, 0x20));
+        assert_eq!(r.bar_ink, "#1D1D1F");
+        assert_eq!(r.bar_ink_muted, "#1D1D1FA6");
+        assert_eq!(r.bar_halo, AutoInk::LIGHT_HALO);
+        assert_eq!(info.unwrap().bar_ink, AutoInk::Dark);
+    }
+
+    #[test]
+    fn clear_over_dark_wallpaper_picks_white_bar_ink() {
+        let cfg = parse_and_validate("[backdrop]\npreset = 'clear'").unwrap();
+        let (r, info) = cfg.resolve_backdrop(Rgb::new(0x20, 0x20, 0x20));
+        assert_eq!(r.bar_ink, "#FFFFFF");
+        assert_eq!(r.bar_ink_muted, "#FFFFFFA6");
+        assert_eq!(r.bar_halo, AutoInk::DARK_HALO);
+        assert_eq!(info.unwrap().bar_ink, AutoInk::Light);
+    }
+
+    #[test]
+    fn clear_over_light_wallpaper_picks_dark_bar_ink() {
+        let cfg = parse_and_validate("[backdrop]\npreset = 'clear'").unwrap();
+        let (r, info) = cfg.resolve_backdrop(Rgb::new(0xF0, 0xF0, 0xF0));
+        assert_eq!(r.bar_ink, "#1D1D1F");
+        assert_eq!(r.bar_ink_muted, "#1D1D1FA6");
+        assert_eq!(r.bar_halo, AutoInk::LIGHT_HALO);
+        assert_eq!(info.unwrap().bar_ink, AutoInk::Dark);
+    }
+
+    #[test]
+    fn cozy_mist_pill_picks_dark_ink_independent_of_wallpaper() {
+        let cfg = parse_and_validate(
+            r##"
+            [general]
+            theme = "cozy"
+            [backdrop]
+            preset = "mist"
+            tint = "#FAF5EB"
+            "##,
+        )
+        .unwrap();
+        for wp in [
+            Rgb::new(0x00, 0x00, 0x00),
+            Rgb::new(0x20, 0x20, 0x20),
+            Rgb::new(0xF0, 0xF0, 0xF0),
+            Rgb::new(0xFF, 0xFF, 0xFF),
+        ] {
+            let (r, info) = cfg.resolve_backdrop(wp);
+            assert_eq!(r.pill_opacity, 0.85);
+            assert_eq!(r.pill_ink, "#1D1D1F");
+            assert_eq!(r.pill_ink_muted, "#1D1D1FA6");
+            assert_eq!(info.unwrap().pill_ink, AutoInk::Dark);
+        }
+    }
+
+    #[test]
+    fn cozy_clear_pill_alpha_resolves_to_0_85() {
+        let cfg = parse_and_validate(
+            r#"
+            [general]
+            theme = "cozy"
+            [backdrop]
+            preset = "clear"
+            "#,
+        )
+        .unwrap();
+        let (r, _) = cfg.resolve_backdrop(Rgb::new(0x20, 0x20, 0x20));
+        assert_eq!(r.opacity, 0.0);
+        assert_eq!(r.pill_opacity, 0.85);
+        assert_eq!(r.pill_ink, "#1D1D1F");
+    }
+
+    #[test]
+    fn manual_ink_overrides_both_bar_and_pill() {
+        let cfg = parse_and_validate(
+            r##"
+            [backdrop]
+            preset = "clear"
+            ink = "#FF0000"
+            "##,
+        )
+        .unwrap();
+        let (r, info) = cfg.resolve_backdrop(Rgb::new(0x20, 0x20, 0x20));
+        assert!(info.is_none());
+        assert_eq!(r.bar_ink, "#FF0000");
+        assert_eq!(r.bar_ink_muted, "#FF0000A6");
+        assert_eq!(r.pill_ink, "#FF0000");
+        assert_eq!(r.pill_ink_muted, "#FF0000A6");
     }
 
     #[test]
     fn preset_wcag_contrast_meets_aa_over_worst_case_backgrounds() {
-        fn parse_rgb(hex: &str) -> (u8, u8, u8) {
-            (
-                u8::from_str_radix(&hex[1..3], 16).unwrap(),
-                u8::from_str_radix(&hex[3..5], 16).unwrap(),
-                u8::from_str_radix(&hex[5..7], 16).unwrap(),
-            )
-        }
-        fn linear(c: u8) -> f64 {
-            let v = c as f64 / 255.0;
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        }
-        fn luminance(rgb: (u8, u8, u8)) -> f64 {
-            0.2126 * linear(rgb.0) + 0.7152 * linear(rgb.1) + 0.0722 * linear(rgb.2)
-        }
-        fn contrast(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
-            let la = luminance(a);
-            let lb = luminance(b);
-            let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
-            (hi + 0.05) / (lo + 0.05)
-        }
-        fn composite(fg: (u8, u8, u8), alpha: f64, bg: (u8, u8, u8)) -> (u8, u8, u8) {
-            let mix = |f: u8, b: u8| -> u8 {
-                ((f as f64 * alpha) + (b as f64 * (1.0 - alpha)))
-                    .round()
-                    .clamp(0.0, 255.0) as u8
-            };
-            (mix(fg.0, bg.0), mix(fg.1, bg.1), mix(fg.2, bg.2))
-        }
-
-        let backgrounds = [(0u8, 0u8, 0u8), (255, 255, 255), (128, 128, 128)];
+        let backgrounds = [
+            Rgb::new(0, 0, 0),
+            Rgb::new(255, 255, 255),
+            Rgb::new(128, 128, 128),
+        ];
         let defaults = MarginConfig::default();
 
         // Paper: opacity 1.0 vs its own theme surface (both cozy and glass themes).
@@ -1203,7 +1493,10 @@ mod tests {
             ("paper/cozy", &defaults.theme.cozy.surface, &defaults.theme.cozy.ink),
             ("paper/glass", &defaults.theme.glass.surface, &defaults.theme.glass.ink),
         ] {
-            let ratio = contrast(parse_rgb(ink), parse_rgb(surface));
+            let ratio = contrast(
+                relative_luminance(Rgb::from_hex(ink).unwrap()),
+                relative_luminance(Rgb::from_hex(surface).unwrap()),
+            );
             assert!(ratio >= 4.5, "{name} contrast {ratio:.2} < 4.5");
         }
 
@@ -1211,11 +1504,11 @@ mod tests {
         // black, white, mid-gray. (`mist` and `clear` use wallpaper-adaptive `auto` ink + halo.)
         for preset in [BackdropPreset::Frosted, BackdropPreset::Smoke] {
             let r = preset.defaults();
-            let fg = parse_rgb(&r.ink);
-            let tint = parse_rgb(&r.tint);
+            let fg = Rgb::from_hex(&r.bar_ink).unwrap();
+            let tint = Rgb::from_hex(&r.tint).unwrap();
             for bg in backgrounds {
                 let comp = composite(tint, r.opacity, bg);
-                let ratio = contrast(fg, comp);
+                let ratio = contrast(relative_luminance(fg), relative_luminance(comp));
                 assert!(
                     ratio >= 4.5,
                     "preset {:?} over {:?}: contrast {:.2} < 4.5",
