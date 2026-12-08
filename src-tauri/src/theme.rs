@@ -169,19 +169,13 @@ pub fn apply_window_effects(app: &AppHandle, cfg: &MarginConfig) {
     let _ = apply_accent_to_window(app, "bar", set_wca, state, gradient_color);
 
     if cfg.general.theme == ThemeKind::Glass {
-        let island_res = apply_accent_to_window(
-            app,
-            "island",
-            set_wca,
-            ACCENT_ENABLE_BLURBEHIND,
-            gradient_color,
-        );
+        let island_res = apply_accent_to_window(app, "island", set_wca, state, gradient_color);
         let line = format!(
             "glass: preset={} effect={} opacity={:.2} island_state={}",
             preset_name(resolved.preset),
             effect_name(resolved.effect),
             resolved.opacity,
-            ACCENT_ENABLE_BLURBEHIND
+            state
         );
         let should_log = if let Ok(mut guard) = LAST_GLASS_LOG.lock() {
             if guard.as_deref() == Some(line.as_str()) {

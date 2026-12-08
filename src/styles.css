@@ -227,6 +227,11 @@ html[data-theme="glass"][data-pill-tone="dark"] .island-pill {
     inset 0 -1px 0 rgba(0, 0, 0, 0.12);
 }
 
+html[data-theme="glass"][data-backdrop-preset="smoke"] .island-pill,
+html[data-theme="glass"][data-backdrop-preset="clear"] .island-pill {
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
 html[data-theme="glass"][data-backdrop-preset="clear"] .island-pill {
   text-shadow: 0 1px 3px #000000B3, 0 0 8px #00000066;
 }
