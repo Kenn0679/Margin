@@ -1,9 +1,15 @@
+use std::ffi::c_void;
+use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use serde::Deserialize;
 use tauri::{AppHandle, Emitter};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+    DWM_WINDOW_CORNER_PREFERENCE,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -16,6 +22,11 @@ use crate::{appbar, focus, logger, monitor};
 
 const ISLAND_LOGICAL_WIDTH: f64 = 480.0;
 const ISLAND_LOGICAL_HEIGHT: f64 = 200.0;
+const GLASS_COLLAPSED_WIDTH: f64 = 220.0;
+const GLASS_COLLAPSED_HEIGHT: f64 = 34.0;
+const GLASS_EXPANDED_WIDTH: f64 = 440.0;
+const GLASS_EXPANDED_HEIGHT: f64 = 170.0;
+const GLASS_TOP_GAP_LOGICAL: f64 = 6.0;
 const NEAR_MARGIN_LOGICAL: f64 = 40.0;
 
 const POLL_NEAR_MS: u32 = 16; // ~60 Hz when cursor is near the island
@@ -37,6 +48,7 @@ struct IslandState {
     window_rect: RECT,
     dpi: u32,
     pill_rect: PillRect,
+    expanded: bool,
     is_near: bool,
     click_through: bool,
     hovered: bool,
@@ -60,10 +72,50 @@ static STATE: Mutex<IslandState> = Mutex::new(IslandState {
         height: 34.0,
         radius: 17.0,
     },
+    expanded: false,
     is_near: false,
     click_through: true,
     hovered: false,
 });
+
+/// Physical rect of the Glass island window for a given bar rect.
+fn glass_island_rect(bar: RECT, scale: f64, expanded: bool) -> RECT {
+    let (lw, lh) = if expanded {
+        (GLASS_EXPANDED_WIDTH, GLASS_EXPANDED_HEIGHT)
+    } else {
+        (GLASS_COLLAPSED_WIDTH, GLASS_COLLAPSED_HEIGHT)
+    };
+    let width = (lw * scale).round() as i32;
+    let height = (lh * scale).round() as i32;
+    let gap = (GLASS_TOP_GAP_LOGICAL * scale).round() as i32;
+    let bar_center_x = bar.left + (bar.right - bar.left) / 2;
+    let left = bar_center_x - width / 2;
+    let top = bar.bottom + gap;
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+fn apply_corner_preference(hwnd: HWND, round: bool) {
+    let pref = if round { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
+    let pref_name = if round { "ROUND" } else { "DONOTROUND" };
+    let res = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&pref as *const DWM_WINDOW_CORNER_PREFERENCE).cast::<c_void>(),
+            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        )
+    };
+    let hr = match res {
+        Ok(()) => 0u32,
+        Err(e) => e.code().0 as u32,
+    };
+    logger::info(format!("island corners: pref={pref_name} hr={hr:#010x}"));
+}
 
 pub fn init(app: AppHandle, hwnd: HWND) {
     let _ = APP_HANDLE.set(app);
@@ -74,6 +126,10 @@ pub fn init(app: AppHandle, hwnd: HWND) {
     set_click_through(hwnd, !glass);
     if let Ok(mut guard) = STATE.lock() {
         guard.click_through = !glass;
+        guard.expanded = false;
+    }
+    if glass {
+        apply_corner_preference(hwnd, true);
     }
     reposition();
 
@@ -107,25 +163,44 @@ pub fn reposition() {
         return;
     };
 
-    let width_px = mon.scale_logical(ISLAND_LOGICAL_WIDTH);
-    let height_px = mon.scale_logical(ISLAND_LOGICAL_HEIGHT);
-    let (x, y) = if let Some(bar_rect) = appbar::last_bar_rect() {
-        let bar_center_x = bar_rect.left + (bar_rect.right - bar_rect.left) / 2;
-        (bar_center_x - width_px / 2, bar_rect.bottom)
+    let new_rect = if GLASS_MODE.load(Ordering::SeqCst) {
+        let expanded = STATE.lock().map(|g| g.expanded).unwrap_or(false);
+        let bar_rect = appbar::last_bar_rect().unwrap_or(RECT {
+            left: mon.bounds.left,
+            top: mon.bounds.top,
+            right: mon.bounds.right,
+            bottom: mon.bounds.top + mon.bar_height_px(),
+        });
+        glass_island_rect(bar_rect, mon.dpi as f64 / 96.0, expanded)
     } else {
-        let mon_width = mon.bounds.right - mon.bounds.left;
-        (
-            mon.bounds.left + (mon_width - width_px) / 2,
-            mon.bounds.top + mon.bar_height_px(),
-        )
+        let width_px = mon.scale_logical(ISLAND_LOGICAL_WIDTH);
+        let height_px = mon.scale_logical(ISLAND_LOGICAL_HEIGHT);
+        let (x, y) = if let Some(bar_rect) = appbar::last_bar_rect() {
+            let bar_center_x = bar_rect.left + (bar_rect.right - bar_rect.left) / 2;
+            (bar_center_x - width_px / 2, bar_rect.bottom)
+        } else {
+            let mon_width = mon.bounds.right - mon.bounds.left;
+            (
+                mon.bounds.left + (mon_width - width_px) / 2,
+                mon.bounds.top + mon.bar_height_px(),
+            )
+        };
+        RECT {
+            left: x,
+            top: y,
+            right: x + width_px,
+            bottom: y + height_px,
+        }
     };
+    let width_px = new_rect.right - new_rect.left;
+    let height_px = new_rect.bottom - new_rect.top;
 
     if let Err(e) = unsafe {
         SetWindowPos(
             hwnd,
             HWND_TOPMOST,
-            x,
-            y,
+            new_rect.left,
+            new_rect.top,
             width_px,
             height_px,
             appbar::show_flags(),
@@ -134,13 +209,6 @@ pub fn reposition() {
         logger::error(format!("island::reposition: SetWindowPos failed: {e}"));
         return;
     }
-
-    let new_rect = RECT {
-        left: x,
-        top: y,
-        right: x + width_px,
-        bottom: y + height_px,
-    };
 
     if let Ok(mut guard) = STATE.lock() {
         guard.window_rect = new_rect;
@@ -153,23 +221,75 @@ pub fn reposition() {
     ));
 }
 
+fn resize_glass(hwnd: HWND, expanded: bool) {
+    if let Ok(mut guard) = STATE.lock() {
+        guard.expanded = expanded;
+    }
+
+    let Some(mon) = monitor::resolve_primary_monitor(hwnd) else {
+        logger::warn("island::resize_glass: primary monitor unavailable");
+        return;
+    };
+
+    let bar_rect = appbar::last_bar_rect().unwrap_or(RECT {
+        left: mon.bounds.left,
+        top: mon.bounds.top,
+        right: mon.bounds.right,
+        bottom: mon.bounds.top + mon.bar_height_px(),
+    });
+    let new_rect = glass_island_rect(bar_rect, mon.dpi as f64 / 96.0, expanded);
+    let width_px = new_rect.right - new_rect.left;
+    let height_px = new_rect.bottom - new_rect.top;
+
+    if let Err(e) = unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            new_rect.left,
+            new_rect.top,
+            width_px,
+            height_px,
+            appbar::show_flags(),
+        )
+    } {
+        logger::error(format!("island::resize_glass: SetWindowPos failed: {e}"));
+        return;
+    }
+
+    if let Ok(mut guard) = STATE.lock() {
+        guard.window_rect = new_rect;
+        guard.dpi = mon.dpi;
+    }
+
+    logger::info(format!(
+        "island glass resize: expanded={} rect=({},{},{},{})",
+        expanded, new_rect.left, new_rect.top, new_rect.right, new_rect.bottom
+    ));
+}
+
 pub fn set_glass_mode(enabled: bool) {
     let prev = GLASS_MODE.swap(enabled, Ordering::SeqCst);
     let raw = ISLAND_HWND.load(Ordering::SeqCst);
-    if raw == 0 {
+    if raw == 0 || prev == enabled {
         return;
     }
-    let hwnd = HWND(raw as *mut std::ffi::c_void);
+    let hwnd = HWND(raw as *mut c_void);
 
     if enabled {
-        // In Glass mode, remove WS_EX_LAYERED | WS_EX_TRANSPARENT so backdrop blur works.
+        // In Glass mode, the window is sized to the pill and rounded by DWM; remove
+        // WS_EX_LAYERED | WS_EX_TRANSPARENT so backdrop blur works.
         set_click_through(hwnd, false);
+        apply_corner_preference(hwnd, true);
         if let Ok(mut guard) = STATE.lock() {
             guard.click_through = false;
+            guard.expanded = false;
         }
-    } else if prev {
-        // Cozy mode: restore layered click-through toggling.
+        reposition();
+    } else {
+        // Cozy mode: remove DWM corner rounding, restore layered click-through toggling, and return to 480x200.
+        apply_corner_preference(hwnd, false);
         let want_ct = if let Ok(mut guard) = STATE.lock() {
+            guard.expanded = false;
             let ct = !guard.hovered;
             guard.click_through = ct;
             ct
@@ -177,6 +297,7 @@ pub fn set_glass_mode(enabled: bool) {
             true
         };
         set_click_through(hwnd, want_ct);
+        reposition();
     }
 }
 
@@ -204,6 +325,7 @@ pub fn set_suspended(suspend: bool) {
     if let Ok(mut state) = STATE.lock() {
         state.is_near = false;
         state.hovered = false;
+        state.expanded = false;
         state.click_through = !glass;
     }
     if !glass {
@@ -257,6 +379,7 @@ fn on_timer_tick(hwnd: HWND) {
 
     let lbutton_down = (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000) != 0;
 
+    let glass = GLASS_MODE.load(Ordering::SeqCst);
     let (timer_change, ct_change, hover_change) = {
         let Ok(mut state) = STATE.lock() else {
             return;
@@ -283,12 +406,16 @@ fn on_timer_tick(hwnd: HWND) {
         };
 
         let in_pill = if near {
-            let p = state.pill_rect;
-            let p_left = wr.left + (p.x * scale).floor() as i32;
-            let p_top = wr.top + (p.y * scale).floor() as i32;
-            let p_right = wr.left + ((p.x + p.width) * scale).ceil() as i32;
-            let p_bottom = wr.top + ((p.y + p.height) * scale).ceil() as i32;
-            pt.x >= p_left && pt.x < p_right && pt.y >= p_top && pt.y < p_bottom
+            if glass {
+                pt.x >= wr.left && pt.x < wr.right && pt.y >= wr.top && pt.y < wr.bottom
+            } else {
+                let p = state.pill_rect;
+                let p_left = wr.left + (p.x * scale).floor() as i32;
+                let p_top = wr.top + (p.y * scale).floor() as i32;
+                let p_right = wr.left + ((p.x + p.width) * scale).ceil() as i32;
+                let p_bottom = wr.top + ((p.y + p.height) * scale).ceil() as i32;
+                pt.x >= p_left && pt.x < p_right && pt.y >= p_top && pt.y < p_bottom
+            }
         } else {
             false
         };
@@ -300,7 +427,6 @@ fn on_timer_tick(hwnd: HWND) {
             in_pill
         };
 
-        let glass = GLASS_MODE.load(Ordering::SeqCst);
         let ct_change = if glass {
             None
         } else {
@@ -335,10 +461,16 @@ fn on_timer_tick(hwnd: HWND) {
     }
 
     if let Some(hovered) = hover_change {
+        if glass && hovered {
+            resize_glass(hwnd, true);
+        }
         if let Some(app) = APP_HANDLE.get() {
             if let Err(e) = app.emit_to("island", "island-hover", hovered) {
                 logger::warn(format!("island: emit_to('island-hover') failed: {e}"));
             }
+        }
+        if glass && !hovered {
+            resize_glass(hwnd, false);
         }
     }
 }
