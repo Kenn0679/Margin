@@ -17,7 +17,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
     IsIconic, IsWindowVisible, KillTimer, RegisterWindowMessageW, SetTimer, SetWindowPos,
-    ShowWindow, CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE,
+    ShowWindow, CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
+    EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE,
     GWL_STYLE, HWND_TOPMOST, OBJID_WINDOW, SET_WINDOW_POS_FLAGS, SPI_SETDESKWALLPAPER,
     SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCDESTROY, WM_SETTINGCHANGE,
@@ -363,7 +364,7 @@ fn retarget_location_hook(fg: HWND) {
     let hook = unsafe {
         SetWinEventHook(
             EVENT_OBJECT_LOCATIONCHANGE,
-            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_NAMECHANGE,
             None,
             Some(location_event_proc),
             pid,
@@ -397,26 +398,31 @@ unsafe extern "system" fn location_event_proc(
     _id_event_thread: u32,
     _dwms_event_time: u32,
 ) {
-    if event != EVENT_OBJECT_LOCATIONCHANGE {
-        return;
-    }
     let fg = GetForegroundWindow();
     if !is_foreground_window_move(id_object, id_child, hwnd.0 as isize, fg.0 as isize) {
         return;
     }
-    if LOCATION_RECHECK_PENDING
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
-    }
-    let Some(bar_hwnd) = bar_hwnd() else {
-        LOCATION_RECHECK_PENDING.store(false, Ordering::SeqCst);
-        return;
-    };
-    if SetTimer(bar_hwnd, FULLSCREEN_RECHECK_TIMER_ID, FULLSCREEN_RECHECK_MS, None) == 0 {
-        LOCATION_RECHECK_PENDING.store(false, Ordering::SeqCst);
-        logger::warn("appbar: SetTimer(FULLSCREEN_RECHECK_TIMER_ID) failed");
+    match event {
+        EVENT_OBJECT_LOCATIONCHANGE => {
+            if LOCATION_RECHECK_PENDING
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return;
+            }
+            let Some(bar_hwnd) = bar_hwnd() else {
+                LOCATION_RECHECK_PENDING.store(false, Ordering::SeqCst);
+                return;
+            };
+            if SetTimer(bar_hwnd, FULLSCREEN_RECHECK_TIMER_ID, FULLSCREEN_RECHECK_MS, None) == 0 {
+                LOCATION_RECHECK_PENDING.store(false, Ordering::SeqCst);
+                logger::warn("appbar: SetTimer(FULLSCREEN_RECHECK_TIMER_ID) failed");
+            }
+        }
+        EVENT_OBJECT_NAMECHANGE => {
+            crate::active_window::on_name_change(hwnd);
+        }
+        _ => {}
     }
 }
 
@@ -565,6 +571,10 @@ fn evaluate_foreground(hint: HWND, via: &'static str) {
     // nothing about what is on screen.
     if target.0.is_null() || window_class_name(target) == "ApplicationManager_DesktopShellWindow" {
         return;
+    }
+
+    if via == "foreground" {
+        crate::active_window::on_foreground(target);
     }
 
     retarget_location_hook(target);

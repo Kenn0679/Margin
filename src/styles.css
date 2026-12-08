@@ -127,13 +127,23 @@ html[data-theme="glass"] .bar {
 }
 
 .bar-left,
+.bar-center,
 .bar-right {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+}
+
+.module-active-window {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 40vw;
 }
 
 html[data-backdrop-preset="clear"] .bar-left > :not(.config-error-dot),
+html[data-backdrop-preset="clear"] .bar-center > :not(.config-error-dot),
 html[data-backdrop-preset="clear"] .bar-right > :not(.config-error-dot) {
   padding: 2px 8px;
   border-radius: 999px;

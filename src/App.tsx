@@ -229,14 +229,91 @@ export default function App() {
   return <TopBarView />;
 }
 
+interface ActiveWindowPayload {
+  title: string;
+  process: string;
+}
+
+const DEFAULT_MODULES_LEFT = ["active_window"];
+const DEFAULT_MODULES_CENTER: string[] = [];
+const DEFAULT_MODULES_RIGHT = ["clock"];
+
+function useActiveWindow(): ActiveWindowPayload {
+  const [active, setActive] = useState<ActiveWindowPayload>({ title: "", process: "" });
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+
+    void listen<ActiveWindowPayload>("active-window", (event) => {
+      if (!disposed) {
+        setActive(event.payload);
+      }
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+
+    void invoke<ActiveWindowPayload>("get_active_window")
+      .then((payload) => {
+        if (!disposed) {
+          setActive(payload);
+        }
+      })
+      .catch((err) => {
+        console.error("get_active_window failed:", err);
+      });
+
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  return active;
+}
+
+function ActiveWindowModule({ active }: { active: ActiveWindowPayload }) {
+  const { process, title } = active;
+  if (!process && !title) {
+    return null;
+  }
+  const text = process && title ? `${process} — ${title}` : process || title;
+  return <span className="module-active-window">{text}</span>;
+}
+
+function ClockModule({ format }: { format: string }) {
+  const clock = useClock(format);
+  return <span className="clock">{clock}</span>;
+}
+
 function TopBarView() {
   const { config, configError } = useMarginConfig("bar");
+  const activeWindow = useActiveWindow();
+
+  const modulesLeft = config?.bar.modules_left ?? DEFAULT_MODULES_LEFT;
+  const modulesCenter = config?.bar.modules_center ?? DEFAULT_MODULES_CENTER;
+  const modulesRight = config?.bar.modules_right ?? DEFAULT_MODULES_RIGHT;
   const clockFormat = config?.modules.clock.format ?? "%H:%M";
-  const clock = useClock(clockFormat);
+
+  const renderModule = (name: string) => {
+    switch (name) {
+      case "active_window":
+        return <ActiveWindowModule key={name} active={activeWindow} />;
+      case "clock":
+        return <ClockModule key={name} format={clockFormat} />;
+      default:
+        return null;
+    }
+  };
 
   return (
     <div className="bar">
-      <div className="bar-left" />
+      <div className="bar-left">{modulesLeft.map(renderModule)}</div>
+      <div className="bar-center">{modulesCenter.map(renderModule)}</div>
       <div className="bar-right">
         {configError !== null && (
           <span
@@ -246,7 +323,7 @@ function TopBarView() {
             aria-label={`Config error: ${configError}`}
           />
         )}
-        <span className="clock">{clock}</span>
+        {modulesRight.map(renderModule)}
       </div>
     </div>
   );

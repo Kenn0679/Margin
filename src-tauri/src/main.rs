@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod active_window;
 mod appbar;
 mod config;
 mod focus;
@@ -35,6 +36,11 @@ fn ack_config_applied(window: String, revision: u64) {
     config::ack_applied(&window, revision);
 }
 
+#[tauri::command]
+fn get_active_window() -> active_window::ActiveWindowPayload {
+    active_window::current()
+}
+
 fn main() {
     logger::init("core.log");
     std::panic::set_hook(Box::new(|info| {
@@ -53,13 +59,16 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             set_island_pill_rect,
             get_config_state,
-            ack_config_applied
+            ack_config_applied,
+            get_active_window
         ])
         .setup(move |app| {
             let Some(bar_window) = app.get_webview_window("bar") else {
                 logger::error("Failed to get 'bar' webview window");
                 return Ok(());
             };
+
+            active_window::init(app.handle().clone());
 
             match bar_window.hwnd() {
                 Ok(raw_hwnd) => {
