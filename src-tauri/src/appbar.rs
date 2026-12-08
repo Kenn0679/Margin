@@ -436,6 +436,10 @@ fn is_window_fullscreen_on_primary(target: HWND, bar_hwnd: HWND) -> bool {
         && rc.bottom >= mon.bounds.bottom
 }
 
+fn abn_should_show(entering: bool, fg_covers: bool) -> bool {
+    !entering && !fg_covers
+}
+
 /// The shell sends ABN_FULLSCREENAPP only when the fullscreen app appears, not when it
 /// regains focus, so focus changes have to hide as well as show.
 fn next_fullscreen(
@@ -554,10 +558,20 @@ unsafe extern "system" fn appbar_subclass_proc(
                 let entering = lparam.0 != 0;
                 logger::info(format!("ABN_FULLSCREENAPP received: entering={entering}"));
                 let fg = GetForegroundWindow();
-                if entering && is_window_fullscreen_on_primary(fg, hwnd) {
-                    FULLSCREEN_HWND.store(fg.0 as isize, Ordering::SeqCst);
+                let fg_covers = is_window_fullscreen_on_primary(fg, hwnd);
+                if entering {
+                    if fg_covers {
+                        FULLSCREEN_HWND.store(fg.0 as isize, Ordering::SeqCst);
+                    }
+                    set_fullscreen(hwnd, true);
+                } else if abn_should_show(entering, fg_covers) {
+                    set_fullscreen(hwnd, false);
+                } else {
+                    logger::info(format!(
+                        "ABN_FULLSCREENAPP(false) ignored: foreground HWND {:#x} still covers primary",
+                        fg.0 as usize
+                    ));
                 }
-                set_fullscreen(hwnd, entering);
             }
             other => {
                 logger::info(format!("AppBar callback notification: {other}"));
