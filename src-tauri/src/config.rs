@@ -1661,6 +1661,112 @@ mod tests {
     }
 
     #[test]
+    fn glass_clear_pill_uses_smoke_tint() {
+        let cfg = parse_and_validate("[general]\ntheme = 'glass'\n[backdrop]\npreset = 'clear'")
+            .unwrap();
+        let (r, info) = cfg.resolve_backdrop(Rgb::new(0x80, 0x80, 0x80));
+        assert_eq!(r.pill_tint, "#1C1C1E");
+        assert_eq!(r.pill_opacity, 0.55);
+        assert_eq!(r.pill_ink, "#FFFFFF");
+        let auto = info.expect("glass clear should produce AutoInkResolution");
+        assert_eq!(auto.pill_surface, Rgb::new(0x49, 0x49, 0x4A));
+    }
+
+    #[test]
+    fn glass_clear_pill_contrast_on_black_and_white() {
+        let tint = Rgb::new(0x1C, 0x1C, 0x1E);
+        let white_ink = relative_luminance(Rgb::new(0xFF, 0xFF, 0xFF));
+
+        let on_black = composite(tint, 0.55, Rgb::new(0x00, 0x00, 0x00));
+        let ratio_black = contrast(white_ink, relative_luminance(on_black));
+        assert!(
+            ratio_black >= 4.5,
+            "glass/clear pill over black: contrast {ratio_black:.2} < 4.5"
+        );
+
+        let on_white = composite(tint, 0.55, Rgb::new(0xFF, 0xFF, 0xFF));
+        let ratio_white = contrast(white_ink, relative_luminance(on_white));
+        assert!(
+            ratio_white >= 3.5,
+            "glass/clear pill over white: contrast {ratio_white:.2} < 3.5"
+        );
+    }
+
+    #[test]
+    fn glass_tint_override_sets_pill_tint() {
+        let cfg = parse_and_validate(
+            r##"
+            [general]
+            theme = "glass"
+            [backdrop]
+            preset = "clear"
+            tint = "#334455"
+            "##,
+        )
+        .unwrap();
+        let (r, _) = cfg.resolve_backdrop(Rgb::new(0x80, 0x80, 0x80));
+        assert_eq!(r.tint, "#334455");
+        assert_eq!(r.pill_tint, "#334455");
+    }
+
+    #[test]
+    fn glass_opacity_override_sets_pill_opacity() {
+        let cfg = parse_and_validate(
+            r#"
+            [general]
+            theme = "glass"
+            [backdrop]
+            preset = "clear"
+            opacity = 0.30
+            "#,
+        )
+        .unwrap();
+        let (r, _) = cfg.resolve_backdrop(Rgb::new(0x80, 0x80, 0x80));
+        assert_eq!(r.opacity, 0.30);
+        assert_eq!(r.pill_opacity, 0.30);
+    }
+
+    #[test]
+    fn cozy_pill_tint_equals_tint() {
+        for (preset, expected_pill_opacity) in [
+            ("paper", 1.0),
+            ("frosted", 0.85),
+            ("mist", 0.85),
+            ("smoke", 0.85),
+            ("clear", 0.85),
+        ] {
+            let cfg = parse_and_validate(&format!(
+                "[general]\ntheme = 'cozy'\n[backdrop]\npreset = '{preset}'"
+            ))
+            .unwrap();
+            let (r, _) = cfg.resolve_backdrop(Rgb::new(0x80, 0x80, 0x80));
+            assert_eq!(r.pill_tint, r.tint, "cozy/{preset} pill_tint == tint");
+            assert_eq!(
+                r.pill_opacity, expected_pill_opacity,
+                "cozy/{preset} pill_opacity"
+            );
+        }
+    }
+
+    #[test]
+    fn glass_non_clear_pill_tint_and_opacity_match_bar() {
+        for (preset, expected_opacity) in [
+            ("paper", 0.60),
+            ("frosted", 0.55),
+            ("mist", 0.55),
+            ("smoke", 0.65),
+        ] {
+            let cfg = parse_and_validate(&format!(
+                "[general]\ntheme = 'glass'\n[backdrop]\npreset = '{preset}'"
+            ))
+            .unwrap();
+            let (r, _) = cfg.resolve_backdrop(Rgb::new(0x80, 0x80, 0x80));
+            assert_eq!(r.pill_tint, r.tint, "glass/{preset} pill_tint == tint");
+            assert_eq!(r.pill_opacity, expected_opacity, "glass/{preset} pill_opacity");
+        }
+    }
+
+    #[test]
     fn cozy_paper_remains_solid_with_effect_none() {
         let cfg = parse_and_validate("[general]\ntheme = 'cozy'\n[backdrop]\npreset = 'paper'")
             .unwrap();
