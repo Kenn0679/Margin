@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_STYLE, HWND_TOPMOST, OBJID_WINDOW, SET_WINDOW_POS_FLAGS, SPI_SETDESKWALLPAPER,
     SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCDESTROY, WM_SETTINGCHANGE,
-    WM_TIMER,
+    WM_TIMER, WS_CAPTION, WS_MAXIMIZE,
 };
 
 use crate::logger;
@@ -500,6 +500,11 @@ fn is_window_on_primary(target: HWND, bar_hwnd: HWND) -> bool {
     x >= mon.bounds.left && x < mon.bounds.right && y >= mon.bounds.top && y < mon.bounds.bottom
 }
 
+/// Maximized with a title bar. A maximized borderless window is still worth logging.
+fn is_ordinary_maximized(style: u32) -> bool {
+    style & WS_MAXIMIZE.0 != 0 && style & WS_CAPTION.0 == WS_CAPTION.0
+}
+
 fn log_near_fullscreen_once(target: HWND, bar_hwnd: HWND) {
     if target.0.is_null() || target == bar_hwnd {
         return;
@@ -531,13 +536,17 @@ fn log_near_fullscreen_once(target: HWND, bar_hwnd: HWND) {
     if !covers_work {
         return;
     }
+    // An ordinary maximized window covers the work area too; it is not a near miss.
+    let style = unsafe { GetWindowLongPtrW(target, GWL_STYLE) } as u32;
+    if is_ordinary_maximized(style) {
+        return;
+    }
     let set = NEAR_FULLSCREEN_LOGGED.get_or_init(|| Mutex::new(HashSet::new()));
     let newly_logged = set
         .lock()
         .map(|mut g| g.insert(target.0 as isize))
         .unwrap_or(false);
     if newly_logged {
-        let style = unsafe { GetWindowLongPtrW(target, GWL_STYLE) } as usize;
         logger::info(format!(
             "near-fullscreen not hidden: hwnd={:#x} class={class} style={style:#x} rect=({},{},{},{})",
             target.0 as usize, rc.left, rc.top, rc.right, rc.bottom
@@ -661,7 +670,7 @@ unsafe extern "system" fn appbar_subclass_proc(
         }
         register_abm_new(hwnd);
         // A restarted shell will not send the matching "leaving fullscreen" notification.
-        set_fullscreen(hwnd, false, "abn", GetForegroundWindow());
+        set_fullscreen(hwnd, false, "shell-restart", GetForegroundWindow());
         return LRESULT(0);
     }
 
