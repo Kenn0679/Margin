@@ -10,7 +10,7 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWL_EXSTYLE};
 
 use crate::config::{BackdropEffect, BackdropPreset, MarginConfig, ResolvedBackdrop, Rgb, ThemeKind};
-use crate::{island, logger};
+use crate::logger;
 
 const WCA_ACCENT_POLICY: u32 = 19;
 const ACCENT_DISABLED: u32 = 0;
@@ -147,9 +147,7 @@ fn apply_accent_to_window(
 }
 
 /// Applies or clears accent-policy backdrop blur on `bar` (and on `island` when Glass is active)
-/// without recreating either window. In Glass mode, `island` is clipped to the pill with
-/// `SetWindowRgn` so the blur stays inside the pill without frosting the full 480x200 frame.
-// shortcut: Glass island uses SetWindowRgn + SetWindowCompositionAttribute instead of DirectComposition clip; revisit in M2 if sub-pixel AA is needed
+/// without recreating either window.
 pub fn apply_window_effects(app: &AppHandle, cfg: &MarginConfig) {
     let Some(set_wca) = load_set_wca() else {
         warn_once(
@@ -171,8 +169,6 @@ pub fn apply_window_effects(app: &AppHandle, cfg: &MarginConfig) {
     let _ = apply_accent_to_window(app, "bar", set_wca, state, gradient_color);
 
     if cfg.general.theme == ThemeKind::Glass {
-        // Use ACCENT_ENABLE_BLURBEHIND (3) for the island in every Glass preset so SetWindowRgn
-        // clips the blur to the pill shape (acrylic state 4 can ignore the window region on Win11).
         let island_res = apply_accent_to_window(
             app,
             "island",
@@ -180,16 +176,12 @@ pub fn apply_window_effects(app: &AppHandle, cfg: &MarginConfig) {
             ACCENT_ENABLE_BLURBEHIND,
             gradient_color,
         );
-        island::reassert_region();
-        let (rw, rh) = island::current_region_size();
         let line = format!(
-            "glass: preset={} effect={} opacity={:.2} island_state={} island_region={}x{}",
+            "glass: preset={} effect={} opacity={:.2} island_state={}",
             preset_name(resolved.preset),
             effect_name(resolved.effect),
             resolved.opacity,
-            ACCENT_ENABLE_BLURBEHIND,
-            rw,
-            rh
+            ACCENT_ENABLE_BLURBEHIND
         );
         let should_log = if let Ok(mut guard) = LAST_GLASS_LOG.lock() {
             if guard.as_deref() == Some(line.as_str()) {
