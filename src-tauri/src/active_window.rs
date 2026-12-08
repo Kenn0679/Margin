@@ -126,7 +126,7 @@ fn window_title(hwnd: HWND) -> String {
     }
 }
 
-fn process_stem(pid: u32) -> String {
+pub(crate) fn process_stem(pid: u32) -> String {
     let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
         return String::new();
     };

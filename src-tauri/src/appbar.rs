@@ -479,6 +479,19 @@ fn is_window_fullscreen_on_primary(target: HWND, bar_hwnd: HWND) -> bool {
         && rc.bottom >= mon.bounds.bottom
 }
 
+/// The screen snipping overlay covers every monitor but is not a fullscreen app.
+fn is_capture_tool(process: &str) -> bool {
+    process.eq_ignore_ascii_case("ScreenClippingHost")
+}
+
+fn is_capture_tool_window(hwnd: HWND) -> bool {
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid != 0 && is_capture_tool(&crate::active_window::process_stem(pid))
+}
+
 fn abn_should_show(entering: bool, fg_covers: bool) -> bool {
     !entering && !fg_covers
 }
@@ -572,6 +585,10 @@ fn evaluate_foreground(hint: HWND, via: &'static str) {
     if target.0.is_null() || window_class_name(target) == "ApplicationManager_DesktopShellWindow" {
         return;
     }
+    // Leave the bar as it was, so snipping a fullscreen video does not bring it back.
+    if is_capture_tool_window(target) {
+        return;
+    }
 
     if via == "foreground" {
         crate::active_window::on_foreground(target);
@@ -652,7 +669,9 @@ unsafe extern "system" fn appbar_subclass_proc(
                 logger::info(format!("ABN_FULLSCREENAPP received: entering={entering}"));
                 let fg = GetForegroundWindow();
                 let fg_covers = is_window_fullscreen_on_primary(fg, hwnd);
-                if entering {
+                if is_capture_tool_window(fg) {
+                    logger::info("ABN_FULLSCREENAPP ignored: screen capture tool in front");
+                } else if entering {
                     if fg_covers {
                         FULLSCREEN_HWND.store(fg.0 as isize, Ordering::SeqCst);
                     }
@@ -733,7 +752,8 @@ unsafe extern "system" fn appbar_subclass_proc(
 #[cfg(test)]
 mod tests {
     use super::{
-        abn_should_show, is_foreground_window_move, is_ordinary_maximized, next_fullscreen,
+        abn_should_show, is_capture_tool, is_foreground_window_move, is_ordinary_maximized,
+        next_fullscreen,
     };
 
     #[test]
@@ -749,6 +769,15 @@ mod tests {
         assert!(!next_fullscreen(true, false, false, false));
         // already shown, click on the other monitor: stay shown
         assert!(!next_fullscreen(false, false, false, true));
+    }
+
+    #[test]
+    fn capture_tool_matches_by_process_name_ignoring_case() {
+        assert!(is_capture_tool("ScreenClippingHost"));
+        assert!(is_capture_tool("screenclippinghost"));
+        assert!(!is_capture_tool("explorer"));
+        assert!(!is_capture_tool("ScreenClippingHostX"));
+        assert!(!is_capture_tool(""));
     }
 
     #[test]
