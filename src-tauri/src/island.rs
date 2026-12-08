@@ -497,3 +497,68 @@ unsafe extern "system" fn island_subclass_proc(
 
     DefSubclassProc(hwnd, msg, wparam, lparam)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glass_rect_collapsed_100pct() {
+        let bar = RECT {
+            left: 48,
+            top: 0,
+            right: 1920,
+            bottom: 38,
+        };
+        let got = glass_island_rect(bar, 1.0, false);
+        assert_eq!(
+            got,
+            RECT {
+                left: 874,
+                top: 44,
+                right: 1094,
+                bottom: 78,
+            }
+        );
+    }
+
+    #[test]
+    fn glass_rect_expanded_100pct() {
+        let bar = RECT {
+            left: 48,
+            top: 0,
+            right: 1920,
+            bottom: 38,
+        };
+        let got = glass_island_rect(bar, 1.0, true);
+        assert_eq!(
+            got,
+            RECT {
+                left: 764,
+                top: 44,
+                right: 1204,
+                bottom: 214,
+            }
+        );
+    }
+
+    #[test]
+    fn glass_rect_collapsed_125pct() {
+        let bar = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 48,
+        };
+        let got = glass_island_rect(bar, 1.25, false);
+        assert_eq!(
+            got,
+            RECT {
+                left: 823,
+                top: 56,
+                right: 1098,
+                bottom: 99,
+            }
+        );
+    }
+}
