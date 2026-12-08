@@ -50,7 +50,7 @@ fn main() {
     }));
     logger::info(format!("margin-core starting (pid={})", std::process::id()));
 
-    let initial_cfg = config::init_and_load();
+    let (initial_cfg, config_loaded) = config::init_and_load();
     monitor::set_bar_logical_height(initial_cfg.bar.height);
 
     let app = match tauri::Builder::default()
@@ -100,7 +100,10 @@ fn main() {
 
             theme::apply_window_effects(app.handle(), &initial_cfg);
             tray::init(app.handle(), &initial_cfg);
-            autostart::apply(initial_cfg.general.autostart);
+            // A broken config must not remove the user's autostart entry.
+            if config_loaded {
+                autostart::apply(initial_cfg.general.autostart);
+            }
             config::start_watcher(app.handle().clone());
             wallpaper::start_worker(app.handle().clone());
             appbar::check_foreground();

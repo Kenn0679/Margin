@@ -953,7 +953,23 @@ fn read_file_with_retry(path: &Path) -> std::io::Result<String> {
     Err(last_err.unwrap_or_else(|| std::io::Error::other("failed to read file")))
 }
 
-pub fn init_and_load() -> MarginConfig {
+/// False when the file could not be read or failed validation: the state then still holds
+/// defaults, which must not drive side effects such as removing the autostart entry.
+fn load_startup_toml(state: &mut ConfigState, raw: Option<&str>) -> bool {
+    let Some(raw) = raw else {
+        return false;
+    };
+    match state.apply_toml(raw) {
+        Ok(_) => true,
+        Err(err) => {
+            logger::error(format!("Config validation failed on startup: {err}"));
+            false
+        }
+    }
+}
+
+/// Returns the config to start with, and whether it really came from config.toml.
+pub fn init_and_load() -> (MarginConfig, bool) {
     let dir = config_dir();
     if let Err(e) = fs::create_dir_all(&dir) {
         logger::error(format!(
@@ -987,12 +1003,8 @@ pub fn init_and_load() -> MarginConfig {
 
     let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
     guard.apply_user_css(user_css);
-    if let Some(raw) = raw_toml {
-        if let Err(err) = guard.apply_toml(&raw) {
-            logger::error(format!("Config validation failed on startup: {err}"));
-        }
-    }
-    guard.current.clone()
+    let loaded = load_startup_toml(&mut guard, raw_toml.as_deref());
+    (guard.current.clone(), loaded)
 }
 
 pub fn current_payload() -> ConfigPayload {
@@ -1998,6 +2010,22 @@ mod tests {
         let parsed = parse_and_validate(&updated).expect("patched TOML should validate");
         assert_eq!(parsed.general.theme, ThemeKind::Glass);
         assert_eq!(parsed.backdrop.preset, BackdropPreset::Smoke);
+    }
+
+    #[test]
+    fn startup_load_reports_unreadable_or_invalid_config() {
+        let mut state = ConfigState::new();
+        assert!(!load_startup_toml(&mut state, None));
+        assert!(!load_startup_toml(&mut state, Some("[general]
+autostart = tru
+")));
+        assert!(!load_startup_toml(&mut state, Some("[bar]
+height = 999
+")));
+        assert!(load_startup_toml(&mut state, Some("[general]
+autostart = true
+")));
+        assert!(state.current.general.autostart);
     }
 
     #[test]
