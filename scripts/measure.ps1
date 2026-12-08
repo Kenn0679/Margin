@@ -1,20 +1,28 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     Measures Margin (margin-core, margin-guard, and all descendant processes such as msedgewebview2.exe):
     - Per-process Private Working Set and Private Bytes, plus totals in MB
     - DPI-aware monitor bounds and work areas (Screen.AllScreens)
     - CPU % of the core process tree averaged over -Cpu seconds (default 10)
+    - Soak mode (-Soak <minutes>): samples total Private WS every 5 minutes and prints growth 30->end
     Read-only, no admin required.
 #>
 
 param(
     [ValidateRange(1, 3600)]
-    [int]$Cpu = 10
+    [int]$Cpu = 10,
+
+    [ValidateRange(5, 600)]
+    [int]$Soak
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+if ($PSBoundParameters.ContainsKey("Soak") -and $PSBoundParameters.ContainsKey("Cpu")) {
+    throw "Cannot combine -Soak and -Cpu."
+}
 
 # Enable Per-Monitor V2 DPI awareness so Screen.AllScreens reports true physical pixels
 Add-Type -TypeDefinition @"
@@ -90,6 +98,64 @@ function Get-CoreProcessTree {
         Guards     = $guards
         AllTracked = $allTracked
     }
+}
+
+function Get-TotalPrivateWsMb {
+    $tree = Get-CoreProcessTree
+    if ($tree.AllTracked.Count -eq 0) {
+        return $null
+    }
+    $perfRows = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process |
+        Select-Object IDProcess, WorkingSetPrivate
+    $perfByPid = @{}
+    foreach ($row in $perfRows) {
+        $perfByPid[[int]$row.IDProcess] = $row
+    }
+    $totalBytes = [double]0
+    foreach ($p in $tree.AllTracked) {
+        $perf = $perfByPid[[int]$p.ProcessId]
+        if ($null -ne $perf) {
+            $totalBytes += [double]$perf.WorkingSetPrivate
+        }
+    }
+    return ($totalBytes / 1MB)
+}
+
+if ($PSBoundParameters.ContainsKey("Soak")) {
+    Write-Host "=== Margin Soak Measurement ($Soak min, started $(Get-Date -Format 'yyyy-MM-ddTHH:mm:ss.fff')) ==="
+    Write-Host ""
+    Write-Host "minute | total MB"
+    Write-Host "-------|---------"
+
+    $samples = @{}
+    $elapsedMin = 0
+    while ($true) {
+        $mb = Get-TotalPrivateWsMb
+        if ($null -eq $mb) {
+            Write-Host ("{0,6} | (not running)" -f $elapsedMin)
+        } else {
+            $samples[$elapsedMin] = $mb
+            Write-Host ("{0,6} | {1:N2}" -f $elapsedMin, $mb)
+        }
+
+        if ($elapsedMin -ge $Soak) {
+            break
+        }
+        $stepMin = [Math]::Min(5, $Soak - $elapsedMin)
+        Start-Sleep -Seconds ($stepMin * 60)
+        $elapsedMin += $stepMin
+    }
+
+    Write-Host ""
+    $endKey = $elapsedMin
+    $arrow = [char]0x2192
+    if ($samples.ContainsKey(30) -and $samples.ContainsKey($endKey)) {
+        $growth = $samples[$endKey] - $samples[30]
+        Write-Host ("growth 30{0}end: {1:N2} MB" -f $arrow, $growth)
+    } else {
+        Write-Host ("growth 30{0}end: n/a (missing sample at minute 30 or end)" -f $arrow)
+    }
+    exit 0
 }
 
 Write-Host "=== Margin M0 Measurement ($(Get-Date -Format 'yyyy-MM-ddTHH:mm:ss.fff')) ==="
