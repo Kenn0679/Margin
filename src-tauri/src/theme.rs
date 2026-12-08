@@ -1,15 +1,16 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use tauri::{AppHandle, Manager};
 use windows::core::{s, w};
 use windows::Win32::Foundation::{BOOL, HWND};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWL_EXSTYLE};
 
-use crate::config::{BackdropEffect, MarginConfig, ResolvedBackdrop, Rgb, ThemeKind};
-use crate::logger;
+use crate::config::{BackdropEffect, BackdropPreset, MarginConfig, ResolvedBackdrop, Rgb, ThemeKind};
+use crate::{island, logger};
 
 const WCA_ACCENT_POLICY: u32 = 19;
 const ACCENT_DISABLED: u32 = 0;
@@ -38,6 +39,7 @@ type SetWindowCompositionAttributeFn =
 
 static SET_WCA_FN: OnceLock<Option<SetWindowCompositionAttributeFn>> = OnceLock::new();
 static ACCENT_WARNED: AtomicBool = AtomicBool::new(false);
+static LAST_GLASS_LOG: Mutex<Option<String>> = Mutex::new(None);
 
 fn load_set_wca() -> Option<SetWindowCompositionAttributeFn> {
     *SET_WCA_FN.get_or_init(|| unsafe {
@@ -86,39 +88,41 @@ fn build_gradient_color(cfg: &MarginConfig, resolved: &ResolvedBackdrop) -> u32 
     ((alpha as u32) << 24) | ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
 }
 
-/// Applies or clears accent-policy backdrop blur on the never-active `bar` window without
-/// recreating it. The island is styled by CSS only: a window blur would frost its whole
-/// 480x200 rectangle around the pill.
-// shortcut: island has no real backdrop blur; revisit with composition clip in M2
-pub fn apply_window_effects(app: &AppHandle, cfg: &MarginConfig) {
-    let Some(win) = app.get_webview_window("bar") else {
-        return;
-    };
+fn preset_name(preset: BackdropPreset) -> &'static str {
+    match preset {
+        BackdropPreset::Paper => "paper",
+        BackdropPreset::Frosted => "frosted",
+        BackdropPreset::Mist => "mist",
+        BackdropPreset::Smoke => "smoke",
+        BackdropPreset::Clear => "clear",
+    }
+}
+
+fn effect_name(effect: BackdropEffect) -> &'static str {
+    match effect {
+        BackdropEffect::None => "none",
+        BackdropEffect::Blur => "blur",
+        BackdropEffect::Acrylic => "acrylic",
+    }
+}
+
+fn apply_accent_to_window(
+    app: &AppHandle,
+    label: &str,
+    set_wca: SetWindowCompositionAttributeFn,
+    state: u32,
+    gradient_color: u32,
+) -> Option<(bool, isize)> {
+    let win = app.get_webview_window(label)?;
     let raw_hwnd = match win.hwnd() {
         Ok(h) => h,
         Err(e) => {
-            logger::warn(format!("theme::apply_window_effects: bar hwnd failed: {e}"));
-            return;
+            logger::warn(format!("theme::apply_window_effects: {label} hwnd failed: {e}"));
+            return None;
         }
     };
     let hwnd = HWND(raw_hwnd.0 as *mut c_void);
-    let (resolved, _) = cfg.resolve_backdrop(Rgb::default());
-
-    let (state, gradient_color) = match resolved.effect {
-        BackdropEffect::None => (ACCENT_DISABLED, 0),
-        BackdropEffect::Blur => (ACCENT_ENABLE_BLURBEHIND, build_gradient_color(cfg, &resolved)),
-        BackdropEffect::Acrylic => (
-            ACCENT_ENABLE_ACRYLICBLURBEHIND,
-            build_gradient_color(cfg, &resolved),
-        ),
-    };
-
-    let Some(set_wca) = load_set_wca() else {
-        warn_once(
-            "user32!SetWindowCompositionAttribute unavailable; falling back to plain transparency",
-        );
-        return;
-    };
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
 
     let mut policy = ACCENT_POLICY {
         AccentState: state,
@@ -135,9 +139,70 @@ pub fn apply_window_effects(app: &AppHandle, cfg: &MarginConfig) {
     // shortcut: undocumented user32 API, stable since Win10 1803; if a Windows update breaks it we fall back to plain transparency
     let ok = unsafe { set_wca(hwnd, &mut data) }.as_bool();
     if !ok {
+        logger::warn(format!(
+            "SetWindowCompositionAttribute returned FALSE on '{label}' (state={state}, ex_style={ex_style:#x}); falling back to CSS translucency"
+        ));
+    }
+    Some((ok, ex_style))
+}
+
+/// Applies or clears accent-policy backdrop blur on `bar` (and on `island` when Glass is active)
+/// without recreating either window. In Glass mode, `island` is clipped to the pill with
+/// `SetWindowRgn` so the blur stays inside the pill without frosting the full 480x200 frame.
+// shortcut: Glass island uses SetWindowRgn + SetWindowCompositionAttribute instead of DirectComposition clip; revisit in M2 if sub-pixel AA is needed
+pub fn apply_window_effects(app: &AppHandle, cfg: &MarginConfig) {
+    let Some(set_wca) = load_set_wca() else {
         warn_once(
-            "SetWindowCompositionAttribute returned FALSE; falling back to plain transparency",
+            "user32!SetWindowCompositionAttribute unavailable; falling back to plain transparency",
         );
+        return;
+    };
+
+    let (resolved, _) = cfg.resolve_backdrop(Rgb::default());
+    let (state, gradient_color) = match resolved.effect {
+        BackdropEffect::None => (ACCENT_DISABLED, 0),
+        BackdropEffect::Blur => (ACCENT_ENABLE_BLURBEHIND, build_gradient_color(cfg, &resolved)),
+        BackdropEffect::Acrylic => (
+            ACCENT_ENABLE_ACRYLICBLURBEHIND,
+            build_gradient_color(cfg, &resolved),
+        ),
+    };
+
+    let _ = apply_accent_to_window(app, "bar", set_wca, state, gradient_color);
+
+    if cfg.general.theme == ThemeKind::Glass {
+        let island_res = apply_accent_to_window(app, "island", set_wca, state, gradient_color);
+        let (rw, rh) = island::current_region_size();
+        let line = format!(
+            "glass: preset={} effect={} opacity={:.2} island_region={}x{}",
+            preset_name(resolved.preset),
+            effect_name(resolved.effect),
+            resolved.opacity,
+            rw,
+            rh
+        );
+        let should_log = if let Ok(mut guard) = LAST_GLASS_LOG.lock() {
+            if guard.as_deref() == Some(line.as_str()) {
+                false
+            } else {
+                *guard = Some(line.clone());
+                true
+            }
+        } else {
+            true
+        };
+        if should_log {
+            if let Some((ok, ex_style)) = island_res {
+                logger::info(format!("{line} (wca_ok={ok}, island_ex_style={ex_style:#x})"));
+            } else {
+                logger::info(line);
+            }
+        }
+    } else {
+        let _ = apply_accent_to_window(app, "island", set_wca, ACCENT_DISABLED, 0);
+        if let Ok(mut guard) = LAST_GLASS_LOG.lock() {
+            *guard = None;
+        }
     }
 }
 

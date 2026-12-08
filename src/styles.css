@@ -202,21 +202,18 @@ html[data-theme="glass"] .island-pill {
   border-radius: 17px;
   background-color: color-mix(in srgb, var(--surface) calc(var(--pill-alpha) * 100%), transparent);
   color: var(--pill-ink);
-  border: 1px solid color-mix(in srgb, #FFFFFF 60%, transparent);
+  border: 1px solid var(--border-color);
   box-shadow:
-    0 12px 32px rgba(0, 0, 0, 0.28),
-    0 2px 6px rgba(0, 0, 0, 0.18),
-    inset 0 1px 0 rgba(255, 255, 255, 0.35);
+    inset 0 1px 0 rgba(255, 255, 255, 0.35),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.12);
 }
 
 html[data-theme="glass"][data-backdrop-preset="smoke"] .island-pill,
 html[data-theme="glass"][data-backdrop-preset="clear"] .island-pill,
 html[data-theme="glass"][data-pill-tone="dark"] .island-pill {
-  border-color: color-mix(in srgb, #FFFFFF 22%, transparent);
   box-shadow:
-    0 12px 32px rgba(0, 0, 0, 0.28),
-    0 2px 6px rgba(0, 0, 0, 0.18),
-    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+    inset 0 1px 0 rgba(255, 255, 255, 0.12),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.12);
 }
 
 html[data-theme="glass"] .island-pill.expanded {

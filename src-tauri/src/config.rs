@@ -10,7 +10,7 @@ use notify::{Config as NotifyConfig, Event, EventKind, RecommendedWatcher, Recur
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
-use crate::{appbar, logger, theme, tray};
+use crate::{appbar, island, logger, theme, tray};
 
 pub const DEFAULT_CONFIG_TOML: &str = r##"# Margin configuration
 # Changes to this file are hot-reloaded automatically.
@@ -259,10 +259,6 @@ pub struct ResolvedBackdrop {
 }
 
 impl BackdropPreset {
-    pub fn defaults(self) -> ResolvedBackdrop {
-        self.defaults_for(ThemeKind::Cozy)
-    }
-
     pub fn defaults_for(self, theme: ThemeKind) -> ResolvedBackdrop {
         match theme {
             ThemeKind::Cozy => self.cozy_defaults(),
@@ -1096,6 +1092,7 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
     let cfg_for_main = payload.config.clone();
     let app_for_main = app.clone();
     if let Err(e) = app.run_on_main_thread(move || {
+        island::set_glass_mode(cfg_for_main.general.theme == ThemeKind::Glass);
         theme::apply_window_effects(&app_for_main, &cfg_for_main);
         tray::sync_with_config(&cfg_for_main);
         if height_changed {
@@ -1633,7 +1630,7 @@ mod tests {
         // Translucent presets with fixed ink: ink vs tint composited at preset opacity over
         // black, white, mid-gray. (`mist` and `clear` use wallpaper-adaptive `auto` ink + halo.)
         for preset in [BackdropPreset::Frosted, BackdropPreset::Smoke] {
-            let r = preset.defaults();
+            let r = preset.defaults_for(ThemeKind::Cozy);
             let fg = Rgb::from_hex(&r.bar_ink).unwrap();
             let tint = Rgb::from_hex(&r.tint).unwrap();
             for bg in backgrounds {

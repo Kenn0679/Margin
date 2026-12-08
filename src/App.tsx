@@ -65,7 +65,6 @@ function IslandView() {
 
   const pillRef = useRef<HTMLDivElement | null>(null);
   const rafRef = useRef<number | null>(null);
-  const lastReportRef = useRef<number>(0);
 
   const [expanded, setExpanded] = useState(false);
   const [playing, setPlaying] = useState(false);
@@ -82,11 +81,13 @@ function IslandView() {
     const el = pillRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
+    const radius = parseFloat(window.getComputedStyle(el).borderTopLeftRadius) || 17;
     void invoke("set_island_pill_rect", {
       x: rect.left,
       y: rect.top,
       width: rect.width,
       height: rect.height,
+      radius,
     }).catch((err) => {
       console.error("set_island_pill_rect failed:", err);
     });
@@ -106,14 +107,10 @@ function IslandView() {
 
   const startRaf = useCallback(() => {
     if (rafRef.current !== null) return;
-    const tick = (now: number) => {
-      if (now - lastReportRef.current >= 50) {
-        lastReportRef.current = now;
-        reportPillRect();
-      }
+    const tick = () => {
+      reportPillRect();
       rafRef.current = window.requestAnimationFrame(tick);
     };
-    lastReportRef.current = performance.now();
     reportPillRect();
     rafRef.current = window.requestAnimationFrame(tick);
   }, [reportPillRect]);
@@ -124,13 +121,21 @@ function IslandView() {
     const el = pillRef.current;
     const onTransitionRun = (e: TransitionEvent) => {
       if (e.target !== el) return;
-      if (e.propertyName === "width" || e.propertyName === "height") {
+      if (
+        e.propertyName === "width" ||
+        e.propertyName === "height" ||
+        e.propertyName === "border-radius"
+      ) {
         startRaf();
       }
     };
     const onTransitionDone = (e: TransitionEvent) => {
       if (e.target !== el) return;
-      if (e.propertyName === "width" || e.propertyName === "height") {
+      if (
+        e.propertyName === "width" ||
+        e.propertyName === "height" ||
+        e.propertyName === "border-radius"
+      ) {
         stopRaf();
         reportPillRect();
       }

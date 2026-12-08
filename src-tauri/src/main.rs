@@ -15,12 +15,13 @@ use tauri::{Manager, RunEvent};
 use windows::Win32::Foundation::HWND;
 
 #[tauri::command]
-fn set_island_pill_rect(x: f64, y: f64, width: f64, height: f64) {
+fn set_island_pill_rect(x: f64, y: f64, width: f64, height: f64, radius: f64) {
     island::update_pill_rect(island::PillRect {
         x,
         y,
         width,
         height,
+        radius,
     });
 }
 
@@ -73,6 +74,7 @@ fn main() {
                 match island_window.hwnd() {
                     Ok(raw_hwnd) => {
                         let hwnd = HWND(raw_hwnd.0 as *mut std::ffi::c_void);
+                        island::set_glass_mode(initial_cfg.general.theme == config::ThemeKind::Glass);
                         island::init(app.handle().clone(), hwnd);
                     }
                     Err(e) => {
