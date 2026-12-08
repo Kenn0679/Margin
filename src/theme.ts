@@ -97,8 +97,7 @@ function themeCss({ general, theme, bar }: MarginConfig, backdrop: ResolvedBackd
   const pillInk = backdrop.pill_ink === "auto" ? themeInk : backdrop.pill_ink;
   const pillInkMuted =
     backdrop.pill_ink_muted === "auto" ? withAlphaHex(pillInk, "B3") : backdrop.pill_ink_muted;
-  const pillMinAlpha = isCozy ? 0.85 : 0.78;
-  const pillAlpha = Math.max(backdrop.pill_opacity, pillMinAlpha);
+  const pillAlpha = isCozy ? Math.max(backdrop.pill_opacity, 0.85) : backdrop.pill_opacity;
   const borderColor =
     backdrop.border === "auto"
       ? isCozy

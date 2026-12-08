@@ -122,11 +122,7 @@ html[data-theme="glass"] .bar {
   font-size: 12px;
   font-weight: 500;
   color: var(--bar-ink);
-  border-bottom: 1px solid color-mix(in srgb, var(--bar-ink) 8%, transparent);
-}
-
-html[data-theme="glass"][data-backdrop-preset="clear"] .bar {
-  border-bottom-color: transparent;
+  border-bottom: 1px solid var(--border-color);
 }
 
 .bar-left,

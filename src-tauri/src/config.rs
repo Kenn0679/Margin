@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -135,8 +136,9 @@ impl Rgb {
 }
 
 pub const COZY_PILL_MIN_ALPHA: f64 = 0.85;
-pub const GLASS_PILL_MIN_ALPHA: f64 = 0.78;
 pub const PILL_BEHIND_GRAY: Rgb = Rgb::new(0x80, 0x80, 0x80);
+
+static GLASS_EFFECT_NONE_WARNED: AtomicBool = AtomicBool::new(false);
 
 pub fn composite(tint: Rgb, alpha: f64, behind: Rgb) -> Rgb {
     let a = alpha.clamp(0.0, 1.0);
@@ -258,6 +260,17 @@ pub struct ResolvedBackdrop {
 
 impl BackdropPreset {
     pub fn defaults(self) -> ResolvedBackdrop {
+        self.defaults_for(ThemeKind::Cozy)
+    }
+
+    pub fn defaults_for(self, theme: ThemeKind) -> ResolvedBackdrop {
+        match theme {
+            ThemeKind::Cozy => self.cozy_defaults(),
+            ThemeKind::Glass => self.glass_defaults(),
+        }
+    }
+
+    fn cozy_defaults(self) -> ResolvedBackdrop {
         match self {
             Self::Paper => ResolvedBackdrop {
                 preset: self,
@@ -336,14 +349,99 @@ impl BackdropPreset {
             },
         }
     }
+
+    fn glass_defaults(self) -> ResolvedBackdrop {
+        match self {
+            Self::Paper => ResolvedBackdrop {
+                preset: self,
+                effect: BackdropEffect::Acrylic,
+                opacity: 0.60,
+                pill_opacity: 0.60,
+                tint: "#FAF5EB".to_string(),
+                bar_ink: "#1D1D1F".to_string(),
+                bar_ink_muted: "#1D1D1FA6".to_string(),
+                bar_halo: "none".to_string(),
+                pill_ink: "#1D1D1F".to_string(),
+                pill_ink_muted: "#1D1D1FA6".to_string(),
+                border: "#FFFFFF99".to_string(),
+                border_top: "none".to_string(),
+                shadow_color: "none".to_string(),
+            },
+            Self::Frosted => ResolvedBackdrop {
+                preset: self,
+                effect: BackdropEffect::Acrylic,
+                opacity: 0.55,
+                pill_opacity: 0.55,
+                tint: "#F5F5F7".to_string(),
+                bar_ink: "#1D1D1F".to_string(),
+                bar_ink_muted: "#1D1D1FA6".to_string(),
+                bar_halo: "none".to_string(),
+                pill_ink: "#1D1D1F".to_string(),
+                pill_ink_muted: "#1D1D1FA6".to_string(),
+                border: "#FFFFFF8C".to_string(),
+                border_top: "none".to_string(),
+                shadow_color: "none".to_string(),
+            },
+            Self::Mist => ResolvedBackdrop {
+                preset: self,
+                effect: BackdropEffect::Blur,
+                opacity: 0.55,
+                pill_opacity: 0.55,
+                tint: "#FFFFFF".to_string(),
+                bar_ink: "#1D1D1F".to_string(),
+                bar_ink_muted: "#1D1D1FA6".to_string(),
+                bar_halo: "none".to_string(),
+                pill_ink: "#1D1D1F".to_string(),
+                pill_ink_muted: "#1D1D1FA6".to_string(),
+                border: "#FFFFFF80".to_string(),
+                border_top: "none".to_string(),
+                shadow_color: "none".to_string(),
+            },
+            Self::Smoke => ResolvedBackdrop {
+                preset: self,
+                effect: BackdropEffect::Acrylic,
+                opacity: 0.65,
+                pill_opacity: 0.65,
+                tint: "#1C1C1E".to_string(),
+                bar_ink: "#F5F5F7".to_string(),
+                bar_ink_muted: "#F5F5F7A6".to_string(),
+                bar_halo: "none".to_string(),
+                pill_ink: "#F5F5F7".to_string(),
+                pill_ink_muted: "#F5F5F7A6".to_string(),
+                border: "#FFFFFF2E".to_string(),
+                border_top: "none".to_string(),
+                shadow_color: "none".to_string(),
+            },
+            // clear is the only Glass preset whose readability is not guaranteed by math;
+            // it relies on wallpaper auto ink, text halo, and bar legibility chips.
+            Self::Clear => ResolvedBackdrop {
+                preset: self,
+                effect: BackdropEffect::Blur,
+                opacity: 0.18,
+                pill_opacity: 0.18,
+                tint: "#808080".to_string(),
+                bar_ink: "auto".to_string(),
+                bar_ink_muted: "auto".to_string(),
+                bar_halo: AutoInk::DARK_HALO.to_string(),
+                pill_ink: "auto".to_string(),
+                pill_ink_muted: "auto".to_string(),
+                border: "#FFFFFF40".to_string(),
+                border_top: "none".to_string(),
+                shadow_color: "none".to_string(),
+            },
+        }
+    }
 }
 
 impl BackdropConfig {
-    pub fn uses_auto_ink(&self) -> bool {
+    pub fn uses_auto_ink_for(&self, theme: ThemeKind) -> bool {
         match self.ink.as_deref() {
             Some("auto") => true,
             Some(_) => false,
-            None => matches!(self.preset, BackdropPreset::Clear | BackdropPreset::Mist),
+            None => match theme {
+                ThemeKind::Cozy => matches!(self.preset, BackdropPreset::Clear | BackdropPreset::Mist),
+                ThemeKind::Glass => matches!(self.preset, BackdropPreset::Clear),
+            },
         }
     }
 }
@@ -369,10 +467,20 @@ impl Default for MarginConfig {
 }
 
 impl MarginConfig {
+    pub fn uses_auto_ink(&self) -> bool {
+        self.backdrop.uses_auto_ink_for(self.general.theme)
+    }
+
     pub fn resolve_backdrop(&self, wallpaper: Rgb) -> (ResolvedBackdrop, Option<AutoInkResolution>) {
-        let mut resolved = self.backdrop.preset.defaults();
+        let mut resolved = self.backdrop.preset.defaults_for(self.general.theme);
         if let Some(effect) = self.backdrop.effect {
-            resolved.effect = effect;
+            if self.general.theme == ThemeKind::Glass && effect == BackdropEffect::None {
+                if !GLASS_EFFECT_NONE_WARNED.swap(true, Ordering::SeqCst) {
+                    logger::warn("glass theme requires blur; effect none ignored");
+                }
+            } else {
+                resolved.effect = effect;
+            }
         }
         if let Some(opacity) = self.backdrop.opacity {
             resolved.opacity = opacity;
@@ -384,13 +492,12 @@ impl MarginConfig {
             resolved.border = border.clone();
         }
 
-        let pill_min_alpha = match self.general.theme {
-            ThemeKind::Cozy => COZY_PILL_MIN_ALPHA,
-            ThemeKind::Glass => GLASS_PILL_MIN_ALPHA,
+        resolved.pill_opacity = match self.general.theme {
+            ThemeKind::Cozy => resolved.opacity.max(COZY_PILL_MIN_ALPHA),
+            ThemeKind::Glass => resolved.opacity,
         };
-        resolved.pill_opacity = resolved.opacity.max(pill_min_alpha);
 
-        let auto_info = if self.backdrop.uses_auto_ink() {
+        let auto_info = if self.uses_auto_ink() {
             let active_theme_surface = match self.general.theme {
                 ThemeKind::Cozy => self.theme.cozy.surface.as_str(),
                 ThemeKind::Glass => self.theme.glass.surface.as_str(),
@@ -815,7 +922,7 @@ pub fn apply_wallpaper_color(app: &AppHandle, rgb: Rgb) {
             return;
         }
         guard.wallpaper_rgb = Some(rgb);
-        if !guard.current.backdrop.uses_auto_ink() {
+        if !guard.current.uses_auto_ink() {
             return;
         }
         let log_line = guard.take_auto_ink_log_if_changed();
@@ -1375,7 +1482,7 @@ mod tests {
             "#,
         )
         .expect("smoke with ink = auto should be valid");
-        assert!(auto_on_smoke.backdrop.uses_auto_ink());
+        assert!(auto_on_smoke.uses_auto_ink());
         let (resolved, _) = auto_on_smoke.resolve_backdrop(Rgb::new(0xFF, 0xFF, 0xFF));
         // Smoke (#1C1C1E at 0.72 over white) is still dark (#5C5C5D) -> light ink.
         assert_eq!(resolved.bar_ink, "#FFFFFF");
@@ -1459,13 +1566,13 @@ mod tests {
     }
 
     #[test]
-    fn glass_pill_alpha_uses_0_78_floor_and_cozy_stays_0_85() {
+    fn glass_pill_uses_preset_opacity_and_cozy_stays_0_85() {
         for (preset, expected_glass, expected_cozy) in [
-            ("clear", 0.78, 0.85),
-            ("smoke", 0.78, 0.85),
-            ("mist", 0.78, 0.85),
-            ("frosted", 0.78, 0.85),
-            ("paper", 1.0, 1.0),
+            ("clear", 0.18, 0.85),
+            ("smoke", 0.65, 0.85),
+            ("mist", 0.55, 0.85),
+            ("frosted", 0.55, 0.85),
+            ("paper", 0.60, 1.0),
         ] {
             let glass_cfg = parse_and_validate(&format!(
                 "[general]\ntheme = 'glass'\n[backdrop]\npreset = '{preset}'"
@@ -1473,6 +1580,7 @@ mod tests {
             .unwrap();
             let (gr, _) = glass_cfg.resolve_backdrop(Rgb::new(0xF0, 0xF0, 0xF0));
             assert_eq!(gr.pill_opacity, expected_glass, "glass/{preset}");
+            assert_eq!(gr.opacity, expected_glass, "glass/{preset} bar opacity");
 
             let cozy_cfg = parse_and_validate(&format!(
                 "[general]\ntheme = 'cozy'\n[backdrop]\npreset = '{preset}'"
@@ -1481,22 +1589,6 @@ mod tests {
             let (cr, _) = cozy_cfg.resolve_backdrop(Rgb::new(0xF0, 0xF0, 0xF0));
             assert_eq!(cr.pill_opacity, expected_cozy, "cozy/{preset}");
         }
-
-        // Glass + clear pill composites #202020 at 0.78 over #808080 -> dark surface -> white ink.
-        let glass_clear = parse_and_validate("[general]\ntheme = 'glass'\n[backdrop]\npreset = 'clear'")
-            .unwrap();
-        let (r, info) = glass_clear.resolve_backdrop(Rgb::new(0xF0, 0xF0, 0xF0));
-        assert_eq!(r.pill_opacity, 0.78);
-        assert_eq!(r.pill_ink, "#FFFFFF");
-        assert_eq!(info.unwrap().pill_ink, AutoInk::Light);
-
-        // Glass + mist pill composites #FFFFFF at 0.78 over #808080 -> light surface -> dark ink.
-        let glass_mist = parse_and_validate("[general]\ntheme = 'glass'\n[backdrop]\npreset = 'mist'")
-            .unwrap();
-        let (rm, infom) = glass_mist.resolve_backdrop(Rgb::new(0x20, 0x20, 0x20));
-        assert_eq!(rm.pill_opacity, 0.78);
-        assert_eq!(rm.pill_ink, "#1D1D1F");
-        assert_eq!(infom.unwrap().pill_ink, AutoInk::Dark);
     }
 
     #[test]

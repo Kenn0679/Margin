@@ -160,6 +160,11 @@ mod tests {
         cfg.general.theme = ThemeKind::Glass;
         cfg.theme.glass.surface = "#204060".to_string();
         cfg.backdrop.opacity = Some(0.5);
+        // Glass paper defaults to warm light tint #FAF5EB.
+        assert_eq!(build_gradient_color(&cfg, &cfg.resolve_backdrop(Rgb::default()).0), 0x08EB_F5FA);
+
+        // Explicit tint = "auto" falls back to theme.glass.surface.
+        cfg.backdrop.tint = Some("auto".to_string());
         assert_eq!(build_gradient_color(&cfg, &cfg.resolve_backdrop(Rgb::default()).0), 0x0860_4020);
 
         // Explicit tint (e.g. smoke preset) overrides theme surface color.
