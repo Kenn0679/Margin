@@ -7,23 +7,27 @@ use windows::core::w;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{
     DefSubclassProc, RemoveWindowSubclass, SHAppBarMessage, SetWindowSubclass, ABE_TOP, ABM_NEW,
     ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABN_FULLSCREENAPP, ABN_POSCHANGED, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible,
-    RegisterWindowMessageW, SetWindowPos, ShowWindow, EVENT_SYSTEM_FOREGROUND, HWND_TOPMOST,
+    GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, KillTimer, RegisterWindowMessageW, SetTimer, SetWindowPos, ShowWindow,
+    CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, HWND_TOPMOST, OBJID_WINDOW,
     SET_WINDOW_POS_FLAGS, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW,
     SW_HIDE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_NCDESTROY, WM_SETTINGCHANGE,
+    WM_NCDESTROY, WM_SETTINGCHANGE, WM_TIMER,
 };
 
 use crate::logger;
 use crate::monitor;
 
 const APPBAR_SUBCLASS_ID: usize = 1001;
+const FULLSCREEN_RECHECK_TIMER_ID: usize = 4001;
+const FULLSCREEN_RECHECK_MS: u32 = 100;
 
 static BAR_HWND: AtomicIsize = AtomicIsize::new(0);
 static REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -32,6 +36,9 @@ static FULLSCREEN: AtomicBool = AtomicBool::new(false);
 static CALLBACK_MSG: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static FOREGROUND_HOOK: AtomicIsize = AtomicIsize::new(0);
+static LOCATION_HOOK: AtomicIsize = AtomicIsize::new(0);
+static LOCATION_PID: AtomicU32 = AtomicU32::new(0);
+static LOCATION_RECHECK_PENDING: AtomicBool = AtomicBool::new(false);
 /// Last window seen covering the primary monitor.
 static FULLSCREEN_HWND: AtomicIsize = AtomicIsize::new(0);
 static LAST_RECT: Mutex<Option<RECT>> = Mutex::new(None);
@@ -291,6 +298,89 @@ fn uninstall_foreground_hook() {
         let hook = HWINEVENTHOOK(raw as *mut c_void);
         let _ = unsafe { UnhookWinEvent(hook) };
     }
+    let loc_raw = LOCATION_HOOK.swap(0, Ordering::SeqCst);
+    LOCATION_PID.store(0, Ordering::SeqCst);
+    if loc_raw != 0 {
+        let hook = HWINEVENTHOOK(loc_raw as *mut c_void);
+        let _ = unsafe { UnhookWinEvent(hook) };
+    }
+}
+
+fn retarget_location_hook(fg: HWND) {
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+    }
+    if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
+        return;
+    }
+    if pid == LOCATION_PID.load(Ordering::SeqCst) {
+        return;
+    }
+
+    let prev = LOCATION_HOOK.swap(0, Ordering::SeqCst);
+    if prev != 0 {
+        let _ = unsafe { UnhookWinEvent(HWINEVENTHOOK(prev as *mut c_void)) };
+    }
+
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            None,
+            Some(location_event_proc),
+            pid,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    if hook.is_invalid() {
+        LOCATION_PID.store(0, Ordering::SeqCst);
+        logger::warn(format!(
+            "SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE) failed for pid {pid}"
+        ));
+    } else {
+        LOCATION_HOOK.store(hook.0 as isize, Ordering::SeqCst);
+        LOCATION_PID.store(pid, Ordering::SeqCst);
+        let class = window_class_name(fg);
+        logger::info(format!("location hook -> pid {pid} (class {class})"));
+    }
+}
+
+fn is_foreground_window_move(id_object: i32, id_child: i32, hwnd: isize, fg: isize) -> bool {
+    id_object == OBJID_WINDOW.0 && id_child == CHILDID_SELF as i32 && hwnd != 0 && hwnd == fg
+}
+
+unsafe extern "system" fn location_event_proc(
+    _h_win_event_hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    if event != EVENT_OBJECT_LOCATIONCHANGE {
+        return;
+    }
+    let fg = GetForegroundWindow();
+    if !is_foreground_window_move(id_object, id_child, hwnd.0 as isize, fg.0 as isize) {
+        return;
+    }
+    if LOCATION_RECHECK_PENDING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let Some(bar_hwnd) = bar_hwnd() else {
+        LOCATION_RECHECK_PENDING.store(false, Ordering::SeqCst);
+        return;
+    };
+    if SetTimer(bar_hwnd, FULLSCREEN_RECHECK_TIMER_ID, FULLSCREEN_RECHECK_MS, None) == 0 {
+        LOCATION_RECHECK_PENDING.store(false, Ordering::SeqCst);
+        logger::warn("appbar: SetTimer(FULLSCREEN_RECHECK_TIMER_ID) failed");
+    }
 }
 
 fn window_class_name(hwnd: HWND) -> String {
@@ -393,6 +483,8 @@ unsafe extern "system" fn foreground_event_proc(
         return;
     }
 
+    retarget_location_hook(target);
+
     let covers = is_window_fullscreen_on_primary(target, bar_hwnd);
     if covers {
         FULLSCREEN_HWND.store(target.0 as isize, Ordering::SeqCst);
@@ -486,6 +578,12 @@ unsafe extern "system" fn appbar_subclass_proc(
     }
 
     match msg {
+        WM_TIMER if wparam.0 == FULLSCREEN_RECHECK_TIMER_ID => {
+            let _ = KillTimer(hwnd, FULLSCREEN_RECHECK_TIMER_ID);
+            LOCATION_RECHECK_PENDING.store(false, Ordering::SeqCst);
+            check_foreground();
+            return LRESULT(0);
+        }
         WM_DISPLAYCHANGE => {
             let res = DefSubclassProc(hwnd, msg, wparam, lparam);
             logger::info("WM_DISPLAYCHANGE received; repositioning AppBar on current primary");
@@ -514,6 +612,8 @@ unsafe extern "system" fn appbar_subclass_proc(
             }
         }
         WM_NCDESTROY => {
+            let _ = KillTimer(hwnd, FULLSCREEN_RECHECK_TIMER_ID);
+            LOCATION_RECHECK_PENDING.store(false, Ordering::SeqCst);
             unregister();
             let _ = RemoveWindowSubclass(hwnd, Some(appbar_subclass_proc), uidsubclass);
         }
