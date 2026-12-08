@@ -171,13 +171,23 @@ pub fn apply_window_effects(app: &AppHandle, cfg: &MarginConfig) {
     let _ = apply_accent_to_window(app, "bar", set_wca, state, gradient_color);
 
     if cfg.general.theme == ThemeKind::Glass {
-        let island_res = apply_accent_to_window(app, "island", set_wca, state, gradient_color);
+        // Use ACCENT_ENABLE_BLURBEHIND (3) for the island in every Glass preset so SetWindowRgn
+        // clips the blur to the pill shape (acrylic state 4 can ignore the window region on Win11).
+        let island_res = apply_accent_to_window(
+            app,
+            "island",
+            set_wca,
+            ACCENT_ENABLE_BLURBEHIND,
+            gradient_color,
+        );
+        island::reassert_region();
         let (rw, rh) = island::current_region_size();
         let line = format!(
-            "glass: preset={} effect={} opacity={:.2} island_region={}x{}",
+            "glass: preset={} effect={} opacity={:.2} island_state={} island_region={}x{}",
             preset_name(resolved.preset),
             effect_name(resolved.effect),
             resolved.opacity,
+            ACCENT_ENABLE_BLURBEHIND,
             rw,
             rh
         );
