@@ -52,6 +52,14 @@ function PauseIcon() {
   );
 }
 
+function MusicNoteIcon() {
+  return (
+    <svg width="20" height="20" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+      <path d="M12.5 2.2a.75.75 0 0 0-.89-.73l-5.5 1.1A.75.75 0 0 0 5.5 3.3v6.54a2.25 2.25 0 1 0 1.25 2.01V6.1l4.5-.9v3.64a2.25 2.25 0 1 0 1.25 2.01V2.2z" />
+    </svg>
+  );
+}
+
 function IslandView() {
   const { revision } = useMarginConfig("island");
 
@@ -183,7 +191,10 @@ function IslandView() {
         <div className="pill-expanded">
           <div className="now-playing-top">
             <div className="album-art" aria-hidden="true">
-              M83
+              <span className="album-art-label">M83</span>
+              <span className="album-art-glyph">
+                <MusicNoteIcon />
+              </span>
             </div>
             <div className="track-info">
               <div className="track-title">Midnight City</div>

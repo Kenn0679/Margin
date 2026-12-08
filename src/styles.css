@@ -192,6 +192,39 @@ html[data-theme="glass"] .clock {
   border-radius: 22px;
 }
 
+/* Dynamic Island — Glass translucent glass pill below the bar */
+html[data-theme="glass"] .island-pill {
+  height: 34px;
+  border-radius: 17px;
+  background-color: color-mix(in srgb, var(--surface) calc(var(--pill-alpha) * 100%), transparent);
+  color: var(--pill-ink);
+  border: 1px solid color-mix(in srgb, #FFFFFF 60%, transparent);
+  box-shadow:
+    0 12px 32px rgba(0, 0, 0, 0.28),
+    0 2px 6px rgba(0, 0, 0, 0.18),
+    inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+html[data-theme="glass"][data-backdrop-preset="smoke"] .island-pill,
+html[data-theme="glass"][data-backdrop-preset="clear"] .island-pill,
+html[data-theme="glass"][data-pill-tone="dark"] .island-pill {
+  border-color: color-mix(in srgb, #FFFFFF 22%, transparent);
+  box-shadow:
+    0 12px 32px rgba(0, 0, 0, 0.28),
+    0 2px 6px rgba(0, 0, 0, 0.18),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+html[data-theme="glass"] .island-pill.expanded {
+  width: 440px;
+  height: 170px;
+  border-radius: 20px;
+}
+
+html[data-theme="glass"] .pill-expanded {
+  width: 440px;
+}
+
 /* Collapsed pill content */
 .pill-compact {
   position: absolute;
@@ -336,6 +369,27 @@ html[data-theme="glass"] .clock {
   flex-shrink: 0;
 }
 
+.album-art-glyph {
+  display: none;
+}
+
+html[data-theme="glass"] .album-art {
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--pill-ink) 12%, transparent);
+  color: var(--pill-ink);
+  border: none;
+}
+
+html[data-theme="glass"] .album-art-label {
+  display: none;
+}
+
+html[data-theme="glass"] .album-art-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
 .track-info {
   flex: 1;
   min-width: 0;
@@ -353,6 +407,7 @@ html[data-theme="glass"] .clock {
 .track-artist {
   margin-top: 2px;
   font-size: 12px;
+  font-weight: 400;
   color: var(--pill-ink-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -413,9 +468,25 @@ html[data-theme="glass"] .clock {
   color: var(--pill-ink);
 }
 
+html[data-theme="glass"] .media-btn {
+  background-color: color-mix(in srgb, var(--pill-ink) 10%, transparent);
+  color: var(--pill-ink);
+}
+
+html[data-theme="glass"] .media-btn:hover {
+  background-color: color-mix(in srgb, var(--pill-ink) 16%, transparent);
+  color: var(--pill-ink);
+}
+
 .media-btn-primary {
   width: 32px;
   height: 32px;
+  background-color: var(--accent);
+  color: #FFFFFF;
+}
+
+html[data-theme="glass"] .media-btn-primary,
+html[data-theme="glass"] .media-btn-primary:hover {
   background-color: var(--accent);
   color: #FFFFFF;
 }

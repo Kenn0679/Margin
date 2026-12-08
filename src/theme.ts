@@ -87,7 +87,8 @@ function themeCss({ general, theme, bar }: MarginConfig, backdrop: ResolvedBackd
   const pillInk = backdrop.pill_ink === "auto" ? themeInk : backdrop.pill_ink;
   const pillInkMuted =
     backdrop.pill_ink_muted === "auto" ? withAlphaHex(pillInk, "B3") : backdrop.pill_ink_muted;
-  const pillAlpha = Math.max(backdrop.pill_opacity, 0.85);
+  const pillMinAlpha = isCozy ? 0.85 : 0.78;
+  const pillAlpha = Math.max(backdrop.pill_opacity, pillMinAlpha);
   const borderColor =
     backdrop.border === "auto"
       ? isCozy
@@ -143,6 +144,7 @@ export function applyConfigPayload(payload: ConfigPayload) {
   root.dataset.theme = config.general.theme;
   root.dataset.backdrop = backdrop.effect;
   root.dataset.backdropPreset = backdrop.preset;
+  root.dataset.pillTone = backdrop.pill_ink.toUpperCase() === "#FFFFFF" ? "dark" : "light";
 
   setStyle(THEME_CSS_ELEMENT_ID, themeCss(config, backdrop));
   setStyle(USER_CSS_ELEMENT_ID, payload.user_css);
