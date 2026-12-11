@@ -14,13 +14,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetCursorPos, GetSystemMetrics, GetWindow, GetWindowLongPtrW,
-    GetWindowRect, IsWindow, IsWindowVisible, KillTimer, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, GWLP_HWNDPARENT, GWL_EXSTYLE, GW_OWNER, HWND_BOTTOM, SET_WINDOW_POS_FLAGS,
-    SM_SWAPBUTTON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, WINDOWPOS, WM_DPICHANGED, WM_NCDESTROY, WM_TIMER,
-    WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    FindWindowExW, FindWindowW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, KillTimer,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_HWNDPARENT,
+    GWL_EXSTYLE, GW_OWNER, HWND_BOTTOM, MA_NOACTIVATE, SET_WINDOW_POS_FLAGS, SM_SWAPBUTTON,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, WA_INACTIVE, WINDOWPOS, WM_ACTIVATE, WM_DPICHANGED, WM_MOUSEACTIVATE, WM_NCDESTROY,
+    WM_TIMER, WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 use crate::config::{WidgetPosition, WidgetsConfig};
@@ -36,6 +37,7 @@ pub const DEFAULT_NOW_PLAYING_LOGICAL_HEIGHT: f64 = 180.0;
 pub const DEFAULT_SYSTEM_LOGICAL_HEIGHT: f64 = 128.0;
 pub const DEFAULT_BATTERIES_LOGICAL_HEIGHT: f64 = 158.0;
 pub const DEFAULT_POMODORO_LOGICAL_HEIGHT: f64 = 162.0;
+pub const DEFAULT_NOTES_LOGICAL_HEIGHT: f64 = 120.0;
 
 pub const SNAP_THRESHOLD_LOGICAL: f64 = 12.0;
 pub const SNAP_MARGIN_LOGICAL: f64 = 16.0;
@@ -71,15 +73,17 @@ pub enum WidgetId {
     System,
     Batteries,
     Pomodoro,
+    Notes,
 }
 
 impl WidgetId {
-    pub const ALL: [WidgetId; 5] = [
+    pub const ALL: [WidgetId; 6] = [
         WidgetId::Clock,
         WidgetId::NowPlaying,
         WidgetId::System,
         WidgetId::Batteries,
         WidgetId::Pomodoro,
+        WidgetId::Notes,
     ];
 
     pub const fn key(self) -> &'static str {
@@ -89,6 +93,7 @@ impl WidgetId {
             Self::System => "system",
             Self::Batteries => "batteries",
             Self::Pomodoro => "pomodoro",
+            Self::Notes => "notes",
         }
     }
 
@@ -99,6 +104,7 @@ impl WidgetId {
             Self::System => "Margin System",
             Self::Batteries => "Margin Batteries",
             Self::Pomodoro => "Margin Focus Timer",
+            Self::Notes => "Margin Notes",
         }
     }
 
@@ -109,12 +115,13 @@ impl WidgetId {
             Self::System => (WIDGET_LOGICAL_WIDTH, DEFAULT_SYSTEM_LOGICAL_HEIGHT),
             Self::Batteries => (WIDGET_LOGICAL_WIDTH, DEFAULT_BATTERIES_LOGICAL_HEIGHT),
             Self::Pomodoro => (WIDGET_LOGICAL_WIDTH, DEFAULT_POMODORO_LOGICAL_HEIGHT),
+            Self::Notes => (WIDGET_LOGICAL_WIDTH, DEFAULT_NOTES_LOGICAL_HEIGHT),
         }
     }
 
     pub const fn default_visible(self) -> bool {
         match self {
-            Self::Clock | Self::System | Self::Batteries | Self::Pomodoro => true,
+            Self::Clock | Self::System | Self::Batteries | Self::Pomodoro | Self::Notes => true,
             Self::NowPlaying => false,
         }
     }
@@ -126,6 +133,7 @@ impl WidgetId {
             Self::System => 1 << 2,
             Self::Batteries => 1 << 3,
             Self::Pomodoro => 1 << 4,
+            Self::Notes => 1 << 5,
         }
     }
 
@@ -136,6 +144,7 @@ impl WidgetId {
             Self::System => 2,
             Self::Batteries => 3,
             Self::Pomodoro => 4,
+            Self::Notes => 5,
         }
     }
 
@@ -172,6 +181,7 @@ impl WidgetId {
             Self::System => 3,
             Self::Batteries => 4,
             Self::Pomodoro => 5,
+            Self::Notes => 6,
         }
     }
 
@@ -182,6 +192,7 @@ impl WidgetId {
             3 => Some(Self::System),
             4 => Some(Self::Batteries),
             5 => Some(Self::Pomodoro),
+            6 => Some(Self::Notes),
             _ => None,
         }
     }
@@ -786,16 +797,49 @@ pub fn decide_click_through(
     (effective_in_card, !effective_in_card)
 }
 
+/// Toggles only `WS_EX_NOACTIVATE` in `ex_style` for Notes text-input focus mode,
+/// leaving every other extended style bit (including `WS_EX_TOOLWINDOW` and click-through
+/// `WS_EX_LAYERED | WS_EX_TRANSPARENT`) untouched.
+pub fn compute_no_activate_ex_style(ex_style: isize, allow_activate: bool) -> isize {
+    let no_activate = WS_EX_NOACTIVATE.0 as isize;
+    if allow_activate {
+        ex_style & !no_activate
+    } else {
+        ex_style | no_activate
+    }
+}
+
+/// Returns `Some(MA_NOACTIVATE)` when `WM_MOUSEACTIVATE` on the Notes window must
+/// suppress activation, or `None` when text-input focus mode is active.
+pub fn notes_mouse_activate_override(allow_activate: bool) -> Option<u32> {
+    if allow_activate {
+        None
+    } else {
+        Some(MA_NOACTIVATE)
+    }
+}
+
 /// Computes the desired `GWL_EXSTYLE` for a desktop widget window:
-/// - Always `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` (no taskbar/Alt+Tab, never activates).
+/// - Always `WS_EX_TOOLWINDOW` (no taskbar/Alt+Tab).
+/// - `WS_EX_NOACTIVATE` unless `allow_activate` is true (Notes text-input focus mode).
 /// - Never `WS_EX_APPWINDOW` or `WS_EX_TOPMOST`.
 /// - Toggles `WS_EX_TRANSPARENT | WS_EX_LAYERED` for click-through on transparent regions.
-pub fn compute_widget_ex_style(ex_style: isize, click_through: bool) -> isize {
-    let always_on = (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize;
+pub fn compute_widget_ex_style_for(
+    ex_style: isize,
+    click_through: bool,
+    allow_activate: bool,
+) -> isize {
+    let always_on = WS_EX_TOOLWINDOW.0 as isize;
     let always_off = (WS_EX_APPWINDOW.0 | WS_EX_TOPMOST.0) as isize;
+    let no_activate = WS_EX_NOACTIVATE.0 as isize;
     let ct_bits = (WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0) as isize;
 
-    let base = (ex_style | always_on) & !always_off;
+    let mut base = (ex_style | always_on) & !always_off;
+    if allow_activate {
+        base &= !no_activate;
+    } else {
+        base |= no_activate;
+    }
     if click_through {
         base | ct_bits
     } else {
@@ -803,19 +847,40 @@ pub fn compute_widget_ex_style(ex_style: isize, click_through: bool) -> isize {
     }
 }
 
-/// Pure clamp applied on `WM_WINDOWPOSCHANGING`: keeps the widget non-activating and pins
-/// any Z-order move to `HWND_BOTTOM` (above its desktop shell owner, below normal app windows).
-pub fn clamp_widget_windowpos(
+/// Computes the desired `GWL_EXSTYLE` for a standard non-activating desktop widget window.
+#[cfg(test)]
+pub fn compute_widget_ex_style(ex_style: isize, click_through: bool) -> isize {
+    compute_widget_ex_style_for(ex_style, click_through, false)
+}
+
+/// Pure clamp applied on `WM_WINDOWPOSCHANGING`: pins any Z-order move to `HWND_BOTTOM`
+/// (above its desktop shell owner, below normal app windows), and forces `SWP_NOACTIVATE`
+/// unless `allow_activate` is true (Notes text-input focus mode).
+pub fn clamp_widget_windowpos_for(
     flags: SET_WINDOW_POS_FLAGS,
     insert_after: HWND,
+    allow_activate: bool,
 ) -> (SET_WINDOW_POS_FLAGS, HWND) {
-    let clamped_flags = flags | SWP_NOACTIVATE;
+    let clamped_flags = if allow_activate {
+        flags
+    } else {
+        flags | SWP_NOACTIVATE
+    };
     let clamped_insert_after = if (clamped_flags & SWP_NOZORDER) == SET_WINDOW_POS_FLAGS(0) {
         HWND_BOTTOM
     } else {
         insert_after
     };
     (clamped_flags, clamped_insert_after)
+}
+
+/// Pure clamp applied on `WM_WINDOWPOSCHANGING` for a standard non-activating widget.
+#[cfg(test)]
+pub fn clamp_widget_windowpos(
+    flags: SET_WINDOW_POS_FLAGS,
+    insert_after: HWND,
+) -> (SET_WINDOW_POS_FLAGS, HWND) {
+    clamp_widget_windowpos_for(flags, insert_after, false)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1151,6 +1216,7 @@ struct WidgetsManagerState {
     instances: BTreeMap<WidgetId, WidgetInstance>,
     hwnd_to_id: HashMap<isize, WidgetId>,
     active_drag: Option<ActiveDrag>,
+    notes_prev_foreground: Option<isize>,
 }
 
 impl WidgetsManagerState {
@@ -1163,6 +1229,7 @@ impl WidgetsManagerState {
             instances,
             hwnd_to_id: HashMap::new(),
             active_drag: None,
+            notes_prev_foreground: None,
         }
     }
 
@@ -1197,6 +1264,11 @@ static LOCKED: AtomicBool = AtomicBool::new(false);
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static INITIAL_TRIGGERED: AtomicBool = AtomicBool::new(false);
 static LABEL_SEQ: AtomicU64 = AtomicU64::new(0);
+static NOTES_ALLOW_ACTIVATE: AtomicBool = AtomicBool::new(false);
+
+fn widget_allows_activate(id: WidgetId) -> bool {
+    id == WidgetId::Notes && NOTES_ALLOW_ACTIVATE.load(Ordering::SeqCst)
+}
 
 pub fn is_widget_active(id: WidgetId) -> bool {
     (ACTIVE_MASK.load(Ordering::SeqCst) & id.bit()) != 0
@@ -1355,6 +1427,9 @@ pub fn apply_config(cfg: &WidgetsConfig) {
         if (next_mask & WidgetId::Batteries.bit()) == 0 {
             crate::batteries::set_active(false);
         }
+        if (next_mask & WidgetId::Notes.bit()) == 0 && NOTES_ALLOW_ACTIVATE.load(Ordering::SeqCst) {
+            end_notes_input(false);
+        }
         send_cmd(WidgetCmd::SetActiveMask(next_mask));
         if next_mask != 0 && (positions_changed || drag_conflict_reason.is_some()) {
             send_cmd(WidgetCmd::Reposition {
@@ -1383,9 +1458,11 @@ pub fn trigger_initial_create() {
 
 pub fn shutdown() {
     SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    NOTES_ALLOW_ACTIVATE.store(false, Ordering::SeqCst);
     {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         guard.active_drag = None;
+        guard.notes_prev_foreground = None;
     }
     crate::system_stats::set_active(false);
     crate::batteries::set_active(false);
@@ -1610,14 +1687,175 @@ pub fn start_drag(id: WidgetId, offset_x: f64, offset_y: f64) {
         hwnd
     };
 
+    if id == WidgetId::Notes && NOTES_ALLOW_ACTIVATE.load(Ordering::SeqCst) {
+        end_notes_input(false);
+    }
+
     if let Some(app) = APP_HANDLE.get() {
         let _ = app.run_on_main_thread(move || {
             let hwnd = HWND(raw_hwnd as *mut c_void);
             if unsafe { IsWindow(hwnd).as_bool() } {
-                apply_widget_ex_style(hwnd, false, false);
+                apply_widget_ex_style_for(hwnd, false, false, false);
                 let _ = unsafe { SetTimer(hwnd, WIDGET_TIMER_ID, POLL_DRAG_MS, None) };
             }
         });
+    }
+}
+
+/// Temporarily switches the Notes widget window to allow keyboard activation so the user can
+/// type into the "Add a task" field while keeping the window pinned at `HWND_BOTTOM` (below
+/// app windows). Remembers the previously focused window so Escape can restore focus to it.
+///
+/// Uses raw Win32 to toggle only `WS_EX_NOACTIVATE` and `MA_NOACTIVATE` (never tao's
+/// `set_focusable` / `set_focus`, because tao's `apply_diff` overwrites our raw Win32 styles
+/// and hides widget windows that were built `visible(false)` and shown via `SetWindowPos`).
+pub fn begin_notes_input() -> bool {
+    if SHUTTING_DOWN.load(Ordering::SeqCst) || !is_widget_active(WidgetId::Notes) {
+        return false;
+    }
+    let Some(app) = APP_HANDLE.get() else {
+        return false;
+    };
+
+    run_on_main_thread_sync(app, move || {
+        let raw_hwnd = {
+            let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+            if guard
+                .active_drag
+                .as_ref()
+                .is_some_and(|d| d.widget == WidgetId::Notes)
+            {
+                return false;
+            }
+            let Some(inst) = guard.instances.get(&WidgetId::Notes) else {
+                return false;
+            };
+            if inst.hwnd == 0 || !inst.content_visible {
+                return false;
+            }
+            inst.hwnd
+        };
+
+        let hwnd = HWND(raw_hwnd as *mut c_void);
+        if !unsafe { IsWindow(hwnd).as_bool() } {
+            return false;
+        }
+
+        let current_fg = unsafe { GetForegroundWindow() };
+        if NOTES_ALLOW_ACTIVATE.load(Ordering::SeqCst) && current_fg == hwnd {
+            // Already active: keep existing previous-foreground record and caret position intact.
+            return true;
+        }
+
+        if !current_fg.0.is_null() && current_fg != hwnd {
+            let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+            guard.notes_prev_foreground = Some(current_fg.0 as isize);
+        }
+
+        NOTES_ALLOW_ACTIVATE.store(true, Ordering::SeqCst);
+        apply_widget_no_activate_style(hwnd, true, true);
+        if unsafe { GetForegroundWindow() } != hwnd {
+            let _ = unsafe { SetForegroundWindow(hwnd) };
+        }
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
+
+        let activated = unsafe { GetForegroundWindow() } == hwnd;
+        if !activated {
+            NOTES_ALLOW_ACTIVATE.store(false, Ordering::SeqCst);
+            {
+                let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+                guard.notes_prev_foreground = None;
+            }
+            apply_widget_no_activate_style(hwnd, false, true);
+            logger::warn("widgets: failed to activate notes window for input");
+            return false;
+        }
+
+        true
+    })
+    .unwrap_or(false)
+}
+
+/// Ends keyboard-input mode on the Notes widget, restoring non-activating styles. When
+/// `restore_previous` is true (Escape), returns focus to the window the user was previously in.
+pub fn end_notes_input(restore_previous: bool) {
+    let Some(app) = APP_HANDLE.get() else {
+        NOTES_ALLOW_ACTIVATE.store(false, Ordering::SeqCst);
+        return;
+    };
+
+    let _ = app.run_on_main_thread(move || {
+        end_notes_input_on_main_thread(restore_previous);
+    });
+}
+
+fn end_notes_input_on_main_thread(restore_previous: bool) {
+    let was_active = NOTES_ALLOW_ACTIVATE.swap(false, Ordering::SeqCst);
+    let (raw_hwnd, expected_owner, prev_raw) = {
+        let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+        let prev = guard.notes_prev_foreground.take();
+        let Some(inst) = guard.instances.get(&WidgetId::Notes) else {
+            return;
+        };
+        (inst.hwnd, inst.expected_owner, prev)
+    };
+
+    if raw_hwnd == 0 {
+        return;
+    }
+    let hwnd = HWND(raw_hwnd as *mut c_void);
+    if !unsafe { IsWindow(hwnd).as_bool() } {
+        return;
+    }
+
+    apply_widget_no_activate_style(hwnd, false, true);
+
+    if was_active || unsafe { GetForegroundWindow() } == hwnd {
+        let mut restored = false;
+        if restore_previous {
+            if let Some(prev_val) = prev_raw {
+                let prev = HWND(prev_val as *mut c_void);
+                if prev != hwnd
+                    && !prev.0.is_null()
+                    && unsafe {
+                        IsWindow(prev).as_bool()
+                            && IsWindowVisible(prev).as_bool()
+                            && !IsIconic(prev).as_bool()
+                    }
+                {
+                    restored = unsafe { SetForegroundWindow(prev).as_bool() };
+                }
+            }
+        }
+
+        if !restored && unsafe { GetForegroundWindow() } == hwnd && expected_owner != 0 {
+            let owner = HWND(expected_owner as *mut c_void);
+            if unsafe { IsWindow(owner).as_bool() } {
+                let _ = unsafe { SetForegroundWindow(owner) };
+            }
+        }
+
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
     }
 }
 
@@ -1670,10 +1908,36 @@ fn build_widget_window(
         .build()
 }
 
-fn apply_widget_ex_style(hwnd: HWND, click_through: bool, frame_changed: bool) {
+fn apply_widget_no_activate_style(hwnd: HWND, allow_activate: bool, frame_changed: bool) {
     unsafe {
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let new_style = compute_widget_ex_style(ex_style, click_through);
+        let new_style = compute_no_activate_ex_style(ex_style, allow_activate);
+        if new_style != ex_style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
+            if frame_changed {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+}
+
+fn apply_widget_ex_style_for(
+    hwnd: HWND,
+    click_through: bool,
+    allow_activate: bool,
+    frame_changed: bool,
+) {
+    unsafe {
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let new_style = compute_widget_ex_style_for(ex_style, click_through, allow_activate);
         if new_style != ex_style {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
             if frame_changed {
@@ -1824,7 +2088,7 @@ fn reposition_widget_on_main_thread(id: WidgetId, force: bool) {
     if !content_visible {
         if currently_visible {
             let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-            apply_widget_ex_style(hwnd, true, false);
+            apply_widget_ex_style_for(hwnd, true, false, false);
         }
         if force || resolved.rect != prev_rect || resolved.dpi != prev_dpi {
             let _ = apply_window_rect(hwnd, resolved.rect, false);
@@ -2110,7 +2374,7 @@ fn sync_cursor_click_through(hwnd: HWND, id: WidgetId) {
     }
 
     if let Some(enable_ct) = ct_change {
-        apply_widget_ex_style(hwnd, enable_ct, false);
+        apply_widget_ex_style_for(hwnd, enable_ct, widget_allows_activate(id), false);
     }
 }
 
@@ -2210,11 +2474,33 @@ unsafe extern "system" fn widget_subclass_proc(
     dwrefdata: usize,
 ) -> LRESULT {
     match msg {
+        WM_MOUSEACTIVATE => {
+            if WidgetId::from_ref_data(dwrefdata) == Some(WidgetId::Notes) {
+                if let Some(code) = notes_mouse_activate_override(widget_allows_activate(WidgetId::Notes)) {
+                    return LRESULT(code as isize);
+                }
+            }
+        }
+        WM_ACTIVATE => {
+            let active_state = (wparam.0 & 0xFFFF) as u32;
+            if active_state == WA_INACTIVE
+                && WidgetId::from_ref_data(dwrefdata) == Some(WidgetId::Notes)
+                && NOTES_ALLOW_ACTIVATE.swap(false, Ordering::SeqCst)
+            {
+                if let Ok(mut guard) = state_lock().lock() {
+                    guard.notes_prev_foreground = None;
+                }
+                apply_widget_no_activate_style(hwnd, false, false);
+            }
+        }
         WM_WINDOWPOSCHANGING => {
             let res = DefSubclassProc(hwnd, msg, wparam, lparam);
             if lparam.0 != 0 {
                 let wp = &mut *(lparam.0 as *mut WINDOWPOS);
-                let (flags, insert_after) = clamp_widget_windowpos(wp.flags, wp.hwndInsertAfter);
+                let allow_activate = WidgetId::from_ref_data(dwrefdata)
+                    .is_some_and(widget_allows_activate);
+                let (flags, insert_after) =
+                    clamp_widget_windowpos_for(wp.flags, wp.hwndInsertAfter, allow_activate);
                 wp.flags = flags;
                 wp.hwndInsertAfter = insert_after;
             }
@@ -2268,6 +2554,10 @@ unsafe extern "system" fn widget_subclass_proc(
                         guard.hwnd_to_id.remove(&raw);
                         if guard.active_drag.as_ref().is_some_and(|d| d.widget == id) {
                             guard.active_drag = None;
+                        }
+                        if id == WidgetId::Notes {
+                            NOTES_ALLOW_ACTIVATE.store(false, Ordering::SeqCst);
+                            guard.notes_prev_foreground = None;
                         }
                         if let Some(inst) = guard.instances.get_mut(&id) {
                             if inst.hwnd == raw {
@@ -2324,6 +2614,10 @@ fn destroy_widget_window(app: &AppHandle, id: WidgetId, reason: &str, reset_visi
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         if guard.active_drag.as_ref().is_some_and(|d| d.widget == id) {
             guard.active_drag = None;
+        }
+        if id == WidgetId::Notes {
+            NOTES_ALLOW_ACTIVATE.store(false, Ordering::SeqCst);
+            guard.notes_prev_foreground = None;
         }
         let Some(inst) = guard.instances.get_mut(&id) else {
             return;
@@ -2405,9 +2699,10 @@ fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -
                 .ok()
                 .and_then(|g| g.instances.get(&id).map(|i| i.click_through))
                 .unwrap_or(true);
+            let allow_activate = widget_allows_activate(id);
             match action {
                 RecoveryAction::Healthy => {
-                    apply_widget_ex_style(hwnd, click_through, true);
+                    apply_widget_ex_style_for(hwnd, click_through, allow_activate, true);
                     reposition_widget_on_main_thread(id, true);
                     (true, owner_before)
                 }
@@ -2415,7 +2710,7 @@ fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -
                     let ok = bind_owner_on_main_thread(hwnd, HWND(host_raw as *mut c_void));
                     let owner_after = current_owner_raw(hwnd);
                     if ok {
-                        apply_widget_ex_style(hwnd, click_through, true);
+                        apply_widget_ex_style_for(hwnd, click_through, allow_activate, true);
                         reposition_widget_on_main_thread(id, true);
                     }
                     (ok, owner_after)
@@ -2501,8 +2796,10 @@ fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -
         let hwnd = HWND(raw_hwnd as *mut c_void);
         let host_hwnd = HWND(host_raw as *mut c_void);
 
-        focus::apply_no_activate(hwnd);
-        apply_widget_ex_style(hwnd, true, true);
+        if id != WidgetId::Notes {
+            focus::apply_no_activate(hwnd);
+        }
+        apply_widget_ex_style_for(hwnd, true, false, true);
 
         let owned = bind_owner_on_main_thread(hwnd, host_hwnd);
         let effective_owner = current_owner_raw(hwnd);
@@ -2839,9 +3136,17 @@ mod tests {
                 bottom: 320, // 158 + 162
             }
         );
-        let future_left_second = compute_default_slot_rect(2, &[162.0], &mon, 320.0, 120.0);
-        assert_eq!(future_left_second.left, 464);
-        assert_eq!(future_left_second.top, 320 + 16);
+        let notes =
+            compute_default_widget_rect(WidgetId::Notes, &mon, 320.0, 120.0, &[162.0]);
+        assert_eq!(WidgetId::Notes.default_column(), 2);
+        assert_eq!(WidgetId::Notes.default_row(), 1);
+        assert_eq!(
+            WidgetId::Notes.default_column_predecessors(),
+            vec![WidgetId::Pomodoro]
+        );
+        assert!(WidgetId::Pomodoro.has_default_column_dependents());
+        assert_eq!(notes.left, 464);
+        assert_eq!(notes.top, 320 + 16);
 
         // Pairwise non-overlap across all 6 slots.
         let all_rects = [
@@ -2850,7 +3155,7 @@ mod tests {
             system,
             batteries,
             pomodoro,
-            future_left_second,
+            notes,
         ];
         for i in 0..all_rects.len() {
             for j in (i + 1)..all_rects.len() {
@@ -3375,6 +3680,214 @@ mod tests {
     }
 
     #[test]
+    fn notes_focus_mode_toggles_noactivate_while_preserving_toolwindow_and_hwnd_bottom() {
+        let initial = (WS_EX_APPWINDOW.0 | WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0) as isize;
+
+        // Entering Notes text input: clears WS_EX_NOACTIVATE, keeps WS_EX_TOOLWINDOW,
+        // and never enables WS_EX_APPWINDOW or WS_EX_TOPMOST.
+        let active_style = compute_widget_ex_style_for(initial, false, true) as u32;
+        assert_ne!(active_style & WS_EX_TOOLWINDOW.0, 0);
+        assert_eq!(active_style & WS_EX_NOACTIVATE.0, 0);
+        assert_eq!(active_style & WS_EX_APPWINDOW.0, 0);
+        assert_eq!(active_style & WS_EX_TOPMOST.0, 0);
+        assert_eq!(active_style & WS_EX_TRANSPARENT.0, 0);
+
+        // Leaving Notes text input: restores WS_EX_NOACTIVATE immediately.
+        let inactive_style = compute_widget_ex_style_for(active_style as isize, false, false) as u32;
+        assert_ne!(inactive_style & WS_EX_TOOLWINDOW.0, 0);
+        assert_ne!(inactive_style & WS_EX_NOACTIVATE.0, 0);
+        assert_eq!(inactive_style & WS_EX_APPWINDOW.0, 0);
+        assert_eq!(inactive_style & WS_EX_TOPMOST.0, 0);
+
+        // While active, WM_WINDOWPOSCHANGING permits activation (no forced SWP_NOACTIVATE)
+        // while STILL clamping any Z-order move to HWND_BOTTOM (below app windows).
+        let fake_top = HWND(0x1234 as *mut c_void);
+        let (flags_active, after_active) =
+            clamp_widget_windowpos_for(SET_WINDOW_POS_FLAGS(0), fake_top, true);
+        assert_eq!((flags_active & SWP_NOACTIVATE).0, 0);
+        assert_eq!(after_active, HWND_BOTTOM);
+
+        // When SWP_NOZORDER is set, Z-order is untouched and activation still allowed.
+        let (flags_noz, after_noz) = clamp_widget_windowpos_for(SWP_NOZORDER, fake_top, true);
+        assert_eq!((flags_noz & SWP_NOACTIVATE).0, 0);
+        assert_eq!(after_noz, fake_top);
+    }
+
+    #[test]
+    fn notes_no_activate_toggle_preserves_toolwindow_and_click_through_bits_only() {
+        // Click-through OFF (cursor over card): only WS_EX_NOACTIVATE flips; WS_EX_TOOLWINDOW
+        // and any other style bits remain intact, and WS_EX_APPWINDOW never appears.
+        let over_card = (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize;
+        let typing = compute_no_activate_ex_style(over_card, true) as u32;
+        assert_eq!(typing, WS_EX_TOOLWINDOW.0);
+        assert_eq!(typing & WS_EX_NOACTIVATE.0, 0);
+        assert_eq!(typing & WS_EX_APPWINDOW.0, 0);
+        assert_eq!(notes_mouse_activate_override(true), None);
+
+        let after_escape = compute_no_activate_ex_style(typing as isize, false) as u32;
+        assert_eq!(after_escape, over_card as u32);
+        assert_ne!(after_escape & WS_EX_TOOLWINDOW.0, 0);
+        assert_ne!(after_escape & WS_EX_NOACTIVATE.0, 0);
+        assert_eq!(after_escape & WS_EX_APPWINDOW.0, 0);
+        assert_eq!(notes_mouse_activate_override(false), Some(MA_NOACTIVATE));
+
+        // Click-through ON (cursor moved off card before Escape or click elsewhere):
+        // toggling WS_EX_NOACTIVATE preserves WS_EX_LAYERED | WS_EX_TRANSPARENT too.
+        let off_card_typing =
+            (WS_EX_TOOLWINDOW.0 | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
+        let off_card_restored =
+            compute_no_activate_ex_style(off_card_typing, false) as u32;
+        assert_eq!(
+            off_card_restored,
+            WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0
+        );
+        assert_eq!(off_card_restored & WS_EX_APPWINDOW.0, 0);
+    }
+
+    #[test]
+    fn win32_notes_focus_toggle_preserves_visibility_toolwindow_owner_and_click_through() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SendMessageW, WINDOW_EX_STYLE, WS_POPUP,
+        };
+
+        struct HwndGuard(HWND);
+        impl Drop for HwndGuard {
+            fn drop(&mut self) {
+                NOTES_ALLOW_ACTIVATE.store(false, Ordering::SeqCst);
+                if !self.0.0.is_null() {
+                    let _ = unsafe { DestroyWindow(self.0) };
+                }
+            }
+        }
+
+        let owner = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("margin-notes-test-owner"),
+                WS_POPUP,
+                -32000,
+                -32000,
+                1,
+                1,
+                HWND::default(),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create owner window");
+        let _owner_guard = HwndGuard(owner);
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(WS_EX_APPWINDOW.0 | WS_EX_NOACTIVATE.0),
+                w!("STATIC"),
+                w!("margin-notes-test-widget"),
+                WS_POPUP,
+                -32000,
+                -32000,
+                1,
+                1,
+                HWND::default(),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create widget window");
+        let _hwnd_guard = HwndGuard(hwnd);
+
+        NOTES_ALLOW_ACTIVATE.store(false, Ordering::SeqCst);
+        apply_widget_ex_style_for(hwnd, true, false, true);
+        assert!(bind_owner_on_main_thread(hwnd, owner));
+        assert!(unsafe {
+            SetWindowSubclass(
+                hwnd,
+                Some(widget_subclass_proc),
+                WIDGET_SUBCLASS_ID,
+                WidgetId::Notes.to_ref_data(),
+            )
+            .as_bool()
+        });
+        assert!(unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                -32000,
+                -32000,
+                1,
+                1,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+            .is_ok()
+        });
+
+        let read_ex = || unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
+        let mouse_activate =
+            || unsafe { SendMessageW(hwnd, WM_MOUSEACTIVATE, WPARAM(0), LPARAM(0)).0 as u32 };
+
+        // Baseline: visible, tool window, click-through, non-activating, owned.
+        assert!(unsafe { IsWindowVisible(hwnd).as_bool() });
+        assert_eq!(current_owner_raw(hwnd), owner.0 as isize);
+        let base_ex = read_ex();
+        assert_ne!(base_ex & WS_EX_TOOLWINDOW.0, 0);
+        assert_ne!(base_ex & WS_EX_NOACTIVATE.0, 0);
+        assert_ne!(base_ex & WS_EX_LAYERED.0, 0);
+        assert_ne!(base_ex & WS_EX_TRANSPARENT.0, 0);
+        assert_eq!(base_ex & WS_EX_APPWINDOW.0, 0);
+        assert_eq!(mouse_activate(), MA_NOACTIVATE);
+
+        // Cursor over card (click-through off), then enter Notes input mode.
+        apply_widget_ex_style_for(hwnd, false, false, false);
+        NOTES_ALLOW_ACTIVATE.store(true, Ordering::SeqCst);
+        apply_widget_no_activate_style(hwnd, true, true);
+        assert!(unsafe { IsWindowVisible(hwnd).as_bool() });
+        assert_eq!(current_owner_raw(hwnd), owner.0 as isize);
+        let typing_ex = read_ex();
+        assert_ne!(typing_ex & WS_EX_TOOLWINDOW.0, 0);
+        assert_eq!(typing_ex & WS_EX_NOACTIVATE.0, 0);
+        assert_eq!(typing_ex & WS_EX_APPWINDOW.0, 0);
+        assert_ne!(mouse_activate(), MA_NOACTIVATE);
+
+        // Escape / drag / disable exit: restores WS_EX_NOACTIVATE & MA_NOACTIVATE, stays visible.
+        NOTES_ALLOW_ACTIVATE.store(false, Ordering::SeqCst);
+        apply_widget_no_activate_style(hwnd, false, true);
+        assert!(unsafe { IsWindowVisible(hwnd).as_bool() });
+        assert_eq!(current_owner_raw(hwnd), owner.0 as isize);
+        let exited_ex = read_ex();
+        assert_ne!(exited_ex & WS_EX_TOOLWINDOW.0, 0);
+        assert_ne!(exited_ex & WS_EX_NOACTIVATE.0, 0);
+        assert_eq!(exited_ex & WS_EX_APPWINDOW.0, 0);
+        assert_eq!(mouse_activate(), MA_NOACTIVATE);
+
+        // Click-through can be re-enabled cleanly afterwards.
+        apply_widget_ex_style_for(hwnd, true, false, false);
+        let ct_ex = read_ex();
+        assert_ne!(ct_ex & WS_EX_LAYERED.0, 0);
+        assert_ne!(ct_ex & WS_EX_TRANSPARENT.0, 0);
+        assert_ne!(ct_ex & WS_EX_TOOLWINDOW.0, 0);
+        assert_ne!(ct_ex & WS_EX_NOACTIVATE.0, 0);
+        assert_eq!(ct_ex & WS_EX_APPWINDOW.0, 0);
+
+        // Click-elsewhere exit (WM_ACTIVATE WA_INACTIVE) while click-through is ON:
+        // restores WS_EX_NOACTIVATE without losing visibility, owner, toolwindow, or click-through.
+        NOTES_ALLOW_ACTIVATE.store(true, Ordering::SeqCst);
+        apply_widget_no_activate_style(hwnd, true, true);
+        let _ = unsafe { SendMessageW(hwnd, WM_ACTIVATE, WPARAM(WA_INACTIVE as usize), LPARAM(0)) };
+        assert!(!NOTES_ALLOW_ACTIVATE.load(Ordering::SeqCst));
+        assert!(unsafe { IsWindowVisible(hwnd).as_bool() });
+        assert_eq!(current_owner_raw(hwnd), owner.0 as isize);
+        let deact_ex = read_ex();
+        assert_ne!(deact_ex & WS_EX_TOOLWINDOW.0, 0);
+        assert_ne!(deact_ex & WS_EX_NOACTIVATE.0, 0);
+        assert_ne!(deact_ex & WS_EX_LAYERED.0, 0);
+        assert_ne!(deact_ex & WS_EX_TRANSPARENT.0, 0);
+        assert_eq!(deact_ex & WS_EX_APPWINDOW.0, 0);
+        assert_eq!(mouse_activate(), MA_NOACTIVATE);
+    }
+
+    #[test]
     fn decide_recovery_action_handles_both_reown_and_recreate_paths() {
         assert_eq!(
             decide_recovery_action(false, 0, 0, None),
@@ -3422,7 +3935,8 @@ mod tests {
             | WidgetId::NowPlaying.bit()
             | WidgetId::System.bit()
             | WidgetId::Batteries.bit()
-            | WidgetId::Pomodoro.bit();
+            | WidgetId::Pomodoro.bit()
+            | WidgetId::Notes.bit();
 
         let mut st = WorkerState::new(0);
         assert_eq!(
@@ -3550,11 +4064,13 @@ mod tests {
                 | WidgetId::System.bit()
                 | WidgetId::Batteries.bit()
                 | WidgetId::Pomodoro.bit()
+                | WidgetId::Notes.bit()
         );
 
         cfg.system.enabled = false;
         cfg.batteries.enabled = false;
         cfg.pomodoro.enabled = false;
+        cfg.notes.enabled = false;
         assert_eq!(
             active_mask_for_config(&cfg),
             WidgetId::Clock.bit() | WidgetId::NowPlaying.bit()

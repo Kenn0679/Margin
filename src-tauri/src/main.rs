@@ -11,6 +11,7 @@ mod island;
 mod logger;
 mod media;
 mod monitor;
+mod notes;
 mod pomodoro;
 mod system_stats;
 mod tray;
@@ -103,6 +104,38 @@ fn pomodoro_action(action: pomodoro::PomodoroAction) {
     pomodoro::handle_action(action);
 }
 
+#[tauri::command]
+fn get_notes_state() -> notes::NotesPayload {
+    notes::current_payload()
+}
+
+#[tauri::command]
+fn notes_add(text: String) -> Result<notes::NotesPayload, String> {
+    notes::add_item(text)
+}
+
+#[tauri::command]
+fn notes_toggle(id: String) -> Result<notes::NotesPayload, String> {
+    notes::toggle_item(id)
+}
+
+#[tauri::command]
+fn notes_remove(id: String) -> Result<notes::NotesPayload, String> {
+    notes::remove_item(id)
+}
+
+#[tauri::command]
+async fn notes_begin_input() -> bool {
+    tauri::async_runtime::spawn_blocking(widgets::begin_notes_input)
+        .await
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+fn notes_end_input(restore_previous: bool) {
+    widgets::end_notes_input(restore_previous);
+}
+
 fn main() {
     logger::init("core.log");
     std::panic::set_hook(Box::new(|info| {
@@ -133,7 +166,13 @@ fn main() {
             get_system_stats,
             get_batteries_state,
             get_pomodoro_state,
-            pomodoro_action
+            pomodoro_action,
+            get_notes_state,
+            notes_add,
+            notes_toggle,
+            notes_remove,
+            notes_begin_input,
+            notes_end_input
         ])
         .setup(move |app| {
             active_window::init(app.handle().clone());
@@ -141,6 +180,7 @@ fn main() {
             system_stats::init(app.handle().clone());
             batteries::init(app.handle().clone());
             pomodoro::init(app.handle().clone(), &initial_cfg.widgets);
+            notes::init(app.handle().clone());
 
             let island_hwnd = if let Some(island_window) = app.get_webview_window("island") {
                 match island_window.hwnd() {

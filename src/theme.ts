@@ -55,6 +55,7 @@ export interface MarginConfig {
     system: WidgetSlotConfig;
     batteries: WidgetSlotConfig;
     pomodoro: PomodoroWidgetConfig;
+    notes: WidgetSlotConfig;
   };
 }
 

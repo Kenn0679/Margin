@@ -1109,6 +1109,187 @@
     color: var(--accent);
   }
 
+  /* Notes checklist widget — rows 28px, up to 6 visible then scroll, no motion */
+  .widget-notes {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .widget-notes-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .widget-notes-count {
+    font-family: var(--font-sans);
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.2;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .widget-notes-list {
+    list-style: none;
+    margin: -2px -4px;
+    padding: 2px 4px;
+    max-height: 172px; /* 6 rows x 28px + 4px vertical ring padding */
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--line) transparent;
+    cursor: default;
+  }
+
+  .widget-notes-row {
+    height: 28px;
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    border-radius: 6px;
+    padding: 0 2px;
+  }
+
+  .widget-notes-check {
+    width: 16px;
+    height: 16px;
+    flex: none;
+    box-sizing: border-box;
+    padding: 0;
+    border-radius: 4px;
+    border: 1px solid var(--line);
+    background: transparent;
+    color: #F4F4EF;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .widget-notes-check[data-done="true"] {
+    background: var(--accent);
+    border-color: var(--accent);
+  }
+
+  .widget-notes-text {
+    flex: 1;
+    min-width: 0;
+    font-family: var(--font-sans);
+    font-size: 13px;
+    font-weight: 400;
+    line-height: 1.3;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+  }
+
+  .widget-notes-text[data-done="true"] {
+    color: var(--text-muted);
+    text-decoration: line-through;
+  }
+
+  .widget-notes-remove {
+    width: 22px;
+    height: 22px;
+    flex: none;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    opacity: 0;
+  }
+
+  .widget-notes-row:hover .widget-notes-remove,
+  .widget-notes-row:focus-within .widget-notes-remove,
+  .widget-notes-remove:focus-visible {
+    opacity: 1;
+  }
+
+  .widget-notes-remove:hover {
+    background: var(--line);
+    color: var(--ink);
+  }
+
+  .widget-notes-unavailable {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 6px 0;
+  }
+
+  .widget-notes-unavailable-title {
+    font-family: var(--font-sans);
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.3;
+    color: var(--ink);
+  }
+
+  .widget-notes-unavailable-detail {
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 400;
+    line-height: 1.3;
+    color: var(--text-muted);
+  }
+
+  .widget-notes-add {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .widget-notes-input {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 7px 10px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: transparent;
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    font-weight: 400;
+    line-height: 1.3;
+    user-select: text;
+    cursor: text;
+  }
+
+  .widget-notes-input::placeholder {
+    color: var(--text-muted);
+    opacity: 0.65;
+  }
+
+  .widget-notes-input:focus,
+  .widget-notes-input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .widget-notes-input:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .widget-notes-hint {
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    font-weight: 400;
+    line-height: 1.25;
+    color: var(--text-muted);
+  }
+
   @media (forced-colors: active) {
     .surf,
     .island-notch,
@@ -1147,6 +1328,19 @@
     .widget-pomodoro-play {
       color: Highlight;
       forced-color-adjust: none;
+    }
+
+    .widget-notes-check[data-done="true"] {
+      background: Highlight;
+      border-color: Highlight;
+      color: HighlightText;
+      forced-color-adjust: none;
+    }
+
+    .widget-notes-input {
+      background: Field;
+      color: FieldText;
+      border-color: CanvasText;
     }
   }
 }

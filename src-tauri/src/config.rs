@@ -235,6 +235,7 @@ pub struct WidgetsConfig {
     pub system: WidgetSlotConfig,
     pub batteries: WidgetSlotConfig,
     pub pomodoro: PomodoroWidgetConfig,
+    pub notes: WidgetSlotConfig,
 }
 
 impl Default for WidgetsConfig {
@@ -247,6 +248,7 @@ impl Default for WidgetsConfig {
             system: WidgetSlotConfig::default(),
             batteries: WidgetSlotConfig::default(),
             pomodoro: PomodoroWidgetConfig::default(),
+            notes: WidgetSlotConfig::default(),
         }
     }
 }
@@ -258,6 +260,7 @@ impl WidgetsConfig {
             "now_playing" => Some(&self.now_playing),
             "system" => Some(&self.system),
             "batteries" => Some(&self.batteries),
+            "notes" => Some(&self.notes),
             _ => None,
         }
     }
@@ -268,6 +271,7 @@ impl WidgetsConfig {
             "now_playing" => Some(&mut self.now_playing),
             "system" => Some(&mut self.system),
             "batteries" => Some(&mut self.batteries),
+            "notes" => Some(&mut self.notes),
             _ => None,
         }
     }
@@ -644,6 +648,7 @@ pub fn parse_and_validate_with_warnings(
         ("now_playing", &cfg.widgets.now_playing),
         ("system", &cfg.widgets.system),
         ("batteries", &cfg.widgets.batteries),
+        ("notes", &cfg.widgets.notes),
     ] {
         validate_widget_slot(name, slot)?;
     }
@@ -1864,7 +1869,7 @@ mod tests {
         // Defaults: locked = false, per-widget enabled = true, missing positions = None.
         let empty = parse_and_validate("").expect("empty config");
         assert!(!empty.widgets.locked);
-        for key in ["clock", "now_playing", "system", "batteries", "pomodoro"] {
+        for key in ["clock", "now_playing", "system", "batteries", "pomodoro", "notes"] {
             assert!(empty.widgets.is_widget_enabled(key));
             assert!(empty.widgets.is_widget_active(key));
             assert!(empty.widgets.position(key).is_none());
@@ -2232,5 +2237,53 @@ mod tests {
         assert_eq!(parsed2.widgets.pomodoro.focus_minutes, 50);
         assert!(!parsed2.widgets.pomodoro.show_in_island);
         assert_eq!(parsed2.widgets.pomodoro.position(), Some(pos));
+    }
+
+    #[test]
+    fn notes_widget_config_parses_validates_and_patches() {
+        let valid = parse_and_validate(
+            r#"
+            [widgets.notes]
+            enabled = false
+            monitor = "DISPLAY1"
+            x = 464
+            y = 298
+            "#,
+        )
+        .expect("valid notes widget config");
+        assert!(!valid.widgets.notes.enabled);
+        assert!(!valid.widgets.is_widget_active("notes"));
+        assert_eq!(
+            valid.widgets.position("notes"),
+            Some(WidgetPosition {
+                monitor: "DISPLAY1".to_string(),
+                x: 464,
+                y: 298,
+            })
+        );
+
+        for bad in [
+            "[widgets.notes]\nenabled = \"false\"\n",
+            "[widgets.notes]\nmonitor = \"DISPLAY1\"\nx = 464\n",
+            "[widgets.notes]\nunknown = true\n",
+        ] {
+            assert!(
+                parse_and_validate(bad).is_err(),
+                "expected invalid notes config to be rejected: {bad}"
+            );
+        }
+
+        let pos = WidgetPosition {
+            monitor: "DISPLAY1".to_string(),
+            x: 464,
+            y: 298,
+        };
+        let patched = patch_widget_position_toml(DEFAULT_CONFIG_TOML, "notes", &pos)
+            .expect("patch notes position");
+        let toggled =
+            patch_toml_value(&patched, "widgets.notes", "enabled", false).expect("toggle notes");
+        let parsed = parse_and_validate(&toggled).expect("valid patched config");
+        assert!(!parsed.widgets.notes.enabled);
+        assert_eq!(parsed.widgets.notes.position(), Some(pos));
     }
 }
