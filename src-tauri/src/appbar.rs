@@ -20,15 +20,18 @@ use windows::Win32::UI::Shell::{
     ABN_POSCHANGED, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer,
-    RegisterWindowMessageW, SetTimer, SetWindowPos, ShowWindow, CHILDID_SELF,
-    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE,
-    GWL_STYLE, GW_HWNDPREV, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, OBJID_WINDOW,
-    SET_WINDOW_POS_FLAGS, SPI_SETWORKAREA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WINDOWPOS, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCDESTROY, WM_SETTINGCHANGE,
-    WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WS_CAPTION, WS_EX_TOPMOST, WS_MAXIMIZE,
+    RegisterWindowMessageW, SetTimer, SetWindowPos, ShowWindow, CHILDID_SELF, EVENT_OBJECT_CLOAKED,
+    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+    EVENT_SYSTEM_MOVESIZEEND, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_BOTTOM, HWND_NOTOPMOST,
+    HWND_TOP, HWND_TOPMOST, OBJID_WINDOW, SET_WINDOW_POS_FLAGS, SPI_SETWORKAREA, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WINDOWPOS,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCDESTROY,
+    WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WS_CAPTION,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_MAXIMIZE,
 };
 
 use crate::config::{BarConfig, BarEdge};
@@ -64,7 +67,7 @@ struct BarEntry {
     last_rect: Option<RECT>,
     repositioning: bool,
     fullscreen: bool,
-    fullscreen_hwnd: isize,
+    deciding_hwnd: isize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,9 +110,12 @@ static BARS: OnceLock<Mutex<HashMap<isize, BarEntry>>> = OnceLock::new();
 static CALLBACK_MSG: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static FOREGROUND_HOOK: AtomicIsize = AtomicIsize::new(0);
+static MOVESIZE_HOOK: AtomicIsize = AtomicIsize::new(0);
+static MINIMIZE_HOOK: AtomicIsize = AtomicIsize::new(0);
 static LOCATION_HOOK: AtomicIsize = AtomicIsize::new(0);
 static LOCATION_PID: AtomicU32 = AtomicU32::new(0);
 static LOCATION_RECHECK_PENDING: AtomicBool = AtomicBool::new(false);
+static TOP_WATCHERS: OnceLock<Mutex<TopWindowWatchers>> = OnceLock::new();
 static NEAR_FULLSCREEN_LOGGED: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
 static RECONCILE_TX: OnceLock<mpsc::Sender<ReconcileReason>> = OnceLock::new();
 static BAR_LABEL_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -118,6 +124,22 @@ static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static ZORDER_FIXING: Cell<bool> = const { Cell::new(false) };
+}
+
+struct PidWatcherHooks {
+    destroy_hide: isize,
+    location: isize,
+    cloaked: isize,
+}
+
+#[derive(Default)]
+struct TopWindowWatchers {
+    hwnds: HashSet<isize>,
+    by_pid: HashMap<u32, PidWatcherHooks>,
+}
+
+fn top_watchers_lock() -> &'static Mutex<TopWindowWatchers> {
+    TOP_WATCHERS.get_or_init(|| Mutex::new(TopWindowWatchers::default()))
 }
 
 fn bars_lock() -> &'static Mutex<HashMap<isize, BarEntry>> {
@@ -691,7 +713,7 @@ fn reconcile_bars(app: &AppHandle, reason: ReconcileReason) {
                         last_rect: None,
                         repositioning: false,
                         fullscreen: false,
-                        fullscreen_hwnd: 0,
+                        deciding_hwnd: 0,
                     },
                 );
             }
@@ -1299,9 +1321,6 @@ fn set_bar_fullscreen(hwnd: HWND, entering: bool, via: &'static str, subject: HW
         let mut map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
         map.get_mut(&key).map(|entry| {
             entry.fullscreen = entering;
-            if !entering {
-                entry.fullscreen_hwnd = 0;
-            }
             (
                 entry.monitor_name.clone(),
                 entry.is_primary,
@@ -1442,20 +1461,210 @@ fn install_foreground_hook() {
         FOREGROUND_HOOK.store(hook.0 as isize, Ordering::SeqCst);
         logger::info("Installed EVENT_SYSTEM_FOREGROUND WinEvent hook");
     }
+
+    let movesize = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_MOVESIZEEND,
+            EVENT_SYSTEM_MOVESIZEEND,
+            None,
+            Some(window_lifecycle_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    if movesize.is_invalid() {
+        logger::warn("SetWinEventHook(EVENT_SYSTEM_MOVESIZEEND) failed");
+    } else {
+        MOVESIZE_HOOK.store(movesize.0 as isize, Ordering::SeqCst);
+    }
+
+    let minimize = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_MINIMIZESTART,
+            EVENT_SYSTEM_MINIMIZEEND,
+            None,
+            Some(window_lifecycle_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    if minimize.is_invalid() {
+        logger::warn("SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART..END) failed");
+    } else {
+        MINIMIZE_HOOK.store(minimize.0 as isize, Ordering::SeqCst);
+    }
+}
+
+fn unhook_raw(raw: isize) {
+    if raw != 0 {
+        let _ = unsafe { UnhookWinEvent(HWINEVENTHOOK(raw as *mut c_void)) };
+    }
+}
+
+fn unhook_pid_watcher(hooks: PidWatcherHooks) {
+    unhook_raw(hooks.destroy_hide);
+    unhook_raw(hooks.location);
+    unhook_raw(hooks.cloaked);
 }
 
 fn uninstall_foreground_hook() {
-    let raw = FOREGROUND_HOOK.swap(0, Ordering::SeqCst);
-    if raw != 0 {
-        let hook = HWINEVENTHOOK(raw as *mut c_void);
-        let _ = unsafe { UnhookWinEvent(hook) };
-    }
-    let loc_raw = LOCATION_HOOK.swap(0, Ordering::SeqCst);
+    unhook_raw(FOREGROUND_HOOK.swap(0, Ordering::SeqCst));
+    unhook_raw(MOVESIZE_HOOK.swap(0, Ordering::SeqCst));
+    unhook_raw(MINIMIZE_HOOK.swap(0, Ordering::SeqCst));
     LOCATION_PID.store(0, Ordering::SeqCst);
-    if loc_raw != 0 {
-        let hook = HWINEVENTHOOK(loc_raw as *mut c_void);
-        let _ = unsafe { UnhookWinEvent(hook) };
+    unhook_raw(LOCATION_HOOK.swap(0, Ordering::SeqCst));
+
+    let drained: Vec<PidWatcherHooks> = {
+        let mut state = top_watchers_lock()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        state.hwnds.clear();
+        state.by_pid.drain().map(|(_, h)| h).collect()
+    };
+    for hooks in drained {
+        unhook_pid_watcher(hooks);
     }
+}
+
+fn install_pid_watcher(pid: u32) -> PidWatcherHooks {
+    let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+    let destroy_hide = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_DESTROY,
+            EVENT_OBJECT_HIDE,
+            None,
+            Some(top_window_event_proc),
+            pid,
+            0,
+            flags,
+        )
+    };
+    let location = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            None,
+            Some(top_window_event_proc),
+            pid,
+            0,
+            flags,
+        )
+    };
+    let cloaked = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_CLOAKED,
+            EVENT_OBJECT_CLOAKED,
+            None,
+            Some(top_window_event_proc),
+            pid,
+            0,
+            flags,
+        )
+    };
+    PidWatcherHooks {
+        destroy_hide: if destroy_hide.is_invalid() {
+            0
+        } else {
+            destroy_hide.0 as isize
+        },
+        location: if location.is_invalid() {
+            0
+        } else {
+            location.0 as isize
+        },
+        cloaked: if cloaked.is_invalid() {
+            0
+        } else {
+            cloaked.0 as isize
+        },
+    }
+}
+
+/// Watches the processes owning each managed monitor's deciding top window for close/hide,
+/// move/resize, and cloak events so fullscreen state updates even when focus is on another
+/// monitor and no foreground change involves the bar's monitor.
+/// Must never be called while holding `bars_lock()`.
+fn retarget_top_window_watchers(deciding_hwnds: &[isize]) {
+    if SHUTTING_DOWN.load(Ordering::SeqCst) {
+        return;
+    }
+
+    let own_pid = unsafe { GetCurrentProcessId() };
+    let mut desired_hwnds = HashSet::with_capacity(deciding_hwnds.len());
+    let mut desired_pids = HashSet::with_capacity(deciding_hwnds.len());
+    for &raw in deciding_hwnds {
+        if raw == 0 {
+            continue;
+        }
+        desired_hwnds.insert(raw);
+        let mut pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(HWND(raw as *mut c_void), Some(&mut pid));
+        }
+        if pid != 0 && pid != own_pid {
+            desired_pids.insert(pid);
+        }
+    }
+
+    let (to_unhook, to_install): (Vec<PidWatcherHooks>, Vec<u32>) = {
+        let mut state = top_watchers_lock()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        state.hwnds = desired_hwnds;
+
+        let stale_pids: Vec<u32> = state
+            .by_pid
+            .keys()
+            .copied()
+            .filter(|pid| !desired_pids.contains(pid))
+            .collect();
+        let removed: Vec<PidWatcherHooks> = stale_pids
+            .into_iter()
+            .filter_map(|pid| state.by_pid.remove(&pid))
+            .collect();
+        let added: Vec<u32> = desired_pids
+            .into_iter()
+            .filter(|pid| !state.by_pid.contains_key(pid))
+            .collect();
+        (removed, added)
+    };
+
+    for hooks in to_unhook {
+        unhook_pid_watcher(hooks);
+    }
+
+    for pid in to_install {
+        let hooks = install_pid_watcher(pid);
+        if hooks.destroy_hide == 0 && hooks.location == 0 && hooks.cloaked == 0 {
+            continue;
+        }
+        if SHUTTING_DOWN.load(Ordering::SeqCst) {
+            unhook_pid_watcher(hooks);
+            return;
+        }
+        let replaced = {
+            let mut state = top_watchers_lock()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            state.by_pid.insert(pid, hooks)
+        };
+        if let Some(old) = replaced {
+            unhook_pid_watcher(old);
+        }
+    }
+}
+
+fn refresh_top_window_watchers_from_bars() {
+    let deciding: Vec<isize> = {
+        let map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
+        map.values()
+            .map(|e| e.deciding_hwnd)
+            .filter(|&h| h != 0)
+            .collect()
+    };
+    retarget_top_window_watchers(&deciding);
 }
 
 fn retarget_location_hook(fg: HWND) {
@@ -1471,9 +1680,7 @@ fn retarget_location_hook(fg: HWND) {
     }
 
     let prev = LOCATION_HOOK.swap(0, Ordering::SeqCst);
-    if prev != 0 {
-        let _ = unsafe { UnhookWinEvent(HWINEVENTHOOK(prev as *mut c_void)) };
-    }
+    unhook_raw(prev);
 
     let hook = unsafe {
         SetWinEventHook(
@@ -1503,6 +1710,38 @@ fn is_foreground_window_move(id_object: i32, id_child: i32, hwnd: isize, fg: isi
     id_object == OBJID_WINDOW.0 && id_child == CHILDID_SELF as i32 && hwnd != 0 && hwnd == fg
 }
 
+fn is_window_lifecycle_event(event: u32, id_object: i32, id_child: i32, hwnd: isize) -> bool {
+    id_object == OBJID_WINDOW.0
+        && id_child == CHILDID_SELF as i32
+        && hwnd != 0
+        && matches!(
+            event,
+            EVENT_SYSTEM_MOVESIZEEND | EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND
+        )
+}
+
+fn is_tracked_top_window_event(
+    event: u32,
+    id_object: i32,
+    id_child: i32,
+    hwnd: isize,
+    is_tracked: impl FnOnce(isize) -> bool,
+) -> bool {
+    if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 || hwnd == 0 {
+        return false;
+    }
+    if !matches!(
+        event,
+        EVENT_OBJECT_DESTROY
+            | EVENT_OBJECT_HIDE
+            | EVENT_OBJECT_LOCATIONCHANGE
+            | EVENT_OBJECT_CLOAKED
+    ) {
+        return false;
+    }
+    is_tracked(hwnd)
+}
+
 fn timer_host_hwnd() -> Option<HWND> {
     let host = HOST_HWND.load(Ordering::SeqCst);
     if host != 0 {
@@ -1510,6 +1749,65 @@ fn timer_host_hwnd() -> Option<HWND> {
     }
     let map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
     map.keys().next().map(|&h| HWND(h as *mut c_void))
+}
+
+fn schedule_fullscreen_recheck() {
+    if LOCATION_RECHECK_PENDING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let Some(host_hwnd) = timer_host_hwnd() else {
+        LOCATION_RECHECK_PENDING.store(false, Ordering::SeqCst);
+        return;
+    };
+    if unsafe {
+        SetTimer(
+            host_hwnd,
+            FULLSCREEN_RECHECK_TIMER_ID,
+            FULLSCREEN_RECHECK_MS,
+            None,
+        )
+    } == 0
+    {
+        LOCATION_RECHECK_PENDING.store(false, Ordering::SeqCst);
+        logger::warn("appbar: SetTimer(FULLSCREEN_RECHECK_TIMER_ID) failed");
+    }
+}
+
+unsafe extern "system" fn window_lifecycle_event_proc(
+    _h_win_event_hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    if is_window_lifecycle_event(event, id_object, id_child, hwnd.0 as isize) {
+        schedule_fullscreen_recheck();
+    }
+}
+
+unsafe extern "system" fn top_window_event_proc(
+    _h_win_event_hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    let matched = is_tracked_top_window_event(event, id_object, id_child, hwnd.0 as isize, |raw| {
+        top_watchers_lock()
+            .lock()
+            .map(|state| state.hwnds.contains(&raw))
+            .unwrap_or(false)
+    });
+    if matched {
+        schedule_fullscreen_recheck();
+    }
 }
 
 unsafe extern "system" fn location_event_proc(
@@ -1527,26 +1825,7 @@ unsafe extern "system" fn location_event_proc(
     }
     match event {
         EVENT_OBJECT_LOCATIONCHANGE => {
-            if LOCATION_RECHECK_PENDING
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
-            {
-                return;
-            }
-            let Some(host_hwnd) = timer_host_hwnd() else {
-                LOCATION_RECHECK_PENDING.store(false, Ordering::SeqCst);
-                return;
-            };
-            if SetTimer(
-                host_hwnd,
-                FULLSCREEN_RECHECK_TIMER_ID,
-                FULLSCREEN_RECHECK_MS,
-                None,
-            ) == 0
-            {
-                LOCATION_RECHECK_PENDING.store(false, Ordering::SeqCst);
-                logger::warn("appbar: SetTimer(FULLSCREEN_RECHECK_TIMER_ID) failed");
-            }
+            schedule_fullscreen_recheck();
         }
         EVENT_OBJECT_NAMECHANGE => {
             crate::active_window::on_name_change(hwnd);
@@ -1578,40 +1857,82 @@ fn is_window_cloaked(hwnd: HWND) -> bool {
     res.is_ok() && cloaked != 0
 }
 
-fn is_window_fullscreen_on_bounds(
-    target: HWND,
-    bounds: RECT,
-    own_hwnds: &HashSet<isize>,
-) -> bool {
-    if target.0.is_null() || own_hwnds.contains(&(target.0 as isize)) {
-        return false;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowCandidate {
+    hwnd: isize,
+    is_own: bool,
+    visible: bool,
+    minimized: bool,
+    cloaked: bool,
+    rect: RECT,
+    ex_style: u32,
+    class: String,
+    process: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FullscreenDecision {
+    deciding_hwnd: isize,
+    fullscreen: bool,
+}
+
+fn is_shell_window_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "ApplicationManager_DesktopShellWindow"
+            | "Windows.UI.Core.CoreWindow"
+            | "Shell_InputSwitchTopLevelWindow"
+            | "Shell_Dim"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "ForegroundStaging"
+            | "tooltips_class32"
+    ) || class.starts_with("ShellHandwritingCanvas")
+}
+
+fn is_overlay_window_class(class: &str) -> bool {
+    matches!(class, "CEF-OSC-WIDGET" | "Nvidia ShadowPlay")
+}
+
+fn is_overlay_ex_style(ex_style: u32) -> bool {
+    let topmost = (ex_style & WS_EX_TOPMOST.0) != 0;
+    let tool = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
+    let app = (ex_style & WS_EX_APPWINDOW.0) != 0;
+    let transparent = (ex_style & WS_EX_TRANSPARENT.0) != 0;
+    let layered = (ex_style & WS_EX_LAYERED.0) != 0;
+    let noactivate = (ex_style & WS_EX_NOACTIVATE.0) != 0;
+
+    if transparent && (topmost || layered) {
+        return true;
     }
-    if !unsafe { IsWindowVisible(target).as_bool() } || unsafe { IsIconic(target).as_bool() } {
-        return false;
+    if topmost && noactivate {
+        return true;
     }
-    let class = window_class_name(target);
-    if matches!(
-        class.as_str(),
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-    ) {
-        return false;
+    if tool && !app {
+        return true;
     }
-    if is_window_cloaked(target) {
-        return false;
-    }
-    let mut rc = RECT::default();
-    if unsafe { GetWindowRect(target, &mut rc) }.is_err() {
-        return false;
-    }
-    rc.left <= bounds.left
-        && rc.top <= bounds.top
-        && rc.right >= bounds.right
-        && rc.bottom >= bounds.bottom
+    false
 }
 
 /// The screen snipping overlay covers every monitor but is not a fullscreen app.
 fn is_capture_tool(process: &str) -> bool {
     process.eq_ignore_ascii_case("ScreenClippingHost")
+}
+
+/// Game or capture overlay processes that must never count as deciding application windows.
+fn is_overlay_process(process: &str) -> bool {
+    is_capture_tool(process)
+        || process.eq_ignore_ascii_case("GameBar")
+        || process.eq_ignore_ascii_case("XboxGameBar")
+        || process.eq_ignore_ascii_case("NVIDIA Overlay")
+        || process.eq_ignore_ascii_case("NVIDIA Share")
+        || process.eq_ignore_ascii_case("RTSS")
+        || process.eq_ignore_ascii_case("Overwolf")
+        || process.eq_ignore_ascii_case("DiscordOverlay")
 }
 
 fn is_capture_tool_window(hwnd: HWND) -> bool {
@@ -1620,6 +1941,194 @@ fn is_capture_tool_window(hwnd: HWND) -> bool {
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
     }
     pid != 0 && is_capture_tool(&crate::active_window::process_stem(pid))
+}
+
+fn is_real_app_window(win: &WindowCandidate) -> bool {
+    if win.hwnd == 0 || win.is_own {
+        return false;
+    }
+    if !win.visible || win.minimized || win.cloaked {
+        return false;
+    }
+    if win.rect.right <= win.rect.left || win.rect.bottom <= win.rect.top {
+        return false;
+    }
+    if is_shell_window_class(&win.class) || is_overlay_window_class(&win.class) {
+        return false;
+    }
+    if is_overlay_ex_style(win.ex_style) {
+        return false;
+    }
+    if is_overlay_process(&win.process) {
+        return false;
+    }
+    true
+}
+
+fn rect_covers_bounds(rc: RECT, bounds: RECT) -> bool {
+    rc.left <= bounds.left
+        && rc.top <= bounds.top
+        && rc.right >= bounds.right
+        && rc.bottom >= bounds.bottom
+}
+
+fn rect_center_in_bounds(rc: RECT, bounds: RECT) -> bool {
+    let x = rc.left + (rc.right - rc.left) / 2;
+    let y = rc.top + (rc.bottom - rc.top) / 2;
+    x >= bounds.left && x < bounds.right && y >= bounds.top && y < bounds.bottom
+}
+
+fn window_on_monitor(win: &WindowCandidate, bounds: RECT) -> bool {
+    rect_covers_bounds(win.rect, bounds) || rect_center_in_bounds(win.rect, bounds)
+}
+
+/// Decides which real application window governs `bounds` and whether that monitor is in
+/// fullscreen. If `fg` is a real application window on this monitor, it decides; otherwise
+/// (focus is elsewhere, or nothing useful is in front), the topmost real application window
+/// on this monitor in top-to-bottom `z_order` decides.
+fn decide_monitor_fullscreen(
+    bounds: RECT,
+    fg: Option<&WindowCandidate>,
+    z_order: &[WindowCandidate],
+) -> FullscreenDecision {
+    if let Some(fg_win) = fg {
+        if is_real_app_window(fg_win) && window_on_monitor(fg_win, bounds) {
+            return FullscreenDecision {
+                deciding_hwnd: fg_win.hwnd,
+                fullscreen: rect_covers_bounds(fg_win.rect, bounds),
+            };
+        }
+    }
+
+    for win in z_order {
+        if is_real_app_window(win) && window_on_monitor(win, bounds) {
+            return FullscreenDecision {
+                deciding_hwnd: win.hwnd,
+                fullscreen: rect_covers_bounds(win.rect, bounds),
+            };
+        }
+    }
+
+    FullscreenDecision {
+        deciding_hwnd: 0,
+        fullscreen: false,
+    }
+}
+
+/// Inspects a Win32 top-level window into a `WindowCandidate`, short-circuiting before
+/// DWM/process queries whenever cheap checks already disqualify it.
+/// Must never be called while holding `bars_lock()`.
+fn inspect_window_candidate(
+    target: HWND,
+    own_hwnds: &HashSet<isize>,
+    own_pid: u32,
+) -> Option<WindowCandidate> {
+    if target.0.is_null() {
+        return None;
+    }
+    let raw = target.0 as isize;
+    if own_hwnds.contains(&raw) {
+        return None;
+    }
+    if !unsafe { IsWindowVisible(target).as_bool() } || unsafe { IsIconic(target).as_bool() } {
+        return None;
+    }
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(target, &mut rect) }.is_err() {
+        return None;
+    }
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return None;
+    }
+    let ex_style = unsafe { GetWindowLongPtrW(target, GWL_EXSTYLE) } as u32;
+    if is_overlay_ex_style(ex_style) {
+        return None;
+    }
+    let class = window_class_name(target);
+    if is_shell_window_class(&class) || is_overlay_window_class(&class) {
+        return None;
+    }
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(target, Some(&mut pid));
+    }
+    if pid != 0 && pid == own_pid {
+        return None;
+    }
+    if is_window_cloaked(target) {
+        return None;
+    }
+    let process = if pid != 0 {
+        crate::active_window::process_stem(pid)
+    } else {
+        String::new()
+    };
+    Some(WindowCandidate {
+        hwnd: raw,
+        is_own: false,
+        visible: true,
+        minimized: false,
+        cloaked: false,
+        rect,
+        ex_style,
+        class,
+        process,
+    })
+}
+
+/// Enumerates top-level windows in top-to-bottom Win32 z-order until every monitor rect in
+/// `bounds_list` has found its topmost qualifying real application window.
+/// Must never be called while holding `bars_lock()`.
+fn enumerate_top_windows_for_bounds(
+    bounds_list: &[RECT],
+    own_hwnds: &HashSet<isize>,
+    own_pid: u32,
+) -> Vec<WindowCandidate> {
+    if bounds_list.is_empty() {
+        return Vec::new();
+    }
+
+    struct EnumState<'a> {
+        own_hwnds: &'a HashSet<isize>,
+        own_pid: u32,
+        bounds_list: &'a [RECT],
+        resolved: Vec<bool>,
+        candidates: Vec<WindowCandidate>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = &mut *(lparam.0 as *mut EnumState<'_>);
+        let Some(cand) = inspect_window_candidate(hwnd, state.own_hwnds, state.own_pid) else {
+            return BOOL(1);
+        };
+        if !is_real_app_window(&cand) {
+            return BOOL(1);
+        }
+        let mut matched_any = false;
+        for (i, &bounds) in state.bounds_list.iter().enumerate() {
+            if !state.resolved[i] && window_on_monitor(&cand, bounds) {
+                state.resolved[i] = true;
+                matched_any = true;
+            }
+        }
+        if matched_any {
+            state.candidates.push(cand);
+            if state.resolved.iter().all(|&done| done) {
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut state = EnumState {
+        own_hwnds,
+        own_pid,
+        bounds_list,
+        resolved: vec![false; bounds_list.len()],
+        candidates: Vec::with_capacity(bounds_list.len()),
+    };
+    let _ = unsafe { EnumWindows(Some(enum_proc), LPARAM(&mut state as *mut _ as isize)) };
+    state.candidates
 }
 
 /// Explorer broadcasts ABN_FULLSCREENAPP to every registered AppBar regardless of monitor.
@@ -1636,29 +2145,6 @@ fn abn_should_show(entering: bool, still_covered: bool) -> bool {
     !entering && !still_covered
 }
 
-/// The shell sends ABN_FULLSCREENAPP only when the fullscreen app appears, not when it
-/// regains focus, so focus changes have to hide as well as show.
-fn next_fullscreen(
-    current: bool,
-    fg_covers: bool,
-    fg_on_monitor: bool,
-    remembered_covers: bool,
-) -> bool {
-    fg_covers || (!fg_on_monitor && current && remembered_covers)
-}
-
-fn is_window_on_bounds(target: HWND, bounds: RECT) -> bool {
-    if target.0.is_null() {
-        return false;
-    }
-    let mut rc = RECT::default();
-    if unsafe { GetWindowRect(target, &mut rc) }.is_err() {
-        return false;
-    }
-    let (x, y) = ((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2);
-    x >= bounds.left && x < bounds.right && y >= bounds.top && y < bounds.bottom
-}
-
 /// Maximized with a title bar. A maximized borderless window is still worth logging.
 fn is_ordinary_maximized(style: u32) -> bool {
     style & WS_MAXIMIZE.0 != 0 && style & WS_CAPTION.0 == WS_CAPTION.0
@@ -1672,10 +2158,7 @@ fn log_near_fullscreen_once(target: HWND, work: RECT, own_hwnds: &HashSet<isize>
         return;
     }
     let class = window_class_name(target);
-    if matches!(
-        class.as_str(),
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-    ) {
+    if is_shell_window_class(&class) || is_overlay_window_class(&class) {
         return;
     }
     if is_window_cloaked(target) {
@@ -1716,12 +2199,24 @@ struct BarFullscreenSnapshot {
     bounds: RECT,
     work: RECT,
     fullscreen: bool,
-    fullscreen_hwnd: isize,
 }
 
 fn snapshot_bars_for_fullscreen() -> (Vec<BarFullscreenSnapshot>, HashSet<isize>) {
-    let map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
-    let mut own: HashSet<isize> = map.keys().copied().collect();
+    let (snaps, mut own) = {
+        let map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
+        let own: HashSet<isize> = map.keys().copied().collect();
+        let snaps = map
+            .values()
+            .map(|e| BarFullscreenSnapshot {
+                hwnd: e.hwnd,
+                monitor_name: e.monitor_name.clone(),
+                bounds: e.bounds,
+                work: e.work,
+                fullscreen: e.fullscreen,
+            })
+            .collect();
+        (snaps, own)
+    };
     let host = HOST_HWND.load(Ordering::SeqCst);
     if host != 0 {
         own.insert(host);
@@ -1729,17 +2224,6 @@ fn snapshot_bars_for_fullscreen() -> (Vec<BarFullscreenSnapshot>, HashSet<isize>
     for widgets_hwnd in crate::widgets::all_hwnds() {
         own.insert(widgets_hwnd);
     }
-    let snaps = map
-        .values()
-        .map(|e| BarFullscreenSnapshot {
-            hwnd: e.hwnd,
-            monitor_name: e.monitor_name.clone(),
-            bounds: e.bounds,
-            work: e.work,
-            fullscreen: e.fullscreen,
-            fullscreen_hwnd: e.fullscreen_hwnd,
-        })
-        .collect();
     (snaps, own)
 }
 
@@ -1748,50 +2232,96 @@ fn evaluate_foreground(hint: HWND, via: &'static str) {
 
     let fg = unsafe { GetForegroundWindow() };
     let target = if !fg.0.is_null() { fg } else { hint };
-    // Explorer's helper window takes focus for a few ms during window switches; it says
-    // nothing about what is on screen.
-    if target.0.is_null() || window_class_name(target) == "ApplicationManager_DesktopShellWindow" {
-        return;
-    }
-    // Leave bars as they were, so snipping a fullscreen video does not bring them back.
-    if is_capture_tool_window(target) {
-        return;
-    }
 
-    if via == "foreground" {
-        crate::active_window::on_foreground(target);
-    }
+    if !target.0.is_null() {
+        // Explorer's helper window takes focus for a few ms during window switches; it says
+        // nothing about what is on screen.
+        if window_class_name(target) == "ApplicationManager_DesktopShellWindow" {
+            if via == "foreground" {
+                return;
+            }
+        } else {
+            // Leave bars as they were, so snipping a fullscreen video does not bring them back.
+            if is_capture_tool_window(target) {
+                return;
+            }
 
-    retarget_location_hook(target);
+            if via == "foreground" {
+                crate::active_window::on_foreground(target);
+            }
+
+            retarget_location_hook(target);
+        }
+    }
 
     if bars.is_empty() {
+        retarget_top_window_watchers(&[]);
         return;
     }
 
-    for bar in bars {
-        let covers = is_window_fullscreen_on_bounds(target, bar.bounds, &own_hwnds);
-        let fg_on_mon = is_window_on_bounds(target, bar.bounds);
+    let own_pid = unsafe { GetCurrentProcessId() };
+    let fg_candidate = if target.0.is_null() {
+        None
+    } else {
+        inspect_window_candidate(target, &own_hwnds, own_pid)
+    };
 
-        if covers {
-            let mut map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(entry) = map.get_mut(&bar.hwnd) {
-                entry.fullscreen_hwnd = target.0 as isize;
-            }
-        } else if fg_on_mon {
+    let undecided_bounds: Vec<RECT> = bars
+        .iter()
+        .filter(|bar| {
+            !fg_candidate
+                .as_ref()
+                .is_some_and(|w| is_real_app_window(w) && window_on_monitor(w, bar.bounds))
+        })
+        .map(|bar| bar.bounds)
+        .collect();
+
+    let z_order = if undecided_bounds.is_empty() {
+        Vec::new()
+    } else {
+        enumerate_top_windows_for_bounds(&undecided_bounds, &own_hwnds, own_pid)
+    };
+
+    let mut deciding_hwnds = Vec::with_capacity(bars.len());
+    for bar in bars {
+        let decision = decide_monitor_fullscreen(bar.bounds, fg_candidate.as_ref(), &z_order);
+        let decided_by_fg = decision.deciding_hwnd != 0
+            && fg_candidate
+                .as_ref()
+                .is_some_and(|w| w.hwnd == decision.deciding_hwnd);
+
+        if !decision.fullscreen && decided_by_fg {
             log_near_fullscreen_once(target, bar.work, &own_hwnds);
         }
 
-        let remembered = if covers {
-            target
-        } else {
-            HWND(bar.fullscreen_hwnd as *mut c_void)
-        };
-        let remembered_covers = is_window_fullscreen_on_bounds(remembered, bar.bounds, &own_hwnds);
-        let next = next_fullscreen(bar.fullscreen, covers, fg_on_mon, remembered_covers);
-        if next != bar.fullscreen {
-            set_bar_fullscreen(HWND(bar.hwnd as *mut c_void), next, via, target);
+        {
+            let mut map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = map.get_mut(&bar.hwnd) {
+                entry.deciding_hwnd = decision.deciding_hwnd;
+            }
+        }
+
+        if decision.deciding_hwnd != 0 {
+            deciding_hwnds.push(decision.deciding_hwnd);
+        }
+
+        if decision.fullscreen != bar.fullscreen {
+            let subject = if decision.deciding_hwnd != 0 {
+                HWND(decision.deciding_hwnd as *mut c_void)
+            } else {
+                target
+            };
+            let effective_via = if decided_by_fg { via } else { "zorder" };
+            set_bar_fullscreen(
+                HWND(bar.hwnd as *mut c_void),
+                decision.fullscreen,
+                effective_via,
+                subject,
+            );
         }
     }
+
+    retarget_top_window_watchers(&deciding_hwnds);
 }
 
 unsafe extern "system" fn foreground_event_proc(
@@ -1836,7 +2366,7 @@ fn handle_taskbar_created() {
                 entry.registered_edge = None;
                 entry.registered = false;
                 entry.fullscreen = false;
-                entry.fullscreen_hwnd = 0;
+                entry.deciding_hwnd = 0;
                 (entry.hwnd, entry.monitor_name.clone())
             })
             .collect()
@@ -1859,6 +2389,7 @@ fn handle_taskbar_created() {
         crate::island::reposition();
     }
 
+    check_foreground();
     crate::widgets::on_shell_restarted();
 }
 
@@ -1868,15 +2399,10 @@ fn handle_workarea_change() {
         map.keys().copied().collect()
     };
 
-    if hwnds.is_empty() {
-        crate::island::reposition_if_moved();
-        crate::widgets::on_display_or_workarea_changed();
-        return;
-    }
-
     for raw_hwnd in hwnds {
         reposition_bar(HWND(raw_hwnd as *mut c_void), false);
     }
+    crate::island::reposition_if_moved();
     crate::widgets::on_display_or_workarea_changed();
 }
 
@@ -1961,37 +2487,55 @@ unsafe extern "system" fn bar_subclass_proc(
                     return LRESULT(0);
                 }
 
+                let own_pid = GetCurrentProcessId();
+                let fg_cand = inspect_window_candidate(fg, &own_hwnds, own_pid);
+                let fg_real = fg_cand.as_ref().filter(|w| is_real_app_window(w));
                 let fg_covers_this =
-                    is_window_fullscreen_on_bounds(fg, this_bar.bounds, &own_hwnds);
-                let fg_on_this = is_window_on_bounds(fg, this_bar.bounds);
+                    fg_real.is_some_and(|w| rect_covers_bounds(w.rect, this_bar.bounds));
+                let fg_on_this =
+                    fg_real.is_some_and(|w| window_on_monitor(w, this_bar.bounds));
                 // Check all connected monitors (not only those hosting a bar) so a fullscreen app
                 // on a barless secondary monitor does not hide the primary bar or Island.
-                let fg_covers_any_other = monitor::enumerate_monitors().iter().any(|other| {
-                    other.name != this_bar.monitor_name
-                        && is_window_fullscreen_on_bounds(fg, other.bounds, &own_hwnds)
+                let fg_covers_any_other = fg_real.is_some_and(|w| {
+                    monitor::enumerate_monitors().iter().any(|other| {
+                        other.name != this_bar.monitor_name
+                            && rect_covers_bounds(w.rect, other.bounds)
+                    })
                 });
-                let remembered = HWND(this_bar.fullscreen_hwnd as *mut c_void);
-                let remembered_covers =
-                    is_window_fullscreen_on_bounds(remembered, this_bar.bounds, &own_hwnds);
-
                 if entering {
                     if abn_entering_applies_to_bar(
                         fg_covers_this,
                         fg_on_this,
                         fg_covers_any_other,
                     ) {
-                        if fg_covers_this {
+                        if let Some(fg_win) = fg_real {
                             let mut map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
                             if let Some(entry) = map.get_mut(&key) {
-                                entry.fullscreen_hwnd = fg.0 as isize;
+                                entry.deciding_hwnd = fg_win.hwnd;
                             }
                         }
                         if !this_bar.fullscreen {
                             set_bar_fullscreen(hwnd, true, "abn", fg);
                         }
+                        if fg_real.is_some() {
+                            refresh_top_window_watchers_from_bars();
+                        }
                     }
                 } else if this_bar.fullscreen {
-                    let still_covered = fg_covers_this || remembered_covers;
+                    let z_order = if fg_on_this {
+                        Vec::new()
+                    } else {
+                        enumerate_top_windows_for_bounds(&[this_bar.bounds], &own_hwnds, own_pid)
+                    };
+                    let decision =
+                        decide_monitor_fullscreen(this_bar.bounds, fg_cand.as_ref(), &z_order);
+                    let still_covered = decision.fullscreen;
+                    {
+                        let mut map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
+                        if let Some(entry) = map.get_mut(&key) {
+                            entry.deciding_hwnd = decision.deciding_hwnd;
+                        }
+                    }
                     if abn_should_show(entering, still_covered) {
                         set_bar_fullscreen(hwnd, false, "abn", fg);
                     } else {
@@ -2000,6 +2544,7 @@ unsafe extern "system" fn bar_subclass_proc(
                             hwnd.0 as usize
                         ));
                     }
+                    refresh_top_window_watchers_from_bars();
                 }
             }
             other => {
@@ -2045,11 +2590,16 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{
-        abn_entering_applies_to_bar, abn_should_show, bars_lock, filter_bar_monitors,
-        finalize_bar_rect, is_capture_tool, is_foreground_window_move, is_ordinary_maximized,
-        next_fullscreen, plan_bar_reconcile, plan_bar_reconcile_for_mode, primary_bar_rect,
-        propose_bar_rect, skip_if_rect_unchanged, BarAdd, BarEntry, BarMonitorsMode, BarMove,
-        ExistingBar, ReconcilePlan,
+        abn_entering_applies_to_bar, abn_should_show, bars_lock, decide_monitor_fullscreen,
+        filter_bar_monitors, finalize_bar_rect, is_capture_tool, is_foreground_window_move,
+        is_ordinary_maximized, is_real_app_window, is_tracked_top_window_event,
+        is_window_lifecycle_event, plan_bar_reconcile, plan_bar_reconcile_for_mode,
+        primary_bar_rect, propose_bar_rect, skip_if_rect_unchanged, BarAdd, BarEntry,
+        BarMonitorsMode, BarMove, ExistingBar, FullscreenDecision, ReconcilePlan, WindowCandidate,
+        EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
+        EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
+        WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT,
     };
     use crate::config::{BarConfig, BarEdge, MonitorBarOverride};
     use crate::monitor::MonitorInfo;
@@ -2191,13 +2741,387 @@ mod tests {
         assert_eq!(finalize_bar_rect(RECT::default(), bounds, BarEdge::Right, t), (right, true));
     }
 
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    fn app_win(hwnd: isize, r: RECT, class: &str, process: &str) -> WindowCandidate {
+        WindowCandidate {
+            hwnd,
+            is_own: false,
+            visible: true,
+            minimized: false,
+            cloaked: false,
+            rect: r,
+            ex_style: 0,
+            class: class.to_string(),
+            process: process.to_string(),
+        }
+    }
+
     #[test]
-    fn fullscreen_follows_foreground_like_the_taskbar() {
-        assert!(next_fullscreen(false, true, true, true));
-        assert!(!next_fullscreen(true, false, true, true));
-        assert!(next_fullscreen(true, false, false, true));
-        assert!(!next_fullscreen(true, false, false, false));
-        assert!(!next_fullscreen(false, false, false, true));
+    fn two_monitor_fullscreen_sequence_re_hides_when_covering_terminal_leaves() {
+        let primary = rect(0, 0, 1920, 1080);
+        let secondary = rect(1920, 0, 3840, 1080);
+
+        // Real overlays present at the top of z-order covering the entire primary monitor.
+        let handwriting = WindowCandidate {
+            ex_style: 0x0a08_00a8, // topmost | tool | transparent | layered | composited | noactivate
+            ..app_win(0x10, primary, "ShellHandwritingCanvas_1234", "TextInputHost")
+        };
+        let core_uncloaked = app_win(0x11, primary, "Windows.UI.Core.CoreWindow", "SearchHost");
+        let core_cloaked = WindowCandidate {
+            cloaked: true,
+            ..app_win(0x12, primary, "Windows.UI.Core.CoreWindow", "ShellExperienceHost")
+        };
+        let margin_bar = WindowCandidate {
+            is_own: true,
+            ex_style: WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0,
+            ..app_win(0x13, rect(0, 0, 1920, 38), "WRY_WINDOW", "margin-core")
+        };
+
+        let browser_fs = app_win(0x100, primary, "Chrome_WidgetWin_1", "chrome");
+        let terminal = app_win(
+            0x200,
+            rect(200, 120, 1200, 820),
+            "CASCADIA_HOSTING_WINDOW_CLASS",
+            "WindowsTerminal",
+        );
+        let secondary_app = app_win(0x300, rect(2020, 80, 3600, 980), "Chrome_WidgetWin_1", "code");
+
+        // 1. Browser in fullscreen video on primary: hidden.
+        let z1 = vec![
+            handwriting.clone(),
+            core_uncloaked.clone(),
+            core_cloaked.clone(),
+            margin_bar.clone(),
+            browser_fs.clone(),
+        ];
+        assert_eq!(
+            decide_monitor_fullscreen(primary, Some(&browser_fs), &z1),
+            FullscreenDecision {
+                deciding_hwnd: browser_fs.hwnd,
+                fullscreen: true,
+            }
+        );
+
+        // 2. Normal windowed terminal takes focus on primary: shown.
+        let z2 = vec![
+            handwriting.clone(),
+            core_uncloaked.clone(),
+            core_cloaked.clone(),
+            margin_bar.clone(),
+            terminal.clone(),
+            browser_fs.clone(),
+        ];
+        assert_eq!(
+            decide_monitor_fullscreen(primary, Some(&terminal), &z2),
+            FullscreenDecision {
+                deciding_hwnd: terminal.hwnd,
+                fullscreen: false,
+            }
+        );
+
+        // 3a. Focus moves to secondary while terminal is still open on primary: bar stays shown.
+        let z3a = vec![
+            handwriting.clone(),
+            core_uncloaked.clone(),
+            core_cloaked.clone(),
+            margin_bar.clone(),
+            secondary_app.clone(),
+            terminal.clone(),
+            browser_fs.clone(),
+        ];
+        assert_eq!(
+            decide_monitor_fullscreen(primary, Some(&secondary_app), &z3a),
+            FullscreenDecision {
+                deciding_hwnd: terminal.hwnd,
+                fullscreen: false,
+            }
+        );
+        assert_eq!(
+            decide_monitor_fullscreen(secondary, Some(&secondary_app), &z3a),
+            FullscreenDecision {
+                deciding_hwnd: secondary_app.hwnd,
+                fullscreen: false,
+            }
+        );
+
+        // 3b. Terminal closes while focus stays on secondary: fullscreen video is now topmost on primary -> hidden.
+        let z3b = vec![
+            handwriting.clone(),
+            core_uncloaked.clone(),
+            core_cloaked.clone(),
+            margin_bar.clone(),
+            secondary_app.clone(),
+            browser_fs.clone(),
+        ];
+        assert_eq!(
+            decide_monitor_fullscreen(primary, Some(&secondary_app), &z3b),
+            FullscreenDecision {
+                deciding_hwnd: browser_fs.hwnd,
+                fullscreen: true,
+            }
+        );
+
+        // 3c. Terminal is minimized instead of closed while focus stays on secondary -> hidden.
+        let terminal_min = WindowCandidate {
+            minimized: true,
+            ..terminal.clone()
+        };
+        let z3c = vec![
+            handwriting.clone(),
+            core_uncloaked.clone(),
+            margin_bar.clone(),
+            secondary_app.clone(),
+            terminal_min,
+            browser_fs.clone(),
+        ];
+        assert_eq!(
+            decide_monitor_fullscreen(primary, Some(&secondary_app), &z3c),
+            FullscreenDecision {
+                deciding_hwnd: browser_fs.hwnd,
+                fullscreen: true,
+            }
+        );
+
+        // 3d. Terminal is moved to secondary while focus stays on secondary -> hidden on primary.
+        let terminal_on_sec = WindowCandidate {
+            rect: rect(2100, 120, 3100, 820),
+            ..terminal
+        };
+        let z3d = vec![
+            handwriting.clone(),
+            core_uncloaked.clone(),
+            margin_bar.clone(),
+            secondary_app.clone(),
+            terminal_on_sec,
+            browser_fs.clone(),
+        ];
+        assert_eq!(
+            decide_monitor_fullscreen(primary, Some(&secondary_app), &z3d),
+            FullscreenDecision {
+                deciding_hwnd: browser_fs.hwnd,
+                fullscreen: true,
+            }
+        );
+
+        // 4. Browser exits fullscreen while focus remains on secondary -> bar shown again.
+        let browser_windowed = WindowCandidate {
+            rect: rect(100, 60, 1600, 960),
+            ..browser_fs
+        };
+        let z4 = vec![
+            handwriting,
+            core_uncloaked,
+            margin_bar,
+            secondary_app.clone(),
+            browser_windowed.clone(),
+        ];
+        assert_eq!(
+            decide_monitor_fullscreen(primary, Some(&secondary_app), &z4),
+            FullscreenDecision {
+                deciding_hwnd: browser_windowed.hwnd,
+                fullscreen: false,
+            }
+        );
+    }
+
+    #[test]
+    fn overlays_shell_and_hidden_windows_never_count_either_way() {
+        let primary = rect(0, 0, 1920, 1080);
+        let small = rect(20, 20, 260, 100);
+        let normal_term = app_win(
+            0x200,
+            rect(150, 100, 1100, 800),
+            "CASCADIA_HOSTING_WINDOW_CLASS",
+            "WindowsTerminal",
+        );
+        let video_fs = app_win(0x300, primary, "Chrome_WidgetWin_1", "chrome");
+
+        let overlays_full: Vec<WindowCandidate> = vec![
+            WindowCandidate {
+                ex_style: 0x0a08_00a8,
+                ..app_win(0x1, primary, "ShellHandwritingCanvas0001", "TextInputHost")
+            },
+            app_win(0x2, primary, "Windows.UI.Core.CoreWindow", "SearchHost"),
+            WindowCandidate {
+                cloaked: true,
+                ..app_win(0x3, primary, "Windows.UI.Core.CoreWindow", "StartMenuExperienceHost")
+            },
+            WindowCandidate {
+                ex_style: WS_EX_TOPMOST.0 | WS_EX_TRANSPARENT.0 | WS_EX_TOOLWINDOW.0,
+                ..app_win(0x4, primary, "HudOverlay", "fpshud")
+            },
+            WindowCandidate {
+                ex_style: WS_EX_TOPMOST.0 | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0 | WS_EX_APPWINDOW.0,
+                ..app_win(0x5, primary, "GameHud", "someoverlay")
+            },
+            WindowCandidate {
+                ex_style: WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0,
+                ..app_win(0x6, primary, "OsdWindow", "osd")
+            },
+            app_win(0x7, primary, "CEF-OSC-WIDGET", "NVIDIA Share"),
+            app_win(0x8, primary, "ApplicationFrameWindow", "GameBar"),
+            app_win(0x9, primary, "CaptureWindow", "ScreenClippingHost"),
+            app_win(0xa, primary, "Progman", "explorer"),
+            app_win(0xb, primary, "WorkerW", "explorer"),
+            app_win(0xc, primary, "Shell_TrayWnd", "explorer"),
+            WindowCandidate {
+                visible: false,
+                ..app_win(0xd, primary, "HiddenApp", "app")
+            },
+            WindowCandidate {
+                cloaked: true,
+                ..app_win(0xe, primary, "CloakedApp", "app")
+            },
+            WindowCandidate {
+                is_own: true,
+                ..app_win(0xf, primary, "MarginOverlay", "margin-core")
+            },
+        ];
+
+        for ov in &overlays_full {
+            assert!(!is_real_app_window(ov), "overlay/non-real must be skipped: {ov:?}");
+        }
+
+        // Fullscreen-sized overlays over empty desktop -> NOT fullscreen.
+        assert_eq!(
+            decide_monitor_fullscreen(primary, None, &overlays_full),
+            FullscreenDecision {
+                deciding_hwnd: 0,
+                fullscreen: false,
+            }
+        );
+
+        // Fullscreen-sized overlays over a normal window (even if an overlay is foreground) -> NOT fullscreen.
+        let mut with_term = overlays_full.clone();
+        with_term.push(normal_term.clone());
+        assert_eq!(
+            decide_monitor_fullscreen(primary, Some(&overlays_full[0]), &with_term),
+            FullscreenDecision {
+                deciding_hwnd: normal_term.hwnd,
+                fullscreen: false,
+            }
+        );
+
+        // Small overlays above a fullscreen video (including as foreground) -> STILL fullscreen.
+        let mut small_overlays_over_fs: Vec<WindowCandidate> = overlays_full
+            .iter()
+            .map(|ov| WindowCandidate {
+                rect: small,
+                ..ov.clone()
+            })
+            .collect();
+        small_overlays_over_fs.push(video_fs.clone());
+        assert_eq!(
+            decide_monitor_fullscreen(
+                primary,
+                Some(&small_overlays_over_fs[3]),
+                &small_overlays_over_fs,
+            ),
+            FullscreenDecision {
+                deciding_hwnd: video_fs.hwnd,
+                fullscreen: true,
+            }
+        );
+    }
+
+    #[test]
+    fn real_topmost_maximized_uwp_spanning_and_neighbor_bleed_behave_accurately() {
+        let primary = rect(0, 0, 1920, 1080);
+        let secondary = rect(1920, 0, 3840, 1080);
+
+        // Borderless fullscreen game with WS_EX_TOPMOST (not transparent/tool/noactivate) counts.
+        let topmost_fs = WindowCandidate {
+            ex_style: WS_EX_TOPMOST.0 | WS_EX_APPWINDOW.0,
+            ..app_win(0x401, primary, "UnityWndClass", "game")
+        };
+        assert_eq!(
+            decide_monitor_fullscreen(primary, None, std::slice::from_ref(&topmost_fs)),
+            FullscreenDecision {
+                deciding_hwnd: topmost_fs.hwnd,
+                fullscreen: true,
+            }
+        );
+
+        // Real always-on-top app above fullscreen video counts as non-fullscreen when focus is elsewhere.
+        let ontop_term = WindowCandidate {
+            ex_style: WS_EX_TOPMOST.0,
+            ..app_win(0x402, rect(100, 100, 900, 700), "CASCADIA_HOSTING_WINDOW_CLASS", "WindowsTerminal")
+        };
+        assert_eq!(
+            decide_monitor_fullscreen(primary, None, &[ontop_term.clone(), topmost_fs.clone()]),
+            FullscreenDecision {
+                deciding_hwnd: ontop_term.hwnd,
+                fullscreen: false,
+            }
+        );
+
+        // Ordinary maximized window fits inside work area (below top AppBar) -> real app, not fullscreen.
+        let maximized = app_win(0x403, rect(-8, 30, 1928, 1040), "Chrome_WidgetWin_1", "chrome");
+        assert_eq!(
+            decide_monitor_fullscreen(primary, Some(&maximized), &[maximized.clone(), topmost_fs.clone()]),
+            FullscreenDecision {
+                deciding_hwnd: maximized.hwnd,
+                fullscreen: false,
+            }
+        );
+
+        // Real UWP app (ApplicationFrameWindow) counts.
+        let uwp = app_win(0x404, primary, "ApplicationFrameWindow", "ApplicationFrameHost");
+        assert_eq!(
+            decide_monitor_fullscreen(primary, Some(&uwp), std::slice::from_ref(&uwp)),
+            FullscreenDecision {
+                deciding_hwnd: uwp.hwnd,
+                fullscreen: true,
+            }
+        );
+
+        // Multi-monitor spanning fullscreen covers both monitors.
+        let spanning = app_win(0x405, rect(0, 0, 3840, 1080), "SDL_app", "sim");
+        assert!(decide_monitor_fullscreen(primary, Some(&spanning), std::slice::from_ref(&spanning)).fullscreen);
+        assert!(decide_monitor_fullscreen(secondary, Some(&spanning), std::slice::from_ref(&spanning)).fullscreen);
+
+        // Maximized window on secondary whose 8px DWM frame bleeds into primary does NOT affect primary.
+        let sec_max_bleed = app_win(0x406, rect(1912, -8, 3848, 1040), "Chrome_WidgetWin_1", "chrome");
+        assert_eq!(
+            decide_monitor_fullscreen(
+                primary,
+                Some(&sec_max_bleed),
+                &[sec_max_bleed.clone(), topmost_fs.clone()],
+            ),
+            FullscreenDecision {
+                deciding_hwnd: topmost_fs.hwnd,
+                fullscreen: true,
+            }
+        );
+    }
+
+    #[test]
+    fn lifecycle_and_top_window_event_filters_match_only_relevant_window_events() {
+        assert!(is_window_lifecycle_event(EVENT_SYSTEM_MOVESIZEEND, 0, 0, 0x100));
+        assert!(is_window_lifecycle_event(EVENT_SYSTEM_MINIMIZESTART, 0, 0, 0x100));
+        assert!(is_window_lifecycle_event(EVENT_SYSTEM_MINIMIZEEND, 0, 0, 0x100));
+        assert!(!is_window_lifecycle_event(EVENT_SYSTEM_MOVESIZEEND, -9, 0, 0x100));
+        assert!(!is_window_lifecycle_event(EVENT_SYSTEM_MOVESIZEEND, 0, 1, 0x100));
+        assert!(!is_window_lifecycle_event(EVENT_SYSTEM_MOVESIZEEND, 0, 0, 0));
+
+        let tracked = |h: isize| h == 0x200;
+        assert!(is_tracked_top_window_event(EVENT_OBJECT_DESTROY, 0, 0, 0x200, tracked));
+        assert!(is_tracked_top_window_event(EVENT_OBJECT_HIDE, 0, 0, 0x200, tracked));
+        assert!(is_tracked_top_window_event(EVENT_OBJECT_LOCATIONCHANGE, 0, 0, 0x200, tracked));
+        assert!(is_tracked_top_window_event(EVENT_OBJECT_CLOAKED, 0, 0, 0x200, tracked));
+        // Untracked HWND, non-window object, child element, or EVENT_OBJECT_SHOW (0x8002) ignored.
+        assert!(!is_tracked_top_window_event(EVENT_OBJECT_DESTROY, 0, 0, 0x300, tracked));
+        assert!(!is_tracked_top_window_event(EVENT_OBJECT_DESTROY, -9, 0, 0x200, tracked));
+        assert!(!is_tracked_top_window_event(EVENT_OBJECT_DESTROY, 0, 2, 0x200, tracked));
+        assert!(!is_tracked_top_window_event(0x8002, 0, 0, 0x200, tracked));
     }
 
     #[test]
@@ -2273,7 +3197,7 @@ mod tests {
                     last_rect: Some(rc),
                     repositioning: true,
                     fullscreen: false,
-                    fullscreen_hwnd: 0,
+                    deciding_hwnd: 0,
                 },
             );
         }
@@ -2706,7 +3630,7 @@ mod tests {
                         last_rect: None,
                         repositioning: false,
                         fullscreen: false,
-                        fullscreen_hwnd: 0,
+                        deciding_hwnd: 0,
                     },
                 );
             }

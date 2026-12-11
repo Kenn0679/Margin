@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -7,9 +8,10 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetWindowLongPtrW, KillTimer, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, GWL_EXSTYLE, SW_HIDE, WM_DPICHANGED, WM_NCDESTROY, WM_TIMER, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+    GetCursorPos, GetWindowLongPtrW, GetWindowRect, KillTimer, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, GWL_EXSTYLE, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, WINDOWPOS, WM_DPICHANGED, WM_NCDESTROY, WM_TIMER,
+    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
 };
 
 use crate::{appbar, focus, logger, monitor};
@@ -323,6 +325,137 @@ static STATE: Mutex<IslandState> = Mutex::new(IslandState {
     suspended: false,
 });
 
+thread_local! {
+    static DPI_CHANGE_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static POS_FIXING: Cell<bool> = const { Cell::new(false) };
+}
+
+struct DpiChangeGuard;
+
+impl DpiChangeGuard {
+    fn enter() -> Self {
+        DPI_CHANGE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for DpiChangeGuard {
+    fn drop(&mut self) {
+        DPI_CHANGE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+struct PosFixGuard;
+
+impl PosFixGuard {
+    fn try_enter() -> Option<Self> {
+        POS_FIXING.with(|flag| {
+            if flag.get() {
+                None
+            } else {
+                flag.set(true);
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for PosFixGuard {
+    fn drop(&mut self) {
+        POS_FIXING.with(|flag| flag.set(false));
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IslandPosClamp {
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+}
+
+fn is_valid_rect(rc: RECT) -> bool {
+    rc.right > rc.left && rc.bottom > rc.top
+}
+
+/// Returns whether `reposition_inner` must call `SetWindowPos`.
+/// True when forced, when target rect or DPI changed, or when the actual Win32 window rect
+/// drifted away from `target_rect` (e.g. nudged out of the AppBar strip after `SPI_SETWORKAREA`).
+fn should_reposition_island(
+    force: bool,
+    prev_rect: RECT,
+    prev_dpi: u32,
+    target_rect: RECT,
+    target_dpi: u32,
+    actual_rect: Option<RECT>,
+) -> bool {
+    force || target_rect != prev_rect || target_dpi != prev_dpi || actual_rect != Some(target_rect)
+}
+
+/// Pure decision for `WM_WINDOWPOSCHANGING`: keeps the Island pinned to `expected_rect` when
+/// Windows tries to nudge it out of the AppBar's reserved area (startup, Explorer restart,
+/// taskbar auto-hide toggle) without interfering with pure z-order/visibility updates,
+/// uninitialized state, or in-flight `WM_DPICHANGED` handling.
+fn clamp_island_windowpos(
+    expected_rect: RECT,
+    in_dpi_change: bool,
+    flags: SET_WINDOW_POS_FLAGS,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+) -> Option<IslandPosClamp> {
+    if in_dpi_change || !is_valid_rect(expected_rect) {
+        return None;
+    }
+
+    let moving = (flags & SWP_NOMOVE).0 == 0;
+    let sizing = (flags & SWP_NOSIZE).0 == 0;
+    if !moving && !sizing {
+        return None;
+    }
+
+    let exp_x = expected_rect.left;
+    let exp_y = expected_rect.top;
+    let exp_cx = expected_rect.right - expected_rect.left;
+    let exp_cy = expected_rect.bottom - expected_rect.top;
+
+    let next_x = if moving { exp_x } else { x };
+    let next_y = if moving { exp_y } else { y };
+    let next_cx = if sizing { exp_cx } else { cx };
+    let next_cy = if sizing { exp_cy } else { cy };
+
+    if next_x == x && next_y == y && next_cx == cx && next_cy == cy {
+        None
+    } else {
+        Some(IslandPosClamp {
+            x: next_x,
+            y: next_y,
+            cx: next_cx,
+            cy: next_cy,
+        })
+    }
+}
+
+/// Pure decision for the `WM_WINDOWPOSCHANGED` backstop (catches external moves that bypassed
+/// `WM_WINDOWPOSCHANGING`, e.g. via `SWP_NOSENDCHANGING`).
+fn should_restore_island_rect_after_change(
+    expected_rect: RECT,
+    in_dpi_change: bool,
+    pos_fixing: bool,
+    actual_rect: Option<RECT>,
+) -> bool {
+    if in_dpi_change || pos_fixing || !is_valid_rect(expected_rect) {
+        return false;
+    }
+    actual_rect.is_some_and(|actual| actual != expected_rect)
+}
+
+fn get_window_rect(hwnd: HWND) -> Option<RECT> {
+    let mut rc = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rc) }.ok().map(|()| rc)
+}
+
 /// Physical rect of the transparent island window: centred horizontally and flush with
 /// the very top edge (`bounds.top`) of the primary monitor for every bar edge.
 fn compute_island_rect(mon: &monitor::MonitorInfo) -> RECT {
@@ -348,7 +481,6 @@ pub fn init(app: AppHandle, hwnd: HWND) {
     if let Ok(mut guard) = STATE.lock() {
         guard.click_through = true;
     }
-    reposition();
 
     let installed = unsafe {
         SetWindowSubclass(hwnd, Some(island_subclass_proc), ISLAND_SUBCLASS_ID, 0).as_bool()
@@ -356,6 +488,8 @@ pub fn init(app: AppHandle, hwnd: HWND) {
     if !installed {
         logger::error("island::init: SetWindowSubclass failed");
     }
+
+    reposition();
 
     let timer_res = unsafe { SetTimer(hwnd, ISLAND_TIMER_ID, POLL_FAR_MS, None) };
     if timer_res == 0 {
@@ -394,11 +528,19 @@ fn reposition_inner(force: bool) {
         .map(|g| (g.window_rect, g.dpi))
         .unwrap_or((RECT::default(), 0));
     let new_rect = compute_island_rect(&mon);
-    if !force && new_rect == prev_rect && mon.dpi == prev_dpi {
+    let actual_rect = get_window_rect(hwnd);
+    if !should_reposition_island(force, prev_rect, prev_dpi, new_rect, mon.dpi, actual_rect) {
         if !appbar::primary_is_fullscreen() {
             appbar::ensure_bars_below_island();
         }
         return;
+    }
+
+    // Publish the authoritative target rect BEFORE SetWindowPos so WM_WINDOWPOSCHANGING /
+    // WM_WINDOWPOSCHANGED on this call accept the new geometry without fighting it.
+    if let Ok(mut guard) = STATE.lock() {
+        guard.window_rect = new_rect;
+        guard.dpi = mon.dpi;
     }
 
     let width_px = new_rect.right - new_rect.left;
@@ -417,17 +559,16 @@ fn reposition_inner(force: bool) {
             flags,
         )
     } {
+        if let Ok(mut guard) = STATE.lock() {
+            guard.window_rect = prev_rect;
+            guard.dpi = prev_dpi;
+        }
         logger::error(format!("island::reposition: SetWindowPos failed: {e}"));
         return;
     }
 
     if !fullscreen {
         appbar::ensure_bars_below_island();
-    }
-
-    if let Ok(mut guard) = STATE.lock() {
-        guard.window_rect = new_rect;
-        guard.dpi = mon.dpi;
     }
 
     logger::info(format!(
@@ -597,6 +738,77 @@ fn on_timer_tick(hwnd: HWND) {
     }
 }
 
+fn clamp_island_windowpos_changing(lparam: LPARAM) {
+    if lparam.0 == 0 {
+        return;
+    }
+    let expected = STATE
+        .lock()
+        .map(|g| g.window_rect)
+        .unwrap_or_default();
+    let in_dpi_change = DPI_CHANGE_DEPTH.with(|d| d.get() > 0);
+    let wp = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
+
+    if let Some(clamped) =
+        clamp_island_windowpos(expected, in_dpi_change, wp.flags, wp.x, wp.y, wp.cx, wp.cy)
+    {
+        let (orig_x, orig_y, orig_cx, orig_cy) = (wp.x, wp.y, wp.cx, wp.cy);
+        wp.x = clamped.x;
+        wp.y = clamped.y;
+        wp.cx = clamped.cx;
+        wp.cy = clamped.cy;
+        logger::info(format!(
+            "island: clamped external move/resize from ({orig_x}, {orig_y}, {orig_cx}x{orig_cy}) to ({}, {}, {}x{})",
+            clamped.x, clamped.y, clamped.cx, clamped.cy
+        ));
+    }
+}
+
+fn restore_island_rect_if_drifted(hwnd: HWND) {
+    let expected = STATE
+        .lock()
+        .map(|g| g.window_rect)
+        .unwrap_or_default();
+    let in_dpi_change = DPI_CHANGE_DEPTH.with(|d| d.get() > 0);
+    let pos_fixing = POS_FIXING.with(|f| f.get());
+    let actual = get_window_rect(hwnd);
+
+    if !should_restore_island_rect_after_change(expected, in_dpi_change, pos_fixing, actual) {
+        return;
+    }
+    let Some(_guard) = PosFixGuard::try_enter() else {
+        return;
+    };
+
+    let width_px = expected.right - expected.left;
+    let height_px = expected.bottom - expected.top;
+    if let Err(e) = unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND::default(),
+            expected.left,
+            expected.top,
+            width_px,
+            height_px,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        )
+    } {
+        logger::warn(format!("island: failed to restore drifted rect: {e}"));
+    } else if let Some(actual_rc) = actual {
+        logger::info(format!(
+            "island: restored drifted rect ({}, {}, {}, {}) -> ({}, {}, {}, {})",
+            actual_rc.left,
+            actual_rc.top,
+            actual_rc.right,
+            actual_rc.bottom,
+            expected.left,
+            expected.top,
+            expected.right,
+            expected.bottom
+        ));
+    }
+}
+
 unsafe extern "system" fn island_subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -610,8 +822,20 @@ unsafe extern "system" fn island_subclass_proc(
             on_timer_tick(hwnd);
             return LRESULT(0);
         }
-        WM_DPICHANGED => {
+        WM_WINDOWPOSCHANGING => {
             let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+            clamp_island_windowpos_changing(lparam);
+            return res;
+        }
+        WM_WINDOWPOSCHANGED => {
+            let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+            restore_island_rect_if_drifted(hwnd);
+            return res;
+        }
+        WM_DPICHANGED => {
+            let _dpi_guard = DpiChangeGuard::enter();
+            let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+            drop(_dpi_guard);
             reposition_if_moved();
             return res;
         }
@@ -973,5 +1197,138 @@ mod tests {
         hit.reset_on_suspend();
         assert!(!hit.hovered);
         assert!(!hit.hover_locked_open);
+    }
+
+    #[test]
+    fn clamp_island_windowpos_blocks_workarea_nudges_without_fighting_legitimate_moves() {
+        let expected = test_window_rect(); // (720, 0, 1200, 200) -> 480x200
+
+        // Windows nudges Island down to y=38 (AppBar height) after SPI_SETWORKAREA (move only).
+        assert_eq!(
+            clamp_island_windowpos(
+                expected,
+                false,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                720,
+                38,
+                0,
+                0,
+            ),
+            Some(IslandPosClamp {
+                x: 720,
+                y: 0,
+                cx: 0,
+                cy: 0,
+            })
+        );
+
+        // External move + resize gets clamped back to full expected rect.
+        assert_eq!(
+            clamp_island_windowpos(
+                expected,
+                false,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+                720,
+                38,
+                500,
+                210,
+            ),
+            Some(IslandPosClamp {
+                x: 720,
+                y: 0,
+                cx: 480,
+                cy: 200,
+            })
+        );
+
+        // External resize only (SWP_NOMOVE) clamps size while leaving x/y untouched.
+        assert_eq!(
+            clamp_island_windowpos(expected, false, SWP_NOMOVE | SWP_NOZORDER, 0, 0, 500, 220),
+            Some(IslandPosClamp {
+                x: 0,
+                y: 0,
+                cx: 480,
+                cy: 200,
+            })
+        );
+
+        // Legitimate reposition already matching expected_rect (including negative primary origin
+        // or high-DPI after primary swap) is left untouched.
+        assert_eq!(
+            clamp_island_windowpos(expected, false, SWP_NOACTIVATE, 720, 0, 480, 200),
+            None
+        );
+        let swapped = RECT {
+            left: -1320,
+            top: -1080,
+            right: -600,
+            bottom: -780,
+        };
+        assert_eq!(
+            clamp_island_windowpos(swapped, false, SWP_NOACTIVATE, -1320, -1080, 720, 300),
+            None
+        );
+
+        // Pure z-order / visibility updates (SWP_NOMOVE | SWP_NOSIZE) are never touched.
+        assert_eq!(
+            clamp_island_windowpos(
+                expected,
+                false,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                0,
+                38,
+                0,
+                0,
+            ),
+            None
+        );
+
+        // In-flight WM_DPICHANGED is never fought so tao/WebView2 can apply the new DPI first.
+        assert_eq!(
+            clamp_island_windowpos(expected, true, SWP_NOZORDER, 720, 38, 720, 300),
+            None
+        );
+
+        // Uninitialized / empty expected_rect is never enforced.
+        assert_eq!(
+            clamp_island_windowpos(RECT::default(), false, SWP_NOZORDER, 720, 38, 480, 200),
+            None
+        );
+    }
+
+    #[test]
+    fn reposition_and_post_change_backstop_detect_workarea_drift_without_looping() {
+        let target = test_window_rect(); // (720, 0, 1200, 200)
+        let nudged = RECT {
+            left: 720,
+            top: 38,
+            right: 1200,
+            bottom: 238,
+        };
+        let high_dpi = RECT {
+            left: 600,
+            top: 0,
+            right: 1320,
+            bottom: 300,
+        };
+
+        // Cached state and actual Win32 rect match -> skip.
+        assert!(!should_reposition_island(false, target, 96, target, 96, Some(target)));
+        // Cached state matches, but actual Win32 rect was nudged to y=38 -> must reposition!
+        assert!(should_reposition_island(false, target, 96, target, 96, Some(nudged)));
+        // Unknown actual rect -> reposition defensively.
+        assert!(should_reposition_island(false, target, 96, target, 96, None));
+        // Legitimate monitor/DPI change or forced reposition -> reposition.
+        assert!(should_reposition_island(false, target, 96, high_dpi, 144, Some(target)));
+        assert!(should_reposition_island(true, target, 96, target, 96, Some(target)));
+
+        // WM_WINDOWPOSCHANGED backstop triggers on drift, stays quiet when already aligned,
+        // during DPI change, while already fixing (prevents feedback loop), or uninitialized.
+        assert!(should_restore_island_rect_after_change(target, false, false, Some(nudged)));
+        assert!(!should_restore_island_rect_after_change(target, false, false, Some(target)));
+        assert!(!should_restore_island_rect_after_change(target, true, false, Some(nudged)));
+        assert!(!should_restore_island_rect_after_change(target, false, true, Some(nudged)));
+        assert!(!should_restore_island_rect_after_change(RECT::default(), false, false, Some(nudged)));
+        assert!(!should_restore_island_rect_after_change(target, false, false, None));
     }
 }
