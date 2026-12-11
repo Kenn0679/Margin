@@ -15,6 +15,8 @@ mod notes;
 mod pomodoro;
 mod system_stats;
 mod tray;
+#[allow(dead_code)]
+mod ui;
 mod weather;
 mod webview_config;
 mod webview_visibility;

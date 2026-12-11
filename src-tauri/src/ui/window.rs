@@ -1,0 +1,1051 @@
+//! Per-pixel transparent layered Win32 window host for Margin's native UI surfaces.
+//!
+//! Features:
+//! - `WS_EX_LAYERED` + `UpdateLayeredWindow` (`ULW_ALPHA`): unpainted pixels are natively click-through
+//! - Never-activate (`WS_EX_NOACTIVATE`, `MA_NOACTIVATE`, `SWP_NOACTIVATE`)
+//! - `WindowMode::Topmost` and `WindowMode::DesktopPinned` (reuses `crate::widgets` desktop shell
+//!   discovery, owner binding, ex-style computation, and `WM_WINDOWPOSCHANGING` clamping)
+//! - Shape hit-testing via [`HitMap`] (reusing `crate::island::point_in_rounded_rect`) so only
+//!   painted shapes take pointer input (`WM_NCHITTEST` returns `HTTRANSPARENT` elsewhere)
+//! - Hover (`TrackMouseEvent` with `TME_LEAVE`, no cursor polling) and click dispatch
+//! - `WM_DPICHANGED` handling, on-demand coalesced redraw (`WM_APP_REDRAW`), device-loss recovery
+//! - [`AnimationClock`] that arms a Win32 timer strictly while animations are running and respects
+//!   Windows' "Show animations in Windows" (`SPI_GETCLIENTAREAANIMATION` + `WM_SETTINGCHANGE`)
+
+use std::collections::HashMap;
+use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt;
+use std::rc::Rc;
+use std::sync::Once;
+use std::time::{Duration, Instant};
+
+use windows::core::{w, Result, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindow, KillTimer,
+    LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_BOTTOM, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WINDOWPOS, WINDOW_EX_STYLE, WM_APP, WM_CAPTURECHANGED,
+    WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGING,
+    WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+use crate::island::{point_in_rounded_rect, PillRect};
+use crate::ui::draw::Painter;
+use crate::ui::surface::{DibSurface, Graphics};
+use crate::ui::tokens::TRANSPARENT;
+use crate::ui::{system_animations_enabled, DpiScale, Point, Rect, Size};
+use crate::widgets;
+
+const WINDOW_CLASS: PCWSTR = w!("MarginNativeUiLayeredWindow");
+const ANIM_TIMER_ID: usize = 6101;
+const WM_APP_REDRAW: u32 = WM_APP + 1;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const DEFAULT_ANIM_FRAME_MS: u32 = 16;
+
+static REGISTER_CLASS_ONCE: Once = Once::new();
+
+/// Z-order and ownership mode for a native layered surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowMode {
+    /// Always above normal windows (bar, Island, launcher).
+    Topmost,
+    /// Owned by the desktop shell host (`Progman` / `WorkerW` hosting `SHELLDLL_DefView`) and
+    /// pinned to `HWND_BOTTOM`, surviving Win+D without ever covering app windows.
+    DesktopPinned,
+}
+
+/// Cursor displayed while hovering a [`HitRegion`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CursorKind {
+    #[default]
+    Arrow,
+    Hand,
+    Move,
+    IBeam,
+}
+
+/// Interactive painted shape in logical DIPs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HitRegion {
+    pub id: u32,
+    pub rect: Rect,
+    pub radius: f32,
+    pub cursor: CursorKind,
+}
+
+/// Ordered collection of painted shapes that accept pointer input.
+/// Shapes added later sit visually on top and win hit tests first.
+#[derive(Debug, Default, Clone)]
+pub struct HitMap {
+    regions: Vec<HitRegion>,
+}
+
+impl HitMap {
+    pub fn clear(&mut self) {
+        self.regions.clear();
+    }
+
+    pub fn push(&mut self, region: HitRegion) {
+        self.regions.push(region);
+    }
+
+    pub fn push_rounded(&mut self, id: u32, rect: Rect, radius: f32, cursor: CursorKind) {
+        self.regions.push(HitRegion {
+            id,
+            rect,
+            radius,
+            cursor,
+        });
+    }
+
+    pub fn push_rect(&mut self, id: u32, rect: Rect, cursor: CursorKind) {
+        self.push_rounded(id, rect, 0.0, cursor);
+    }
+
+    /// Tests a physical client-space point `(x_px, y_px)` against the registered shapes,
+    /// reusing `crate::island::point_in_rounded_rect` for exact corner geometry.
+    pub fn hit_test_px(&self, pt_px: POINT, scale: DpiScale) -> Option<HitRegion> {
+        let origin = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let factor = scale.factor() as f64;
+        for region in self.regions.iter().rev() {
+            let pill = PillRect {
+                x: region.rect.x as f64,
+                y: region.rect.y as f64,
+                width: region.rect.width as f64,
+                height: region.rect.height as f64,
+                radius: region.radius as f64,
+            };
+            if point_in_rounded_rect(pt_px, origin, pill, factor) {
+                return Some(*region);
+            }
+        }
+        None
+    }
+
+    /// Tests a logical DIP point against registered shapes at `scale`.
+    pub fn hit_test_dip(&self, pt_dip: Point, scale: DpiScale) -> Option<HitRegion> {
+        let factor = scale.factor();
+        let pt_px = POINT {
+            x: (pt_dip.x * factor).floor() as i32,
+            y: (pt_dip.y * factor).floor() as i32,
+        };
+        self.hit_test_px(pt_px, scale)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.regions.is_empty()
+    }
+}
+
+/// Pointer events dispatched to a [`WindowHandler`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PointerEvent {
+    HoverEnter { id: u32, pos: Point },
+    HoverMove { id: u32, pos: Point },
+    HoverLeave { id: u32 },
+    MouseDown { id: u32, pos: Point },
+    MouseUp { id: u32, pos: Point },
+    Click { id: u32, pos: Point },
+}
+
+/// Pure pointer-state tracker turning raw hit-test results into clean hover/click transitions.
+#[derive(Debug, Default)]
+struct PointerTracker {
+    hovered: Option<u32>,
+    pressed: Option<u32>,
+}
+
+impl PointerTracker {
+    fn on_move(&mut self, hit: Option<u32>, pos: Point, out: &mut Vec<PointerEvent>) {
+        if self.hovered != hit {
+            if let Some(prev) = self.hovered.take() {
+                out.push(PointerEvent::HoverLeave { id: prev });
+            }
+            if let Some(next) = hit {
+                self.hovered = Some(next);
+                out.push(PointerEvent::HoverEnter { id: next, pos });
+            }
+        } else if let Some(cur) = hit {
+            out.push(PointerEvent::HoverMove { id: cur, pos });
+        }
+    }
+
+    fn on_leave(&mut self, out: &mut Vec<PointerEvent>) {
+        if let Some(prev) = self.hovered.take() {
+            out.push(PointerEvent::HoverLeave { id: prev });
+        }
+    }
+
+    fn on_down(&mut self, hit: Option<u32>, pos: Point, out: &mut Vec<PointerEvent>) {
+        self.on_move(hit, pos, out);
+        if let Some(id) = hit {
+            self.pressed = Some(id);
+            out.push(PointerEvent::MouseDown { id, pos });
+        }
+    }
+
+    fn on_up(&mut self, hit: Option<u32>, pos: Point, out: &mut Vec<PointerEvent>) {
+        if let Some(pressed_id) = self.pressed.take() {
+            out.push(PointerEvent::MouseUp {
+                id: pressed_id,
+                pos,
+            });
+            if hit == Some(pressed_id) {
+                out.push(PointerEvent::Click {
+                    id: pressed_id,
+                    pos,
+                });
+            }
+        }
+    }
+
+    fn on_cancel(&mut self) {
+        self.pressed = None;
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FiniteAnim {
+    started_at: Instant,
+    duration: Duration,
+}
+
+/// Demand-driven animation clock that only ticks while at least one animation is active and
+/// respects Windows' "Show animations in Windows" setting (`animations_enabled`).
+#[derive(Debug)]
+pub struct AnimationClock {
+    animations_enabled: bool,
+    frame_interval_ms: u32,
+    finite: HashMap<u32, FiniteAnim>,
+    loops: HashMap<u32, Instant>,
+    timer_armed: bool,
+}
+
+impl AnimationClock {
+    pub fn new(animations_enabled: bool) -> Self {
+        Self {
+            animations_enabled,
+            frame_interval_ms: DEFAULT_ANIM_FRAME_MS,
+            finite: HashMap::new(),
+            loops: HashMap::new(),
+            timer_armed: false,
+        }
+    }
+
+    pub fn animations_enabled(&self) -> bool {
+        self.animations_enabled
+    }
+
+    pub fn frame_interval_ms(&self) -> u32 {
+        self.frame_interval_ms
+    }
+
+    pub fn set_frame_interval_ms(&mut self, ms: u32) {
+        self.frame_interval_ms = ms.max(8);
+    }
+
+    /// Updates the cached OS animation preference (e.g. on `WM_SETTINGCHANGE`).
+    /// When animations are turned off, active finite transitions complete immediately and the
+    /// clock stops running so idle CPU drops to zero.
+    pub fn set_animations_enabled(&mut self, enabled: bool) {
+        self.animations_enabled = enabled;
+        if !enabled {
+            self.finite.clear();
+        }
+    }
+
+    /// Starts (or restarts) a finite transition (e.g. Island 220ms resize).
+    /// When Windows animations are disabled, nothing is scheduled and [`Self::progress`] snaps to `1.0`.
+    pub fn start_transition(&mut self, id: u32, duration: Duration, now: Instant) {
+        if !self.animations_enabled || duration.is_zero() {
+            self.finite.remove(&id);
+            return;
+        }
+        self.finite.insert(
+            id,
+            FiniteAnim {
+                started_at: now,
+                duration,
+            },
+        );
+    }
+
+    /// Enables or disables a looping animation (e.g. Island equaliser bars while playing).
+    pub fn set_loop(&mut self, id: u32, active: bool, now: Instant) {
+        if active {
+            self.loops.entry(id).or_insert(now);
+        } else {
+            self.loops.remove(&id);
+        }
+    }
+
+    /// Returns linear progress `0.0..=1.0` for transition `id` (or `1.0` if finished / animations off).
+    pub fn progress(&self, id: u32, now: Instant) -> f32 {
+        if !self.animations_enabled {
+            return 1.0;
+        }
+        let Some(anim) = self.finite.get(&id) else {
+            return 1.0;
+        };
+        let elapsed = now.saturating_duration_since(anim.started_at);
+        (elapsed.as_secs_f32() / anim.duration.as_secs_f32()).clamp(0.0, 1.0)
+    }
+
+    /// Cubic ease-out progress `0.0..=1.0` for transition `id`.
+    pub fn eased_progress(&self, id: u32, now: Instant) -> f32 {
+        let t = self.progress(id, now);
+        let inv = 1.0 - t;
+        1.0 - inv * inv * inv
+    }
+
+    /// Returns elapsed seconds for looping animation `id`, or `None` when inactive or animations are off.
+    pub fn loop_elapsed_secs(&self, id: u32, now: Instant) -> Option<f32> {
+        if !self.animations_enabled {
+            return None;
+        }
+        self.loops
+            .get(&id)
+            .map(|&start| now.saturating_duration_since(start).as_secs_f32())
+    }
+
+    /// Retires finished finite animations at `now` and returns whether any animation is still active.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        if !self.animations_enabled {
+            self.finite.clear();
+            return false;
+        }
+        self.finite
+            .retain(|_, a| now.saturating_duration_since(a.started_at) < a.duration);
+        self.is_running()
+    }
+
+    /// Returns `true` only when animations are enabled AND at least one transition or loop is active.
+    pub fn is_running(&self) -> bool {
+        self.animations_enabled && (!self.finite.is_empty() || !self.loops.is_empty())
+    }
+
+    fn sync_timer(&mut self, hwnd: HWND) {
+        let want = self.is_running();
+        if want && !self.timer_armed {
+            unsafe {
+                let _ = SetTimer(hwnd, ANIM_TIMER_ID, self.frame_interval_ms, None);
+            }
+            self.timer_armed = true;
+        } else if !want && self.timer_armed {
+            unsafe {
+                let _ = KillTimer(hwnd, ANIM_TIMER_ID);
+            }
+            self.timer_armed = false;
+        }
+    }
+}
+
+/// Computes the Win32 extended window style for `mode`, reusing `crate::widgets` style helpers.
+pub fn compute_layered_ex_style(mode: WindowMode) -> WINDOW_EX_STYLE {
+    let base = match mode {
+        WindowMode::DesktopPinned => {
+            // Reuses widgets.rs: WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, strips APPWINDOW & TOPMOST.
+            widgets::compute_widget_ex_style_for(0, false, false) | (WS_EX_LAYERED.0 as isize)
+        }
+        WindowMode::Topmost => {
+            let raw = (WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) as isize
+                & !(WS_EX_APPWINDOW.0 as isize);
+            // Reuses widgets.rs no-activate bit rule.
+            widgets::compute_no_activate_ex_style(raw, false)
+        }
+    };
+    WINDOW_EX_STYLE(base as u32)
+}
+
+/// Applies `WM_WINDOWPOSCHANGING` invariants for `mode`, reusing `widgets::clamp_widget_windowpos_for`
+/// for desktop-pinned windows.
+pub fn clamp_windowpos_for_mode(
+    mode: WindowMode,
+    flags: SET_WINDOW_POS_FLAGS,
+    insert_after: HWND,
+) -> (SET_WINDOW_POS_FLAGS, HWND) {
+    match mode {
+        WindowMode::DesktopPinned => widgets::clamp_widget_windowpos_for(flags, insert_after, false),
+        WindowMode::Topmost => (flags | SWP_NOACTIVATE, insert_after),
+    }
+}
+
+/// Creation configuration for [`LayeredWindow`].
+#[derive(Debug, Clone)]
+pub struct WindowConfig {
+    pub title: String,
+    pub mode: WindowMode,
+    pub position_px: POINT,
+    pub logical_size: Size,
+    pub dpi: u32,
+    pub visible: bool,
+}
+
+/// Frame context handed to [`WindowHandler`] during `paint` and event callbacks.
+pub struct WindowCtx<'a> {
+    pub dpi: DpiScale,
+    pub logical_size: Size,
+    pub animations: &'a mut AnimationClock,
+    dirty: &'a mut bool,
+}
+
+impl<'a> WindowCtx<'a> {
+    pub fn request_redraw(&mut self) {
+        *self.dirty = true;
+    }
+}
+
+/// Surface callback implemented by each native UI surface (Bar, Island, Widget, etc.).
+pub trait WindowHandler {
+    /// Paints the surface and populates `hits` with the interactive painted shapes.
+    fn paint(
+        &mut self,
+        painter: &mut Painter<'_>,
+        hits: &mut HitMap,
+        ctx: &mut WindowCtx<'_>,
+    ) -> Result<()>;
+
+    fn on_pointer(&mut self, _event: PointerEvent, _ctx: &mut WindowCtx<'_>) {}
+
+    fn on_dpi_changed(&mut self, _dpi: DpiScale, _ctx: &mut WindowCtx<'_>) {}
+
+    fn on_animation_tick(&mut self, _now: Instant, _ctx: &mut WindowCtx<'_>) {}
+}
+
+struct WindowInner {
+    mode: WindowMode,
+    surface: DibSurface,
+    logical_size: Size,
+    dpi: DpiScale,
+    hits: HitMap,
+    pointer: PointerTracker,
+    tracking_mouse: bool,
+    animations: AnimationClock,
+    redraw_pending: bool,
+    handler: Box<dyn WindowHandler>,
+}
+
+impl WindowInner {
+    fn redraw(&mut self, hwnd: HWND, new_pos: Option<POINT>) -> Result<()> {
+        self.redraw_pending = false;
+        self.surface
+            .resize_dip(self.logical_size.width, self.logical_size.height, self.dpi.dpi())?;
+
+        self.hits.clear();
+        let dpi = self.dpi;
+        let logical_size = self.logical_size;
+        let mut dirty_during_paint = false;
+        let hits = &mut self.hits;
+        let animations = &mut self.animations;
+        let handler = &mut self.handler;
+
+        self.surface.render(TRANSPARENT, |painter| {
+            hits.clear();
+            let mut ctx = WindowCtx {
+                dpi,
+                logical_size,
+                animations,
+                dirty: &mut dirty_during_paint,
+            };
+            handler.paint(painter, hits, &mut ctx)
+        })?;
+
+        self.surface.present_layered(hwnd, new_pos)?;
+        self.animations.sync_timer(hwnd);
+        if dirty_during_paint {
+            self.schedule_redraw(hwnd);
+        }
+        Ok(())
+    }
+
+    fn schedule_redraw(&mut self, hwnd: HWND) {
+        if !self.redraw_pending {
+            self.redraw_pending = true;
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_APP_REDRAW, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn dispatch_pointer_events(&mut self, hwnd: HWND, events: &[PointerEvent]) {
+        if events.is_empty() {
+            return;
+        }
+        let mut dirty = false;
+        let mut ctx = WindowCtx {
+            dpi: self.dpi,
+            logical_size: self.logical_size,
+            animations: &mut self.animations,
+            dirty: &mut dirty,
+        };
+        for &ev in events {
+            self.handler.on_pointer(ev, &mut ctx);
+        }
+        self.animations.sync_timer(hwnd);
+        if dirty {
+            self.schedule_redraw(hwnd);
+        }
+    }
+}
+
+/// Handle to a live per-pixel transparent layered window.
+/// Dropping `LayeredWindow` destroys the OS window if still alive.
+pub struct LayeredWindow {
+    hwnd: HWND,
+}
+
+impl LayeredWindow {
+    pub fn create<H: WindowHandler + 'static>(
+        gfx: Rc<Graphics>,
+        cfg: WindowConfig,
+        handler: H,
+    ) -> Result<Self> {
+        unsafe {
+            let hinst = GetModuleHandleW(None)?;
+            REGISTER_CLASS_ONCE.call_once(|| {
+                let wc = WNDCLASSEXW {
+                    cbSize: size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(wnd_proc),
+                    hInstance: hinst.into(),
+                    lpszClassName: WINDOW_CLASS,
+                    ..Default::default()
+                };
+                RegisterClassExW(&wc);
+            });
+
+            let dpi = DpiScale::from_dpi(cfg.dpi);
+            let w_px = dpi.dip_to_px(cfg.logical_size.width);
+            let h_px = dpi.dip_to_px(cfg.logical_size.height);
+            let surface = DibSurface::new(gfx, cfg.logical_size.width, cfg.logical_size.height, dpi.dpi())?;
+
+            let inner = Box::new(WindowInner {
+                mode: cfg.mode,
+                surface,
+                logical_size: cfg.logical_size,
+                dpi,
+                hits: HitMap::default(),
+                pointer: PointerTracker::default(),
+                tracking_mouse: false,
+                animations: AnimationClock::new(system_animations_enabled()),
+                redraw_pending: false,
+                handler: Box::new(handler),
+            });
+            let inner_ptr = Box::into_raw(inner);
+
+            let title_w: Vec<u16> = std::ffi::OsStr::new(&cfg.title)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let ex_style = compute_layered_ex_style(cfg.mode);
+
+            let hwnd = match CreateWindowExW(
+                ex_style,
+                WINDOW_CLASS,
+                PCWSTR(title_w.as_ptr()),
+                WS_POPUP,
+                cfg.position_px.x,
+                cfg.position_px.y,
+                w_px,
+                h_px,
+                None,
+                None,
+                hinst,
+                None,
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    drop(Box::from_raw(inner_ptr));
+                    return Err(e);
+                }
+            };
+
+            if cfg.mode == WindowMode::DesktopPinned {
+                if let Some(host) = widgets::find_desktop_shell_host() {
+                    widgets::bind_owner_on_main_thread(hwnd, host.hwnd);
+                }
+            }
+
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, inner_ptr as isize);
+
+            let inner_ref = &mut *inner_ptr;
+            inner_ref.redraw(hwnd, Some(cfg.position_px))?;
+
+            let z_after = match cfg.mode {
+                WindowMode::Topmost => HWND_TOPMOST,
+                WindowMode::DesktopPinned => HWND_BOTTOM,
+            };
+            let show_flags = if cfg.visible {
+                SWP_NOACTIVATE | SWP_SHOWWINDOW
+            } else {
+                SWP_NOACTIVATE
+            };
+            let _ = SetWindowPos(
+                hwnd,
+                z_after,
+                cfg.position_px.x,
+                cfg.position_px.y,
+                w_px,
+                h_px,
+                show_flags,
+            );
+
+            Ok(Self { hwnd })
+        }
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    /// Requests a coalesced on-demand redraw on the window's thread.
+    pub fn request_redraw(&self) {
+        unsafe {
+            if let Some(inner) = inner_mut(self.hwnd) {
+                inner.schedule_redraw(self.hwnd);
+            }
+        }
+    }
+
+    /// Updates logical window size and triggers a redraw.
+    pub fn set_logical_size(&self, size: Size) {
+        unsafe {
+            if let Some(inner) = inner_mut(self.hwnd) {
+                inner.logical_size = size;
+                inner.schedule_redraw(self.hwnd);
+            }
+        }
+    }
+
+    /// Moves the window without activating or changing its mode's Z-order band.
+    pub fn set_position_px(&self, pos: POINT) {
+        unsafe {
+            if let Some(inner) = inner_mut(self.hwnd) {
+                let z = match inner.mode {
+                    WindowMode::Topmost => HWND_TOPMOST,
+                    WindowMode::DesktopPinned => HWND_BOTTOM,
+                };
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    z,
+                    pos.x,
+                    pos.y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        unsafe {
+            if visible {
+                if let Some(inner) = inner_mut(self.hwnd) {
+                    let z = match inner.mode {
+                        WindowMode::Topmost => HWND_TOPMOST,
+                        WindowMode::DesktopPinned => HWND_BOTTOM,
+                    };
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        z,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+    }
+}
+
+impl Drop for LayeredWindow {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hwnd.0.is_null() && IsWindow(self.hwnd).as_bool() {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+unsafe fn inner_mut<'a>(hwnd: HWND) -> Option<&'a mut WindowInner> {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowInner;
+    if ptr.is_null() {
+        None
+    } else {
+        Some(&mut *ptr)
+    }
+}
+
+fn lparam_point(lparam: LPARAM) -> POINT {
+    POINT {
+        x: (lparam.0 & 0xFFFF) as i16 as i32,
+        y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => {
+            // Reuses widgets.rs MA_NOACTIVATE policy.
+            if let Some(code) = widgets::notes_mouse_activate_override(false) {
+                return LRESULT(code as isize);
+            }
+        }
+        WM_WINDOWPOSCHANGING => {
+            if lparam.0 != 0 {
+                if let Some(inner) = inner_mut(hwnd) {
+                    let wp = &mut *(lparam.0 as *mut WINDOWPOS);
+                    let (flags, after) =
+                        clamp_windowpos_for_mode(inner.mode, wp.flags, wp.hwndInsertAfter);
+                    wp.flags = flags;
+                    wp.hwndInsertAfter = after;
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_NCHITTEST => {
+            if let Some(inner) = inner_mut(hwnd) {
+                let mut pt = lparam_point(lparam);
+                if ScreenToClient(hwnd, &mut pt).as_bool()
+                    && inner.hits.hit_test_px(pt, inner.dpi).is_some()
+                {
+                    return LRESULT(HTCLIENT as isize);
+                }
+                return LRESULT(HTTRANSPARENT as isize);
+            }
+        }
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                if let Some(inner) = inner_mut(hwnd) {
+                    let mut pt = POINT::default();
+                    let kind = if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt)
+                        .is_ok()
+                        && ScreenToClient(hwnd, &mut pt).as_bool()
+                    {
+                        inner
+                            .hits
+                            .hit_test_px(pt, inner.dpi)
+                            .map(|r| r.cursor)
+                            .unwrap_or(CursorKind::Arrow)
+                    } else {
+                        CursorKind::Arrow
+                    };
+                    let id = match kind {
+                        CursorKind::Arrow => IDC_ARROW,
+                        CursorKind::Hand => IDC_HAND,
+                        CursorKind::Move => IDC_SIZEALL,
+                        CursorKind::IBeam => IDC_IBEAM,
+                    };
+                    if let Ok(cur) = LoadCursorW(None, id) {
+                        SetCursor(cur);
+                        return LRESULT(1);
+                    }
+                }
+            }
+        }
+        WM_MOUSEMOVE => {
+            if let Some(inner) = inner_mut(hwnd) {
+                if !inner.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    if TrackMouseEvent(&mut tme).is_ok() {
+                        inner.tracking_mouse = true;
+                    }
+                }
+                let pt_px = lparam_point(lparam);
+                let hit = inner.hits.hit_test_px(pt_px, inner.dpi).map(|r| r.id);
+                let pos = Point::new(inner.dpi.px_to_dip(pt_px.x), inner.dpi.px_to_dip(pt_px.y));
+                let mut events = Vec::with_capacity(2);
+                inner.pointer.on_move(hit, pos, &mut events);
+                inner.dispatch_pointer_events(hwnd, &events);
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            if let Some(inner) = inner_mut(hwnd) {
+                inner.tracking_mouse = false;
+                let mut events = Vec::with_capacity(1);
+                inner.pointer.on_leave(&mut events);
+                inner.dispatch_pointer_events(hwnd, &events);
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            if let Some(inner) = inner_mut(hwnd) {
+                let pt_px = lparam_point(lparam);
+                let hit = inner.hits.hit_test_px(pt_px, inner.dpi).map(|r| r.id);
+                let pos = Point::new(inner.dpi.px_to_dip(pt_px.x), inner.dpi.px_to_dip(pt_px.y));
+                if hit.is_some() {
+                    SetCapture(hwnd);
+                }
+                let mut events = Vec::with_capacity(2);
+                inner.pointer.on_down(hit, pos, &mut events);
+                inner.dispatch_pointer_events(hwnd, &events);
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            if let Some(inner) = inner_mut(hwnd) {
+                let _ = ReleaseCapture();
+                let pt_px = lparam_point(lparam);
+                let hit = inner.hits.hit_test_px(pt_px, inner.dpi).map(|r| r.id);
+                let pos = Point::new(inner.dpi.px_to_dip(pt_px.x), inner.dpi.px_to_dip(pt_px.y));
+                let mut events = Vec::with_capacity(2);
+                inner.pointer.on_up(hit, pos, &mut events);
+                inner.dispatch_pointer_events(hwnd, &events);
+            }
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            if let Some(inner) = inner_mut(hwnd) {
+                inner.pointer.on_cancel();
+            }
+            return LRESULT(0);
+        }
+        WM_DPICHANGED => {
+            if let Some(inner) = inner_mut(hwnd) {
+                let new_dpi = (wparam.0 & 0xFFFF) as u32;
+                if new_dpi > 0 && new_dpi != inner.dpi.dpi() {
+                    inner.dpi = DpiScale::from_dpi(new_dpi);
+                    let suggested = if lparam.0 != 0 {
+                        let rc = *(lparam.0 as *const RECT);
+                        Some(POINT {
+                            x: rc.left,
+                            y: rc.top,
+                        })
+                    } else {
+                        None
+                    };
+                    let mut dirty = false;
+                    let mut ctx = WindowCtx {
+                        dpi: inner.dpi,
+                        logical_size: inner.logical_size,
+                        animations: &mut inner.animations,
+                        dirty: &mut dirty,
+                    };
+                    inner.handler.on_dpi_changed(inner.dpi, &mut ctx);
+                    let _ = inner.redraw(hwnd, suggested);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_SETTINGCHANGE => {
+            if let Some(inner) = inner_mut(hwnd) {
+                let enabled = system_animations_enabled();
+                if enabled != inner.animations.animations_enabled() {
+                    inner.animations.set_animations_enabled(enabled);
+                    inner.animations.sync_timer(hwnd);
+                    inner.schedule_redraw(hwnd);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_TIMER if wparam.0 == ANIM_TIMER_ID => {
+            if let Some(inner) = inner_mut(hwnd) {
+                let now = Instant::now();
+                let still_running = inner.animations.tick(now);
+                let mut dirty = true;
+                let mut ctx = WindowCtx {
+                    dpi: inner.dpi,
+                    logical_size: inner.logical_size,
+                    animations: &mut inner.animations,
+                    dirty: &mut dirty,
+                };
+                inner.handler.on_animation_tick(now, &mut ctx);
+                if !still_running {
+                    inner.animations.sync_timer(hwnd);
+                }
+                if dirty {
+                    let _ = inner.redraw(hwnd, None);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_APP_REDRAW => {
+            if let Some(inner) = inner_mut(hwnd) {
+                let _ = inner.redraw(hwnd, None);
+            }
+            return LRESULT(0);
+        }
+        WM_NCDESTROY => {
+            let _ = KillTimer(hwnd, ANIM_TIMER_ID);
+            let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut WindowInner;
+            if !ptr.is_null() {
+                drop(Box::from_raw(ptr));
+            }
+        }
+        _ => {}
+    }
+
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SWP_NOZORDER, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+    };
+
+    #[test]
+    fn layered_ex_styles_enforce_never_activate_and_mode_specific_bits() {
+        let top = compute_layered_ex_style(WindowMode::Topmost);
+        assert_ne!(top.0 & WS_EX_LAYERED.0, 0);
+        assert_ne!(top.0 & WS_EX_TOOLWINDOW.0, 0);
+        assert_ne!(top.0 & WS_EX_NOACTIVATE.0, 0);
+        assert_ne!(top.0 & WS_EX_TOPMOST.0, 0);
+        assert_eq!(top.0 & WS_EX_APPWINDOW.0, 0);
+        assert_eq!(top.0 & WS_EX_TRANSPARENT.0, 0);
+
+        let pinned = compute_layered_ex_style(WindowMode::DesktopPinned);
+        assert_ne!(pinned.0 & WS_EX_LAYERED.0, 0);
+        assert_ne!(pinned.0 & WS_EX_TOOLWINDOW.0, 0);
+        assert_ne!(pinned.0 & WS_EX_NOACTIVATE.0, 0);
+        assert_eq!(pinned.0 & WS_EX_TOPMOST.0, 0);
+        assert_eq!(pinned.0 & WS_EX_APPWINDOW.0, 0);
+        assert_eq!(pinned.0 & WS_EX_TRANSPARENT.0, 0);
+    }
+
+    #[test]
+    fn windowpos_clamp_reuses_desktop_pinning_and_always_forces_noactivate() {
+        let (flags_d, after_d) =
+            clamp_windowpos_for_mode(WindowMode::DesktopPinned, SET_WINDOW_POS_FLAGS(0), HWND_TOPMOST);
+        assert_ne!(flags_d.0 & SWP_NOACTIVATE.0, 0);
+        assert_eq!(after_d, HWND_BOTTOM);
+
+        let (flags_t, after_t) =
+            clamp_windowpos_for_mode(WindowMode::Topmost, SWP_NOZORDER, HWND_TOPMOST);
+        assert_ne!(flags_t.0 & SWP_NOACTIVATE.0, 0);
+        assert_eq!(after_t, HWND_TOPMOST);
+    }
+
+    #[test]
+    fn hit_map_matches_only_painted_shapes_including_rounded_corners_and_z_order() {
+        let mut map = HitMap::default();
+        // Background pill (id=1) with 10px radius, plus an inner button (id=2) on top.
+        map.push_rounded(1, Rect::new(10.0, 5.0, 100.0, 28.0), 10.0, CursorKind::Arrow);
+        map.push_rounded(2, Rect::new(80.0, 9.0, 20.0, 20.0), 6.0, CursorKind::Hand);
+
+        let s100 = DpiScale::from_dpi(96);
+        // Outside pill -> transparent pass-through
+        assert!(map.hit_test_dip(Point::new(2.0, 2.0), s100).is_none());
+        // Rounded top-left corner cutout (10.5, 5.5) is outside 10px radius circle!
+        assert!(map.hit_test_dip(Point::new(10.5, 5.5), s100).is_none());
+        // Inside pill body -> id 1
+        assert_eq!(map.hit_test_dip(Point::new(30.0, 18.0), s100).unwrap().id, 1);
+        // Inside inner button -> top-most id 2 wins
+        let btn = map.hit_test_dip(Point::new(90.0, 18.0), s100).unwrap();
+        assert_eq!(btn.id, 2);
+        assert_eq!(btn.cursor, CursorKind::Hand);
+
+        // Also verify at 125% DPI (120 DPI)
+        let s125 = DpiScale::from_dpi(120);
+        assert!(map.hit_test_dip(Point::new(10.5, 5.5), s125).is_none());
+        assert_eq!(map.hit_test_dip(Point::new(90.0, 18.0), s125).unwrap().id, 2);
+    }
+
+    #[test]
+    fn pointer_tracker_emits_clean_hover_and_click_sequences() {
+        let mut tracker = PointerTracker::default();
+        let mut evs = Vec::new();
+        let p = Point::new(50.0, 15.0);
+
+        tracker.on_move(Some(1), p, &mut evs);
+        assert_eq!(evs, vec![PointerEvent::HoverEnter { id: 1, pos: p }]);
+        evs.clear();
+
+        tracker.on_down(Some(1), p, &mut evs);
+        assert_eq!(
+            evs,
+            vec![
+                PointerEvent::HoverMove { id: 1, pos: p },
+                PointerEvent::MouseDown { id: 1, pos: p }
+            ]
+        );
+        evs.clear();
+
+        // Release on same id emits MouseUp + Click.
+        tracker.on_up(Some(1), p, &mut evs);
+        assert_eq!(
+            evs,
+            vec![
+                PointerEvent::MouseUp { id: 1, pos: p },
+                PointerEvent::Click { id: 1, pos: p }
+            ]
+        );
+        evs.clear();
+
+        // Down on id 1, drag off to id 2, release -> MouseUp without Click.
+        tracker.on_down(Some(1), p, &mut evs);
+        evs.clear();
+        tracker.on_up(Some(2), p, &mut evs);
+        assert_eq!(evs, vec![PointerEvent::MouseUp { id: 1, pos: p }]);
+        evs.clear();
+
+        tracker.on_leave(&mut evs);
+        assert_eq!(evs, vec![PointerEvent::HoverLeave { id: 1 }]);
+    }
+
+    #[test]
+    fn animation_clock_runs_only_while_active_and_respects_reduced_motion() {
+        let t0 = Instant::now();
+        let mut clock = AnimationClock::new(true);
+        assert!(!clock.is_running(), "idle clock must not run");
+
+        // Start a 220ms Island resize transition.
+        clock.start_transition(1, Duration::from_millis(220), t0);
+        assert!(clock.is_running());
+        assert!(clock.progress(1, t0 + Duration::from_millis(110)) > 0.45);
+        assert!(clock.tick(t0 + Duration::from_millis(110)));
+
+        // Once elapsed >= 220ms, tick retires it and clock returns to zero-CPU idle.
+        assert!(!clock.tick(t0 + Duration::from_millis(220)));
+        assert!(!clock.is_running());
+        assert_eq!(clock.progress(1, t0 + Duration::from_millis(220)), 1.0);
+
+        // Looping animation (e.g. equaliser) keeps clock running until disabled.
+        clock.set_loop(2, true, t0);
+        assert!(clock.is_running());
+        assert!(clock.loop_elapsed_secs(2, t0 + Duration::from_millis(500)).is_some());
+
+        // Turning off Windows animations immediately stops the clock and snaps transitions to 1.0.
+        clock.start_transition(3, Duration::from_millis(220), t0);
+        clock.set_animations_enabled(false);
+        assert!(!clock.is_running());
+        assert_eq!(clock.progress(3, t0 + Duration::from_millis(50)), 1.0);
+        assert!(clock.loop_elapsed_secs(2, t0 + Duration::from_millis(500)).is_none());
+
+        // Turning animations back on resumes the active loop cleanly; stopping it returns to idle.
+        clock.set_animations_enabled(true);
+        assert!(clock.is_running());
+        clock.set_loop(2, false, t0);
+        assert!(!clock.is_running());
+    }
+}

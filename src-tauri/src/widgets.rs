@@ -930,16 +930,16 @@ pub fn make_widget_label(id: WidgetId, seq: u64) -> String {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct DesktopShellHost {
-    hwnd: HWND,
-    has_defview: bool,
-    desc: &'static str,
+pub(crate) struct DesktopShellHost {
+    pub(crate) hwnd: HWND,
+    pub(crate) has_defview: bool,
+    pub(crate) desc: &'static str,
 }
 
 /// Resolves the top-level desktop shell window that currently hosts `SHELLDLL_DefView`.
 ///
 /// Read-only: never sends `0x052C`, never calls `SetParent`, and never modifies Explorer windows.
-unsafe fn find_desktop_shell_host() -> Option<DesktopShellHost> {
+pub(crate) unsafe fn find_desktop_shell_host() -> Option<DesktopShellHost> {
     let progman = FindWindowW(w!("Progman"), PCWSTR::null()).ok();
     if let Some(pm) = progman {
         if !pm.0.is_null()
@@ -2039,7 +2039,7 @@ fn current_owner_raw(hwnd: HWND) -> isize {
         .unwrap_or(0)
 }
 
-fn bind_owner_on_main_thread(hwnd: HWND, host: HWND) -> bool {
+pub(crate) fn bind_owner_on_main_thread(hwnd: HWND, host: HWND) -> bool {
     unsafe {
         if host.0.is_null() || !IsWindow(host).as_bool() {
             return false;
