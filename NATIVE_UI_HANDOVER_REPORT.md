@@ -9,7 +9,7 @@ Branch `native-ui`. Nothing is pushed or merged. No build from this branch has b
 | N1 | Native drawing layer, fonts, tokens, window host | done (`e15f391`) |
 | N2 | Native bar, icon-only app pill, tooltip | done (`fe30756`), 250ms tooltip delay and JetBrains Mono clock still to apply |
 | N3-N4 | Native Island, remove bar and Island web views | done |
-| N5 | Native Clock, Weather, System, Batteries cards | in progress |
+| N5 | Native Clock, Weather, System, Batteries cards | not started: Agy hit its quota, resumes on a later hourly wake |
 | N6 | Native Now Playing and Focus timer cards | waiting |
 | N7 | Notes (native EDIT), Edit Widgets mode, resize, 8px grid, Alt+E, bar context menu | waiting |
 | N8a | Layout modes, Zen Rail chips, Settings window | waiting |
