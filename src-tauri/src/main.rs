@@ -3,6 +3,7 @@
 mod active_window;
 mod appbar;
 mod autostart;
+mod bar;
 mod batteries;
 mod config;
 mod focus;
@@ -56,11 +57,6 @@ fn get_config_state() -> config::ConfigPayload {
 #[tauri::command]
 fn ack_config_applied(window: String, revision: u64) {
     config::ack_applied(&window, revision);
-}
-
-#[tauri::command]
-fn get_active_window() -> active_window::ActiveWindowPayload {
-    active_window::current()
 }
 
 #[tauri::command]
@@ -171,7 +167,6 @@ fn main() {
             set_island_pill_rect,
             get_config_state,
             ack_config_applied,
-            get_active_window,
             get_media_state,
             media_control,
             set_widget_layout,
@@ -243,6 +238,7 @@ fn main() {
         }
         RunEvent::ExitRequested { .. } | RunEvent::Exit => {
             logger::info("App exiting; removing AppBars");
+            active_window::shutdown();
             widgets::shutdown();
             weather::shutdown();
             pomodoro::shutdown();
@@ -250,6 +246,7 @@ fn main() {
             batteries::shutdown();
             media::shutdown();
             appbar::unregister_all();
+            bar::destroy_all_bars();
         }
         _ => {}
     });

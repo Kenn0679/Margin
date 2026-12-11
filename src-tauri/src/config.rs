@@ -1313,7 +1313,6 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant, allow_supp
         }
     }
 
-    let bar_labels = appbar::bar_labels();
     let widgets_labels_before = crate::widgets::window_labels_with_keys();
 
     let parse_start = Instant::now();
@@ -1341,7 +1340,7 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant, allow_supp
             .filter(|(key, _)| guard.current.widgets.is_widget_active(key))
             .map(|(_, label)| label)
             .collect();
-        let mut expected_windows: HashSet<String> = bar_labels.iter().cloned().collect();
+        let mut expected_windows: HashSet<String> = HashSet::new();
         expected_windows.insert("island".to_string());
         for label in &emit_widgets_labels {
             expected_windows.insert(label.clone());
@@ -1375,9 +1374,10 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant, allow_supp
     }
 
     let emit_start = Instant::now();
-    let cfg_for_main = payload.config.clone();
+    let payload_for_main = payload.clone();
     if let Err(e) = app.run_on_main_thread(move || {
-        tray::sync_with_config(&cfg_for_main);
+        tray::sync_with_config(&payload_for_main.config);
+        crate::bar::apply_config_to_all_bars(&payload_for_main);
     }) {
         logger::warn(format!("config reload: run_on_main_thread failed: {e}"));
     }
@@ -1387,11 +1387,6 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant, allow_supp
         appbar::request_reconcile(appbar::ReconcileReason::ConfigChanged);
     }
 
-    for label in &bar_labels {
-        if let Err(e) = app.emit_to(label, "config-updated", &payload) {
-            logger::warn(format!("config reload: emit_to('{label}') failed: {e}"));
-        }
-    }
     if let Err(e) = app.emit_to("island", "config-updated", &payload) {
         logger::warn(format!("config reload: emit_to('island') failed: {e}"));
     }

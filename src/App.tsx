@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { BarEdge, ClockDigits, useMarginConfig } from "./theme";
-import { splitStackedClock, useClock, useIslandDate, useWidgetClock } from "./modules/clock";
-import { DotMatrixText, isDotMatrixCompatible } from "./modules/dotDigits";
+import { useMarginConfig } from "./theme";
+import { useIslandDate, useWidgetClock } from "./modules/clock";
 import {
   CLOSE_DELAY_MS,
   DEFAULT_BAR_HEIGHT,
@@ -68,7 +67,7 @@ import {
   formatWeatherAriaLabel,
 } from "./modules/weather";
 
-type AppView = "island" | "widgets" | "bar";
+type AppView = "island" | "widgets";
 type WidgetKind = "clock" | "now_playing" | "system" | "batteries" | "pomodoro" | "notes" | "weather";
 
 function parseWidgetKind(raw: string | null): WidgetKind {
@@ -93,19 +92,15 @@ function parseWidgetKind(raw: string | null): WidgetKind {
 
 function getViewParams(): {
   view: AppView;
-  monitorName: string | null;
   windowLabel: string;
   widgetKind: WidgetKind;
 } {
   const params = new URLSearchParams(window.location.search);
   const rawView = params.get("view");
-  const view: AppView =
-    rawView === "island" ? "island" : rawView === "widgets" ? "widgets" : "bar";
-  const monitorName = params.get("monitor");
-  const defaultLabel = view === "island" ? "island" : view === "widgets" ? "widgets" : "bar";
-  const windowLabel = params.get("label") || defaultLabel;
+  const view: AppView = rawView === "widgets" ? "widgets" : "island";
+  const windowLabel = params.get("label") || view;
   const widgetKind = parseWidgetKind(params.get("widget"));
-  return { view, monitorName, windowLabel, widgetKind };
+  return { view, windowLabel, widgetKind };
 }
 
 function usePomodoro(): {
@@ -172,7 +167,7 @@ function useDocumentVisible(): boolean {
 }
 
 function IslandView() {
-  const { config, effectiveEdge, revision } = useMarginConfig("island", null);
+  const { config, effectiveEdge, revision } = useMarginConfig("island");
   const shortDate = useIslandDate();
   const documentVisible = useDocumentVisible();
   const { pomodoro } = usePomodoro();
@@ -528,7 +523,7 @@ function useWidgetWindow({
   cardRef: React.RefObject<HTMLElement | null>;
   visible: boolean;
 }) {
-  const { config, revision } = useMarginConfig(windowLabel, null);
+  const { config, revision } = useMarginConfig(windowLabel);
   const locked = config?.widgets.locked ?? false;
   const lastLayoutKeyRef = useRef<string>("");
 
@@ -1876,180 +1871,9 @@ function WidgetsView({
 }
 
 export default function App() {
-  const { view, monitorName, windowLabel, widgetKind } = getViewParams();
-  if (view === "island") {
-    return <IslandView />;
-  }
+  const { view, windowLabel, widgetKind } = getViewParams();
   if (view === "widgets") {
     return <WidgetsView windowLabel={windowLabel} widgetKind={widgetKind} />;
   }
-
-  return <BarView windowLabel={windowLabel} monitorName={monitorName} />;
-}
-
-interface ActiveWindowPayload {
-  title: string;
-  process: string;
-}
-
-const DEFAULT_MODULES_LEFT = ["active_window"];
-const DEFAULT_MODULES_CENTER: string[] = [];
-const DEFAULT_MODULES_RIGHT = ["clock"];
-
-function useActiveWindow(): ActiveWindowPayload {
-  const [active, setActive] = useState<ActiveWindowPayload>({ title: "", process: "" });
-
-  useEffect(() => {
-    let disposed = false;
-    let receivedEvent = false;
-    let unlisten: (() => void) | undefined;
-
-    void listen<ActiveWindowPayload>("active-window", (event) => {
-      if (!disposed) {
-        receivedEvent = true;
-        setActive(event.payload);
-      }
-    }).then((fn) => {
-      if (disposed) {
-        fn();
-      } else {
-        unlisten = fn;
-      }
-    });
-
-    void invoke<ActiveWindowPayload>("get_active_window")
-      .then((payload) => {
-        if (!disposed && !receivedEvent) {
-          setActive(payload);
-        }
-      })
-      .catch((err) => {
-        console.error("get_active_window failed:", err);
-      });
-
-    return () => {
-      disposed = true;
-      if (unlisten) unlisten();
-    };
-  }, []);
-
-  return active;
-}
-
-function ActiveWindowModule({ active }: { active: ActiveWindowPayload }) {
-  const { process, title } = active;
-  if (!process && !title) {
-    return null;
-  }
-  const text = process && title ? `${process} — ${title}` : process || title;
-  return (
-    <div className="mod surf mod-title" title={text}>
-      {text}
-    </div>
-  );
-}
-
-function ClockModule({
-  format,
-  digits,
-  isSide,
-}: {
-  format: string;
-  digits: ClockDigits;
-  isSide: boolean;
-}) {
-  const clockText = useClock(format);
-  const useDot = digits === "dot" && isDotMatrixCompatible(clockText);
-  const stackedParts = isSide ? splitStackedClock(clockText) : null;
-
-  return (
-    <div className="mod surf mod-clock" role="group" aria-label={clockText}>
-      {stackedParts ? (
-        <span className="clock-stacked" aria-hidden="true">
-          {stackedParts.map((part, idx) =>
-            useDot ? (
-              <DotMatrixText key={idx} text={part} />
-            ) : (
-              <span key={idx} className="clock-plain">
-                {part}
-              </span>
-            )
-          )}
-        </span>
-      ) : (
-        <span className="clock-inline" aria-hidden="true">
-          {useDot ? (
-            <DotMatrixText text={clockText} />
-          ) : (
-            <span className="clock-plain">{clockText}</span>
-          )}
-        </span>
-      )}
-    </div>
-  );
-}
-
-function BarView({
-  windowLabel,
-  monitorName,
-}: {
-  windowLabel: string;
-  monitorName: string | null;
-}) {
-  const { config, effectiveEdge, configError } = useMarginConfig(windowLabel, monitorName);
-  const activeWindow = useActiveWindow();
-
-  const edge: BarEdge = effectiveEdge;
-  const isSide = edge === "left" || edge === "right";
-  const modulesLeft = config?.bar.modules_left ?? DEFAULT_MODULES_LEFT;
-  const modulesCenter = config?.bar.modules_center ?? DEFAULT_MODULES_CENTER;
-  const modulesRight = config?.bar.modules_right ?? DEFAULT_MODULES_RIGHT;
-  const clockFormat = config?.modules.clock.format ?? "%H:%M";
-  const clockDigits: ClockDigits = config?.modules.clock.digits ?? "inter";
-  const hasCenter = modulesCenter.length > 0;
-
-  const renderModule = (name: string) => {
-    switch (name) {
-      case "active_window":
-        return <ActiveWindowModule key={name} active={activeWindow} />;
-      case "clock":
-        return (
-          <ClockModule
-            key={name}
-            format={clockFormat}
-            digits={clockDigits}
-            isSide={isSide}
-          />
-        );
-      default:
-        return null;
-    }
-  };
-
-  return (
-    <main
-      className={isSide ? "bar bar-side" : "bar"}
-      data-edge={edge}
-      data-has-center={hasCenter ? "true" : "false"}
-      aria-label="Margin bar"
-    >
-      <div className="bar-zone bar-start">{modulesLeft.map(renderModule)}</div>
-      {hasCenter && (
-        <div className="bar-zone bar-center">{modulesCenter.map(renderModule)}</div>
-      )}
-      <div className="bar-zone bar-end">
-        {configError !== null && (
-          <div
-            className="mod surf mod-error"
-            title={configError}
-            role="status"
-            aria-label={`Config error: ${configError}`}
-          >
-            <span className="config-error-dot" aria-hidden="true" />
-          </div>
-        )}
-        {modulesRight.map(renderModule)}
-      </div>
-    </main>
-  );
+  return <IslandView />;
 }

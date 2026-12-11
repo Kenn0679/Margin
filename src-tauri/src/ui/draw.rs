@@ -9,23 +9,24 @@ use windows::core::Result;
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
-    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap, ID2D1Geometry, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
-    D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
-    D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_ELLIPSE, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_ROUND,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+    ID2D1Bitmap, ID2D1Geometry, ID2D1PathGeometry, ID2D1RadialGradientBrush, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
+    D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_ROUND,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 use crate::ui::fonts::TextOptions;
 use crate::ui::surface::{Graphics, ImageData};
-use crate::ui::tokens::TypeStyle;
+use crate::ui::tokens::{with_alpha, TypeStyle};
 use crate::ui::{DpiScale, Point, Rect};
 
 /// Every vector icon glyph used across the bar, Island, desktop widgets, and app launcher.
@@ -330,10 +331,103 @@ impl<'a> Painter<'a> {
         Ok(())
     }
 
+    /// Draws a soft, low-opacity radial glow tinted to `color`, strictly clipped to
+    /// `(clip_rect, clip_radius)` so the glow never spills outside a pill's rounded border.
+    pub fn draw_radial_glow(
+        &self,
+        clip_rect: Rect,
+        clip_radius: f32,
+        center: Point,
+        radius: f32,
+        color: D2D1_COLOR_F,
+        peak_alpha: f32,
+    ) -> Result<()> {
+        let alpha = peak_alpha.clamp(0.0, 1.0);
+        if alpha <= 0.001 || radius <= 0.0 || clip_rect.width <= 0.0 || clip_rect.height <= 0.0 {
+            return Ok(());
+        }
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: with_alpha(color, alpha),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.55,
+                color: with_alpha(color, alpha * 0.34),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: with_alpha(color, 0.0),
+            },
+        ];
+        let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+            center: center.to_d2d(),
+            gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
+            radiusX: radius,
+            radiusY: radius,
+        };
+        let snapped = self.scale.snap_fill_rect(clip_rect);
+        let rr = D2D1_ROUNDED_RECT {
+            rect: snapped,
+            radiusX: clip_radius,
+            radiusY: clip_radius,
+        };
+        let ellipse = D2D1_ELLIPSE {
+            point: center.to_d2d(),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            let stop_coll =
+                self.rt
+                    .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+            let brush: ID2D1RadialGradientBrush =
+                self.rt.CreateRadialGradientBrush(&props, None, &stop_coll)?;
+            let clip_geom = self.gfx.d2d.CreateRoundedRectangleGeometry(&rr)?;
+            let mask: ID2D1Geometry = windows::core::Interface::cast(&clip_geom)?;
+            let layer = self.rt.CreateLayer(None)?;
+            let params = D2D1_LAYER_PARAMETERS {
+                contentBounds: snapped,
+                geometricMask: std::mem::ManuallyDrop::new(Some(mask)),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+            };
+            self.rt.PushLayer(&params, &layer);
+            self.rt.FillEllipse(&ellipse, &brush);
+            self.rt.PopLayer();
+            let _ = std::mem::ManuallyDrop::into_inner(params.geometricMask);
+            let _ = std::mem::ManuallyDrop::into_inner(params.opacityBrush);
+        }
+        Ok(())
+    }
+
     /// Draws a CPU-side `ImageData` bitmap into `dest` using `object-fit: cover` aspect cropping,
     /// optionally clipped to a rounded rectangle of corner radius `radius`.
     pub fn draw_image(&self, image: &ImageData, dest: Rect, radius: f32) -> Result<()> {
-        if image.width == 0 || image.height == 0 || dest.width <= 0.0 || dest.height <= 0.0 {
+        self.draw_image_ex(image, dest, radius, 1.0, 1.0)
+    }
+
+    /// Draws a CPU-side `ImageData` bitmap into `dest` with `opacity` (`0.0..=1.0`) and a
+    /// centered `scale` factor (e.g. `0.85..=1.0` for crossfade scale-in).
+    pub fn draw_image_ex(
+        &self,
+        image: &ImageData,
+        dest: Rect,
+        radius: f32,
+        opacity: f32,
+        scale: f32,
+    ) -> Result<()> {
+        let opacity = opacity.clamp(0.0, 1.0);
+        if opacity <= 0.001
+            || scale <= 0.001
+            || image.width == 0
+            || image.height == 0
+            || dest.width <= 0.0
+            || dest.height <= 0.0
+        {
             return Ok(());
         }
         let props = D2D1_BITMAP_PROPERTIES {
@@ -380,14 +474,27 @@ impl<'a> Painter<'a> {
                 bottom: y + crop_h,
             }
         };
-        let dst_rect = self.scale.snap_fill_rect(dest);
+        let dst_rect = if (scale - 1.0).abs() < 1e-4 {
+            self.scale.snap_fill_rect(dest)
+        } else {
+            let cx = dest.x + dest.width * 0.5;
+            let cy = dest.y + dest.height * 0.5;
+            let sw = dest.width * scale;
+            let sh = dest.height * scale;
+            D2D_RECT_F {
+                left: cx - sw * 0.5,
+                top: cy - sh * 0.5,
+                right: cx + sw * 0.5,
+                bottom: cy + sh * 0.5,
+            }
+        };
 
         unsafe {
             if radius > 0.0 {
                 let rr = D2D1_ROUNDED_RECT {
                     rect: dst_rect,
-                    radiusX: radius,
-                    radiusY: radius,
+                    radiusX: radius * scale,
+                    radiusY: radius * scale,
                 };
                 let clip_geom = self.gfx.d2d.CreateRoundedRectangleGeometry(&rr)?;
                 let mask: ID2D1Geometry = windows::core::Interface::cast(&clip_geom)?;
@@ -405,7 +512,7 @@ impl<'a> Painter<'a> {
                 self.rt.DrawBitmap(
                     &bitmap,
                     Some(&dst_rect),
-                    1.0,
+                    opacity,
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                     Some(&src_rect),
                 );
@@ -417,7 +524,7 @@ impl<'a> Painter<'a> {
                 self.rt.DrawBitmap(
                     &bitmap,
                     Some(&dst_rect),
-                    1.0,
+                    opacity,
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                     Some(&src_rect),
                 );

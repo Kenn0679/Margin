@@ -88,18 +88,6 @@ export function formatClock(date: Date, format: string): string {
   return out;
 }
 
-export function formatIncludesSeconds(format: string): boolean {
-  for (let i = 0; i < format.length; i++) {
-    if (format[i] === "%" && i + 1 < format.length) {
-      const next = format[++i];
-      if (next === "S") {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
 export function formatIslandShortDate(date: Date): string {
   return `${SHORT_DAYS[date.getDay()]} ${date.getDate()} ${SHORT_MONTHS[date.getMonth()]}`;
 }
@@ -113,11 +101,6 @@ export function formatIslandFullDate(date: Date): string {
  */
 export function formatWidgetDate(date: Date): string {
   return `${FULL_DAYS[date.getDay()]}, ${date.getDate()} ${FULL_MONTHS[date.getMonth()]}`;
-}
-
-export function splitStackedClock(formatted: string): string[] {
-  const parts = formatted.split(/[:\s]+/).filter((part) => part.length > 0);
-  return parts.length > 0 ? parts : [formatted];
 }
 
 /**

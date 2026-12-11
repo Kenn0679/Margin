@@ -33,8 +33,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WINDOWPOS, WINDOW_EX_STYLE, WM_APP, WM_CAPTURECHANGED,
     WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_NCDESTROY, WM_NCHITTEST, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGING,
-    WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_NCDESTROY, WM_NCHITTEST, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER,
+    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::island::{point_in_rounded_rect, PillRect};
@@ -396,6 +397,7 @@ pub struct WindowConfig {
 
 /// Frame context handed to [`WindowHandler`] during `paint` and event callbacks.
 pub struct WindowCtx<'a> {
+    pub hwnd: HWND,
     pub dpi: DpiScale,
     pub logical_size: Size,
     pub animations: &'a mut AnimationClock,
@@ -423,12 +425,17 @@ pub trait WindowHandler {
     fn on_dpi_changed(&mut self, _dpi: DpiScale, _ctx: &mut WindowCtx<'_>) {}
 
     fn on_animation_tick(&mut self, _now: Instant, _ctx: &mut WindowCtx<'_>) {}
+
+    fn on_timer(&mut self, _timer_id: usize, _ctx: &mut WindowCtx<'_>) {}
+
+    fn on_time_change(&mut self, _ctx: &mut WindowCtx<'_>) {}
 }
 
 struct WindowInner {
     mode: WindowMode,
     surface: DibSurface,
     logical_size: Size,
+    physical_size: Option<(i32, i32)>,
     dpi: DpiScale,
     hits: HitMap,
     pointer: PointerTracker,
@@ -441,8 +448,13 @@ struct WindowInner {
 impl WindowInner {
     fn redraw(&mut self, hwnd: HWND, new_pos: Option<POINT>) -> Result<()> {
         self.redraw_pending = false;
-        self.surface
-            .resize_dip(self.logical_size.width, self.logical_size.height, self.dpi.dpi())?;
+        if let Some((w_px, h_px)) = self.physical_size {
+            self.surface.resize_px(w_px, h_px, self.dpi.dpi())?;
+            self.logical_size = Size::new(self.dpi.px_to_dip(w_px), self.dpi.px_to_dip(h_px));
+        } else {
+            self.surface
+                .resize_dip(self.logical_size.width, self.logical_size.height, self.dpi.dpi())?;
+        }
 
         self.hits.clear();
         let dpi = self.dpi;
@@ -455,6 +467,7 @@ impl WindowInner {
         self.surface.render(TRANSPARENT, |painter| {
             hits.clear();
             let mut ctx = WindowCtx {
+                hwnd,
                 dpi,
                 logical_size,
                 animations,
@@ -486,6 +499,7 @@ impl WindowInner {
         }
         let mut dirty = false;
         let mut ctx = WindowCtx {
+            hwnd,
             dpi: self.dpi,
             logical_size: self.logical_size,
             animations: &mut self.animations,
@@ -535,6 +549,7 @@ impl LayeredWindow {
                 mode: cfg.mode,
                 surface,
                 logical_size: cfg.logical_size,
+                physical_size: None,
                 dpi,
                 hits: HitMap::default(),
                 pointer: PointerTracker::default(),
@@ -619,10 +634,88 @@ impl LayeredWindow {
         }
     }
 
+    /// Synchronously repaints and commits the layered surface on the window's thread.
+    pub fn redraw_now(&self) {
+        unsafe {
+            if let Some(inner) = inner_mut(self.hwnd) {
+                let _ = inner.redraw(self.hwnd, None);
+            }
+        }
+    }
+
+    /// Updates exact physical pixel bounds and DPI (e.g. from `ABM_SETPOS`) and immediately
+    /// repaints & commits the layered surface at the new position and pixel dimensions.
+    pub fn set_bounds_px(&self, rect: RECT, dpi: u32) {
+        let w_px = (rect.right - rect.left).max(1);
+        let h_px = (rect.bottom - rect.top).max(1);
+        let scale = DpiScale::from_dpi(dpi);
+        unsafe {
+            if let Some(inner) = inner_mut(self.hwnd) {
+                inner.dpi = scale;
+                inner.physical_size = Some((w_px, h_px));
+                inner.logical_size = Size::new(scale.px_to_dip(w_px), scale.px_to_dip(h_px));
+                let _ = inner.redraw(
+                    self.hwnd,
+                    Some(POINT {
+                        x: rect.left,
+                        y: rect.top,
+                    }),
+                );
+            }
+        }
+    }
+
+    /// Updates logical DIP size, physical origin, and DPI and immediately commits the surface.
+    pub fn set_bounds_dip(&self, pos_px: POINT, size_dip: Size, dpi: u32) {
+        let scale = DpiScale::from_dpi(dpi);
+        unsafe {
+            if let Some(inner) = inner_mut(self.hwnd) {
+                inner.dpi = scale;
+                inner.physical_size = None;
+                inner.logical_size = size_dip;
+                let _ = inner.redraw(self.hwnd, Some(pos_px));
+            }
+        }
+    }
+
+    /// Starts a finite animation on this window's `AnimationClock`, arming the frame timer only
+    /// when Windows animations are enabled.
+    pub fn start_transition(&self, id: u32, duration: Duration, now: Instant) {
+        unsafe {
+            if let Some(inner) = inner_mut(self.hwnd) {
+                inner.animations.start_transition(id, duration, now);
+                inner.animations.sync_timer(self.hwnd);
+                inner.schedule_redraw(self.hwnd);
+            }
+        }
+    }
+
+    pub fn is_animations_enabled(&self) -> bool {
+        unsafe {
+            inner_mut(self.hwnd)
+                .map(|inner| inner.animations.animations_enabled())
+                .unwrap_or(false)
+        }
+    }
+
+    /// Clears hover tracking state (e.g. when hiding the window for fullscreen).
+    pub fn cancel_hover(&self) {
+        unsafe {
+            if let Some(inner) = inner_mut(self.hwnd) {
+                inner.tracking_mouse = false;
+                let mut events = Vec::with_capacity(1);
+                inner.pointer.on_leave(&mut events);
+                inner.pointer.on_cancel();
+                inner.dispatch_pointer_events(self.hwnd, &events);
+            }
+        }
+    }
+
     /// Updates logical window size and triggers a redraw.
     pub fn set_logical_size(&self, size: Size) {
         unsafe {
             if let Some(inner) = inner_mut(self.hwnd) {
+                inner.physical_size = None;
                 inner.logical_size = size;
                 inner.schedule_redraw(self.hwnd);
             }
@@ -845,6 +938,7 @@ unsafe extern "system" fn wnd_proc(
                     };
                     let mut dirty = false;
                     let mut ctx = WindowCtx {
+                        hwnd,
                         dpi: inner.dpi,
                         logical_size: inner.logical_size,
                         animations: &mut inner.animations,
@@ -867,12 +961,31 @@ unsafe extern "system" fn wnd_proc(
             }
             return LRESULT(0);
         }
+        WM_TIMECHANGE => {
+            if let Some(inner) = inner_mut(hwnd) {
+                let mut dirty = false;
+                let mut ctx = WindowCtx {
+                    hwnd,
+                    dpi: inner.dpi,
+                    logical_size: inner.logical_size,
+                    animations: &mut inner.animations,
+                    dirty: &mut dirty,
+                };
+                inner.handler.on_time_change(&mut ctx);
+                inner.animations.sync_timer(hwnd);
+                if dirty {
+                    inner.schedule_redraw(hwnd);
+                }
+            }
+            return LRESULT(0);
+        }
         WM_TIMER if wparam.0 == ANIM_TIMER_ID => {
             if let Some(inner) = inner_mut(hwnd) {
                 let now = Instant::now();
                 let still_running = inner.animations.tick(now);
                 let mut dirty = true;
                 let mut ctx = WindowCtx {
+                    hwnd,
                     dpi: inner.dpi,
                     logical_size: inner.logical_size,
                     animations: &mut inner.animations,
@@ -884,6 +997,24 @@ unsafe extern "system" fn wnd_proc(
                 }
                 if dirty {
                     let _ = inner.redraw(hwnd, None);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_TIMER => {
+            if let Some(inner) = inner_mut(hwnd) {
+                let mut dirty = false;
+                let mut ctx = WindowCtx {
+                    hwnd,
+                    dpi: inner.dpi,
+                    logical_size: inner.logical_size,
+                    animations: &mut inner.animations,
+                    dirty: &mut dirty,
+                };
+                inner.handler.on_timer(wparam.0, &mut ctx);
+                inner.animations.sync_timer(hwnd);
+                if dirty {
+                    inner.schedule_redraw(hwnd);
                 }
             }
             return LRESULT(0);

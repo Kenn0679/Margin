@@ -3,11 +3,11 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl};
+use tauri::{AppHandle, Emitter};
 use windows::core::w;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -22,12 +22,12 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer,
-    RegisterWindowMessageW, SetTimer, SetWindowPos, ShowWindow, CHILDID_SELF, EVENT_OBJECT_CLOAKED,
+    RegisterWindowMessageW, SetTimer, SetWindowPos, CHILDID_SELF, EVENT_OBJECT_CLOAKED,
     EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
     EVENT_SYSTEM_MOVESIZEEND, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_BOTTOM, HWND_NOTOPMOST,
     HWND_TOP, HWND_TOPMOST, OBJID_WINDOW, SET_WINDOW_POS_FLAGS, SPI_SETWORKAREA, SWP_HIDEWINDOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WINDOWPOS,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WINDOWPOS,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCDESTROY,
     WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WS_CAPTION,
     WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{BarConfig, BarEdge};
 use crate::monitor::MonitorInfo;
-use crate::{focus, guard, logger, monitor, webview_visibility};
+use crate::{guard, logger, monitor};
 
 const APPBAR_SUBCLASS_ID: usize = 1001;
 const APPBAR_HOST_SUBCLASS_ID: usize = 1002;
@@ -234,18 +234,6 @@ fn make_bar_label(monitor_name: &str) -> String {
         sanitized.as_str()
     };
     format!("bar-{stem}-{seq}")
-}
-
-fn percent_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for b in input.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
 }
 
 /// Which connected monitors receive a Margin AppBar.
@@ -544,37 +532,6 @@ where
     }
 }
 
-fn build_bar_window(
-    app: &AppHandle,
-    label: &str,
-    monitor: &MonitorInfo,
-) -> Result<tauri::WebviewWindow, tauri::Error> {
-    let url = format!(
-        "index.html?view=bar&monitor={}&label={}",
-        percent_encode(&monitor.name),
-        percent_encode(label)
-    );
-    let logical_w = ((monitor.bounds.right - monitor.bounds.left) as f64 * 96.0
-        / monitor.dpi.max(1) as f64)
-        .max(100.0);
-    let logical_h = monitor::bar_logical_height().max(24.0);
-
-    crate::webview_config::window_builder(app, label, WebviewUrl::App(url.into()))
-        .title(format!("Margin Bar ({})", monitor.name))
-        .inner_size(logical_w, logical_h)
-        .position(0.0, 0.0)
-        .decorations(false)
-        .resizable(false)
-        .skip_taskbar(true)
-        .always_on_top(true)
-        .focused(false)
-        .focusable(false)
-        .transparent(true)
-        .visible(false)
-        .shadow(false)
-        .build()
-}
-
 fn snapshot_existing_bars() -> Vec<ExistingBar> {
     let guard = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
     guard
@@ -688,100 +645,103 @@ fn reconcile_bars(app: &AppHandle, reason: ReconcileReason) {
             unregister_bar(HWND(raw_hwnd as *mut c_void));
         });
         sync_guard_state(None);
-
-        if let Some(win) = app.get_webview_window(&label) {
-            if let Err(e) = win.destroy() {
-                logger::warn(format!("failed to destroy bar window '{label}': {e}"));
-            }
-        }
-        webview_visibility::forget(&label);
+        let _ = run_on_main_thread_sync(app, move || {
+            crate::bar::destroy_bar_window(HWND(raw_hwnd as *mut c_void));
+        });
     }
 
-    // 2. Add bars for newly connected monitors. Window creation happens here on the reconciler
-    // thread (never inside a Win32 message or event handler) to avoid WebView2 deadlocks.
-    for add in &plan.to_add {
-        if SHUTTING_DOWN.load(Ordering::SeqCst) {
-            return;
-        }
-        let label = make_bar_label(&add.monitor.name);
-        let win = match build_bar_window(app, &label, &add.monitor) {
-            Ok(w) => w,
-            Err(e) => {
+    // 2. Add native Direct2D bar windows on the main UI thread (never holding any lock across
+    // main-thread dispatch).
+    if !plan.to_add.is_empty() {
+        let initial_payload = crate::config::current_payload();
+        for add in &plan.to_add {
+            if SHUTTING_DOWN.load(Ordering::SeqCst) {
+                return;
+            }
+            let label = make_bar_label(&add.monitor.name);
+            let created_hwnd = Arc::new(AtomicIsize::new(0));
+            let created_out = created_hwnd.clone();
+            let mon_create = add.monitor.clone();
+            let edge_create = add.edge;
+            let payload_create = initial_payload.clone();
+
+            let created_ok = run_on_main_thread_sync(app, move || {
+                if let Some(hwnd) =
+                    crate::bar::create_bar_window(&mon_create, edge_create, &payload_create)
+                {
+                    created_out.store(hwnd.0 as isize, Ordering::SeqCst);
+                }
+            });
+
+            let raw_hwnd = created_hwnd.load(Ordering::SeqCst);
+            if !created_ok || raw_hwnd == 0 {
                 logger::error(format!(
-                    "failed to create bar window '{label}' for monitor {}: {e}",
+                    "failed to create native bar window '{label}' for monitor {}",
                     add.monitor.name
                 ));
                 continue;
             }
-        };
 
-        let raw_hwnd = match win.hwnd() {
-            Ok(h) => h.0 as isize,
-            Err(e) => {
-                logger::error(format!("failed to get HWND for bar window '{label}': {e}"));
-                let _ = win.destroy();
-                continue;
+            // Persist the new HWND to margin-guard's state file BEFORE ABM_NEW so even an immediate
+            // crash after registration will be cleaned up.
+            sync_guard_state(Some(raw_hwnd));
+
+            let mon = add.monitor.clone();
+            let edge = add.edge;
+            let logical_height = bar_cfg.height;
+            let label_for_main = label.clone();
+
+            let ok = run_on_main_thread_sync(app, move || {
+                let hwnd = HWND(raw_hwnd as *mut c_void);
+
+                let installed = unsafe {
+                    SetWindowSubclass(hwnd, Some(bar_subclass_proc), APPBAR_SUBCLASS_ID, 0)
+                        .as_bool()
+                };
+                if !installed {
+                    logger::error(format!(
+                        "SetWindowSubclass failed for bar '{label_for_main}' HWND {:#x}",
+                        raw_hwnd as usize
+                    ));
+                } else {
+                    logger::info(format!(
+                        "AppBar subclass installed on '{label_for_main}' ({}) HWND {:#x}",
+                        mon.name, raw_hwnd as usize
+                    ));
+                }
+
+                {
+                    let mut map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
+                    map.insert(
+                        raw_hwnd,
+                        BarEntry {
+                            label: label_for_main,
+                            monitor_name: mon.name.clone(),
+                            hwnd: raw_hwnd,
+                            is_primary: mon.is_primary,
+                            bounds: mon.bounds,
+                            work: mon.work,
+                            dpi: mon.dpi,
+                            logical_height,
+                            registered: false,
+                            registered_edge: None,
+                            last_rect: None,
+                            repositioning: false,
+                            fullscreen: false,
+                            deciding_hwnd: 0,
+                        },
+                    );
+                }
+
+                register_abm_new(hwnd, edge);
+                reposition_bar(hwnd, true);
+            });
+
+            if !ok {
+                let _ = run_on_main_thread_sync(app, move || {
+                    crate::bar::destroy_bar_window(HWND(raw_hwnd as *mut c_void));
+                });
             }
-        };
-
-        // Persist the new HWND to margin-guard's state file BEFORE ABM_NEW so even an immediate
-        // crash after registration will be cleaned up.
-        sync_guard_state(Some(raw_hwnd));
-
-        let mon = add.monitor.clone();
-        let edge = add.edge;
-        let logical_height = bar_cfg.height;
-        let label_for_main = label.clone();
-
-        let ok = run_on_main_thread_sync(app, move || {
-            let hwnd = HWND(raw_hwnd as *mut c_void);
-            focus::apply_no_activate(hwnd);
-
-            let installed = unsafe {
-                SetWindowSubclass(hwnd, Some(bar_subclass_proc), APPBAR_SUBCLASS_ID, 0).as_bool()
-            };
-            if !installed {
-                logger::error(format!(
-                    "SetWindowSubclass failed for bar '{label_for_main}' HWND {:#x}",
-                    raw_hwnd as usize
-                ));
-            } else {
-                logger::info(format!(
-                    "AppBar subclass installed on '{label_for_main}' ({}) HWND {:#x}",
-                    mon.name, raw_hwnd as usize
-                ));
-            }
-
-            {
-                let mut map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
-                map.insert(
-                    raw_hwnd,
-                    BarEntry {
-                        label: label_for_main,
-                        monitor_name: mon.name.clone(),
-                        hwnd: raw_hwnd,
-                        is_primary: mon.is_primary,
-                        bounds: mon.bounds,
-                        work: mon.work,
-                        dpi: mon.dpi,
-                        logical_height,
-                        registered: false,
-                        registered_edge: None,
-                        last_rect: None,
-                        repositioning: false,
-                        fullscreen: false,
-                        deciding_hwnd: 0,
-                    },
-                );
-            }
-
-            register_abm_new(hwnd, edge);
-            reposition_bar(hwnd, true);
-        });
-
-        if !ok {
-            let _ = win.destroy();
-            webview_visibility::forget(&label);
         }
     }
 
@@ -852,13 +812,6 @@ fn reconcile_bars(app: &AppHandle, reason: ReconcileReason) {
     crate::widgets::on_display_or_workarea_changed();
 
     sync_guard_state(None);
-}
-
-pub fn bar_labels() -> Vec<String> {
-    let guard = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
-    let mut labels: Vec<String> = guard.values().map(|e| e.label.clone()).collect();
-    labels.sort();
-    labels
 }
 
 #[cfg(test)]
@@ -1226,13 +1179,12 @@ fn skip_if_rect_unchanged(
 
 fn reposition_bar_inner(hwnd: HWND, force: bool) -> Result<(), String> {
     let key = hwnd.0 as isize;
-    let (label, monitor_name, prev_registered, prev_edge, prev_rect) = {
+    let (monitor_name, prev_registered, prev_edge, prev_rect) = {
         let map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
         let Some(entry) = map.get(&key) else {
             return Ok(());
         };
         (
-            entry.label.clone(),
             entry.monitor_name.clone(),
             entry.registered,
             entry.registered_edge,
@@ -1320,12 +1272,10 @@ fn reposition_bar_inner(hwnd: HWND, force: bool) -> Result<(), String> {
                     false
                 }
             };
-            if let Some(app) = APP_HANDLE.get() {
-                if fullscreen {
-                    webview_visibility::hide_window(app, &label, hwnd);
-                } else {
-                    webview_visibility::sync_visible(app, &label, hwnd, true, false);
-                }
+            if fullscreen {
+                crate::bar::hide_bar_window(hwnd);
+            } else {
+                crate::bar::sync_bar_rect(hwnd, abd.rc, mon.bounds, mon.dpi, edge, is_primary, false);
             }
             if is_primary {
                 // The work area may still have changed (e.g. async SPI_SETWORKAREA after an
@@ -1353,7 +1303,12 @@ fn reposition_bar_inner(hwnd: HWND, force: bool) -> Result<(), String> {
 
     let width = (abd.rc.right - abd.rc.left).max(1);
     let height = (abd.rc.bottom - abd.rc.top).max(1);
-    let was_visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+
+    // Sync the native layered surface BEFORE SetWindowPos reveals the window so edge switches
+    // and fullscreen recovery never flash a stale frame.
+    if !fullscreen {
+        crate::bar::sync_bar_rect(hwnd, abd.rc, mon.bounds, mon.dpi, edge, is_primary, false);
+    }
 
     if let Err(e) = unsafe {
         SetWindowPos(
@@ -1369,12 +1324,8 @@ fn reposition_bar_inner(hwnd: HWND, force: bool) -> Result<(), String> {
         return Err(format!("SetWindowPos failed for {}: {e}", mon.name));
     }
 
-    if let Some(app) = APP_HANDLE.get() {
-        if fullscreen {
-            webview_visibility::hide_window(app, &label, hwnd);
-        } else {
-            webview_visibility::sync_visible(app, &label, hwnd, true, force || !was_visible);
-        }
+    if fullscreen {
+        crate::bar::sync_bar_rect(hwnd, abd.rc, mon.bounds, mon.dpi, edge, is_primary, true);
     }
 
     {
@@ -1417,12 +1368,11 @@ fn reposition_bar_inner(hwnd: HWND, force: bool) -> Result<(), String> {
 
 fn set_bar_fullscreen(hwnd: HWND, entering: bool, via: &'static str, subject: HWND) {
     let key = hwnd.0 as isize;
-    let Some((label, monitor_name, is_primary, mon_rc, work_rc)) = ({
+    let Some((monitor_name, is_primary, mon_rc, work_rc)) = ({
         let mut map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
         map.get_mut(&key).map(|entry| {
             entry.fullscreen = entering;
             (
-                entry.label.clone(),
                 entry.monitor_name.clone(),
                 entry.is_primary,
                 entry.bounds,
@@ -1486,13 +1436,7 @@ fn set_bar_fullscreen(hwnd: HWND, entering: bool, via: &'static str, subject: HW
         crate::island::set_suspended(entering);
     }
     if entering {
-        if let Some(app) = APP_HANDLE.get() {
-            webview_visibility::hide_window(app, &label, hwnd);
-        } else {
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            }
-        }
+        crate::bar::hide_bar_window(hwnd);
     } else {
         reposition_bar(hwnd, true);
         if is_primary {
@@ -1531,7 +1475,6 @@ fn unregister_bar(hwnd: HWND) {
     }
 
     let _ = unsafe { RemoveWindowSubclass(hwnd, Some(bar_subclass_proc), APPBAR_SUBCLASS_ID) };
-    webview_visibility::forget(&entry.label);
 }
 
 pub fn unregister_all() {
@@ -1539,13 +1482,12 @@ pub fn unregister_all() {
     request_reconcile(ReconcileReason::Shutdown);
     uninstall_foreground_hook();
 
-    let entries: Vec<(isize, String, String, bool, BarEdge)> = {
+    let entries: Vec<(isize, String, bool, BarEdge)> = {
         let mut map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
         map.drain()
             .map(|(hwnd, e)| {
                 (
                     hwnd,
-                    e.label,
                     e.monitor_name,
                     e.registered,
                     e.registered_edge.unwrap_or(BarEdge::Top),
@@ -1554,8 +1496,7 @@ pub fn unregister_all() {
             .collect()
     };
 
-    for (raw_hwnd, label, mon_name, registered, edge) in entries {
-        webview_visibility::forget(&label);
+    for (raw_hwnd, mon_name, registered, edge) in entries {
         if raw_hwnd == 0 || !registered {
             continue;
         }
@@ -2387,6 +2328,10 @@ fn snapshot_monitors_for_fullscreen() -> (Vec<MonitorFullscreenSnapshot>, HashSe
     let host = HOST_HWND.load(Ordering::SeqCst);
     if host != 0 {
         own.insert(host);
+    }
+    let tip = crate::bar::tooltip_hwnd();
+    if tip != 0 {
+        own.insert(tip);
     }
     for widgets_hwnd in crate::widgets::all_hwnds() {
         own.insert(widgets_hwnd);

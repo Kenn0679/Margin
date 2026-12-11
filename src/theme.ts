@@ -90,13 +90,7 @@ function runtimeThemeCss(config: MarginConfig): string {
   return `@layer theme { :root { --bar-h: ${config.bar.height}px; } }`;
 }
 
-export function resolveEffectiveEdge(
-  payload: ConfigPayload,
-  monitorName: string | null,
-): BarEdge {
-  if (monitorName !== null) {
-    return payload.config.bar.monitor?.[monitorName]?.edge ?? payload.config.bar.edge;
-  }
+export function resolveEffectiveEdge(payload: ConfigPayload): BarEdge {
   return payload.primary_edge ?? payload.config.bar.edge;
 }
 
@@ -107,16 +101,14 @@ export function applyConfigPayload(payload: ConfigPayload, effectiveEdge: BarEdg
   root.dataset.material = config.appearance.material;
   root.dataset.mode = config.appearance.mode;
   root.dataset.edge = effectiveEdge;
-  root.dataset.digits = config.modules.clock.digits;
 
   setStyle(THEME_CSS_ELEMENT_ID, runtimeThemeCss(config));
   setStyle(USER_CSS_ELEMENT_ID, payload.user_css);
 }
 
-export function useMarginConfig(windowLabel: string, monitorName: string | null) {
+export function useMarginConfig(windowLabel: string) {
   const [config, setConfig] = useState<MarginConfig | null>(null);
   const [effectiveEdge, setEffectiveEdge] = useState<BarEdge>("top");
-  const [configError, setConfigError] = useState<string | null>(null);
   const [revision, setRevision] = useState<number>(0);
 
   useEffect(() => {
@@ -131,11 +123,10 @@ export function useMarginConfig(windowLabel: string, monitorName: string | null)
       }
       if (payload.revision >= latestRevision) {
         latestRevision = payload.revision;
-        const edge = resolveEffectiveEdge(payload, monitorName);
+        const edge = resolveEffectiveEdge(payload);
         applyConfigPayload(payload, edge);
         setConfig(payload.config);
         setEffectiveEdge(edge);
-        setConfigError(payload.error);
         setRevision(payload.revision);
       }
       if (ack) {
@@ -170,7 +161,7 @@ export function useMarginConfig(windowLabel: string, monitorName: string | null)
       disposed = true;
       if (unlisten) unlisten();
     };
-  }, [windowLabel, monitorName]);
+  }, [windowLabel]);
 
-  return { config, effectiveEdge, configError, revision };
+  return { config, effectiveEdge, revision };
 }

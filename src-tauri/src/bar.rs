@@ -1,0 +1,1881 @@
+//! Native Direct2D + DirectWrite bar windows, active-app pill, clock module, and floating tooltip.
+//!
+//! All `LayeredWindow` instances and the shared `Graphics` context live strictly on the main UI
+//! thread (in `thread_local!` storage), so no cross-thread lock is ever held across Win32 calls.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use windows::core::Result;
+use windows::Win32::Foundation::{HWND, POINT, RECT, SYSTEMTIME};
+use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer, ShowWindow, SW_HIDE};
+
+use crate::active_window::{self, format_app_tooltip, ActiveAppSnapshot};
+use crate::config::{BarEdge, ClockDigits, ColorMode, ConfigPayload, MarginConfig};
+use crate::logger;
+use crate::monitor::MonitorInfo;
+use crate::ui::draw::{is_dot_digits_compatible, measure_dot_digits, Painter};
+use crate::ui::fonts::{TextAlign, TextOptions, VertAlign};
+use crate::ui::surface::{Graphics, ImageData};
+use crate::ui::tokens::{radii, spacing, with_alpha, BarMetrics, Theme};
+use crate::ui::window::{
+    AnimationClock, CursorKind, HitMap, LayeredWindow, PointerEvent, WindowConfig, WindowCtx,
+    WindowHandler, WindowMode,
+};
+use crate::ui::{DpiScale, Point, Rect, Size};
+
+pub const APP_SWITCH_ANIM_ID: u32 = 1;
+pub const APP_SWITCH_DURATION: Duration = Duration::from_millis(120);
+pub const APP_SCALE_IN_START: f32 = 0.85;
+
+const CLOCK_TIMER_ID: usize = 6201;
+const HIT_ACTIVE_APP: u32 = 1;
+const HIT_CONFIG_ERROR: u32 = 2;
+
+const SHORT_DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const SHORT_MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+static TOOLTIP_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Returns the live floating tooltip HWND (0 when not created), so fullscreen detection treats it
+/// as an own window.
+pub fn tooltip_hwnd() -> isize {
+    TOOLTIP_HWND.load(Ordering::SeqCst)
+}
+
+// ---------------------------------------------------------------------------
+// Clock formatting & minute-aligned timer math (pure, unit-tested)
+// ---------------------------------------------------------------------------
+
+pub fn current_local_time() -> SYSTEMTIME {
+    unsafe { GetLocalTime() }
+}
+
+/// Formats `st` using Margin's clock token set (`%H %M %S %d %m %Y %a %b %%`).
+pub fn format_clock_time(st: &SYSTEMTIME, format: &str) -> String {
+    let mut out = String::with_capacity(format.len() + 8);
+    let mut chars = format.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('H') => out.push_str(&format!("{:02}", st.wHour)),
+            Some('M') => out.push_str(&format!("{:02}", st.wMinute)),
+            Some('S') => out.push_str(&format!("{:02}", st.wSecond)),
+            Some('d') => out.push_str(&format!("{:02}", st.wDay)),
+            Some('m') => out.push_str(&format!("{:02}", st.wMonth)),
+            Some('Y') => out.push_str(&format!("{:04}", st.wYear)),
+            Some('a') => {
+                let idx = (st.wDayOfWeek as usize).min(6);
+                out.push_str(SHORT_DAYS[idx]);
+            }
+            Some('b') => {
+                let idx = (st.wMonth.saturating_sub(1) as usize).min(11);
+                out.push_str(SHORT_MONTHS[idx]);
+            }
+            Some('%') => out.push('%'),
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
+}
+
+/// Returns `true` when `format` contains an unescaped `%S` token.
+pub fn format_includes_seconds(format: &str) -> bool {
+    let mut chars = format.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '%' {
+            match chars.next() {
+                Some('S') => return true,
+                Some(_) => {}
+                None => break,
+            }
+        }
+    }
+    false
+}
+
+/// Splits a formatted clock string on `:` and whitespace for vertical side-bar stacking
+/// (e.g. `"14:28"` -> `["14", "28"]`, HH over MM).
+pub fn split_stacked_clock(formatted: &str) -> Vec<&str> {
+    let parts: Vec<&str> = formatted
+        .split(|c: char| c == ':' || c.is_whitespace())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        vec![formatted]
+    } else {
+        parts
+    }
+}
+
+/// Milliseconds until just past the next minute (or second when `includes_seconds` is true).
+pub fn ms_until_next_clock_tick(st: &SYSTEMTIME, includes_seconds: bool) -> u32 {
+    if includes_seconds {
+        let raw = 1000u32.saturating_sub(st.wMilliseconds as u32) + 20;
+        raw.max(20)
+    } else {
+        let sec = (st.wSecond as u32).min(59);
+        let raw = (60 - sec) * 1000;
+        raw.saturating_sub(st.wMilliseconds as u32).saturating_add(50).max(50)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Active-app 120ms crossfade + scale-in animation state (pure, unit-tested)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct AppPillVisual {
+    pub app_key: String,
+    pub icon: Option<Arc<ImageData>>,
+    pub glow_color: D2D1_COLOR_F,
+}
+
+impl AppPillVisual {
+    pub fn from_snapshot(snap: &ActiveAppSnapshot) -> Self {
+        Self {
+            app_key: snap.app_key.clone(),
+            icon: snap.icon.clone(),
+            glow_color: snap.dominant_color,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AppCrossfadeFrame<'a> {
+    pub outgoing: Option<(&'a AppPillVisual, f32)>,
+    pub incoming: Option<(&'a AppPillVisual, f32, f32)>,
+}
+
+/// Tracks the active-app pill crossfade (120ms icon + glow crossfade with slight scale-in;
+/// snaps immediately when Windows animations are disabled).
+#[derive(Debug, Default)]
+pub struct AppCrossfadeState {
+    previous: Option<AppPillVisual>,
+    current: Option<AppPillVisual>,
+    transitioning: bool,
+}
+
+impl AppCrossfadeState {
+    pub fn is_visible(&self) -> bool {
+        self.current.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn is_transitioning(&self) -> bool {
+        self.transitioning
+    }
+
+    /// Updates the visual target. Starts the 120ms crossfade ONLY when switching to a different
+    /// `app_key` (never on title-only changes or DPI icon refreshes for the same app).
+    /// Returns `(visual_changed, started_transition)`.
+    pub fn set_app(
+        &mut self,
+        next: Option<AppPillVisual>,
+        animations_enabled: bool,
+        clock: Option<&mut AnimationClock>,
+        now: Instant,
+    ) -> (bool, bool) {
+        match (&self.current, next) {
+            (None, None) => (false, false),
+            (Some(_), None) => {
+                self.previous = None;
+                self.current = None;
+                self.transitioning = false;
+                (true, false)
+            }
+            (Some(curr), Some(next_v)) if curr.app_key == next_v.app_key => {
+                let icon_changed = match (&curr.icon, &next_v.icon) {
+                    (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                    (None, None) => false,
+                    _ => true,
+                };
+                let color_changed = curr.glow_color != next_v.glow_color;
+                if icon_changed || color_changed {
+                    self.current = Some(next_v);
+                    (true, false)
+                } else {
+                    (false, false)
+                }
+            }
+            (_, Some(next_v)) => {
+                if animations_enabled {
+                    self.previous = self.current.take();
+                    self.current = Some(next_v);
+                    self.transitioning = true;
+                    if let Some(clk) = clock {
+                        clk.start_transition(APP_SWITCH_ANIM_ID, APP_SWITCH_DURATION, now);
+                    }
+                    (true, true)
+                } else {
+                    self.previous = None;
+                    self.current = Some(next_v);
+                    self.transitioning = false;
+                    (true, false)
+                }
+            }
+        }
+    }
+
+    /// Evaluates the current crossfade frame at `now` given `clock`.
+    pub fn frame(&self, clock: &AnimationClock, now: Instant) -> AppCrossfadeFrame<'_> {
+        if !self.transitioning || !clock.animations_enabled() {
+            return AppCrossfadeFrame {
+                outgoing: None,
+                incoming: self.current.as_ref().map(|v| (v, 1.0, 1.0)),
+            };
+        }
+        let raw = clock.progress(APP_SWITCH_ANIM_ID, now);
+        if raw >= 1.0 {
+            return AppCrossfadeFrame {
+                outgoing: None,
+                incoming: self.current.as_ref().map(|v| (v, 1.0, 1.0)),
+            };
+        }
+        let eased = clock.eased_progress(APP_SWITCH_ANIM_ID, now);
+        let scale = APP_SCALE_IN_START + (1.0 - APP_SCALE_IN_START) * eased;
+        AppCrossfadeFrame {
+            outgoing: self.previous.as_ref().map(|v| (v, (1.0 - eased).clamp(0.0, 1.0))),
+            incoming: self.current.as_ref().map(|v| (v, eased.clamp(0.0, 1.0), scale)),
+        }
+    }
+
+    /// Evaluates a synthetic crossfade frame at normalized progress `t in 0.0..=1.0`
+    /// (used by offscreen gallery rendering and tests).
+    #[cfg(test)]
+    pub fn frame_at_progress(&self, t: f32) -> AppCrossfadeFrame<'_> {
+        let clamped = t.clamp(0.0, 1.0);
+        let inv = 1.0 - clamped;
+        let eased = 1.0 - inv * inv * inv;
+        let scale = APP_SCALE_IN_START + (1.0 - APP_SCALE_IN_START) * eased;
+        if clamped >= 1.0 {
+            AppCrossfadeFrame {
+                outgoing: None,
+                incoming: self.current.as_ref().map(|v| (v, 1.0, 1.0)),
+            }
+        } else {
+            AppCrossfadeFrame {
+                outgoing: self.previous.as_ref().map(|v| (v, (1.0 - eased).clamp(0.0, 1.0))),
+                incoming: self.current.as_ref().map(|v| (v, eased.clamp(0.0, 1.0), scale)),
+            }
+        }
+    }
+
+    /// Retires the outgoing snapshot once the 120ms transition finishes.
+    pub fn finish_if_done(&mut self, clock: &AnimationClock, now: Instant) {
+        if self.transitioning
+            && (!clock.animations_enabled() || clock.progress(APP_SWITCH_ANIM_ID, now) >= 1.0)
+        {
+            self.previous = None;
+            self.transitioning = false;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure bar layout & tooltip positioning (all four edges, unit-tested)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleKind {
+    ActiveApp,
+    Clock,
+    ConfigError,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlacedModule {
+    pub kind: ModuleKind,
+    pub rect: Rect,
+    pub radius: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct BarLayoutInput<'a> {
+    pub edge: BarEdge,
+    pub bar_size: Size,
+    pub metrics: BarMetrics,
+    pub modules_left: &'a [String],
+    pub modules_center: &'a [String],
+    pub modules_right: &'a [String],
+    pub has_active_app: bool,
+    pub has_config_error: bool,
+    pub clock_content_size: Size,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BarLayout {
+    pub items: Vec<PlacedModule>,
+}
+
+impl BarLayout {
+    pub fn find(&self, kind: ModuleKind) -> Option<PlacedModule> {
+        self.items.iter().copied().find(|m| m.kind == kind)
+    }
+}
+
+pub fn is_side_edge(edge: BarEdge) -> bool {
+    matches!(edge, BarEdge::Left | BarEdge::Right)
+}
+
+fn bar_has_clock(cfg: &MarginConfig) -> bool {
+    cfg.bar
+        .modules_left
+        .iter()
+        .chain(cfg.bar.modules_center.iter())
+        .chain(cfg.bar.modules_right.iter())
+        .any(|m| m == "clock")
+}
+
+/// Computes exact logical DIP rectangles for every visible module across start, center, and end
+/// zones on all four bar edges (`Top`, `Bottom`, `Left`, `Right`).
+/// Unknown module names are ignored harmlessly.
+pub fn layout_bar(input: &BarLayoutInput<'_>) -> BarLayout {
+    let m = input.metrics;
+    let is_side = is_side_edge(input.edge);
+
+    let module_main_len = |kind: ModuleKind| -> f32 {
+        match kind {
+            ModuleKind::ActiveApp => spacing::APP_PILL_MAIN,
+            ModuleKind::ConfigError => m.module_thickness,
+            ModuleKind::Clock => {
+                if is_side {
+                    (input.clock_content_size.height + m.module_pad_y * 2.0)
+                        .ceil()
+                        .max(m.module_thickness)
+                } else {
+                    (input.clock_content_size.width + m.module_pad_x * 2.0)
+                        .ceil()
+                        .max(m.module_thickness)
+                }
+            }
+        }
+    };
+
+    let collect_zone = |names: &[String], include_error: bool| -> Vec<(ModuleKind, f32)> {
+        let mut out = Vec::new();
+        if include_error && input.has_config_error {
+            out.push((ModuleKind::ConfigError, module_main_len(ModuleKind::ConfigError)));
+        }
+        for name in names {
+            match name.as_str() {
+                "active_window" if input.has_active_app => {
+                    out.push((ModuleKind::ActiveApp, module_main_len(ModuleKind::ActiveApp)));
+                }
+                "clock" => {
+                    out.push((ModuleKind::Clock, module_main_len(ModuleKind::Clock)));
+                }
+                // Unknown modules or hidden active_window are harmlessly omitted.
+                _ => {}
+            }
+        }
+        out
+    };
+
+    let zone_span = |items: &[(ModuleKind, f32)]| -> f32 {
+        if items.is_empty() {
+            return 0.0;
+        }
+        let sum: f32 = items.iter().map(|(_, len)| *len).sum();
+        sum + m.gap * (items.len().saturating_sub(1) as f32)
+    };
+
+    let start_items = collect_zone(input.modules_left, false);
+    let center_items = collect_zone(input.modules_center, false);
+    let end_items = collect_zone(input.modules_right, true);
+
+    let main_axis_len = if is_side {
+        input.bar_size.height
+    } else {
+        input.bar_size.width
+    };
+
+    let mut placed = Vec::with_capacity(start_items.len() + center_items.len() + end_items.len());
+    let mut push_zone = |items: &[(ModuleKind, f32)], mut cursor: f32| {
+        for &(kind, len) in items {
+            let rect = if is_side {
+                Rect::new(m.inset, cursor, m.module_thickness, len)
+            } else {
+                Rect::new(cursor, m.inset, len, m.module_thickness)
+            };
+            placed.push(PlacedModule {
+                kind,
+                rect,
+                radius: m.module_radius,
+            });
+            cursor += len + m.gap;
+        }
+    };
+
+    // Start zone: anchored at `inset`
+    push_zone(&start_items, m.inset);
+
+    // Center zone: centered along the main axis
+    if !center_items.is_empty() {
+        let span = zone_span(&center_items);
+        let origin = ((main_axis_len - span) * 0.5).max(m.inset);
+        push_zone(&center_items, origin);
+    }
+
+    // End zone: anchored at `main_axis_len - inset - span`
+    if !end_items.is_empty() {
+        let span = zone_span(&end_items);
+        let origin = (main_axis_len - m.inset - span).max(m.inset);
+        push_zone(&end_items, origin);
+    }
+
+    BarLayout { items: placed }
+}
+
+/// Interior geometry of the icon-only active-app pill (`46x28` horizontal, `28x46` vertical).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AppPillGeometry {
+    pub icon_rect: Rect,
+    pub glow_center: Point,
+    pub glow_radius: f32,
+    pub dot_center: Point,
+    pub dot_radius: f32,
+}
+
+/// Computes exact icon, glow, and 4px accent dot positions inside `pill` for `edge`.
+/// Horizontal edges: 16px icon with 4px dot beside it.
+/// Vertical side edges: 16px icon with 4px dot below it.
+pub fn active_app_pill_geometry(pill: Rect, edge: BarEdge) -> AppPillGeometry {
+    let is_side = is_side_edge(edge);
+    let cross = if is_side { pill.width } else { pill.height };
+    let icon_size = spacing::APP_ICON_SIZE.min((cross - 4.0).max(8.0));
+    let dot_d = spacing::APP_DOT_SIZE;
+    let dot_r = dot_d * 0.5;
+    let gap = spacing::APP_ICON_DOT_GAP;
+    let content_span = icon_size + gap + dot_d;
+
+    if is_side {
+        let start_y = pill.y + (pill.height - content_span) * 0.5;
+        let icon_x = pill.x + (pill.width - icon_size) * 0.5;
+        let icon_rect = Rect::new(icon_x, start_y, icon_size, icon_size);
+        let glow_center = Point::new(icon_rect.x + icon_size * 0.5, icon_rect.y + icon_size * 0.5);
+        let dot_center = Point::new(pill.x + pill.width * 0.5, icon_rect.bottom() + gap + dot_r);
+        AppPillGeometry {
+            icon_rect,
+            glow_center,
+            glow_radius: (icon_size * 1.1).max(14.0),
+            dot_center,
+            dot_radius: dot_r,
+        }
+    } else {
+        let start_x = pill.x + (pill.width - content_span) * 0.5;
+        let icon_y = pill.y + (pill.height - icon_size) * 0.5;
+        let icon_rect = Rect::new(start_x, icon_y, icon_size, icon_size);
+        let glow_center = Point::new(icon_rect.x + icon_size * 0.5, icon_rect.y + icon_size * 0.5);
+        let dot_center = Point::new(icon_rect.right() + gap + dot_r, pill.y + pill.height * 0.5);
+        AppPillGeometry {
+            icon_rect,
+            glow_center,
+            glow_radius: (icon_size * 1.1).max(14.0),
+            dot_center,
+            dot_radius: dot_r,
+        }
+    }
+}
+
+/// Computes the floating tooltip's physical screen `RECT` next to `pill_screen_rect` on the screen
+/// side (`below` on top bar, `above` on bottom bar, `right` on left bar, `left` on right bar),
+/// clamped strictly inside `monitor_bounds`.
+pub fn compute_tooltip_rect(
+    pill_screen_rect: RECT,
+    edge: BarEdge,
+    tooltip_size_px: (i32, i32),
+    monitor_bounds: RECT,
+    scale: DpiScale,
+) -> RECT {
+    let w = tooltip_size_px.0.max(1);
+    let h = tooltip_size_px.1.max(1);
+    let gap = scale.dip_to_px(spacing::TOOLTIP_GAP);
+    let margin = scale.dip_to_px(5.0);
+
+    let pill_h = pill_screen_rect.bottom - pill_screen_rect.top;
+
+    let (raw_x, raw_y) = match edge {
+        BarEdge::Top => (pill_screen_rect.left, pill_screen_rect.bottom + gap),
+        BarEdge::Bottom => (pill_screen_rect.left, pill_screen_rect.top - gap - h),
+        BarEdge::Left => (
+            pill_screen_rect.right + gap,
+            pill_screen_rect.top + (pill_h - h) / 2,
+        ),
+        BarEdge::Right => (
+            pill_screen_rect.left - gap - w,
+            pill_screen_rect.top + (pill_h - h) / 2,
+        ),
+    };
+
+    let min_x = monitor_bounds.left + margin;
+    let max_x = (monitor_bounds.right - margin - w).max(min_x);
+    let min_y = monitor_bounds.top + margin;
+    let max_y = (monitor_bounds.bottom - margin - h).max(min_y);
+
+    let x = raw_x.clamp(min_x, max_x);
+    let y = raw_y.clamp(min_y, max_y);
+
+    RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared Direct2D rendering (used by live native bar AND offscreen gallery)
+// ---------------------------------------------------------------------------
+
+pub fn measure_clock_content(
+    painter: &Painter<'_>,
+    theme: &Theme,
+    edge: BarEdge,
+    clock_text: &str,
+) -> Size {
+    let is_side = is_side_edge(edge);
+    if is_side {
+        let parts = split_stacked_clock(clock_text);
+        let use_dot = theme.clock_digits == ClockDigits::Dot
+            && parts.iter().all(|p| is_dot_digits_compatible(p));
+        let gap = (theme.bar.module_thickness * 0.18).clamp(3.0, 5.0);
+        let mut max_w = 0.0f32;
+        let mut total_h = 0.0f32;
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                total_h += gap;
+            }
+            if use_dot {
+                let h = theme.bar.dot_side_height;
+                let w = measure_dot_digits(part, h).unwrap_or(10.0);
+                max_w = max_w.max(w);
+                total_h += h;
+            } else {
+                let (w, h) = painter
+                    .measure_text(
+                        part,
+                        theme.text.bar_clock_side,
+                        TextOptions::default(),
+                        theme.bar.module_thickness,
+                        40.0,
+                    )
+                    .unwrap_or((14.0, theme.bar.clock_side_font_size));
+                max_w = max_w.max(w);
+                total_h += h.min(theme.bar.clock_side_font_size * 1.15);
+            }
+        }
+        Size::new(max_w, total_h)
+    } else {
+        let use_dot =
+            theme.clock_digits == ClockDigits::Dot && is_dot_digits_compatible(clock_text);
+        if use_dot {
+            let h = theme.bar.dot_height;
+            let w = measure_dot_digits(clock_text, h).unwrap_or(36.0);
+            Size::new(w, h)
+        } else {
+            let (w, h) = painter
+                .measure_text(
+                    clock_text,
+                    theme.text.bar_clock,
+                    TextOptions::default(),
+                    400.0,
+                    theme.bar.module_thickness,
+                )
+                .unwrap_or((36.0, theme.bar.clock_font_size));
+            Size::new(w, h)
+        }
+    }
+}
+
+/// Paints the active-app pill (`46x28` or `28x46`) with soft dominant-colour radial glow,
+/// crisp monitor-DPI app icon, optional 120ms crossfade + scale-in, 4px accent dot, and 1px border.
+pub fn paint_app_pill(
+    painter: &Painter<'_>,
+    theme: &Theme,
+    pill: Rect,
+    radius: f32,
+    edge: BarEdge,
+    frame: &AppCrossfadeFrame<'_>,
+) -> Result<()> {
+    let pal = &theme.palette;
+    let geom = active_app_pill_geometry(pill, edge);
+    let glow_peak = match pal.mode {
+        ColorMode::Dark => 0.30,
+        ColorMode::Light => 0.24,
+    };
+
+    // 1. Pill surface fill
+    painter.fill_rounded_rect(pill, radius, pal.surface)?;
+
+    // 2. Radial glow(s) clipped strictly inside the pill
+    if let Some((out_v, out_alpha)) = frame.outgoing {
+        painter.draw_radial_glow(
+            pill,
+            radius,
+            geom.glow_center,
+            geom.glow_radius,
+            out_v.glow_color,
+            glow_peak * out_alpha,
+        )?;
+    }
+    if let Some((in_v, in_alpha, _)) = frame.incoming {
+        painter.draw_radial_glow(
+            pill,
+            radius,
+            geom.glow_center,
+            geom.glow_radius,
+            in_v.glow_color,
+            glow_peak * in_alpha,
+        )?;
+    }
+
+    // 3. App icon(s): outgoing fades out, incoming crossfades + scales in over 120ms
+    if let Some((out_v, out_alpha)) = frame.outgoing {
+        paint_pill_icon(painter, theme, geom.icon_rect, out_v.icon.as_deref(), out_alpha, 1.0)?;
+    }
+    if let Some((in_v, in_alpha, in_scale)) = frame.incoming {
+        paint_pill_icon(painter, theme, geom.icon_rect, in_v.icon.as_deref(), in_alpha, in_scale)?;
+    }
+
+    // 4. 4px red accent dot beside (or below on side edges) the icon
+    painter.fill_circle(geom.dot_center, geom.dot_radius, pal.accent)?;
+
+    // 5. Crisp 1px inside border painted over the glow
+    painter.stroke_rounded_rect(pill, radius, 1.0, pal.line)?;
+    Ok(())
+}
+
+fn paint_pill_icon(
+    painter: &Painter<'_>,
+    theme: &Theme,
+    icon_rect: Rect,
+    icon: Option<&ImageData>,
+    opacity: f32,
+    scale: f32,
+) -> Result<()> {
+    if opacity <= 0.001 {
+        return Ok(());
+    }
+    if let Some(img) = icon {
+        painter.draw_image_ex(img, icon_rect, 0.0, opacity, scale)
+    } else {
+        // Subtle neutral rounded glyph when an app exposes no icon resource.
+        let cx = icon_rect.x + icon_rect.width * 0.5;
+        let cy = icon_rect.y + icon_rect.height * 0.5;
+        let sz = (icon_rect.width - 2.0).max(6.0) * scale;
+        let r = Rect::new(cx - sz * 0.5, cy - sz * 0.5, sz, sz);
+        painter.fill_rounded_rect(r, 3.0 * scale, with_alpha(theme.palette.ink, 0.24 * opacity))
+    }
+}
+
+/// Paints the bar clock module (inline on top/bottom, stacked `HH` over `MM` on left/right,
+/// supporting both Inter and 3x5 Dot Matrix digits).
+pub fn paint_clock_pill(
+    painter: &Painter<'_>,
+    theme: &Theme,
+    pill: Rect,
+    radius: f32,
+    edge: BarEdge,
+    clock_text: &str,
+) -> Result<()> {
+    let pal = &theme.palette;
+    painter.fill_and_stroke_rounded_rect(pill, radius, pal.surface, pal.line)?;
+
+    let is_side = is_side_edge(edge);
+    if is_side {
+        let parts = split_stacked_clock(clock_text);
+        let use_dot = theme.clock_digits == ClockDigits::Dot
+            && parts.iter().all(|p| is_dot_digits_compatible(p));
+        let gap = (theme.bar.module_thickness * 0.18).clamp(3.0, 5.0);
+
+        if use_dot {
+            let line_h = theme.bar.dot_side_height;
+            let total_h =
+                line_h * (parts.len() as f32) + gap * (parts.len().saturating_sub(1) as f32);
+            let mut y = pill.y + (pill.height - total_h) * 0.5;
+            for part in &parts {
+                let w = measure_dot_digits(part, line_h).unwrap_or(10.0);
+                let x = pill.x + (pill.width - w) * 0.5;
+                painter.draw_dot_digits(part, Point::new(x, y), line_h, pal.ink)?;
+                y += line_h + gap;
+            }
+        } else {
+            let line_h = theme.bar.clock_side_font_size * 1.1;
+            let total_h =
+                line_h * (parts.len() as f32) + gap * (parts.len().saturating_sub(1) as f32);
+            let mut y = pill.y + (pill.height - total_h) * 0.5;
+            let opts = TextOptions {
+                align: TextAlign::Center,
+                valign: VertAlign::Center,
+                ..TextOptions::default()
+            };
+            for part in &parts {
+                painter.draw_text(
+                    part,
+                    Rect::new(pill.x, y, pill.width, line_h),
+                    theme.text.bar_clock_side,
+                    pal.ink,
+                    opts,
+                )?;
+                y += line_h + gap;
+            }
+        }
+    } else {
+        let use_dot =
+            theme.clock_digits == ClockDigits::Dot && is_dot_digits_compatible(clock_text);
+        if use_dot {
+            let h = theme.bar.dot_height;
+            let w = measure_dot_digits(clock_text, h).unwrap_or(36.0);
+            let x = pill.x + (pill.width - w) * 0.5;
+            let y = pill.y + (pill.height - h) * 0.5;
+            painter.draw_dot_digits(clock_text, Point::new(x, y), h, pal.ink)?;
+        } else {
+            painter.draw_text(
+                clock_text,
+                pill,
+                theme.text.bar_clock,
+                pal.ink,
+                TextOptions {
+                    align: TextAlign::Center,
+                    valign: VertAlign::Center,
+                    ..TextOptions::default()
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Paints the compact config-error indicator dot pill when `config.toml` has a validation error.
+pub fn paint_config_error_pill(
+    painter: &Painter<'_>,
+    theme: &Theme,
+    pill: Rect,
+    radius: f32,
+) -> Result<()> {
+    let pal = &theme.palette;
+    painter.fill_and_stroke_rounded_rect(pill, radius, pal.surface, pal.line)?;
+    let dot_r = ((theme.bar.module_thickness * 0.28).clamp(5.0, 7.0)) * 0.5;
+    painter.fill_circle(
+        Point::new(pill.x + pill.width * 0.5, pill.y + pill.height * 0.5),
+        dot_r,
+        pal.accent,
+    )
+}
+
+/// Paints the floating single-line tooltip (`12px`, ellipsis, same fill and border, `radius 8`).
+pub fn paint_tooltip(painter: &Painter<'_>, theme: &Theme, rect: Rect, text: &str) -> Result<()> {
+    let pal = &theme.palette;
+    painter.fill_and_stroke_rounded_rect(rect, radii::TOOLTIP, pal.surface, pal.line)?;
+    let text_rect = Rect::new(
+        rect.x + spacing::TOOLTIP_PAD_X,
+        rect.y,
+        (rect.width - spacing::TOOLTIP_PAD_X * 2.0).max(0.0),
+        rect.height,
+    );
+    painter.draw_text(
+        text,
+        text_rect,
+        theme.text.tooltip,
+        pal.ink,
+        TextOptions::single_line(),
+    )
+}
+
+/// Computes the logical DIP size of a floating tooltip for `text` clamped to `max_width_dip`.
+pub fn measure_tooltip_size(gfx: &Graphics, theme: &Theme, text: &str, max_width_dip: f32) -> Size {
+    let cap_w = max_width_dip.clamp(48.0, spacing::TOOLTIP_MAX_W);
+    let inner_max = (cap_w - spacing::TOOLTIP_PAD_X * 2.0).max(16.0);
+    let (tw, th) = gfx
+        .fonts
+        .measure(
+            text,
+            theme.text.tooltip,
+            TextOptions::single_line(),
+            inner_max,
+            32.0,
+        )
+        .unwrap_or((120.0, 15.0));
+    let w = (tw.ceil() + spacing::TOOLTIP_PAD_X * 2.0)
+        .min(cap_w)
+        .max(36.0);
+    let h = (th.ceil() + spacing::TOOLTIP_PAD_Y * 2.0).clamp(24.0, 32.0);
+    Size::new(w, h)
+}
+
+/// Paints an entire bar frame (used by both the live bar `WindowHandler` and the offscreen gallery).
+#[allow(clippy::too_many_arguments)]
+pub fn paint_bar_scene(
+    painter: &Painter<'_>,
+    theme: &Theme,
+    cfg: &MarginConfig,
+    edge: BarEdge,
+    bar_size: Size,
+    clock_text: &str,
+    app_frame: Option<&AppCrossfadeFrame<'_>>,
+    has_config_error: bool,
+    mut hits: Option<&mut HitMap>,
+) -> Result<BarLayout> {
+    let clock_content_size = measure_clock_content(painter, theme, edge, clock_text);
+    let layout = layout_bar(&BarLayoutInput {
+        edge,
+        bar_size,
+        metrics: theme.bar,
+        modules_left: &cfg.bar.modules_left,
+        modules_center: &cfg.bar.modules_center,
+        modules_right: &cfg.bar.modules_right,
+        has_active_app: app_frame.is_some_and(|f| f.incoming.is_some()),
+        has_config_error,
+        clock_content_size,
+    });
+
+    for item in &layout.items {
+        match item.kind {
+            ModuleKind::ActiveApp => {
+                if let Some(frame) = app_frame {
+                    paint_app_pill(painter, theme, item.rect, item.radius, edge, frame)?;
+                    if let Some(hit_map) = hits.as_deref_mut() {
+                        hit_map.push_rounded(
+                            HIT_ACTIVE_APP,
+                            item.rect,
+                            item.radius,
+                            CursorKind::Arrow,
+                        );
+                    }
+                }
+            }
+            ModuleKind::Clock => {
+                paint_clock_pill(painter, theme, item.rect, item.radius, edge, clock_text)?;
+            }
+            ModuleKind::ConfigError => {
+                paint_config_error_pill(painter, theme, item.rect, item.radius)?;
+                if let Some(hit_map) = hits.as_deref_mut() {
+                    hit_map.push_rounded(
+                        HIT_CONFIG_ERROR,
+                        item.rect,
+                        item.radius,
+                        CursorKind::Arrow,
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(layout)
+}
+
+// ---------------------------------------------------------------------------
+// Live floating tooltip window (main thread only; never activates, click-through)
+// ---------------------------------------------------------------------------
+
+struct TooltipState {
+    theme: Theme,
+    text: String,
+}
+
+struct TooltipHandler {
+    state: Rc<RefCell<TooltipState>>,
+}
+
+impl WindowHandler for TooltipHandler {
+    fn paint(
+        &mut self,
+        painter: &mut Painter<'_>,
+        _hits: &mut HitMap,
+        ctx: &mut WindowCtx<'_>,
+    ) -> Result<()> {
+        // Leave `hits` empty so WM_NCHITTEST returns HTTRANSPARENT (always click-through).
+        let st = self.state.borrow();
+        let rect = Rect::from_size(ctx.logical_size.width, ctx.logical_size.height);
+        paint_tooltip(painter, &st.theme, rect, &st.text)
+    }
+}
+
+struct TooltipHost {
+    window: LayeredWindow,
+    state: Rc<RefCell<TooltipState>>,
+    owner_bar_hwnd: isize,
+    visible: bool,
+}
+
+impl Drop for TooltipHost {
+    fn drop(&mut self) {
+        TOOLTIP_HWND.store(0, Ordering::SeqCst);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live bar window state & WindowHandler (main thread only)
+// ---------------------------------------------------------------------------
+
+struct BarState {
+    monitor_name: String,
+    edge: BarEdge,
+    monitor_bounds: RECT,
+    bar_rect_px: RECT,
+    dpi: DpiScale,
+    hidden: bool,
+    config: MarginConfig,
+    config_error: Option<String>,
+    theme: Theme,
+    clock_text: String,
+    clock_timer_armed: bool,
+    app_tooltip: String,
+    crossfade: AppCrossfadeState,
+    last_app_pill_rect: Option<Rect>,
+    last_error_pill_rect: Option<Rect>,
+    hovered_hit: Option<u32>,
+}
+
+impl BarState {
+    fn sync_clock_timer(&mut self, hwnd: HWND) {
+        let want = !self.hidden && bar_has_clock(&self.config);
+        if !want {
+            if self.clock_timer_armed {
+                unsafe {
+                    let _ = KillTimer(hwnd, CLOCK_TIMER_ID);
+                }
+                self.clock_timer_armed = false;
+            }
+            return;
+        }
+        let st = current_local_time();
+        let inc_sec = format_includes_seconds(&self.config.modules.clock.format);
+        let delay = ms_until_next_clock_tick(&st, inc_sec);
+        if unsafe { SetTimer(hwnd, CLOCK_TIMER_ID, delay, None) } != 0 {
+            self.clock_timer_armed = true;
+        }
+    }
+
+    fn refresh_clock_text(&mut self) -> bool {
+        let st = current_local_time();
+        let next = format_clock_time(&st, &self.config.modules.clock.format);
+        if next != self.clock_text {
+            self.clock_text = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn pill_screen_rect(&self, dip_rect: Rect) -> RECT {
+        let f = self.dpi.factor();
+        let left = self.bar_rect_px.left + (dip_rect.x * f).round() as i32;
+        let top = self.bar_rect_px.top + (dip_rect.y * f).round() as i32;
+        let right = self.bar_rect_px.left + (dip_rect.right() * f).round() as i32;
+        let bottom = self.bar_rect_px.top + (dip_rect.bottom() * f).round() as i32;
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    fn active_tooltip_target(&self) -> Option<(Rect, String)> {
+        if self.hidden {
+            return None;
+        }
+        match self.hovered_hit {
+            Some(HIT_ACTIVE_APP) if self.crossfade.is_visible() && !self.app_tooltip.is_empty() => {
+                self.last_app_pill_rect
+                    .map(|r| (r, self.app_tooltip.clone()))
+            }
+            Some(HIT_CONFIG_ERROR) => match (&self.last_error_pill_rect, &self.config_error) {
+                (Some(r), Some(err)) if !err.is_empty() => Some((*r, err.clone())),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+struct BarWindowHandler {
+    state: Rc<RefCell<BarState>>,
+}
+
+impl WindowHandler for BarWindowHandler {
+    fn paint(
+        &mut self,
+        painter: &mut Painter<'_>,
+        hits: &mut HitMap,
+        ctx: &mut WindowCtx<'_>,
+    ) -> Result<()> {
+        let now = Instant::now();
+        let mut st = self.state.borrow_mut();
+        st.dpi = ctx.dpi;
+        st.crossfade.finish_if_done(ctx.animations, now);
+
+        let app_frame = if st.crossfade.is_visible() {
+            Some(st.crossfade.frame(ctx.animations, now))
+        } else {
+            None
+        };
+
+        let layout = paint_bar_scene(
+            painter,
+            &st.theme,
+            &st.config,
+            st.edge,
+            ctx.logical_size,
+            &st.clock_text,
+            app_frame.as_ref(),
+            st.config_error.is_some(),
+            Some(hits),
+        )?;
+
+        st.last_app_pill_rect = layout.find(ModuleKind::ActiveApp).map(|m| m.rect);
+        st.last_error_pill_rect = layout.find(ModuleKind::ConfigError).map(|m| m.rect);
+        Ok(())
+    }
+
+    fn on_pointer(&mut self, event: PointerEvent, ctx: &mut WindowCtx<'_>) {
+        let bar_hwnd = ctx.hwnd.0 as isize;
+        let show_target = {
+            let mut st = self.state.borrow_mut();
+            match event {
+                PointerEvent::HoverEnter { id, .. } => {
+                    st.hovered_hit = Some(id);
+                }
+                PointerEvent::HoverLeave { id } => {
+                    if st.hovered_hit == Some(id) {
+                        st.hovered_hit = None;
+                    }
+                }
+                _ => return,
+            }
+            st.active_tooltip_target().map(|(pill_dip, text)| {
+                (
+                    st.pill_screen_rect(pill_dip),
+                    st.edge,
+                    st.monitor_bounds,
+                    st.dpi,
+                    st.theme,
+                    text,
+                )
+            })
+        };
+
+        match show_target {
+            Some((pill_px, edge, mon_bounds, dpi, theme, text)) => {
+                show_tooltip_on_main_thread(bar_hwnd, pill_px, edge, mon_bounds, dpi, theme, &text);
+            }
+            None => {
+                hide_tooltip_for_bar(bar_hwnd);
+            }
+        }
+    }
+
+    fn on_animation_tick(&mut self, now: Instant, ctx: &mut WindowCtx<'_>) {
+        let mut st = self.state.borrow_mut();
+        st.crossfade.finish_if_done(ctx.animations, now);
+    }
+
+    fn on_timer(&mut self, timer_id: usize, ctx: &mut WindowCtx<'_>) {
+        if timer_id != CLOCK_TIMER_ID {
+            return;
+        }
+        let mut st = self.state.borrow_mut();
+        let changed = st.refresh_clock_text();
+        st.sync_clock_timer(ctx.hwnd);
+        if changed && !st.hidden {
+            ctx.request_redraw();
+        }
+    }
+
+    fn on_time_change(&mut self, ctx: &mut WindowCtx<'_>) {
+        let mut st = self.state.borrow_mut();
+        let changed = st.refresh_clock_text();
+        st.sync_clock_timer(ctx.hwnd);
+        if changed && !st.hidden {
+            ctx.request_redraw();
+        }
+    }
+}
+
+struct NativeBarHandle {
+    window: LayeredWindow,
+    state: Rc<RefCell<BarState>>,
+}
+
+thread_local! {
+    static SHARED_GFX: RefCell<Option<Rc<Graphics>>> = const { RefCell::new(None) };
+    static NATIVE_BARS: RefCell<HashMap<isize, NativeBarHandle>> = RefCell::new(HashMap::new());
+    static TOOLTIP_HOST: RefCell<Option<TooltipHost>> = const { RefCell::new(None) };
+}
+
+fn shared_graphics() -> Option<Rc<Graphics>> {
+    SHARED_GFX.with(|slot| {
+        if let Some(gfx) = slot.borrow().as_ref() {
+            return Some(gfx.clone());
+        }
+        match Graphics::new() {
+            Ok(gfx) => {
+                *slot.borrow_mut() = Some(gfx.clone());
+                Some(gfx)
+            }
+            Err(e) => {
+                logger::error(format!("bar: failed to initialize Direct2D/DirectWrite Graphics: {e}"));
+                None
+            }
+        }
+    })
+}
+
+fn show_tooltip_on_main_thread(
+    owner_bar_hwnd: isize,
+    pill_screen_rect: RECT,
+    edge: BarEdge,
+    monitor_bounds: RECT,
+    dpi: DpiScale,
+    theme: Theme,
+    text: &str,
+) {
+    if text.is_empty() {
+        hide_tooltip_for_bar(owner_bar_hwnd);
+        return;
+    }
+    let Some(gfx) = shared_graphics() else {
+        return;
+    };
+
+    let mon_w_dip = dpi.px_to_dip((monitor_bounds.right - monitor_bounds.left).max(100));
+    let size_dip = measure_tooltip_size(&gfx, &theme, text, (mon_w_dip - 16.0).max(80.0));
+    let size_px = (dpi.dip_to_px(size_dip.width), dpi.dip_to_px(size_dip.height));
+    let tip_rect = compute_tooltip_rect(pill_screen_rect, edge, size_px, monitor_bounds, dpi);
+    let pos_px = POINT {
+        x: tip_rect.left,
+        y: tip_rect.top,
+    };
+
+    TOOLTIP_HOST.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if let Some(host) = guard.as_mut() {
+            {
+                let mut st = host.state.borrow_mut();
+                st.theme = theme;
+                st.text = text.to_string();
+            }
+            host.owner_bar_hwnd = owner_bar_hwnd;
+            host.window.set_bounds_dip(pos_px, size_dip, dpi.dpi());
+            if !host.visible {
+                host.window.set_visible(true);
+                host.visible = true;
+            }
+            return;
+        }
+
+        let state = Rc::new(RefCell::new(TooltipState {
+            theme,
+            text: text.to_string(),
+        }));
+        let cfg = WindowConfig {
+            title: "Margin Tooltip".to_string(),
+            mode: WindowMode::Topmost,
+            position_px: pos_px,
+            logical_size: size_dip,
+            dpi: dpi.dpi(),
+            visible: true,
+        };
+        match LayeredWindow::create(
+            gfx,
+            cfg,
+            TooltipHandler {
+                state: state.clone(),
+            },
+        ) {
+            Ok(window) => {
+                TOOLTIP_HWND.store(window.hwnd().0 as isize, Ordering::SeqCst);
+                *guard = Some(TooltipHost {
+                    window,
+                    state,
+                    owner_bar_hwnd,
+                    visible: true,
+                });
+            }
+            Err(e) => {
+                logger::warn(format!("bar: failed to create floating tooltip window: {e}"));
+            }
+        }
+    });
+}
+
+fn hide_tooltip_for_bar(owner_bar_hwnd: isize) {
+    TOOLTIP_HOST.with(|slot| {
+        if let Some(host) = slot.borrow_mut().as_mut() {
+            if host.visible && (owner_bar_hwnd == 0 || host.owner_bar_hwnd == owner_bar_hwnd) {
+                host.window.set_visible(false);
+                host.visible = false;
+                host.owner_bar_hwnd = 0;
+            }
+        }
+    });
+}
+
+/// Refreshes the tooltip if `bar_hwnd` is currently showing it (e.g. title or theme changed while hovered).
+fn refresh_tooltip_if_hovered(bar_hwnd: isize, st: &BarState) {
+    let target = st.active_tooltip_target().map(|(pill_dip, text)| {
+        (
+            st.pill_screen_rect(pill_dip),
+            st.edge,
+            st.monitor_bounds,
+            st.dpi,
+            st.theme,
+            text,
+        )
+    });
+    match target {
+        Some((pill_px, edge, mon_bounds, dpi, theme, text)) => {
+            show_tooltip_on_main_thread(bar_hwnd, pill_px, edge, mon_bounds, dpi, theme, &text);
+        }
+        None => hide_tooltip_for_bar(bar_hwnd),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public main-thread API called by `appbar.rs`, `config.rs`, and `active_window.rs`
+// ---------------------------------------------------------------------------
+
+/// Creates a hidden native Direct2D bar window on the main UI thread.
+pub fn create_bar_window(
+    monitor: &MonitorInfo,
+    edge: BarEdge,
+    payload: &ConfigPayload,
+) -> Option<HWND> {
+    let gfx = shared_graphics()?;
+    let dpi = DpiScale::from_dpi(monitor.dpi);
+    let theme = Theme::from_config(&payload.config);
+
+    let logical_w = if is_side_edge(edge) {
+        payload.config.bar.height as f32
+    } else {
+        dpi.px_to_dip((monitor.bounds.right - monitor.bounds.left).max(100))
+    };
+    let logical_h = if is_side_edge(edge) {
+        dpi.px_to_dip((monitor.bounds.bottom - monitor.bounds.top).max(100))
+    } else {
+        payload.config.bar.height as f32
+    };
+
+    let now_st = current_local_time();
+    let clock_text = format_clock_time(&now_st, &payload.config.modules.clock.format);
+
+    let mut crossfade = AppCrossfadeState::default();
+    let mut app_tooltip = String::new();
+    if let Some(snap) = active_window::current_snapshot() {
+        app_tooltip = format_app_tooltip(&snap.app_name, &snap.title);
+        crossfade.set_app(
+            Some(AppPillVisual::from_snapshot(&snap)),
+            false,
+            None,
+            Instant::now(),
+        );
+    }
+
+    let state = Rc::new(RefCell::new(BarState {
+        monitor_name: monitor.name.clone(),
+        edge,
+        monitor_bounds: monitor.bounds,
+        bar_rect_px: monitor.bounds,
+        dpi,
+        hidden: true,
+        config: payload.config.clone(),
+        config_error: payload.error.clone(),
+        theme,
+        clock_text,
+        clock_timer_armed: false,
+        app_tooltip,
+        crossfade,
+        last_app_pill_rect: None,
+        last_error_pill_rect: None,
+        hovered_hit: None,
+    }));
+
+    let cfg = WindowConfig {
+        title: format!("Margin Bar ({})", monitor.name),
+        mode: WindowMode::Topmost,
+        position_px: POINT {
+            x: monitor.bounds.left,
+            y: monitor.bounds.top,
+        },
+        logical_size: Size::new(logical_w, logical_h),
+        dpi: dpi.dpi(),
+        visible: false,
+    };
+
+    let window = match LayeredWindow::create(
+        gfx,
+        cfg,
+        BarWindowHandler {
+            state: state.clone(),
+        },
+    ) {
+        Ok(w) => w,
+        Err(e) => {
+            logger::error(format!(
+                "bar: LayeredWindow::create failed for {}: {e}",
+                monitor.name
+            ));
+            return None;
+        }
+    };
+
+    let hwnd = window.hwnd();
+    NATIVE_BARS.with(|bars| {
+        bars.borrow_mut()
+            .insert(hwnd.0 as isize, NativeBarHandle { window, state });
+    });
+
+    // Keep active-app icon extraction matched to the bar's monitor DPI.
+    if monitor.is_primary {
+        active_window::set_target_icon_px(active_window::icon_px_for_dpi(monitor.dpi));
+    }
+
+    Some(hwnd)
+}
+
+/// Syncs a native bar window's exact physical `ABM_SETPOS` rect, monitor bounds, DPI, edge, and
+/// visibility state on the main UI thread.
+pub fn sync_bar_rect(
+    hwnd: HWND,
+    rect: RECT,
+    monitor_bounds: RECT,
+    dpi: u32,
+    edge: BarEdge,
+    is_primary: bool,
+    hidden: bool,
+) {
+    let key = hwnd.0 as isize;
+    if is_primary {
+        active_window::set_target_icon_px(active_window::icon_px_for_dpi(dpi));
+    }
+
+    NATIVE_BARS.with(|bars| {
+        let map = bars.borrow();
+        let Some(handle) = map.get(&key) else {
+            return;
+        };
+
+        let was_hovered = {
+            let mut st = handle.state.borrow_mut();
+            let geom_changed = st.bar_rect_px != rect || st.edge != edge || st.dpi.dpi() != dpi;
+            st.edge = edge;
+            st.monitor_bounds = monitor_bounds;
+            st.bar_rect_px = rect;
+            st.dpi = DpiScale::from_dpi(dpi);
+            st.hidden = hidden;
+            if !hidden {
+                st.refresh_clock_text();
+            }
+            st.sync_clock_timer(hwnd);
+            if hidden || geom_changed {
+                let had = st.hovered_hit.is_some();
+                st.hovered_hit = None;
+                had
+            } else {
+                false
+            }
+        };
+
+        if hidden {
+            handle.window.cancel_hover();
+            hide_tooltip_for_bar(key);
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        } else {
+            if was_hovered {
+                hide_tooltip_for_bar(key);
+            }
+            handle.window.set_bounds_px(rect, dpi);
+        }
+    });
+}
+
+/// Hides a native bar window (e.g. when a fullscreen app covers its monitor), pausing its clock
+/// timer and dismissing any open tooltip.
+pub fn hide_bar_window(hwnd: HWND) {
+    let key = hwnd.0 as isize;
+    NATIVE_BARS.with(|bars| {
+        let map = bars.borrow();
+        if let Some(handle) = map.get(&key) {
+            {
+                let mut st = handle.state.borrow_mut();
+                st.hidden = true;
+                st.hovered_hit = None;
+                st.sync_clock_timer(hwnd);
+            }
+            handle.window.cancel_hover();
+        }
+    });
+    hide_tooltip_for_bar(key);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+/// Destroys a single native bar window on the main UI thread (e.g. monitor unplugged/demoted).
+pub fn destroy_bar_window(hwnd: HWND) {
+    let key = hwnd.0 as isize;
+    hide_tooltip_for_bar(key);
+    NATIVE_BARS.with(|bars| {
+        if let Some(handle) = bars.borrow_mut().remove(&key) {
+            unsafe {
+                let _ = KillTimer(hwnd, CLOCK_TIMER_ID);
+            }
+            drop(handle);
+        }
+    });
+}
+
+/// Destroys all native bar windows and the tooltip window on the main UI thread (shutdown).
+pub fn destroy_all_bars() {
+    hide_tooltip_for_bar(0);
+    TOOLTIP_HOST.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+    NATIVE_BARS.with(|bars| {
+        let drained: Vec<(isize, NativeBarHandle)> = bars.borrow_mut().drain().collect();
+        for (_, handle) in drained {
+            unsafe {
+                let _ = KillTimer(handle.window.hwnd(), CLOCK_TIMER_ID);
+            }
+            drop(handle);
+        }
+    });
+}
+
+struct TooltipTarget {
+    pill_screen_rect: RECT,
+    edge: BarEdge,
+    monitor_bounds: RECT,
+    dpi: DpiScale,
+    theme: Theme,
+    text: String,
+}
+
+/// Applies hot-reloaded configuration (material, mode, clock format/digits, bar modules, error
+/// state) to every live native bar window on the main UI thread.
+pub fn apply_config_to_all_bars(payload: &ConfigPayload) {
+    let theme = Theme::from_config(&payload.config);
+    let now_st = current_local_time();
+
+    let mut tooltip_updates: Vec<(isize, Option<TooltipTarget>)> = Vec::new();
+
+    NATIVE_BARS.with(|bars| {
+        let map = bars.borrow();
+        for (&key, handle) in map.iter() {
+            let hwnd = handle.window.hwnd();
+            let (needs_redraw, tip_update) = {
+                let mut st = handle.state.borrow_mut();
+                let next_edge = payload.config.bar.effective_edge(&st.monitor_name);
+                let next_clock = format_clock_time(&now_st, &payload.config.modules.clock.format);
+                let changed = st.theme != theme
+                    || st.config != payload.config
+                    || st.config_error != payload.error
+                    || st.edge != next_edge
+                    || st.clock_text != next_clock;
+                st.config = payload.config.clone();
+                st.config_error = payload.error.clone();
+                st.theme = theme;
+                st.edge = next_edge;
+                st.clock_text = next_clock;
+                st.sync_clock_timer(hwnd);
+                let tip = st.hovered_hit.map(|_| {
+                    st.active_tooltip_target().map(|(pill_dip, text)| TooltipTarget {
+                        pill_screen_rect: st.pill_screen_rect(pill_dip),
+                        edge: st.edge,
+                        monitor_bounds: st.monitor_bounds,
+                        dpi: st.dpi,
+                        theme: st.theme,
+                        text,
+                    })
+                });
+                (changed && !st.hidden, tip)
+            };
+
+            if needs_redraw {
+                handle.window.request_redraw();
+            }
+            if let Some(tip) = tip_update {
+                tooltip_updates.push((key, tip));
+            }
+        }
+    });
+
+    for (bar_hwnd, tip) in tooltip_updates {
+        match tip {
+            Some(t) => {
+                show_tooltip_on_main_thread(
+                    bar_hwnd,
+                    t.pill_screen_rect,
+                    t.edge,
+                    t.monitor_bounds,
+                    t.dpi,
+                    t.theme,
+                    &t.text,
+                );
+            }
+            None => hide_tooltip_for_bar(bar_hwnd),
+        }
+    }
+}
+
+/// Applies the latest active-app snapshot (icon, glow colour, tooltip text) to every native bar
+/// window on the main UI thread, driving the 120ms crossfade only when the app identity changes.
+pub fn notify_active_app_changed() {
+    let snapshot = active_window::current_snapshot();
+    let visual = snapshot.as_ref().map(AppPillVisual::from_snapshot);
+    let tooltip_text = snapshot
+        .as_ref()
+        .map(|s| format_app_tooltip(&s.app_name, &s.title))
+        .unwrap_or_default();
+    let now = Instant::now();
+
+    NATIVE_BARS.with(|bars| {
+        let map = bars.borrow();
+        for (&key, handle) in map.iter() {
+            let anim_enabled = handle.window.is_animations_enabled();
+            let (visual_changed, start_anim, should_refresh_tip, hidden) = {
+                let mut st = handle.state.borrow_mut();
+                let tip_changed = st.app_tooltip != tooltip_text;
+                st.app_tooltip = tooltip_text.clone();
+                let (v_changed, started) =
+                    st.crossfade
+                        .set_app(visual.clone(), anim_enabled, None, now);
+                if !st.crossfade.is_visible() && st.hovered_hit == Some(HIT_ACTIVE_APP) {
+                    st.hovered_hit = None;
+                }
+                let refresh_tip =
+                    tip_changed || !st.crossfade.is_visible() || st.hovered_hit == Some(HIT_ACTIVE_APP);
+                (v_changed, started, refresh_tip, st.hidden)
+            };
+
+            if !hidden {
+                if start_anim {
+                    handle
+                        .window
+                        .start_transition(APP_SWITCH_ANIM_ID, APP_SWITCH_DURATION, now);
+                } else if visual_changed {
+                    handle.window.request_redraw();
+                }
+            }
+
+            if should_refresh_tip {
+                let st = handle.state.borrow();
+                refresh_tooltip_if_hovered(key, &st);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::tokens::rgb;
+
+    fn sys_time(date: (u16, u16, u16, u16), time: (u16, u16, u16, u16)) -> SYSTEMTIME {
+        SYSTEMTIME {
+            wYear: date.0,
+            wMonth: date.1,
+            wDayOfWeek: date.2,
+            wDay: date.3,
+            wHour: time.0,
+            wMinute: time.1,
+            wSecond: time.2,
+            wMilliseconds: time.3,
+        }
+    }
+
+    #[test]
+    fn clock_formatting_stacking_and_minute_wake_delay() {
+        // Friday 11 Dec 2026 09:05:12.250
+        let st = sys_time((2026, 12, 5, 11), (9, 5, 12, 250));
+        assert_eq!(format_clock_time(&st, "%H:%M"), "09:05");
+        assert_eq!(format_clock_time(&st, "%H:%M:%S"), "09:05:12");
+        assert_eq!(format_clock_time(&st, "%a %d %b %Y %%"), "Fri 11 Dec 2026 %");
+        assert!(!format_includes_seconds("%H:%M"));
+        assert!(!format_includes_seconds("%%S"));
+        assert!(format_includes_seconds("%H:%M:%S"));
+        assert_eq!(split_stacked_clock("09:05"), vec!["09", "05"]);
+        assert_eq!(split_stacked_clock("14:28:59"), vec!["14", "28", "59"]);
+        assert_eq!(ms_until_next_clock_tick(&st, false), (60 - 12) * 1000 - 250 + 50);
+        assert_eq!(ms_until_next_clock_tick(&st, true), 1000 - 250 + 20);
+
+        let end = sys_time((2026, 12, 5, 11), (9, 5, 59, 999));
+        assert_eq!(ms_until_next_clock_tick(&end, false), 51);
+    }
+
+    #[test]
+    fn bar_layout_all_four_edges_hides_inactive_app_and_ignores_unknown_modules() {
+        let metrics = BarMetrics::from_bar_height(38);
+        let left = vec!["active_window".to_string(), "unknown_future_mod".to_string()];
+        let center = vec![];
+        let right = vec!["clock".to_string()];
+
+        // Top bar (1920x38): active_window 46x28 at x=5, y=5; clock right-aligned at y=5.
+        let top = layout_bar(&BarLayoutInput {
+            edge: BarEdge::Top,
+            bar_size: Size::new(1920.0, 38.0),
+            metrics,
+            modules_left: &left,
+            modules_center: &center,
+            modules_right: &right,
+            has_active_app: true,
+            has_config_error: false,
+            clock_content_size: Size::new(36.0, 13.0),
+        });
+        assert_eq!(top.items.len(), 2);
+        let app = top.find(ModuleKind::ActiveApp).unwrap();
+        assert_eq!(app.rect, Rect::new(5.0, 5.0, 46.0, 28.0));
+        assert_eq!(app.radius, 10.0);
+        let clk = top.find(ModuleKind::Clock).unwrap();
+        assert_eq!(clk.rect.y, 5.0);
+        assert_eq!(clk.rect.height, 28.0);
+        assert_eq!(clk.rect.width, 58.0); // 36 + 2*11
+        assert!((clk.rect.right() - (1920.0 - 5.0)).abs() < 1e-4);
+
+        // Bottom bar (1920x38) with no active app -> active_window pill hidden!
+        let bottom_empty = layout_bar(&BarLayoutInput {
+            edge: BarEdge::Bottom,
+            bar_size: Size::new(1920.0, 38.0),
+            metrics,
+            modules_left: &left,
+            modules_center: &center,
+            modules_right: &right,
+            has_active_app: false,
+            has_config_error: false,
+            clock_content_size: Size::new(36.0, 13.0),
+        });
+        assert_eq!(bottom_empty.items.len(), 1);
+        assert!(bottom_empty.find(ModuleKind::ActiveApp).is_none());
+        assert!(bottom_empty.find(ModuleKind::Clock).is_some());
+
+        // Left & Right side bars (38x1080): active_window is 28x46 at (5, 5); clock stacked at bottom.
+        for side in [BarEdge::Left, BarEdge::Right] {
+            let side_layout = layout_bar(&BarLayoutInput {
+                edge: side,
+                bar_size: Size::new(38.0, 1080.0),
+                metrics,
+                modules_left: &left,
+                modules_center: &center,
+                modules_right: &right,
+                has_active_app: true,
+                has_config_error: true,
+                clock_content_size: Size::new(16.0, 28.0),
+            });
+            assert_eq!(side_layout.items.len(), 3);
+            let app_s = side_layout.find(ModuleKind::ActiveApp).unwrap();
+            assert_eq!(app_s.rect, Rect::new(5.0, 5.0, 28.0, 46.0));
+            let err_s = side_layout.find(ModuleKind::ConfigError).unwrap();
+            let clk_s = side_layout.find(ModuleKind::Clock).unwrap();
+            assert_eq!(clk_s.rect.x, 5.0);
+            assert_eq!(clk_s.rect.width, 28.0);
+            assert!((clk_s.rect.bottom() - (1080.0 - 5.0)).abs() < 1e-4);
+            assert!((err_s.rect.bottom() + metrics.gap - clk_s.rect.y).abs() < 1e-4);
+        }
+
+        // Center zone placement on horizontal & vertical bars, plus extreme bar.height 24 and 64
+        let center_only = vec!["active_window".to_string()];
+        let h_center = layout_bar(&BarLayoutInput {
+            edge: BarEdge::Bottom,
+            bar_size: Size::new(1000.0, 24.0),
+            metrics: BarMetrics::from_bar_height(24),
+            modules_left: &[],
+            modules_center: &center_only,
+            modules_right: &[],
+            has_active_app: true,
+            has_config_error: false,
+            clock_content_size: Size::new(36.0, 10.0),
+        });
+        let c_app = h_center.find(ModuleKind::ActiveApp).unwrap();
+        assert_eq!(c_app.rect, Rect::new(477.0, 5.0, 46.0, 14.0));
+        assert_eq!(c_app.radius, 7.0);
+
+        let v_center = layout_bar(&BarLayoutInput {
+            edge: BarEdge::Right,
+            bar_size: Size::new(64.0, 1000.0),
+            metrics: BarMetrics::from_bar_height(64),
+            modules_left: &[],
+            modules_center: &center_only,
+            modules_right: &[],
+            has_active_app: true,
+            has_config_error: false,
+            clock_content_size: Size::new(20.0, 30.0),
+        });
+        let vc_app = v_center.find(ModuleKind::ActiveApp).unwrap();
+        assert_eq!(vc_app.rect, Rect::new(5.0, 477.0, 54.0, 46.0));
+        assert_eq!(vc_app.radius, 10.0);
+    }
+
+    #[test]
+    fn active_app_pill_geometry_places_dot_beside_on_horizontal_and_below_on_vertical() {
+        let h_pill = Rect::new(5.0, 5.0, 46.0, 28.0);
+        let hg = active_app_pill_geometry(h_pill, BarEdge::Top);
+        assert_eq!(hg.icon_rect, Rect::new(15.0, 11.0, 16.0, 16.0));
+        assert_eq!(hg.dot_radius, 2.0);
+        assert_eq!(hg.dot_center, Point::new(39.0, 19.0));
+        assert!(hg.dot_center.x > hg.icon_rect.right());
+        assert!((hg.dot_center.y - hg.glow_center.y).abs() < 1e-4);
+
+        let v_pill = Rect::new(5.0, 5.0, 28.0, 46.0);
+        let vg = active_app_pill_geometry(v_pill, BarEdge::Left);
+        assert_eq!(vg.icon_rect, Rect::new(11.0, 15.0, 16.0, 16.0));
+        assert_eq!(vg.dot_radius, 2.0);
+        assert_eq!(vg.dot_center, Point::new(19.0, 39.0));
+        assert!(vg.dot_center.y > vg.icon_rect.bottom());
+        assert!((vg.dot_center.x - vg.glow_center.x).abs() < 1e-4);
+    }
+
+    #[test]
+    fn tooltip_positioning_stays_on_screen_side_and_clamps_to_monitor_bounds() {
+        let mon = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let s100 = DpiScale::from_dpi(96);
+
+        // Top bar: tooltip below pill
+        let top_pill = RECT {
+            left: 5,
+            top: 5,
+            right: 51,
+            bottom: 33,
+        };
+        let top_tip = compute_tooltip_rect(top_pill, BarEdge::Top, (220, 28), mon, s100);
+        assert_eq!(top_tip.top, 39); // 33 + 6
+        assert_eq!(top_tip.left, 5);
+
+        // Bottom bar: tooltip above pill
+        let bot_pill = RECT {
+            left: 1860,
+            top: 1047,
+            right: 1906,
+            bottom: 1075,
+        };
+        let bot_tip = compute_tooltip_rect(bot_pill, BarEdge::Bottom, (220, 28), mon, s100);
+        assert_eq!(bot_tip.bottom, 1041); // 1047 - 6
+        assert_eq!(bot_tip.right, 1915); // clamped inside 1920 - 5
+
+        // Left bar: tooltip to the right of pill
+        let left_pill = RECT {
+            left: 5,
+            top: 5,
+            right: 33,
+            bottom: 51,
+        };
+        let left_tip = compute_tooltip_rect(left_pill, BarEdge::Left, (220, 28), mon, s100);
+        assert_eq!(left_tip.left, 39); // 33 + 6
+        assert!(left_tip.top >= mon.top + 5);
+
+        // Right bar: tooltip to the left of pill, on negative-origin monitor at 125% DPI
+        let neg_mon = RECT {
+            left: -1920,
+            top: -1080,
+            right: 0,
+            bottom: 0,
+        };
+        let s125 = DpiScale::from_dpi(120);
+        let right_pill = RECT {
+            left: -41,
+            top: -1074,
+            right: -6,
+            bottom: -1016,
+        };
+        let right_tip = compute_tooltip_rect(right_pill, BarEdge::Right, (260, 35), neg_mon, s125);
+        assert!(right_tip.right < right_pill.left);
+        assert!(right_tip.left >= neg_mon.left);
+        assert!(right_tip.top >= neg_mon.top);
+        assert!(right_tip.bottom <= neg_mon.bottom);
+    }
+
+    #[test]
+    fn crossfade_timing_runs_120ms_on_app_switch_snaps_with_reduced_motion_and_skips_same_app() {
+        let t0 = Instant::now();
+        let mut clock = AnimationClock::new(true);
+        let mut fade = AppCrossfadeState::default();
+
+        let app_a = AppPillVisual {
+            app_key: "exe:code.exe".to_string(),
+            icon: None,
+            glow_color: rgb(0x00, 0x7A, 0xCC),
+        };
+        let app_b = AppPillVisual {
+            app_key: "exe:firefox.exe".to_string(),
+            icon: None,
+            glow_color: rgb(0xFF, 0x71, 0x39),
+        };
+
+        // Initial app A enters with 120ms fade/scale-in
+        let (changed, started) = fade.set_app(Some(app_a.clone()), true, Some(&mut clock), t0);
+        assert!(changed && started);
+        assert!(clock.is_running());
+
+        // Same app_key (e.g. tab title change) does NOT restart animation
+        let (changed_same, started_same) =
+            fade.set_app(Some(app_a.clone()), true, Some(&mut clock), t0 + Duration::from_millis(50));
+        assert!(!changed_same && !started_same);
+
+        // Complete transition at 120ms -> clock stops (zero idle CPU)
+        assert!(!clock.tick(t0 + APP_SWITCH_DURATION));
+        fade.finish_if_done(&clock, t0 + APP_SWITCH_DURATION);
+        assert!(!fade.is_transitioning());
+        assert!(!clock.is_running());
+
+        // Switch App A -> App B at t1
+        let t1 = t0 + Duration::from_millis(500);
+        let (ch2, st2) = fade.set_app(Some(app_b), true, Some(&mut clock), t1);
+        assert!(ch2 && st2);
+        assert!(clock.is_running());
+
+        // Mid-transition (60ms): both outgoing A and incoming B present, scale between 0.85 and 1.0
+        let mid = fade.frame(&clock, t1 + Duration::from_millis(60));
+        let (out_v, out_op) = mid.outgoing.expect("outgoing app A during crossfade");
+        let (in_v, in_op, in_scale) = mid.incoming.expect("incoming app B during crossfade");
+        assert_eq!(out_v.app_key, "exe:code.exe");
+        assert_eq!(in_v.app_key, "exe:firefox.exe");
+        assert!(out_op > 0.0 && out_op < 1.0);
+        assert!(in_op > 0.0 && in_op < 1.0);
+        assert!((out_op + in_op - 1.0).abs() < 1e-4);
+        assert!(in_scale > APP_SCALE_IN_START && in_scale < 1.0);
+
+        // End of 120ms: retires cleanly
+        assert!(!clock.tick(t1 + APP_SWITCH_DURATION));
+        fade.finish_if_done(&clock, t1 + APP_SWITCH_DURATION);
+        let done = fade.frame(&clock, t1 + APP_SWITCH_DURATION);
+        assert!(done.outgoing.is_none());
+        assert_eq!(done.incoming.unwrap().1, 1.0);
+        assert_eq!(done.incoming.unwrap().2, 1.0);
+        assert!(!clock.is_running());
+
+        // Reduced motion (Windows "show animations" off): snaps immediately with zero timer
+        clock.set_animations_enabled(false);
+        let t2 = t1 + Duration::from_millis(500);
+        let (ch3, st3) = fade.set_app(Some(app_a), false, Some(&mut clock), t2);
+        assert!(ch3 && !st3);
+        assert!(!clock.is_running());
+        assert!(!fade.is_transitioning());
+        let snap = fade.frame(&clock, t2);
+        assert!(snap.outgoing.is_none());
+        assert_eq!(snap.incoming.unwrap().1, 1.0);
+        assert_eq!(snap.incoming.unwrap().2, 1.0);
+    }
+}

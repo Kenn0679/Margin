@@ -2,15 +2,22 @@
 //! native Direct2D + DirectWrite UI layer can be inspected without opening any OS windows.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
 
 use windows::core::Result;
 
-use crate::config::{ColorMode, Material};
+use crate::active_window::{extract_dominant_color, format_app_tooltip, FALLBACK_GLOW_COLOR};
+use crate::bar::{
+    measure_tooltip_size, paint_app_pill, paint_bar_scene, paint_tooltip, AppCrossfadeFrame,
+    AppCrossfadeState, AppPillVisual,
+};
+use crate::config::{BarEdge, ClockDigits, ColorMode, MarginConfig, Material};
 use crate::ui::draw::{Icon, Painter};
 use crate::ui::fonts::{inspect_resolved_runs, TextAlign, TextOptions, VertAlign};
 use crate::ui::surface::{DibSurface, Graphics, ImageData};
 use crate::ui::tokens::{radii, rgb, spacing, Theme};
-use crate::ui::{Point, Rect};
+use crate::ui::{Point, Rect, Size};
 
 const VIET_SAMPLE: &str = "Tiếng Việt — Phở Hà Nội · Łódź · 12.4 / 32 GB";
 
@@ -49,6 +56,39 @@ fn sample_cover_art() -> ImageData {
     ImageData::from_rgba(w, h, &rgba).expect("valid synthetic bitmap")
 }
 
+/// Generates a synthetic crisp app icon at `px x px` (rounded emblem with inner highlight)
+/// so gallery tests exercise real dominant-colour extraction and pixel-aligned icon blitting.
+fn sample_app_icon(px: u32, r: u8, g: u8, b: u8) -> Arc<ImageData> {
+    let mut rgba = vec![0u8; (px * px * 4) as usize];
+    let center = (px as f32 - 1.0) * 0.5;
+    let rad = px as f32 * 0.44;
+    for y in 0..px {
+        for x in 0..px {
+            let dx = x as f32 - center;
+            let dy = y as f32 - center;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let idx = ((y * px + x) * 4) as usize;
+            if dist <= rad {
+                let inner = dist < rad * 0.42;
+                let (pr, pg, pb) = if inner {
+                    (
+                        r.saturating_add(48),
+                        g.saturating_add(48),
+                        b.saturating_add(48),
+                    )
+                } else {
+                    (r, g, b)
+                };
+                rgba[idx] = pr;
+                rgba[idx + 1] = pg;
+                rgba[idx + 2] = pb;
+                rgba[idx + 3] = 255;
+            }
+        }
+    }
+    Arc::new(ImageData::from_rgba(px, px, &rgba).expect("valid synthetic app icon"))
+}
+
 fn draw_theme_column(
     p: &mut Painter<'_>,
     theme: &Theme,
@@ -84,7 +124,7 @@ fn draw_theme_column(
     )?;
     y += 24.0;
 
-    // 1. Bar pills row: Search button + Active window (Vietnamese + ellipsis) + Inter clock + Dot clock
+    // 1. Bar pills row: Search button + Icon-only active app pill (46x28) + Inter clock + Dot clock
     let pill_h = bar.module_thickness;
     let pill_r = bar.module_radius;
 
@@ -96,24 +136,22 @@ fn draw_theme_column(
         pal.ink,
     )?;
 
-    let title_x = x + pill_h + bar.gap;
-    let title_w = 180.0;
-    let title_rect = Rect::new(title_x, y, title_w, pill_h);
-    p.fill_and_stroke_rounded_rect(title_rect, pill_r, pal.surface, pal.line)?;
-    p.draw_text(
-        "VS Code — Ghi chú Tiếng Việt dài quá khổ để cắt dấu ba chấm",
-        Rect::new(
-            title_x + bar.module_pad_x,
-            y,
-            title_w - bar.module_pad_x * 2.0,
-            pill_h,
-        ),
-        theme.text.bar_module,
-        pal.ink,
-        TextOptions::single_line(),
-    )?;
+    let icon_px = p.scale().dip_to_px(spacing::APP_ICON_SIZE) as u32;
+    let app_icon = sample_app_icon(icon_px, 0x00, 0x7A, 0xCC);
+    let app_visual = AppPillVisual {
+        app_key: "exe:code.exe".to_string(),
+        glow_color: extract_dominant_color(&app_icon),
+        icon: Some(app_icon),
+    };
+    let app_frame = AppCrossfadeFrame {
+        outgoing: None,
+        incoming: Some((&app_visual, 1.0, 1.0)),
+    };
+    let app_x = x + pill_h + bar.gap;
+    let app_rect = Rect::new(app_x, y, spacing::APP_PILL_MAIN, pill_h);
+    paint_app_pill(p, theme, app_rect, pill_r, BarEdge::Top, &app_frame)?;
 
-    let clk_x = title_x + title_w + bar.gap;
+    let clk_x = app_x + spacing::APP_PILL_MAIN + bar.gap;
     let clk_w = 58.0;
     p.fill_and_stroke_rounded_rect(Rect::new(clk_x, y, clk_w, pill_h), pill_r, pal.surface, pal.line)?;
     p.draw_text(
@@ -382,6 +420,313 @@ fn render_sample_sheet(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) ->
     Ok(out_path)
 }
 
+fn draw_bar_pill_edge_gallery(
+    gfx: &std::rc::Rc<Graphics>,
+    dpi: u32,
+    filename: &str,
+) -> Result<PathBuf> {
+    let sheet_w = 880.0;
+    let sheet_h = 620.0;
+    let out_path = gallery_dir().join(filename);
+    let icon_px = ((16.0 * dpi as f64) / 96.0).round() as u32;
+
+    let blue_icon = sample_app_icon(icon_px, 0x00, 0x7A, 0xCC);
+    let green_icon = sample_app_icon(icon_px, 0x1D, 0xB9, 0x54);
+    let orange_icon = sample_app_icon(icon_px, 0xF2, 0x65, 0x22);
+    let mono_icon = sample_app_icon(icon_px, 0xC8, 0xC8, 0xC4);
+
+    let blue_vis = AppPillVisual {
+        app_key: "exe:code.exe".to_string(),
+        glow_color: extract_dominant_color(&blue_icon),
+        icon: Some(blue_icon),
+    };
+    let green_vis = AppPillVisual {
+        app_key: "exe:spotify.exe".to_string(),
+        glow_color: extract_dominant_color(&green_icon),
+        icon: Some(green_icon),
+    };
+    let orange_vis = AppPillVisual {
+        app_key: "exe:firefox.exe".to_string(),
+        glow_color: extract_dominant_color(&orange_icon),
+        icon: Some(orange_icon),
+    };
+    let mono_vis = AppPillVisual {
+        app_key: "exe:wt.exe".to_string(),
+        glow_color: extract_dominant_color(&mono_icon),
+        icon: Some(mono_icon),
+    };
+    let empty_icon_vis = AppPillVisual {
+        app_key: "exe:unknown.exe".to_string(),
+        glow_color: FALLBACK_GLOW_COLOR,
+        icon: None,
+    };
+
+    let mut mid_fade = AppCrossfadeState::default();
+    let t0 = Instant::now();
+    mid_fade.set_app(Some(blue_vis.clone()), true, None, t0);
+    mid_fade.set_app(Some(orange_vis.clone()), true, None, t0);
+    let mid_frame = mid_fade.frame_at_progress(0.5);
+
+    let dark_glass = Theme::new(ColorMode::Dark, Material::Glass, 38);
+    let light_glass = Theme::new(ColorMode::Light, Material::Glass, 38);
+    let dark_solid = Theme::new(ColorMode::Dark, Material::Solid, 38);
+    let mut light_dot = Theme::new(ColorMode::Light, Material::Glass, 38);
+    light_dot.clock_digits = ClockDigits::Dot;
+
+    let default_cfg = MarginConfig::default();
+
+    DibSurface::render_to_png(
+        gfx.clone(),
+        sheet_w,
+        sheet_h,
+        dpi,
+        rgb(0x1E, 0x20, 0x24),
+        &out_path,
+        |p| {
+            let label_style = dark_glass.text.widget_mono_detail;
+            let label_ink = rgb(0xD4, 0xD4, 0xCE);
+
+            p.draw_text(
+                &format!("ACTIVE APP PILL & FOUR-EDGE BAR GALLERY · {}% ({dpi} DPI)", dpi * 100 / 96),
+                Rect::new(16.0, 12.0, 840.0, 18.0),
+                label_style,
+                label_ink,
+                TextOptions::default(),
+            )?;
+
+            // --- 1. Pill states row (Dark Glass & Light Glass): chromatic, mono fallback, no-icon, mid-crossfade ---
+            let states: [(&str, AppCrossfadeFrame<'_>); 6] = [
+                ("blue", AppCrossfadeFrame { outgoing: None, incoming: Some((&blue_vis, 1.0, 1.0)) }),
+                ("green", AppCrossfadeFrame { outgoing: None, incoming: Some((&green_vis, 1.0, 1.0)) }),
+                ("orange", AppCrossfadeFrame { outgoing: None, incoming: Some((&orange_vis, 1.0, 1.0)) }),
+                ("mono", AppCrossfadeFrame { outgoing: None, incoming: Some((&mono_vis, 1.0, 1.0)) }),
+                ("no-icon", AppCrossfadeFrame { outgoing: None, incoming: Some((&empty_icon_vis, 1.0, 1.0)) }),
+                ("fade 50%", mid_frame.clone()),
+            ];
+
+            for (row_idx, (theme, bg, y0)) in [
+                (&dark_glass, rgb(0x2A, 0x2C, 0x30), 38.0f32),
+                (&light_glass, rgb(0xCE, 0xD1, 0xD6), 108.0f32),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                p.fill_rounded_rect(Rect::new(16.0, y0, 848.0, 60.0), 12.0, bg)?;
+                let heading = if row_idx == 0 { "DARK · GLASS" } else { "LIGHT · GLASS" };
+                let head_col = if row_idx == 0 { label_ink } else { rgb(0x2B, 0x2B, 0x29) };
+                p.draw_text(heading, Rect::new(28.0, y0 + 22.0, 100.0, 16.0), label_style, head_col, TextOptions::default())?;
+
+                for (i, (cap, frame)) in states.iter().enumerate() {
+                    let px = 140.0 + i as f32 * 116.0;
+                    let pill = Rect::new(px, y0 + 10.0, spacing::APP_PILL_MAIN, theme.bar.module_thickness);
+                    paint_app_pill(p, theme, pill, theme.bar.module_radius, BarEdge::Top, frame)?;
+                    p.draw_text(
+                        cap,
+                        Rect::new(px, y0 + 42.0, 96.0, 14.0),
+                        label_style,
+                        head_col,
+                        TextOptions::default(),
+                    )?;
+                }
+            }
+
+            // --- 2. Top edge bar (with tooltip BELOW pill) ---
+            let top_panel = Rect::new(16.0, 182.0, 416.0, 92.0);
+            p.fill_rounded_rect(top_panel, 12.0, rgb(0x2A, 0x2C, 0x30))?;
+            let top_bar_origin = Point::new(24.0, 190.0);
+            let top_frame = AppCrossfadeFrame {
+                outgoing: None,
+                incoming: Some((&blue_vis, 1.0, 1.0)),
+            };
+            // Render full bar scene inside a sub-area by offsetting a dedicated offscreen layout.
+            let mut top_surf = DibSurface::new(gfx.clone(), 400.0, 38.0, dpi)?;
+            top_surf.render(crate::ui::tokens::TRANSPARENT, |bp| {
+                let _ = paint_bar_scene(
+                    bp,
+                    &dark_glass,
+                    &default_cfg,
+                    BarEdge::Top,
+                    Size::new(400.0, 38.0),
+                    "14:28",
+                    Some(&top_frame),
+                    false,
+                    None,
+                )?;
+                Ok(())
+            })?;
+            let top_img = ImageData {
+                width: top_surf.width_px() as u32,
+                height: top_surf.height_px() as u32,
+                pbgra: top_surf.pixels_pbgra().to_vec(),
+            };
+            p.draw_image(&top_img, Rect::new(top_bar_origin.x, top_bar_origin.y, 400.0, 38.0), 0.0)?;
+            let top_tip_text = format_app_tooltip(
+                "Visual Studio Code",
+                "bar.rs — Margin Tiếng Việt rất dài để kiểm tra dấu ba chấm",
+            );
+            let top_tip_sz = measure_tooltip_size(gfx, &dark_glass, &top_tip_text, 280.0);
+            paint_tooltip(
+                p,
+                &dark_glass,
+                Rect::new(top_bar_origin.x + 5.0, top_bar_origin.y + 39.0, top_tip_sz.width, top_tip_sz.height),
+                &top_tip_text,
+            )?;
+
+            // --- 3. Bottom edge bar (with tooltip ABOVE pill) + hidden-app variant ---
+            let bot_panel = Rect::new(448.0, 182.0, 416.0, 92.0);
+            p.fill_rounded_rect(bot_panel, 12.0, rgb(0x2A, 0x2C, 0x30))?;
+            let bot_bar_origin = Point::new(456.0, 228.0);
+            let bot_frame = AppCrossfadeFrame {
+                outgoing: None,
+                incoming: Some((&green_vis, 1.0, 1.0)),
+            };
+            let mut bot_surf = DibSurface::new(gfx.clone(), 400.0, 38.0, dpi)?;
+            bot_surf.render(crate::ui::tokens::TRANSPARENT, |bp| {
+                let _ = paint_bar_scene(
+                    bp,
+                    &dark_solid,
+                    &default_cfg,
+                    BarEdge::Bottom,
+                    Size::new(400.0, 38.0),
+                    "14:28",
+                    Some(&bot_frame),
+                    false,
+                    None,
+                )?;
+                Ok(())
+            })?;
+            let bot_img = ImageData {
+                width: bot_surf.width_px() as u32,
+                height: bot_surf.height_px() as u32,
+                pbgra: bot_surf.pixels_pbgra().to_vec(),
+            };
+            p.draw_image(&bot_img, Rect::new(bot_bar_origin.x, bot_bar_origin.y, 400.0, 38.0), 0.0)?;
+            let bot_tip_text = format_app_tooltip("Spotify", "Chiều Hôm Ấy");
+            let bot_tip_sz = measure_tooltip_size(gfx, &dark_solid, &bot_tip_text, 260.0);
+            paint_tooltip(
+                p,
+                &dark_solid,
+                Rect::new(
+                    bot_bar_origin.x + 5.0,
+                    bot_bar_origin.y + 5.0 - spacing::TOOLTIP_GAP - bot_tip_sz.height,
+                    bot_tip_sz.width,
+                    bot_tip_sz.height,
+                ),
+                &bot_tip_text,
+            )?;
+
+            // --- 4. Left edge bar (28x46 pill, dot below icon, tooltip to RIGHT, HH over MM Inter) ---
+            let left_panel = Rect::new(16.0, 290.0, 416.0, 314.0);
+            p.fill_rounded_rect(left_panel, 12.0, rgb(0x2A, 0x2C, 0x30))?;
+            let left_origin = Point::new(24.0, 298.0);
+            let mut left_surf = DibSurface::new(gfx.clone(), 38.0, 298.0, dpi)?;
+            left_surf.render(crate::ui::tokens::TRANSPARENT, |bp| {
+                let _ = paint_bar_scene(
+                    bp,
+                    &dark_glass,
+                    &default_cfg,
+                    BarEdge::Left,
+                    Size::new(38.0, 298.0),
+                    "14:28",
+                    Some(&top_frame),
+                    false,
+                    None,
+                )?;
+                Ok(())
+            })?;
+            let left_img = ImageData {
+                width: left_surf.width_px() as u32,
+                height: left_surf.height_px() as u32,
+                pbgra: left_surf.pixels_pbgra().to_vec(),
+            };
+            p.draw_image(&left_img, Rect::new(left_origin.x, left_origin.y, 38.0, 298.0), 0.0)?;
+            let left_tip_text = format_app_tooltip("Visual Studio Code", "Left edge tooltip");
+            let left_tip_sz = measure_tooltip_size(gfx, &dark_glass, &left_tip_text, 260.0);
+            paint_tooltip(
+                p,
+                &dark_glass,
+                Rect::new(
+                    left_origin.x + 33.0 + spacing::TOOLTIP_GAP,
+                    left_origin.y + 5.0 + (46.0 - left_tip_sz.height) * 0.5,
+                    left_tip_sz.width,
+                    left_tip_sz.height,
+                ),
+                &left_tip_text,
+            )?;
+            // Also show hidden-active-app bar preview inside the bottom half of left_panel
+            p.draw_text("NO ACTIVE APP (PILL HIDDEN)", Rect::new(82.0, 460.0, 240.0, 16.0), label_style, label_ink, TextOptions::default())?;
+            let mut hidden_surf = DibSurface::new(gfx.clone(), 330.0, 38.0, dpi)?;
+            hidden_surf.render(crate::ui::tokens::TRANSPARENT, |bp| {
+                let _ = paint_bar_scene(
+                    bp,
+                    &dark_glass,
+                    &default_cfg,
+                    BarEdge::Top,
+                    Size::new(330.0, 38.0),
+                    "14:28",
+                    None,
+                    false,
+                    None,
+                )?;
+                Ok(())
+            })?;
+            let hidden_img = ImageData {
+                width: hidden_surf.width_px() as u32,
+                height: hidden_surf.height_px() as u32,
+                pbgra: hidden_surf.pixels_pbgra().to_vec(),
+            };
+            p.draw_image(&hidden_img, Rect::new(82.0, 482.0, 330.0, 38.0), 0.0)?;
+
+            // --- 5. Right edge bar (Light Glass, 28x46 pill, tooltip to LEFT, HH over MM Dot Matrix) ---
+            let right_panel = Rect::new(448.0, 290.0, 416.0, 314.0);
+            p.fill_rounded_rect(right_panel, 12.0, rgb(0xCE, 0xD1, 0xD6))?;
+            let right_origin = Point::new(818.0, 298.0);
+            let right_frame = AppCrossfadeFrame {
+                outgoing: None,
+                incoming: Some((&orange_vis, 1.0, 1.0)),
+            };
+            let mut right_surf = DibSurface::new(gfx.clone(), 38.0, 298.0, dpi)?;
+            right_surf.render(crate::ui::tokens::TRANSPARENT, |bp| {
+                let _ = paint_bar_scene(
+                    bp,
+                    &light_dot,
+                    &default_cfg,
+                    BarEdge::Right,
+                    Size::new(38.0, 298.0),
+                    "14:28",
+                    Some(&right_frame),
+                    false,
+                    None,
+                )?;
+                Ok(())
+            })?;
+            let right_img = ImageData {
+                width: right_surf.width_px() as u32,
+                height: right_surf.height_px() as u32,
+                pbgra: right_surf.pixels_pbgra().to_vec(),
+            };
+            p.draw_image(&right_img, Rect::new(right_origin.x, right_origin.y, 38.0, 298.0), 0.0)?;
+            let right_tip_text = format_app_tooltip("Firefox", "Right edge tooltip");
+            let right_tip_sz = measure_tooltip_size(gfx, &light_dot, &right_tip_text, 260.0);
+            paint_tooltip(
+                p,
+                &light_dot,
+                Rect::new(
+                    right_origin.x + 5.0 - spacing::TOOLTIP_GAP - right_tip_sz.width,
+                    right_origin.y + 5.0 + (46.0 - right_tip_sz.height) * 0.5,
+                    right_tip_sz.width,
+                    right_tip_sz.height,
+                ),
+                &right_tip_text,
+            )?;
+
+            Ok(())
+        },
+    )?;
+
+    Ok(out_path)
+}
+
 #[test]
 fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
     let gfx = Graphics::new().expect("Graphics::new failed");
@@ -389,10 +734,16 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
     // Verify PNG generation at both 100% (96 DPI) and 125% (120 DPI).
     let png_100 = render_sample_sheet(&gfx, 96, "sample-sheet-100.png").expect("100% PNG failed");
     let png_125 = render_sample_sheet(&gfx, 120, "sample-sheet-125.png").expect("125% PNG failed");
+    let bar_100 =
+        draw_bar_pill_edge_gallery(&gfx, 96, "bar-pill-states-100.png").expect("100% bar PNG failed");
+    let bar_125 =
+        draw_bar_pill_edge_gallery(&gfx, 120, "bar-pill-states-125.png").expect("125% bar PNG failed");
 
     for (path, expected_w, expected_h) in [
         (&png_100, 800u32, 1096u32),
         (&png_125, 1000u32, 1370u32),
+        (&bar_100, 880u32, 620u32),
+        (&bar_125, 1100u32, 775u32),
     ] {
         let bytes = std::fs::read(path).expect("sample sheet PNG must exist");
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "valid PNG signature");

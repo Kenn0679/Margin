@@ -247,6 +247,7 @@ impl BarMetrics {
 /// Fixed corner radii in logical DIPs (`.claude/DESIGN_FROZEN.md` & `src/styles.css`).
 pub mod radii {
     pub const MODULE_MAX: f32 = 10.0;
+    pub const TOOLTIP: f32 = 8.0;
     pub const ISLAND_PILL: f32 = 9.0;
     pub const ISLAND_OPEN: f32 = 22.0;
     pub const WIDGET_CARD: f32 = 20.0;
@@ -266,6 +267,15 @@ pub mod spacing {
     pub const BORDER_WIDTH: f32 = 1.0;
     pub const FOCUS_RING_WIDTH: f32 = 2.0;
     pub const FOCUS_RING_OFFSET: f32 = 2.0;
+
+    pub const APP_PILL_MAIN: f32 = 46.0;
+    pub const APP_ICON_SIZE: f32 = 16.0;
+    pub const APP_DOT_SIZE: f32 = 4.0;
+    pub const APP_ICON_DOT_GAP: f32 = 6.0;
+    pub const TOOLTIP_GAP: f32 = 6.0;
+    pub const TOOLTIP_PAD_X: f32 = 10.0;
+    pub const TOOLTIP_PAD_Y: f32 = 6.0;
+    pub const TOOLTIP_MAX_W: f32 = 420.0;
 
     pub const ISLAND_OPEN_W: f32 = 360.0;
     pub const ISLAND_OPEN_H: f32 = 132.0;
@@ -311,6 +321,7 @@ pub struct TypeScale {
     pub bar_module: TypeStyle,
     pub bar_clock: TypeStyle,
     pub bar_clock_side: TypeStyle,
+    pub tooltip: TypeStyle,
     pub island_pill: TypeStyle,
     pub island_title: TypeStyle,
     pub island_subtitle: TypeStyle,
@@ -343,6 +354,7 @@ impl TypeScale {
                 bar.clock_side_font_size,
                 1.0,
             ),
+            tooltip: TypeStyle::inter(FontWeight::Medium, 12.0, 1.2),
             island_pill: TypeStyle::inter(FontWeight::SemiBold, bar.island_font_size, 1.0),
             island_title: TypeStyle::inter(FontWeight::SemiBold, 13.0, 1.35),
             island_subtitle: TypeStyle::inter(FontWeight::Regular, 12.0, 1.35),
