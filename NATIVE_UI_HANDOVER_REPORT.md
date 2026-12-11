@@ -7,10 +7,10 @@ Branch `native-ui`. Nothing is pushed or merged. No build from this branch has b
 | Step | Scope | State |
 |---|---|---|
 | N1 | Native drawing layer, fonts, tokens, window host | done (`e15f391`) |
-| N2 | Native bar, icon-only app pill, tooltip | done (`fe30756`), 250ms tooltip delay and JetBrains Mono clock still to apply |
+| N2 | Native bar, icon-only app pill, tooltip | done (`fe30756`) |
 | N3-N4 | Native Island, remove bar and Island web views | done |
-| N5 | Native Clock, Weather, System, Batteries cards | not started: Agy hit its quota, resumes on a later hourly wake |
-| N6 | Native Now Playing and Focus timer cards | waiting |
+| N5 | Native Clock, Weather, System, Batteries cards; tooltip delay and bar clock font | done |
+| N6 | Native Now Playing and Focus timer cards | in progress |
 | N7 | Notes (native EDIT), Edit Widgets mode, resize, 8px grid, Alt+E, bar context menu | waiting |
 | N8a | Layout modes, Zen Rail chips, Settings window | waiting |
 | N8b | Remove WebView2 and Tauri completely | waiting |
@@ -46,7 +46,10 @@ Branch `native-ui`. Nothing is pushed or merged. No build from this branch has b
 
 ## Part 4: N5-N8 widgets, layout modes, Settings, WebView2 removal
 
-Pending.
+### N5 cards
+- Native Clock, Weather, System and Batteries cards (`src-tauri/src/ui/widgets.rs`) in every state; off-screen renders in `target/ui-gallery/widgets-states-*.png`.
+- Locked cards let every click through to the desktop. Native cards have no cursor polling (zero idle CPU); they recover from an Explorer restart through its broadcast, so an unusual shell change without one is only noticed at the next display or config event.
+- Not checked live: drag across a 100% to 125% seam, Win+D, Explorer restart, fullscreen cover and uncover.
 
 ## Part 5: launcher and Dock
 
