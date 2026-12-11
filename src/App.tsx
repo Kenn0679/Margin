@@ -2,21 +2,14 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useMarginConfig } from "./theme";
-import { useIslandDate, useWidgetClock } from "./modules/clock";
+import { useWidgetClock } from "./modules/clock";
 import {
-  CLOSE_DELAY_MS,
-  DEFAULT_BAR_HEIGHT,
-  ISLAND_SHOW_TITLE,
-  computeHitRectForView,
   computeProgressPercent,
   formatMediaSubtitle,
   formatMediaTime,
   formatMediaTitle,
   interpolatePositionMs,
   nextProgressTickDelayMs,
-  selectIslandView,
-  shouldAnimateIslandEqualiser,
-  shouldRunIslandProgressLoop,
 } from "./modules/media";
 import { useMediaSession } from "./modules/useMediaSession";
 import {
@@ -45,7 +38,6 @@ import {
   formatPomodoroPhase,
   formatPomodoroRound,
   formatPomodoroTime,
-  isPomodoroVisibleInIsland,
 } from "./modules/pomodoro";
 import {
   INITIAL_NOTES_PAYLOAD,
@@ -67,7 +59,6 @@ import {
   formatWeatherAriaLabel,
 } from "./modules/weather";
 
-type AppView = "island" | "widgets";
 type WidgetKind = "clock" | "now_playing" | "system" | "batteries" | "pomodoro" | "notes" | "weather";
 
 function parseWidgetKind(raw: string | null): WidgetKind {
@@ -90,17 +81,14 @@ function parseWidgetKind(raw: string | null): WidgetKind {
   }
 }
 
-function getViewParams(): {
-  view: AppView;
+function getWidgetParams(): {
   windowLabel: string;
   widgetKind: WidgetKind;
 } {
   const params = new URLSearchParams(window.location.search);
-  const rawView = params.get("view");
-  const view: AppView = rawView === "widgets" ? "widgets" : "island";
-  const windowLabel = params.get("label") || view;
   const widgetKind = parseWidgetKind(params.get("widget"));
-  return { view, windowLabel, widgetKind };
+  const windowLabel = params.get("label") || `widgets-${widgetKind}`;
+  return { windowLabel, widgetKind };
 }
 
 function usePomodoro(): {
@@ -164,337 +152,6 @@ function useDocumentVisible(): boolean {
   }, []);
 
   return visible;
-}
-
-function IslandView() {
-  const { config, effectiveEdge, revision } = useMarginConfig("island");
-  const shortDate = useIslandDate();
-  const documentVisible = useDocumentVisible();
-  const { pomodoro } = usePomodoro();
-  const {
-    effectiveState: effectiveIsland,
-    nowMs,
-    media,
-    safeCoverArt,
-    sendControl,
-    setHovered,
-    markArtBroken,
-  } = useMediaSession();
-
-  const [displayPositionMs, setDisplayPositionMs] = useState(0);
-
-  const closeTimerRef = useRef<number | null>(null);
-  const trackFillRef = useRef<HTMLSpanElement | null>(null);
-
-  useEffect(() => {
-    let disposed = false;
-    let unlistenHover: (() => void) | undefined;
-
-    void listen<boolean>("island-hover", (event) => {
-      if (disposed) return;
-      const isOver = Boolean(event.payload);
-      if (isOver) {
-        if (closeTimerRef.current !== null) {
-          window.clearTimeout(closeTimerRef.current);
-          closeTimerRef.current = null;
-        }
-        setHovered(true);
-      } else if (closeTimerRef.current === null) {
-        closeTimerRef.current = window.setTimeout(() => {
-          closeTimerRef.current = null;
-          if (!disposed) {
-            setHovered(false);
-          }
-        }, CLOSE_DELAY_MS);
-      }
-    }).then((fn) => {
-      if (disposed) {
-        fn();
-      } else {
-        unlistenHover = fn;
-      }
-    });
-
-    return () => {
-      disposed = true;
-      if (closeTimerRef.current !== null) {
-        window.clearTimeout(closeTimerRef.current);
-        closeTimerRef.current = null;
-      }
-      if (unlistenHover) unlistenHover();
-    };
-  }, [setHovered]);
-
-  const barHeight = config?.bar.height ?? DEFAULT_BAR_HEIGHT;
-  const primaryBarOnTop = config !== null && effectiveEdge === "top";
-  const timerInIsland = isPomodoroVisibleInIsland(pomodoro);
-  const view = selectIslandView(
-    effectiveIsland,
-    nowMs,
-    ISLAND_SHOW_TITLE,
-    timerInIsland,
-    primaryBarOnTop,
-  );
-
-  // Keep Rust click-through hit region synced with the active pill state and bar height.
-  const reportHitRect = useCallback(() => {
-    const rect = computeHitRectForView(view.kind, window.innerWidth, barHeight);
-    void invoke("set_island_pill_rect", {
-      x: rect.x,
-      y: rect.y,
-      width: rect.width,
-      height: rect.height,
-      radius: rect.radius,
-      expandsToOpen: rect.expandsToOpen,
-      isOpen: rect.isOpen,
-    }).catch((err) => {
-      console.error("set_island_pill_rect failed:", err);
-    });
-  }, [view.kind, barHeight]);
-
-  useEffect(() => {
-    reportHitRect();
-    window.addEventListener("resize", reportHitRect);
-    return () => window.removeEventListener("resize", reportHitRect);
-  }, [reportHitRect, revision]);
-
-  const syncedAtMs = effectiveIsland.positionSyncedAtMs;
-  const runProgressLoop = shouldRunIslandProgressLoop(
-    view.kind,
-    view.status,
-    media.status,
-    documentVisible,
-  );
-  const animateEqualiser = shouldAnimateIslandEqualiser(
-    view.kind,
-    view.status,
-    documentVisible,
-  );
-
-  // Smooth progress interpolation only while Hover ("open") is visible and playing.
-  useEffect(() => {
-    if (view.kind !== "open") {
-      return;
-    }
-
-    if (view.status === "idle") {
-      setDisplayPositionMs(0);
-      if (trackFillRef.current) {
-        trackFillRef.current.style.width = "0%";
-      }
-      return;
-    }
-
-    if (!documentVisible) {
-      return;
-    }
-
-    const computeNow = () =>
-      interpolatePositionMs(
-        media.position_ms,
-        media.duration_ms,
-        performance.now() - syncedAtMs,
-        media.status,
-        media.playback_rate,
-      );
-
-    const initial = computeNow();
-    setDisplayPositionMs(initial);
-    if (trackFillRef.current) {
-      trackFillRef.current.style.width = `${computeProgressPercent(initial, media.duration_ms)}%`;
-    }
-
-    if (!runProgressLoop) {
-      return;
-    }
-
-    if (media.duration_ms > 0 && initial >= media.duration_ms) {
-      return;
-    }
-
-    let rafId = 0;
-    let lastWholeSec = Math.floor(initial / 1000);
-
-    const tick = () => {
-      const nextPos = computeNow();
-      if (trackFillRef.current) {
-        trackFillRef.current.style.width = `${computeProgressPercent(nextPos, media.duration_ms)}%`;
-      }
-      const nextSec = Math.floor(nextPos / 1000);
-      if (nextSec !== lastWholeSec) {
-        lastWholeSec = nextSec;
-        setDisplayPositionMs(nextPos);
-      }
-      if (media.duration_ms > 0 && nextPos >= media.duration_ms) {
-        return;
-      }
-      rafId = window.requestAnimationFrame(tick);
-    };
-
-    rafId = window.requestAnimationFrame(tick);
-    return () => {
-      if (rafId) window.cancelAnimationFrame(rafId);
-    };
-  }, [view.kind, view.status, media, syncedAtMs, documentVisible, runProgressLoop]);
-
-  const preventFocusSteal = useCallback((e: React.MouseEvent) => {
-    e.preventDefault();
-  }, []);
-
-  const isIdle = view.status === "idle";
-  const displayTitle = isIdle ? "nothing playing" : formatMediaTitle(media);
-  const subtitle = isIdle ? "" : formatMediaSubtitle(media.artist, media.app_name);
-  const isPlaying = view.status === "playing";
-  const timerPhaseLabel = formatPomodoroPhase(pomodoro.phase);
-  const timerTimeText = formatPomodoroTime(pomodoro.remaining_ms);
-  const progressPct = isIdle
-    ? 0
-    : computeProgressPercent(displayPositionMs, media.duration_ms);
-  const elapsedText = isIdle ? "--:--" : formatMediaTime(displayPositionMs);
-  const totalText =
-    !isIdle && media.duration_ms > 0 ? formatMediaTime(media.duration_ms) : "--:--";
-
-  return (
-    <main className="island-stage">
-      <div
-        className="island-notch"
-        data-view={view.kind}
-        data-status={view.status}
-        data-eq-animating={animateEqualiser ? "true" : "false"}
-        role="region"
-        aria-label={
-          view.kind === "timer"
-            ? `${timerPhaseLabel}, ${timerTimeText}`
-            : view.kind === "date"
-              ? shortDate
-              : isIdle
-                ? "nothing playing"
-                : `${displayTitle}${subtitle ? ` — ${subtitle}` : ""}`
-        }
-        aria-hidden={view.kind === "hidden" ? "true" : undefined}
-        onMouseDown={preventFocusSteal}
-      >
-        <div className="island-compact">
-          <span className="island-art" aria-hidden="true">
-            {safeCoverArt && (
-              <img
-                className="island-art-img"
-                src={safeCoverArt}
-                alt=""
-                draggable={false}
-                onError={() => markArtBroken(safeCoverArt)}
-              />
-            )}
-          </span>
-          <span className="island-name">{displayTitle}</span>
-          <span className="island-eq" aria-hidden="true">
-            <i />
-            <i />
-            <i />
-            <i />
-          </span>
-        </div>
-
-        <div className="island-pill" aria-hidden="true">
-          <span className="island-eq">
-            <i />
-            <i />
-            <i />
-            <i />
-          </span>
-        </div>
-
-        <div className="island-date">
-          <span className="island-dot" aria-hidden="true" />
-          <span className="island-date-text">{shortDate}</span>
-        </div>
-
-        <div className="island-timer">
-          <span className="island-dot" aria-hidden="true" />
-          <span className="island-timer-phase">{timerPhaseLabel}</span>
-          <span className="island-timer-time">{timerTimeText}</span>
-        </div>
-
-        <div className="island-full">
-          <div className="island-head">
-            <span className="island-art island-art-lg" aria-hidden="true">
-              {safeCoverArt && (
-                <img
-                  className="island-art-img"
-                  src={safeCoverArt}
-                  alt=""
-                  draggable={false}
-                  onError={() => markArtBroken(safeCoverArt)}
-                />
-              )}
-            </span>
-            <div className="island-meta">
-              <strong className="island-title" title={displayTitle}>
-                {displayTitle}
-              </strong>
-              {subtitle && (
-                <small className="island-sub" title={subtitle}>
-                  {subtitle}
-                </small>
-              )}
-            </div>
-          </div>
-
-          <div className="island-bar">
-            <span>{elapsedText}</span>
-            <div className="island-track" aria-hidden="true">
-              <span ref={trackFillRef} style={{ width: `${progressPct}%` }} />
-            </div>
-            <span>{totalText}</span>
-          </div>
-
-          <div className="island-ctl">
-            <button
-              type="button"
-              aria-label="Previous"
-              disabled={isIdle || !media.controls.can_previous}
-              onMouseDown={preventFocusSteal}
-              onClick={() => sendControl("previous")}
-            >
-              <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-                <path d="M2 3h2v10H2zM14 3v10L5 8z" />
-              </svg>
-            </button>
-
-            <button
-              type="button"
-              aria-label={isPlaying ? "Pause" : "Play"}
-              disabled={isIdle || !media.controls.can_play_pause}
-              onMouseDown={preventFocusSteal}
-              onClick={() => sendControl("play_pause")}
-            >
-              {isPlaying ? (
-                <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-                  <path d="M4 3h3v10H4zM9 3h3v10H9z" />
-                </svg>
-              ) : (
-                <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-                  <path d="M4 3v10l9-5z" />
-                </svg>
-              )}
-            </button>
-
-            <button
-              type="button"
-              aria-label="Next"
-              disabled={isIdle || !media.controls.can_next}
-              onMouseDown={preventFocusSteal}
-              onClick={() => sendControl("next")}
-            >
-              <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-                <path d="M12 3h2v10h-2zM2 3v10l9-5z" />
-              </svg>
-            </button>
-          </div>
-        </div>
-      </div>
-    </main>
-  );
 }
 
 function isEventInsideButton(e: React.MouseEvent<HTMLElement>): boolean {
@@ -1871,9 +1528,6 @@ function WidgetsView({
 }
 
 export default function App() {
-  const { view, windowLabel, widgetKind } = getViewParams();
-  if (view === "widgets") {
-    return <WidgetsView windowLabel={windowLabel} widgetKind={widgetKind} />;
-  }
-  return <IslandView />;
+  const { windowLabel, widgetKind } = getWidgetParams();
+  return <WidgetsView windowLabel={windowLabel} widgetKind={widgetKind} />;
 }

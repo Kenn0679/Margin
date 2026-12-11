@@ -1,6 +1,5 @@
 export type PlaybackState = "idle" | "playing" | "paused";
 export type MediaAction = "previous" | "play_pause" | "next";
-export type IslandViewKind = "hidden" | "date" | "compact" | "pill" | "open" | "timer";
 
 export interface MediaControls {
   can_previous: boolean;
@@ -30,31 +29,10 @@ export interface PendingFallbackState {
   needsResync: boolean;
 }
 
-export interface IslandViewState {
-  kind: IslandViewKind;
-  status: PlaybackState;
-}
-
-export interface IslandHitRect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  radius: number;
-  expandsToOpen: boolean;
-  isOpen: boolean;
-}
-
-export interface IslandControllerState {
-  hovered: boolean;
-  /**
-   * True once Hover (360x132) has been entered; remains true until hovered becomes false.
-   * Keeps Hover open at full size/hit region even if the media session drops past the grace period.
-   */
-  hoverOpenLocked: boolean;
-  /** Effective media shown in the UI (preserves last active track during the idle grace period). */
+export interface MediaSessionState {
+  /** Effective media shown in the Now playing widget (preserves last active track during grace). */
   displayMedia: MediaPayload;
-  /** Effective cover art URI shown in the UI (preserved during grace, cleared after grace). */
+  /** Effective cover art URI shown in the widget (preserved during grace, cleared after grace). */
   displayCoverArt: string | null;
   displayArtRevision: number;
   /** Monotonic timestamp (ms) when displayMedia.position_ms was synced. */
@@ -63,57 +41,20 @@ export interface IslandControllerState {
   idleSinceMs: number | null;
   /**
    * True when the active grace period also shields the shown session from a fallback
-   * to a different, non-playing app (shown session was playing or just controlled in Hover).
+   * to a different, non-playing app (shown session was playing or just controlled).
    */
   graceProtectsFallback: boolean;
   /** Latest backend session (idle or non-playing different app) queued during grace to show on expiry. */
   pendingFallback: PendingFallbackState | null;
-  /** Monotonic timestamp (ms) when the user last sent a control to displayMedia from Hover. */
+  /** Monotonic timestamp (ms) when the user last sent a control to displayMedia. */
   lastControlledAtMs: number | null;
   /** Non-null when an omitted cover_art update had a newer art_revision and needs resync. */
   pendingResyncRevision: number | null;
   lastResyncedRevision: number | null;
 }
 
-/**
- * Internal switch for the collapsed Island shape while playing or paused:
- * - `true` (default): 190px pill aligned with bar modules (cover art, truncated title, four equaliser bars).
- * - `false`: 64x18 equaliser-only pill (reachable for a future user setting).
- */
-export const ISLAND_SHOW_TITLE = true;
-
 export const IDLE_GRACE_MS = 2000;
 export const CONTROL_GRACE_MS = IDLE_GRACE_MS;
-export const CLOSE_DELAY_MS = 300;
-export const DEFAULT_BAR_HEIGHT = 38;
-export const MIN_BAR_HEIGHT = 24;
-export const MAX_BAR_HEIGHT = 64;
-export const ISLAND_TOP_OFFSET = 5;
-export const ISLAND_DATE_WIDTH = 128;
-export const ISLAND_COMPACT_WIDTH = 190;
-export const ISLAND_MAX_RADIUS = 10;
-export const ISLAND_OPEN_WIDTH = 360;
-export const ISLAND_OPEN_HEIGHT = 132;
-export const ISLAND_OPEN_RADIUS = 22;
-export const PILL_WIDTH = 64;
-export const PILL_HEIGHT = 18;
-export const PILL_RADIUS = 9;
-
-/**
- * Computes collapsed Island pill height (`bar.height - 10`) and corner radius (`min(10, height / 2)`),
- * clamped to the valid `bar.height` range (`24..=64`).
- */
-export function computeCollapsedPillMetrics(barHeight = DEFAULT_BAR_HEIGHT): {
-  height: number;
-  radius: number;
-} {
-  const safeBarHeight = Number.isFinite(barHeight)
-    ? Math.max(MIN_BAR_HEIGHT, Math.min(MAX_BAR_HEIGHT, barHeight))
-    : DEFAULT_BAR_HEIGHT;
-  const height = safeBarHeight - ISLAND_TOP_OFFSET * 2;
-  const radius = Math.min(ISLAND_MAX_RADIUS, height / 2);
-  return { height, radius };
-}
 
 export const IDLE_MEDIA_PAYLOAD: MediaPayload = {
   status: "idle",
@@ -133,10 +74,8 @@ export const IDLE_MEDIA_PAYLOAD: MediaPayload = {
   cover_art: null,
 };
 
-export function createInitialIslandState(nowMs = 0): IslandControllerState {
+export function createInitialMediaState(nowMs = 0): MediaSessionState {
   return {
-    hovered: false,
-    hoverOpenLocked: false,
     displayMedia: IDLE_MEDIA_PAYLOAD,
     displayCoverArt: null,
     displayArtRevision: 0,
@@ -167,10 +106,7 @@ export function sameMediaApp(a: MediaPayload, b: MediaPayload): boolean {
   return a.app_name.trim() === b.app_name.trim();
 }
 
-function isRecentlyControlled(
-  state: IslandControllerState,
-  nowMs: number,
-): boolean {
+function isRecentlyControlled(state: MediaSessionState, nowMs: number): boolean {
   if (state.lastControlledAtMs === null) {
     return false;
   }
@@ -180,10 +116,7 @@ function isRecentlyControlled(
   );
 }
 
-function isProtectedSession(
-  state: IslandControllerState,
-  nowMs: number,
-): boolean {
+function isProtectedSession(state: MediaSessionState, nowMs: number): boolean {
   if (state.displayMedia.status === "playing") {
     return true;
   }
@@ -194,7 +127,7 @@ function isProtectedSession(
 }
 
 function updatePendingFallback(
-  state: IslandControllerState,
+  state: MediaSessionState,
   payload: MediaPayload,
   nowMs: number,
   allowResync: boolean,
@@ -236,63 +169,13 @@ function updatePendingFallback(
 }
 
 /**
- * Pure state machine for the island view given effective playback status, pointer hover,
- * whether Hover (360x132) is currently locked open until the pointer leaves, whether the
- * collapsed Island shows cover art and title (`compact`, 190px) or only equaliser bars (`pill`, 64x18),
- * whether the Focus timer is active in the Island (running or just finished, with `show_in_island`),
- * and whether the primary bar sits on the top edge (determines idle `date` pill vs `hidden`).
- *
- * Priority: media (playing/paused or locked-open Hover), then timer, then idle date (top bar) / hidden.
- */
-export function deriveIslandViewState(
-  status: PlaybackState,
-  hovered: boolean,
-  hoverOpenLocked = false,
-  showTitle = ISLAND_SHOW_TITLE,
-  timerInIsland = false,
-  primaryBarOnTop = true,
-): IslandViewState {
-  if (hovered && hoverOpenLocked) {
-    return {
-      kind: "open",
-      status,
-    };
-  }
-
-  if (status === "idle") {
-    if (timerInIsland) {
-      return {
-        kind: "timer",
-        status,
-      };
-    }
-    return {
-      kind: primaryBarOnTop ? "date" : "hidden",
-      status,
-    };
-  }
-
-  if (hovered) {
-    return {
-      kind: "open",
-      status,
-    };
-  }
-
-  return {
-    kind: showTitle ? "compact" : "pill",
-    status,
-  };
-}
-
-/**
- * Advances timed transitions (idle grace expiry) at `nowMs`.
+ * Advances timed transitions (idle/fallback grace expiry) at `nowMs`.
  * Returns the original object reference if nothing expired.
  */
-export function advanceIslandTimers(
-  state: IslandControllerState,
+export function advanceMediaTimers(
+  state: MediaSessionState,
   nowMs: number,
-): IslandControllerState {
+): MediaSessionState {
   if (state.idleSinceMs === null || nowMs < state.idleSinceMs + IDLE_GRACE_MS) {
     return state;
   }
@@ -321,10 +204,8 @@ export function advanceIslandTimers(
     fb.needsResync && state.lastResyncedRevision !== fb.media.art_revision
       ? fb.media.art_revision
       : null;
-  const hoverOpenLocked = state.hovered ? true : state.hoverOpenLocked;
   return {
     ...state,
-    hoverOpenLocked,
     displayMedia: fb.media,
     displayCoverArt: fb.coverArt,
     displayArtRevision: fb.artRevision,
@@ -339,16 +220,15 @@ export function advanceIslandTimers(
 
 /**
  * Applies an incoming media payload at `nowMs`.
- * - Short session losses (< IDLE_GRACE_MS) keep showing the last track and cover art.
- * - Track changes while Hover is open update in place.
+ * Short session losses (< IDLE_GRACE_MS) keep showing the last track and cover art.
  */
 export function reduceMediaPayload(
-  prevState: IslandControllerState,
+  prevState: MediaSessionState,
   payload: MediaPayload,
   nowMs: number,
   allowResync = true,
-): IslandControllerState {
-  const state = advanceIslandTimers(prevState, nowMs);
+): MediaSessionState {
+  const state = advanceMediaTimers(prevState, nowMs);
 
   if (payload.status === "idle") {
     if (state.displayMedia.status === "idle") {
@@ -369,7 +249,6 @@ export function reduceMediaPayload(
       };
     }
 
-    // Active -> idle: start (or continue) the grace period while keeping the last track visible.
     const graceProtectsFallback =
       state.idleSinceMs !== null
         ? state.graceProtectsFallback
@@ -382,14 +261,11 @@ export function reduceMediaPayload(
     };
   }
 
-  // Incoming active (playing or paused) payload.
   const wasInIdleGrace = state.idleSinceMs !== null;
   const differentApp =
     state.displayMedia.status !== "idle" &&
     !sameMediaApp(state.displayMedia, payload);
 
-  // When the shown session (playing, or just controlled in Hover) briefly disappears,
-  // a fallback to a different non-playing app counts as part of the same 2s grace.
   const shouldHoldFallback =
     payload.status !== "playing" &&
     differentApp &&
@@ -437,13 +313,11 @@ export function reduceMediaPayload(
       ? state.lastResyncedRevision
       : null;
 
-  const hoverOpenLocked = state.hovered ? true : state.hoverOpenLocked;
   const lastControlledAtMs =
     differentApp || prevStatus === "idle" ? null : state.lastControlledAtMs;
 
   return {
     ...state,
-    hoverOpenLocked,
     displayMedia: payload,
     displayCoverArt: resolvedCoverArt,
     displayArtRevision: merged.artRevision,
@@ -458,65 +332,27 @@ export function reduceMediaPayload(
 }
 
 /**
- * Applies a pointer hover transition (after any close delay) at `nowMs`.
- */
-export function reduceHoverChange(
-  prevState: IslandControllerState,
-  hovered: boolean,
-  nowMs: number,
-): IslandControllerState {
-  const state = advanceIslandTimers(prevState, nowMs);
-
-  if (hovered) {
-    if (state.displayMedia.status !== "idle") {
-      return {
-        ...state,
-        hovered: true,
-        hoverOpenLocked: true,
-      };
-    }
-    return {
-      ...state,
-      hovered: true,
-    };
-  }
-
-  if (!state.hovered && !state.hoverOpenLocked) {
-    return state;
-  }
-
-  return {
-    ...state,
-    hovered: false,
-    hoverOpenLocked: false,
-  };
-}
-
-/**
- * Returns true when a playback control click from Hover may be dispatched to the backend.
- * Returns false while idle or during grace (including fallback to a different non-playing app)
- * so clicks meant for the shown player A are never forwarded to fallback player B.
+ * Returns true when a playback control click may be dispatched to the backend.
  */
 export function canSendMediaControl(
-  state: IslandControllerState,
+  state: MediaSessionState,
   nowMs: number,
 ): boolean {
-  const effective = advanceIslandTimers(state, nowMs);
+  const effective = advanceMediaTimers(state, nowMs);
   return (
     effective.displayMedia.status !== "idle" && effective.idleSinceMs === null
   );
 }
 
 /**
- * Records that the user just triggered a playback control in Hover for the currently shown
+ * Records that the user just triggered a playback control for the currently shown
  * session so a brief disappearance immediately afterwards is shielded from non-playing fallbacks.
- * No-op while idle or already in grace.
  */
-export function reduceHoverControl(
-  prevState: IslandControllerState,
+export function reduceMediaControl(
+  prevState: MediaSessionState,
   nowMs: number,
-): IslandControllerState {
-  const state = advanceIslandTimers(prevState, nowMs);
+): MediaSessionState {
+  const state = advanceMediaTimers(prevState, nowMs);
   if (state.displayMedia.status === "idle" || state.idleSinceMs !== null) {
     return state;
   }
@@ -527,32 +363,11 @@ export function reduceHoverControl(
 }
 
 /**
- * Selects the current visual view state at `nowMs`.
- */
-export function selectIslandView(
-  state: IslandControllerState,
-  nowMs: number,
-  showTitle = ISLAND_SHOW_TITLE,
-  timerInIsland = false,
-  primaryBarOnTop = true,
-): IslandViewState {
-  const effective = advanceIslandTimers(state, nowMs);
-  return deriveIslandViewState(
-    effective.displayMedia.status,
-    effective.hovered,
-    effective.hoverOpenLocked,
-    showTitle,
-    timerInIsland,
-    primaryBarOnTop,
-  );
-}
-
-/**
  * Returns the monotonic timestamp (ms) when the idle grace timer expires,
  * or null if no timer is pending.
  */
-export function nextIslandDeadlineMs(
-  state: IslandControllerState,
+export function nextMediaDeadlineMs(
+  state: MediaSessionState,
   nowMs: number,
 ): number | null {
   if (state.idleSinceMs === null) {
@@ -582,7 +397,7 @@ export function formatMediaTime(ms: number): string {
 }
 
 /**
- * Advances playback position smoothly while playing without high-rate Rust polling.
+ * Advances playback position while playing without high-rate Rust polling.
  */
 export function interpolatePositionMs(
   positionMs: number,
@@ -628,80 +443,6 @@ export function formatMediaSubtitle(artist: string, appName: string): string {
     return `${cleanArtist} · ${cleanApp}`;
   }
   return cleanArtist || cleanApp;
-}
-
-/**
- * Computes the logical visible pill rect inside the island stage for the active state.
- */
-export function computeHitRectForView(
-  kind: IslandViewKind,
-  stageWidth: number,
-  barHeight = DEFAULT_BAR_HEIGHT,
-): IslandHitRect {
-  const w = Number.isFinite(stageWidth) && stageWidth > 0 ? stageWidth : 480;
-  const { height, radius } = computeCollapsedPillMetrics(barHeight);
-  switch (kind) {
-    case "hidden":
-      return {
-        x: 0,
-        y: 0,
-        width: 0,
-        height: 0,
-        radius: 0,
-        expandsToOpen: false,
-        isOpen: false,
-      };
-    case "date":
-      return {
-        x: Math.max(0, (w - ISLAND_DATE_WIDTH) / 2),
-        y: ISLAND_TOP_OFFSET,
-        width: ISLAND_DATE_WIDTH,
-        height,
-        radius,
-        expandsToOpen: false,
-        isOpen: false,
-      };
-    case "compact":
-      return {
-        x: Math.max(0, (w - ISLAND_COMPACT_WIDTH) / 2),
-        y: ISLAND_TOP_OFFSET,
-        width: ISLAND_COMPACT_WIDTH,
-        height,
-        radius,
-        expandsToOpen: true,
-        isOpen: false,
-      };
-    case "pill":
-      return {
-        x: Math.max(0, (w - PILL_WIDTH) / 2),
-        y: ISLAND_TOP_OFFSET,
-        width: PILL_WIDTH,
-        height: PILL_HEIGHT,
-        radius: PILL_RADIUS,
-        expandsToOpen: true,
-        isOpen: false,
-      };
-    case "timer":
-      return {
-        x: Math.max(0, (w - ISLAND_COMPACT_WIDTH) / 2),
-        y: ISLAND_TOP_OFFSET,
-        width: ISLAND_COMPACT_WIDTH,
-        height,
-        radius,
-        expandsToOpen: false,
-        isOpen: false,
-      };
-    case "open":
-      return {
-        x: Math.max(0, (w - ISLAND_OPEN_WIDTH) / 2),
-        y: ISLAND_TOP_OFFSET,
-        width: ISLAND_OPEN_WIDTH,
-        height: ISLAND_OPEN_HEIGHT,
-        radius: ISLAND_OPEN_RADIUS,
-        expandsToOpen: true,
-        isOpen: true,
-      };
-  }
 }
 
 export function mergeCoverArt(
@@ -752,13 +493,12 @@ export function formatMediaTitle(media: MediaPayload): string {
 
 /**
  * Returns true when the desktop Now playing widget card should be visible at `nowMs`.
- * Shares the exact same track-skip grace and second-player fallback state machine as the Island.
  */
 export function isWidgetMediaVisible(
-  state: IslandControllerState,
+  state: MediaSessionState,
   nowMs: number,
 ): boolean {
-  return advanceIslandTimers(state, nowMs).displayMedia.status !== "idle";
+  return advanceMediaTimers(state, nowMs).displayMedia.status !== "idle";
 }
 
 /**
@@ -781,39 +521,4 @@ export function nextProgressTickDelayMs(
   const remainingMediaMs = Math.max(1, nextWholeSecMs - pos);
   const wallMs = Math.ceil(remainingMediaMs / rate) + 16;
   return Math.max(100, Math.min(1000, wallMs));
-}
-
-/**
- * Returns true only when the Island's per-frame progress bar RAF loop should run:
- * the progress bar is visible (`open`), media is actively playing, and the document is visible.
- */
-export function shouldRunIslandProgressLoop(
-  viewKind: IslandViewKind,
-  viewStatus: PlaybackState,
-  mediaStatus: PlaybackState,
-  documentVisible: boolean,
-): boolean {
-  return (
-    documentVisible &&
-    viewKind === "open" &&
-    viewStatus !== "idle" &&
-    mediaStatus === "playing"
-  );
-}
-
-/**
- * Returns true only when the Island's CSS equaliser animation should run:
- * the document is visible, playback is active, and a view displaying the equaliser
- * (`compact` or `pill`) is active.
- */
-export function shouldAnimateIslandEqualiser(
-  viewKind: IslandViewKind,
-  viewStatus: PlaybackState,
-  documentVisible: boolean,
-): boolean {
-  return (
-    documentVisible &&
-    viewStatus === "playing" &&
-    (viewKind === "compact" || viewKind === "pill")
-  );
 }

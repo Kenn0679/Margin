@@ -331,6 +331,43 @@ impl<'a> Painter<'a> {
         Ok(())
     }
 
+    /// Clips drawing inside `draw` strictly to the rounded rectangle `(clip_rect, clip_radius)`
+    /// using a Direct2D geometric mask layer.
+    pub fn with_rounded_clip<F>(&self, clip_rect: Rect, clip_radius: f32, draw: F) -> Result<()>
+    where
+        F: FnOnce(&Painter<'_>) -> Result<()>,
+    {
+        if clip_rect.width <= 0.0 || clip_rect.height <= 0.0 {
+            return Ok(());
+        }
+        let snapped = self.scale.snap_fill_rect(clip_rect);
+        let rr = D2D1_ROUNDED_RECT {
+            rect: snapped,
+            radiusX: clip_radius.max(0.0),
+            radiusY: clip_radius.max(0.0),
+        };
+        unsafe {
+            let clip_geom = self.gfx.d2d.CreateRoundedRectangleGeometry(&rr)?;
+            let mask: ID2D1Geometry = windows::core::Interface::cast(&clip_geom)?;
+            let layer = self.rt.CreateLayer(None)?;
+            let params = D2D1_LAYER_PARAMETERS {
+                contentBounds: snapped,
+                geometricMask: std::mem::ManuallyDrop::new(Some(mask)),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+            };
+            self.rt.PushLayer(&params, &layer);
+            let res = draw(self);
+            self.rt.PopLayer();
+            let _ = std::mem::ManuallyDrop::into_inner(params.geometricMask);
+            let _ = std::mem::ManuallyDrop::into_inner(params.opacityBrush);
+            res
+        }
+    }
+
     /// Draws a soft, low-opacity radial glow tinted to `color`, strictly clipped to
     /// `(clip_rect, clip_radius)` so the glow never spills outside a pill's rounded border.
     pub fn draw_radial_glow(

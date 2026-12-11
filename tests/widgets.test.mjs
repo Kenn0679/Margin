@@ -18,11 +18,9 @@ import {
   getBatteryRingTone,
 } from "../src/modules/batteries.ts";
 import {
-  DEFAULT_POMODORO_PAYLOAD,
   formatPomodoroPhase,
   formatPomodoroRound,
   formatPomodoroTime,
-  isPomodoroVisibleInIsland,
 } from "../src/modules/pomodoro.ts";
 import {
   INITIAL_NOTES_PAYLOAD,
@@ -103,7 +101,7 @@ test("batteries ring geometry, tone thresholds, and Plugged in captions match DE
   assert.ok(Math.abs(computeRingDashOffset(100)) < 1e-6);
 });
 
-test("pomodoro formats phase labels, rounds, MM:SS time, and island visibility rules", () => {
+test("pomodoro formats phase labels, rounds, and MM:SS time", () => {
   assert.equal(formatPomodoroPhase("focus"), "Focus");
   assert.equal(formatPomodoroPhase("break"), "Break");
   assert.equal(formatPomodoroPhase("long_break"), "Long break");
@@ -124,50 +122,6 @@ test("pomodoro formats phase labels, rounds, MM:SS time, and island visibility r
   assert.equal(formatPomodoroTime(0), "00:00");
   assert.equal(formatPomodoroTime(-5000), "00:00");
   assert.equal(formatPomodoroTime(Number.NaN), "00:00");
-
-  // Island visibility: only running or finished with island_visible && show_in_island.
-  assert.equal(isPomodoroVisibleInIsland(DEFAULT_POMODORO_PAYLOAD), false);
-  assert.equal(
-    isPomodoroVisibleInIsland({
-      ...DEFAULT_POMODORO_PAYLOAD,
-      status: "running",
-      island_visible: true,
-    }),
-    true,
-  );
-  assert.equal(
-    isPomodoroVisibleInIsland({
-      ...DEFAULT_POMODORO_PAYLOAD,
-      status: "finished",
-      island_visible: true,
-    }),
-    true,
-  );
-  assert.equal(
-    isPomodoroVisibleInIsland({
-      ...DEFAULT_POMODORO_PAYLOAD,
-      status: "paused",
-      island_visible: true,
-    }),
-    false,
-  );
-  assert.equal(
-    isPomodoroVisibleInIsland({
-      ...DEFAULT_POMODORO_PAYLOAD,
-      status: "running",
-      show_in_island: false,
-      island_visible: true,
-    }),
-    false,
-  );
-  assert.equal(
-    isPomodoroVisibleInIsland({
-      ...DEFAULT_POMODORO_PAYLOAD,
-      status: "running",
-      island_visible: false,
-    }),
-    false,
-  );
 });
 
 test("notes helpers enforce caps, open count, untrusted text, and IME-safe Enter/Escape", () => {

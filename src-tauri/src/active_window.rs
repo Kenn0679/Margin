@@ -35,9 +35,10 @@ use windows::Win32::UI::Shell::{
     SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, EnumChildWindows, GetClassLongPtrW, GetClassNameW, GetWindowTextW,
-    GetWindowThreadProcessId, PrivateExtractIconsW, SendMessageTimeoutW, GCLP_HICON, GCLP_HICONSM,
-    HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_GETICON,
+    DestroyIcon, EnumChildWindows, GetAncestor, GetClassLongPtrW, GetClassNameW, GetWindow,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    PrivateExtractIconsW, SendMessageTimeoutW, GA_ROOT, GA_ROOTOWNER, GCLP_HICON, GCLP_HICONSM,
+    GW_OWNER, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_GETICON,
 };
 
 use crate::logger;
@@ -220,10 +221,127 @@ pub fn current_snapshot() -> Option<ActiveAppSnapshot> {
         .unwrap_or(None)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForegroundAction {
+    Clear,
+    Ignore,
+    Track,
+}
+
+/// Pure foreground classification:
+/// - Own windows (bar, tooltip, island, widgets, and their WebView2-owned popups) are ignored so
+///   Margin never becomes the active app.
+/// - Transient shell/menu overlays are ignored so they do not flicker or overwrite the active app.
+/// - Null foreground and bare desktop/taskbar surfaces clear the active app so the pill hides with
+///   no hit area.
+pub(crate) fn classify_foreground_window(
+    is_null: bool,
+    is_own: bool,
+    class: &str,
+) -> ForegroundAction {
+    if is_null {
+        return ForegroundAction::Clear;
+    }
+    if is_own {
+        return ForegroundAction::Ignore;
+    }
+    if is_transient_shell_surface(class) {
+        return ForegroundAction::Ignore;
+    }
+    if is_desktop_or_shell_surface(class) {
+        return ForegroundAction::Clear;
+    }
+    ForegroundAction::Track
+}
+
+fn is_own_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let own_pid = unsafe { GetCurrentProcessId() };
+    let check_single = |h: HWND| -> bool {
+        if h.0.is_null() {
+            return false;
+        }
+        if crate::appbar::is_own_hwnd(h.0 as isize) {
+            return true;
+        }
+        let mut pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(h, Some(&mut pid));
+        }
+        pid != 0 && pid == own_pid
+    };
+
+    if check_single(hwnd) {
+        return true;
+    }
+
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    if root != hwnd && check_single(root) {
+        return true;
+    }
+    let root_owner = unsafe { GetAncestor(hwnd, GA_ROOTOWNER) };
+    if root_owner != hwnd && root_owner != root && check_single(root_owner) {
+        return true;
+    }
+
+    // Walk GW_OWNER to catch WebView2 (`msedgewebview2.exe`) popups owned by our widget HWNDs.
+    let mut cur = hwnd;
+    for _ in 0..8 {
+        match unsafe { GetWindow(cur, GW_OWNER) } {
+            Ok(owner) if !owner.0.is_null() && owner != cur => {
+                if check_single(owner) {
+                    return true;
+                }
+                cur = owner;
+            }
+            _ => break,
+        }
+    }
+
+    false
+}
+
+/// Clears the currently tracked active app so the bar hides the active-app pill with no hit area.
+pub fn clear_active_app() {
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+    ACTIVE_HWND.store(0, Ordering::SeqCst);
+    let cleared = {
+        let mut guard = snapshot_lock().lock().unwrap_or_else(|p| p.into_inner());
+        guard.take().is_some()
+    };
+    log_process_if_changed("");
+    if cleared {
+        notify_bars();
+    }
+}
+
+/// Re-checks whether the tracked active window was minimized, hidden, or closed without another
+/// foreground event (e.g. Win+D / closing the last app onto the bare desktop).
+pub fn verify_tracked_alive_or_sync(fg: HWND) {
+    let tracked = ACTIVE_HWND.load(Ordering::SeqCst);
+    if tracked == 0 {
+        return;
+    }
+    let hwnd = HWND(tracked as *mut c_void);
+    let alive = unsafe {
+        IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
+    };
+    if !alive {
+        on_foreground(fg);
+    }
+}
+
 /// Called on the main UI thread from `EVENT_SYSTEM_FOREGROUND`.
 /// Never blocks on cross-process messages or disk/shell icon I/O.
 pub fn on_foreground(hwnd: HWND) {
     if hwnd.0.is_null() {
+        clear_active_app();
+        return;
+    }
+
+    if is_own_window(hwnd) {
         return;
     }
 
@@ -231,26 +349,22 @@ pub fn on_foreground(hwnd: HWND) {
     unsafe {
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
     }
-    if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
+    if pid == 0 {
         return;
     }
 
     let class = window_class_name(hwnd);
-    if class == "ApplicationManager_DesktopShellWindow" {
-        return;
+    match classify_foreground_window(false, false, &class) {
+        ForegroundAction::Ignore => return,
+        ForegroundAction::Clear => {
+            clear_active_app();
+            return;
+        }
+        ForegroundAction::Track => {}
     }
 
-    if is_desktop_or_shell_surface(&class) {
-        GENERATION.fetch_add(1, Ordering::SeqCst);
-        ACTIVE_HWND.store(0, Ordering::SeqCst);
-        let cleared = {
-            let mut guard = snapshot_lock().lock().unwrap_or_else(|p| p.into_inner());
-            guard.take().is_some()
-        };
-        log_process_if_changed("");
-        if cleared {
-            notify_bars();
-        }
+    if unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
+        clear_active_app();
         return;
     }
 
@@ -296,7 +410,26 @@ pub fn on_name_change(hwnd: HWND) {
 fn is_desktop_or_shell_surface(class: &str) -> bool {
     matches!(
         class,
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "SHELLDLL_DefView"
+            | "SysListView32"
+    )
+}
+
+fn is_transient_shell_surface(class: &str) -> bool {
+    matches!(
+        class,
+        "ApplicationManager_DesktopShellWindow"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "Shell_InputSwitchTopLevelWindow"
+            | "ForegroundStaging"
+            | "Shell_Dim"
+            | "tooltips_class32"
+            | "#32768"
     )
 }
 
@@ -433,7 +566,7 @@ fn resolve_active_app(
     icon_cache: &mut LruCache<IconCacheKey, CachedIcon>,
     name_cache: &mut LruCache<String, String>,
 ) -> Option<ActiveAppSnapshot> {
-    if top_hwnd.0.is_null() {
+    if top_hwnd.0.is_null() || is_own_window(top_hwnd) {
         return None;
     }
 
@@ -446,8 +579,7 @@ fn resolve_active_app(
     }
 
     let top_class = window_class_name(top_hwnd);
-    if is_desktop_or_shell_surface(&top_class) || top_class == "ApplicationManager_DesktopShellWindow"
-    {
+    if classify_foreground_window(false, false, &top_class) != ForegroundAction::Track {
         return None;
     }
 
@@ -1296,5 +1428,61 @@ mod tests {
         assert_eq!(cache.get(&"a"), Some(&1));
         assert_eq!(cache.get(&"c"), Some(&3));
         assert_eq!(cache.get(&"d"), Some(&4));
+    }
+
+    #[test]
+    fn foreground_classification_ignores_own_and_transient_windows_and_clears_bare_desktop() {
+        // Own Margin windows (bar, tooltip, island, widgets) must NEVER become the active app.
+        assert_eq!(
+            classify_foreground_window(false, true, "MarginNativeUiLayeredWindow"),
+            ForegroundAction::Ignore
+        );
+        assert_eq!(
+            classify_foreground_window(false, true, "Chrome_WidgetWin_1"),
+            ForegroundAction::Ignore
+        );
+
+        // Bare desktop / taskbar / null foreground clear the active app so pill hides cleanly.
+        assert_eq!(classify_foreground_window(true, false, ""), ForegroundAction::Clear);
+        for desktop_class in [
+            "Progman",
+            "WorkerW",
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "SHELLDLL_DefView",
+            "SysListView32",
+        ] {
+            assert_eq!(
+                classify_foreground_window(false, false, desktop_class),
+                ForegroundAction::Clear,
+                "class {desktop_class} must clear active app"
+            );
+        }
+
+        // Transient shell popups and menus must not hijack or clear the active app.
+        for transient_class in [
+            "ApplicationManager_DesktopShellWindow",
+            "NotifyIconOverflowWindow",
+            "TopLevelWindowForOverflowXamlIsland",
+            "Shell_InputSwitchTopLevelWindow",
+            "ForegroundStaging",
+            "#32768",
+        ] {
+            assert_eq!(
+                classify_foreground_window(false, false, transient_class),
+                ForegroundAction::Ignore,
+                "class {transient_class} must be ignored"
+            );
+        }
+
+        // Real application windows are tracked normally.
+        assert_eq!(
+            classify_foreground_window(false, false, "Chrome_WidgetWin_1"),
+            ForegroundAction::Track
+        );
+        assert_eq!(
+            classify_foreground_window(false, false, "Notepad"),
+            ForegroundAction::Track
+        );
     }
 }

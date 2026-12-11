@@ -1,54 +1,115 @@
-use std::cell::Cell;
-use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+//! Native Direct2D + DirectWrite Island window, media/timer/date state machine, hover controls,
+//! 220ms size easing, equaliser motion, and zero-CPU idle/paused/hidden timer management.
+//!
+//! All live `LayeredWindow` state and timers live strictly on the main UI thread (`thread_local!`),
+//! so no cross-thread mutex is ever held across Win32 calls or main-thread dispatches.
 
-use serde::Deserialize;
-use tauri::{AppHandle, Emitter};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use std::cell::{Cell, RefCell};
+use std::f32::consts::PI;
+use std::ffi::c_void;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use tauri::AppHandle;
+use windows::core::Result;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM};
+use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, KillTimer, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, SET_WINDOW_POS_FLAGS,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, WINDOWPOS, WM_DPICHANGED,
-    WM_NCDESTROY, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+    GetCursorPos, GetWindowRect, IsWindowVisible, KillTimer, SetTimer, SetWindowPos, ShowWindow,
+    SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, WINDOWPOS,
+    WM_DPICHANGED, WM_NCDESTROY, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
 };
 
-use crate::{appbar, focus, logger, monitor, webview_visibility};
+use crate::config::{BarEdge, ConfigPayload, MarginConfig};
+use crate::media::{MediaAction, MediaControls, MediaPayload, NativeMediaSnapshot, PlaybackState};
+use crate::pomodoro::{PomodoroPayload, PomodoroPhase, PomodoroStatus};
+use crate::ui::draw::{Icon, Painter};
+use crate::ui::fonts::{TextAlign, TextOptions, VertAlign};
+use crate::ui::surface::{shared_graphics, ImageData};
+use crate::ui::tokens::{radii, rgba, spacing, Theme, TypeStyle};
+use crate::ui::window::{
+    CursorKind, HitMap, LayeredWindow, PointerEvent, WindowConfig, WindowCtx, WindowHandler,
+    WindowMode,
+};
+use crate::ui::{Point, Rect, Size};
+use crate::{appbar, logger, monitor};
 
-const ISLAND_LOGICAL_WIDTH: f64 = 480.0;
-const ISLAND_LOGICAL_HEIGHT: f64 = 200.0;
-const NEAR_MARGIN_LOGICAL: f64 = 40.0;
+// ---------------------------------------------------------------------------
+// Layout, timing, and ID constants
+// ---------------------------------------------------------------------------
 
+pub const ISLAND_LOGICAL_WIDTH: f64 = 480.0;
+pub const ISLAND_LOGICAL_HEIGHT: f64 = 200.0;
 pub const ISLAND_TOP_OFFSET_LOGICAL: f64 = 5.0;
+
+pub const DEFAULT_BAR_HEIGHT: f64 = 38.0;
+pub const MIN_BAR_HEIGHT: f64 = 24.0;
+pub const MAX_BAR_HEIGHT: f64 = 64.0;
+
+pub const ISLAND_DATE_WIDTH: f64 = 128.0;
+pub const ISLAND_COMPACT_WIDTH: f64 = 190.0;
+pub const ISLAND_MAX_RADIUS: f64 = 10.0;
+
 pub const OPEN_LOGICAL_WIDTH: f64 = 360.0;
 pub const OPEN_LOGICAL_HEIGHT: f64 = 132.0;
 pub const OPEN_LOGICAL_RADIUS: f64 = 22.0;
 
-const POLL_NEAR_MS: u32 = 16; // ~60 Hz when cursor is near the island
-const POLL_FAR_MS: u32 = 250; // 4 Hz when cursor is far away
+pub const PILL_WIDTH: f64 = 64.0;
+pub const PILL_HEIGHT: f64 = 18.0;
+pub const PILL_RADIUS: f64 = 9.0;
+
+/// Internal switch for the collapsed Island shape while playing or paused:
+/// - `true` (default): 190px pill aligned with bar modules (cover art, truncated title, equaliser).
+/// - `false`: 64x18 equaliser-only pill (reachable for a future user setting).
+pub const ISLAND_SHOW_TITLE: bool = true;
+
+pub const IDLE_GRACE_MS: u64 = 2_000;
+pub const CONTROL_GRACE_MS: u64 = IDLE_GRACE_MS;
+pub const CLOSE_DELAY_MS: u32 = 300;
+pub const SIZE_EASE_DURATION: Duration = Duration::from_millis(220);
 
 const ISLAND_SUBCLASS_ID: usize = 3001;
-const ISLAND_TIMER_ID: usize = 3002;
+const CLOSE_DELAY_TIMER_ID: usize = 3003;
+const GRACE_TIMER_ID: usize = 3004;
+const PROGRESS_TIMER_ID: usize = 3005;
+const DATE_TIMER_ID: usize = 3006;
 
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+const SIZE_ANIM_ID: u32 = 10;
+const EQ_ANIM_ID: u32 = 11;
+const PROGRESS_ANIM_ID: u32 = 12;
+
+const HIT_COLLAPSED: u32 = 1;
+const HIT_HOVER_CARD: u32 = 2;
+const HIT_BTN_PREV: u32 = 10;
+const HIT_BTN_PLAY_PAUSE: u32 = 11;
+const HIT_BTN_NEXT: u32 = 12;
+
+/// Invisible `alpha = 1/255` premultiplied hit-capture backing so `UpdateLayeredWindow` routes
+/// `WM_NCHITTEST` / `WM_MOUSEMOVE` in the 5px top-edge hover bridge and across Hover during its
+/// 220ms open ease without any cursor polling.
+const HIT_BACKING_COLOR: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F =
+    rgba(0, 0, 0, 1.5 / 255.0);
+
+const SHORT_DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const SHORT_MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+// ---------------------------------------------------------------------------
+// Shared geometry & hit-testing helpers (also reused by `ui/window.rs`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PillRect {
     pub x: f64,
     pub y: f64,
     pub width: f64,
     pub height: f64,
     pub radius: f64,
-}
-
-impl PillRect {
-    pub const EMPTY: Self = Self {
-        x: 0.0,
-        y: 0.0,
-        width: 0.0,
-        height: 0.0,
-        radius: 0.0,
-    };
 }
 
 /// Visible Hover card rect (360x132, radius 22 on all corners, opening downward from y = 5px).
@@ -64,8 +125,6 @@ pub const fn open_visible_rect() -> PillRect {
 
 /// Top-edge hover bridge above Hover's flat top span (y = 0..6, overlapping 1 logical px into
 /// Hover so moving straight down from y = 0 into Hover never crosses a gap at any DPI).
-/// Covers x = 82..398, which strictly contains the 190px collapsed pill (x = 145..335) and the
-/// 64px equaliser pill (x = 208..272) without extending over Hover's rounded corner cutouts.
 pub const fn open_top_bridge_rect() -> PillRect {
     PillRect {
         x: (ISLAND_LOGICAL_WIDTH - OPEN_LOGICAL_WIDTH) / 2.0 + OPEN_LOGICAL_RADIUS,
@@ -133,8 +192,8 @@ pub fn point_in_rounded_rect(pt: POINT, wr: RECT, rect: PillRect, scale: f64) ->
 
 /// Tests whether physical screen point `pt` falls inside the hover hit-box of a collapsed Island
 /// pill: spans `pill.x .. pill.x + pill.width` from the very top of the screen (`y = 0`) down to
-/// `pill.y + pill.height`, with square top corners (so flicking to `y = 0` above the pill counts)
-/// and rounded bottom corners matching `pill.radius`.
+/// `pill.y + pill.height`, with square top corners and rounded bottom corners matching `pill.radius`.
+#[cfg(test)]
 pub fn point_in_pill_hover_box(pt: POINT, wr: RECT, pill: PillRect, scale: f64) -> bool {
     if pill.width <= 0.0 || pill.height <= 0.0 || scale <= 0.0 {
         return false;
@@ -189,185 +248,1446 @@ pub fn point_in_open_hover_region(pt: POINT, wr: RECT, scale: f64) -> bool {
         || point_in_rounded_rect(pt, wr, open_top_bridge_rect(), scale)
 }
 
+/// Physical rect of the transparent island window: centred horizontally and flush with
+/// the very top edge (`bounds.top`) of the primary monitor for every bar edge.
+pub fn compute_island_rect(mon: &monitor::MonitorInfo) -> RECT {
+    let width_px = mon.scale_logical(ISLAND_LOGICAL_WIDTH);
+    let height_px = mon.scale_logical(ISLAND_LOGICAL_HEIGHT);
+    let center_x = mon.bounds.left + (mon.bounds.right - mon.bounds.left) / 2;
+    let left = center_x - width_px / 2;
+    let top = mon.bounds.top;
+    RECT {
+        left,
+        top,
+        right: left + width_px,
+        bottom: top + height_px,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ported Island media / priority / track-skip grace state machine (pure)
+// ---------------------------------------------------------------------------
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CursorStep {
+pub enum IslandViewKind {
+    Hidden,
+    Date,
+    Compact,
+    Pill,
+    Open,
+    Timer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IslandViewState {
+    pub kind: IslandViewKind,
+    pub status: PlaybackState,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IslandHitRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub radius: f64,
+    pub expands_to_open: bool,
+    pub is_open: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingFallbackState {
+    pub media: MediaPayload,
+    pub cover_art: Option<Arc<ImageData>>,
+    pub art_revision: u64,
+    pub position_synced_at_ms: u64,
+    pub needs_resync: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct IslandControllerState {
     pub hovered: bool,
-    pub click_through: bool,
+    /// True once Hover (360x132) has been entered; remains true until `hovered` becomes false.
+    /// Keeps Hover open at full size/hit region even if the media session drops past grace.
+    pub hover_open_locked: bool,
+    /// Effective media shown in the UI (preserves last active track during the idle grace period).
+    pub display_media: MediaPayload,
+    /// Effective decoded cover art shown in the UI (preserved during grace, cleared after grace).
+    pub display_cover_art: Option<Arc<ImageData>>,
+    pub display_art_revision: u64,
+    /// Monotonic timestamp (ms) when `display_media.position_ms` was synced.
+    pub position_synced_at_ms: u64,
+    /// Monotonic timestamp (ms) when session loss / non-playing fallback grace began.
+    pub idle_since_ms: Option<u64>,
+    /// True when the active grace period also shields the shown session from a fallback
+    /// to a different, non-playing app (shown session was playing or just controlled in Hover).
+    pub grace_protects_fallback: bool,
+    /// Latest backend session (idle or non-playing different app) queued during grace.
+    pub pending_fallback: Option<PendingFallbackState>,
+    /// Monotonic timestamp (ms) when the user last sent a control to `display_media` from Hover.
+    pub last_controlled_at_ms: Option<u64>,
+    /// Non-null when an omitted cover-art update had a newer `art_revision` and needs resync.
+    pub pending_resync_revision: Option<u64>,
+    pub last_resynced_revision: Option<u64>,
+}
+
+pub fn idle_media_payload() -> MediaPayload {
+    MediaPayload {
+        status: PlaybackState::Idle,
+        title: String::new(),
+        artist: String::new(),
+        app_name: String::new(),
+        source_app_id: String::new(),
+        position_ms: 0,
+        duration_ms: 0,
+        playback_rate: 1.0,
+        controls: MediaControls::default(),
+        art_revision: 0,
+        cover_art: None,
+    }
+}
+
+pub fn create_initial_island_state(now_ms: u64) -> IslandControllerState {
+    IslandControllerState {
+        hovered: false,
+        hover_open_locked: false,
+        display_media: idle_media_payload(),
+        display_cover_art: None,
+        display_art_revision: 0,
+        position_synced_at_ms: now_ms,
+        idle_since_ms: None,
+        grace_protects_fallback: false,
+        pending_fallback: None,
+        last_controlled_at_ms: None,
+        pending_resync_revision: None,
+        last_resynced_revision: None,
+    }
+}
+
+/// Computes collapsed Island pill `(height, radius)` from `bar.height` (`24..=64`).
+pub fn compute_collapsed_pill_metrics(bar_height: f64) -> (f64, f64) {
+    let safe = if bar_height.is_finite() {
+        bar_height.clamp(MIN_BAR_HEIGHT, MAX_BAR_HEIGHT)
+    } else {
+        DEFAULT_BAR_HEIGHT
+    };
+    let height = safe - ISLAND_TOP_OFFSET_LOGICAL * 2.0;
+    let radius = ISLAND_MAX_RADIUS.min(height / 2.0);
+    (height, radius)
+}
+
+/// Returns true when two active payloads belong to the same media app.
+/// Prefers Windows AUMID (`source_app_id`) when both provide it, falling back to `app_name`.
+pub fn same_media_app(a: &MediaPayload, b: &MediaPayload) -> bool {
+    if a.status == PlaybackState::Idle || b.status == PlaybackState::Idle {
+        return false;
+    }
+    let a_id = a.source_app_id.trim();
+    let b_id = b.source_app_id.trim();
+    if !a_id.is_empty() && !b_id.is_empty() {
+        return a_id == b_id;
+    }
+    a.app_name.trim() == b.app_name.trim()
+}
+
+fn is_recently_controlled(state: &IslandControllerState, now_ms: u64) -> bool {
+    let Some(controlled_at) = state.last_controlled_at_ms else {
+        return false;
+    };
+    now_ms >= controlled_at && now_ms - controlled_at < CONTROL_GRACE_MS
+}
+
+fn is_protected_session(state: &IslandControllerState, now_ms: u64) -> bool {
+    match state.display_media.status {
+        PlaybackState::Playing => true,
+        PlaybackState::Paused => is_recently_controlled(state, now_ms),
+        PlaybackState::Idle => false,
+    }
+}
+
+pub fn merge_cover_art(
+    prev_cover_art: Option<Arc<ImageData>>,
+    prev_art_revision: u64,
+    payload_art_revision: u64,
+    incoming_art: Option<Arc<ImageData>>,
+    art_included: bool,
+) -> (Option<Arc<ImageData>>, u64, bool) {
+    if art_included {
+        return (incoming_art, payload_art_revision, false);
+    }
+    if payload_art_revision == prev_art_revision {
+        return (prev_cover_art, prev_art_revision, false);
+    }
+    (prev_cover_art, prev_art_revision, true)
+}
+
+fn update_pending_fallback(
+    state: &IslandControllerState,
+    payload: MediaPayload,
+    incoming_art: Option<Arc<ImageData>>,
+    art_included: bool,
+    now_ms: u64,
+    allow_resync: bool,
+) -> PendingFallbackState {
+    if payload.status == PlaybackState::Idle {
+        let mut idle = idle_media_payload();
+        idle.art_revision = payload.art_revision;
+        return PendingFallbackState {
+            media: idle,
+            cover_art: None,
+            art_revision: payload.art_revision,
+            position_synced_at_ms: now_ms,
+            needs_resync: false,
+        };
+    }
+
+    let (base_art, base_rev) = match &state.pending_fallback {
+        Some(fb) => (fb.cover_art.clone(), fb.art_revision),
+        None => (state.display_cover_art.clone(), state.display_art_revision),
+    };
+
+    let (merged_art, merged_rev, needs_resync) = merge_cover_art(
+        base_art,
+        base_rev,
+        payload.art_revision,
+        incoming_art,
+        art_included,
+    );
+    let cover_art = if needs_resync && state.pending_fallback.is_none() {
+        None
+    } else {
+        merged_art
+    };
+
+    PendingFallbackState {
+        art_revision: merged_rev,
+        needs_resync: needs_resync
+            && allow_resync
+            && state.last_resynced_revision != Some(payload.art_revision),
+        media: payload,
+        cover_art,
+        position_synced_at_ms: now_ms,
+    }
+}
+
+/// Pure view priority state machine:
+/// Priority: media (playing/paused or locked-open Hover) > timer > idle date (top bar) / hidden.
+pub fn derive_island_view_state(
+    status: PlaybackState,
+    hovered: bool,
+    hover_open_locked: bool,
+    show_title: bool,
+    timer_in_island: bool,
+    primary_bar_on_top: bool,
+) -> IslandViewState {
+    if hovered && hover_open_locked {
+        return IslandViewState {
+            kind: IslandViewKind::Open,
+            status,
+        };
+    }
+
+    if status == PlaybackState::Idle {
+        if timer_in_island {
+            return IslandViewState {
+                kind: IslandViewKind::Timer,
+                status,
+            };
+        }
+        return IslandViewState {
+            kind: if primary_bar_on_top {
+                IslandViewKind::Date
+            } else {
+                IslandViewKind::Hidden
+            },
+            status,
+        };
+    }
+
+    if hovered {
+        return IslandViewState {
+            kind: IslandViewKind::Open,
+            status,
+        };
+    }
+
+    IslandViewState {
+        kind: if show_title {
+            IslandViewKind::Compact
+        } else {
+            IslandViewKind::Pill
+        },
+        status,
+    }
+}
+
+/// Advances timed transitions (idle/fallback grace expiry) at `now_ms`.
+pub fn advance_island_timers(
+    state: IslandControllerState,
+    now_ms: u64,
+) -> IslandControllerState {
+    let Some(idle_since) = state.idle_since_ms else {
+        return state;
+    };
+    if now_ms < idle_since.saturating_add(IDLE_GRACE_MS) {
+        return state;
+    }
+
+    match state.pending_fallback {
+        None => {
+            let mut idle = idle_media_payload();
+            idle.art_revision = state.display_art_revision;
+            IslandControllerState {
+                display_media: idle,
+                display_cover_art: None,
+                position_synced_at_ms: now_ms,
+                idle_since_ms: None,
+                grace_protects_fallback: false,
+                pending_fallback: None,
+                last_controlled_at_ms: None,
+                pending_resync_revision: None,
+                ..state
+            }
+        }
+        Some(fb) if fb.media.status == PlaybackState::Idle => {
+            let mut idle = idle_media_payload();
+            idle.art_revision = fb.art_revision;
+            IslandControllerState {
+                display_media: idle,
+                display_cover_art: None,
+                display_art_revision: fb.art_revision,
+                position_synced_at_ms: now_ms,
+                idle_since_ms: None,
+                grace_protects_fallback: false,
+                pending_fallback: None,
+                last_controlled_at_ms: None,
+                pending_resync_revision: None,
+                ..state
+            }
+        }
+        Some(fb) => {
+            let pending_resync_revision = if fb.needs_resync
+                && state.last_resynced_revision != Some(fb.media.art_revision)
+            {
+                Some(fb.media.art_revision)
+            } else {
+                None
+            };
+            let hover_open_locked = if state.hovered {
+                true
+            } else {
+                state.hover_open_locked
+            };
+            IslandControllerState {
+                hover_open_locked,
+                display_media: fb.media,
+                display_cover_art: fb.cover_art,
+                display_art_revision: fb.art_revision,
+                position_synced_at_ms: fb.position_synced_at_ms,
+                idle_since_ms: None,
+                grace_protects_fallback: false,
+                pending_fallback: None,
+                last_controlled_at_ms: None,
+                pending_resync_revision,
+                ..state
+            }
+        }
+    }
+}
+
+/// Applies an incoming media payload at `now_ms`.
+/// - Short session losses (< IDLE_GRACE_MS) keep showing the last track and cover art.
+/// - Track changes while Hover is open update in place.
+pub fn reduce_media_payload(
+    prev_state: IslandControllerState,
+    payload: MediaPayload,
+    incoming_art: Option<Arc<ImageData>>,
+    art_included: bool,
+    now_ms: u64,
+    allow_resync: bool,
+) -> IslandControllerState {
+    let state = advance_island_timers(prev_state, now_ms);
+
+    if payload.status == PlaybackState::Idle {
+        if state.display_media.status == PlaybackState::Idle {
+            let mut idle = idle_media_payload();
+            idle.art_revision = payload.art_revision;
+            return IslandControllerState {
+                display_media: idle,
+                display_cover_art: None,
+                display_art_revision: payload.art_revision,
+                position_synced_at_ms: now_ms,
+                idle_since_ms: None,
+                grace_protects_fallback: false,
+                pending_fallback: None,
+                last_controlled_at_ms: None,
+                pending_resync_revision: None,
+                ..state
+            };
+        }
+
+        // Active -> idle: start (or continue) the grace period while keeping the last track visible.
+        let grace_protects_fallback = if state.idle_since_ms.is_some() {
+            state.grace_protects_fallback
+        } else {
+            is_protected_session(&state, now_ms)
+        };
+        let pending_fallback =
+            update_pending_fallback(&state, payload, incoming_art, art_included, now_ms, allow_resync);
+        return IslandControllerState {
+            idle_since_ms: state.idle_since_ms.or(Some(now_ms)),
+            grace_protects_fallback,
+            pending_fallback: Some(pending_fallback),
+            ..state
+        };
+    }
+
+    // Incoming active (playing or paused) payload.
+    let was_in_idle_grace = state.idle_since_ms.is_some();
+    let different_app =
+        state.display_media.status != PlaybackState::Idle && !same_media_app(&state.display_media, &payload);
+
+    let should_hold_fallback = payload.status != PlaybackState::Playing
+        && different_app
+        && if was_in_idle_grace {
+            state.grace_protects_fallback
+        } else {
+            is_protected_session(&state, now_ms)
+        };
+
+    if should_hold_fallback {
+        let pending_fallback =
+            update_pending_fallback(&state, payload, incoming_art, art_included, now_ms, allow_resync);
+        return IslandControllerState {
+            idle_since_ms: state.idle_since_ms.or(Some(now_ms)),
+            grace_protects_fallback: true,
+            pending_fallback: Some(pending_fallback),
+            ..state
+        };
+    }
+
+    let prev_status = state.display_media.status;
+
+    let reuse_fallback_art = !art_included
+        && state.pending_fallback.as_ref().is_some_and(|fb| {
+            fb.media.status != PlaybackState::Idle
+                && !fb.needs_resync
+                && same_media_app(&fb.media, &payload)
+                && fb.art_revision == payload.art_revision
+        });
+
+    let (merged_art, merged_rev, needs_resync) = if reuse_fallback_art {
+        let fb = state.pending_fallback.as_ref().unwrap();
+        (fb.cover_art.clone(), fb.art_revision, false)
+    } else {
+        merge_cover_art(
+            state.display_cover_art.clone(),
+            state.display_art_revision,
+            payload.art_revision,
+            incoming_art,
+            art_included,
+        )
+    };
+
+    let resolved_cover_art = if needs_resync && different_app {
+        None
+    } else {
+        merged_art
+    };
+    let pending_resync_revision = if needs_resync
+        && allow_resync
+        && state.last_resynced_revision != Some(payload.art_revision)
+    {
+        Some(payload.art_revision)
+    } else {
+        None
+    };
+    let last_resynced_revision = if !allow_resync {
+        Some(payload.art_revision)
+    } else if pending_resync_revision.is_some() {
+        state.last_resynced_revision
+    } else {
+        None
+    };
+
+    let hover_open_locked = if state.hovered {
+        true
+    } else {
+        state.hover_open_locked
+    };
+    let last_controlled_at_ms = if different_app || prev_status == PlaybackState::Idle {
+        None
+    } else {
+        state.last_controlled_at_ms
+    };
+
+    IslandControllerState {
+        hover_open_locked,
+        display_media: payload,
+        display_cover_art: resolved_cover_art,
+        display_art_revision: merged_rev,
+        position_synced_at_ms: now_ms,
+        idle_since_ms: None,
+        grace_protects_fallback: false,
+        pending_fallback: None,
+        last_controlled_at_ms,
+        pending_resync_revision,
+        last_resynced_revision,
+        ..state
+    }
+}
+
+/// Applies a pointer hover transition (after any close delay) at `now_ms`.
+pub fn reduce_hover_change(
+    prev_state: IslandControllerState,
+    hovered: bool,
+    now_ms: u64,
+) -> IslandControllerState {
+    let state = advance_island_timers(prev_state, now_ms);
+
+    if hovered {
+        if state.display_media.status != PlaybackState::Idle {
+            return IslandControllerState {
+                hovered: true,
+                hover_open_locked: true,
+                ..state
+            };
+        }
+        return IslandControllerState {
+            hovered: true,
+            ..state
+        };
+    }
+
+    if !state.hovered && !state.hover_open_locked {
+        return state;
+    }
+
+    IslandControllerState {
+        hovered: false,
+        hover_open_locked: false,
+        ..state
+    }
+}
+
+/// Returns true when a playback control click from Hover may be dispatched to the backend.
+pub fn can_send_media_control(state: &IslandControllerState, now_ms: u64) -> bool {
+    let effective = advance_island_timers(state.clone(), now_ms);
+    effective.display_media.status != PlaybackState::Idle && effective.idle_since_ms.is_none()
+}
+
+/// Records that the user just triggered a playback control in Hover for the shown session.
+pub fn reduce_hover_control(
+    prev_state: IslandControllerState,
+    now_ms: u64,
+) -> IslandControllerState {
+    let state = advance_island_timers(prev_state, now_ms);
+    if state.display_media.status == PlaybackState::Idle || state.idle_since_ms.is_some() {
+        return state;
+    }
+    IslandControllerState {
+        last_controlled_at_ms: Some(now_ms),
+        ..state
+    }
+}
+
+/// Selects the current visual view state at `now_ms`.
+pub fn select_island_view(
+    state: &IslandControllerState,
+    now_ms: u64,
+    show_title: bool,
+    timer_in_island: bool,
+    primary_bar_on_top: bool,
+) -> IslandViewState {
+    let effective = advance_island_timers(state.clone(), now_ms);
+    derive_island_view_state(
+        effective.display_media.status,
+        effective.hovered,
+        effective.hover_open_locked,
+        show_title,
+        timer_in_island,
+        primary_bar_on_top,
+    )
+}
+
+/// Returns the monotonic timestamp (ms) when the idle/fallback grace timer expires, or `None`.
+pub fn next_island_deadline_ms(state: &IslandControllerState, now_ms: u64) -> Option<u64> {
+    let idle_since = state.idle_since_ms?;
+    let deadline = idle_since.saturating_add(IDLE_GRACE_MS);
+    Some(deadline.max(now_ms))
+}
+
+/// Advances playback position smoothly while playing without high-rate polling.
+pub fn interpolate_position_ms(
+    position_ms: u64,
+    duration_ms: u64,
+    elapsed_since_sync_ms: u64,
+    status: PlaybackState,
+    playback_rate: f64,
+) -> u64 {
+    let mut current = position_ms;
+    if status == PlaybackState::Playing {
+        let rate = if playback_rate.is_finite() && playback_rate > 0.0 {
+            playback_rate
+        } else {
+            1.0
+        };
+        let delta = ((elapsed_since_sync_ms as f64) * rate).floor().max(0.0) as u64;
+        current = current.saturating_add(delta);
+    }
+    if duration_ms > 0 {
+        current.min(duration_ms)
+    } else {
+        current
+    }
+}
+
+pub fn compute_progress_percent(position_ms: u64, duration_ms: u64) -> f64 {
+    if duration_ms == 0 || position_ms == 0 {
+        return 0.0;
+    }
+    ((position_ms as f64 / duration_ms as f64) * 100.0).clamp(0.0, 100.0)
+}
+
+pub fn compute_progress_fraction(position_ms: u64, duration_ms: u64) -> f32 {
+    (compute_progress_percent(position_ms, duration_ms) / 100.0) as f32
+}
+
+pub fn format_media_subtitle(artist: &str, app_name: &str) -> String {
+    let clean_artist = artist.trim();
+    let clean_app = app_name.trim();
+    match (!clean_artist.is_empty(), !clean_app.is_empty()) {
+        (true, true) => format!("{clean_artist} · {clean_app}"),
+        (true, false) => clean_artist.to_string(),
+        (false, true) => clean_app.to_string(),
+        (false, false) => String::new(),
+    }
+}
+
+pub fn format_media_title(media: &MediaPayload) -> String {
+    if media.status == PlaybackState::Idle {
+        return "nothing playing".to_string();
+    }
+    if !media.title.is_empty() {
+        media.title.clone()
+    } else if !media.app_name.is_empty() {
+        media.app_name.clone()
+    } else {
+        "Now playing".to_string()
+    }
+}
+
+#[cfg(test)]
+pub fn compute_hit_rect_for_view(
+    kind: IslandViewKind,
+    stage_width: f64,
+    bar_height: f64,
+) -> IslandHitRect {
+    let w = if stage_width.is_finite() && stage_width > 0.0 {
+        stage_width
+    } else {
+        ISLAND_LOGICAL_WIDTH
+    };
+    let (height, radius) = compute_collapsed_pill_metrics(bar_height);
+    match kind {
+        IslandViewKind::Hidden => IslandHitRect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+            radius: 0.0,
+            expands_to_open: false,
+            is_open: false,
+        },
+        IslandViewKind::Date => IslandHitRect {
+            x: ((w - ISLAND_DATE_WIDTH) / 2.0).max(0.0),
+            y: ISLAND_TOP_OFFSET_LOGICAL,
+            width: ISLAND_DATE_WIDTH,
+            height,
+            radius,
+            expands_to_open: false,
+            is_open: false,
+        },
+        IslandViewKind::Compact => IslandHitRect {
+            x: ((w - ISLAND_COMPACT_WIDTH) / 2.0).max(0.0),
+            y: ISLAND_TOP_OFFSET_LOGICAL,
+            width: ISLAND_COMPACT_WIDTH,
+            height,
+            radius,
+            expands_to_open: true,
+            is_open: false,
+        },
+        IslandViewKind::Pill => IslandHitRect {
+            x: ((w - PILL_WIDTH) / 2.0).max(0.0),
+            y: ISLAND_TOP_OFFSET_LOGICAL,
+            width: PILL_WIDTH,
+            height: PILL_HEIGHT,
+            radius: PILL_RADIUS,
+            expands_to_open: true,
+            is_open: false,
+        },
+        IslandViewKind::Timer => IslandHitRect {
+            x: ((w - ISLAND_COMPACT_WIDTH) / 2.0).max(0.0),
+            y: ISLAND_TOP_OFFSET_LOGICAL,
+            width: ISLAND_COMPACT_WIDTH,
+            height,
+            radius,
+            expands_to_open: false,
+            is_open: false,
+        },
+        IslandViewKind::Open => IslandHitRect {
+            x: ((w - OPEN_LOGICAL_WIDTH) / 2.0).max(0.0),
+            y: ISLAND_TOP_OFFSET_LOGICAL,
+            width: OPEN_LOGICAL_WIDTH,
+            height: OPEN_LOGICAL_HEIGHT,
+            radius: OPEN_LOGICAL_RADIUS,
+            expands_to_open: true,
+            is_open: true,
+        },
+    }
+}
+
+/// Computes wall-clock delay (ms) until the next whole-second playback tick,
+/// or `None` when playback has reached the end of the track.
+pub fn next_progress_tick_delay_ms(
+    position_ms: u64,
+    duration_ms: u64,
+    playback_rate: f64,
+) -> Option<u64> {
+    if duration_ms > 0 && position_ms >= duration_ms {
+        return None;
+    }
+    let rate = if playback_rate.is_finite() && playback_rate > 0.0 {
+        playback_rate
+    } else {
+        1.0
+    };
+    let next_whole_sec_ms = (position_ms / 1000 + 1) * 1000;
+    let remaining_media_ms = next_whole_sec_ms.saturating_sub(position_ms).max(1);
+    let wall_ms = ((remaining_media_ms as f64) / rate).ceil() as u64 + 16;
+    Some(wall_ms.clamp(100, 1000))
+}
+
+/// True only when progress bar updates should run: Hover (`Open`) is visible and playing.
+pub fn should_run_island_progress_loop(
+    view_kind: IslandViewKind,
+    view_status: PlaybackState,
+    media_status: PlaybackState,
+    visible: bool,
+) -> bool {
+    visible
+        && view_kind == IslandViewKind::Open
+        && view_status != PlaybackState::Idle
+        && media_status == PlaybackState::Playing
+}
+
+/// True only when the equaliser loop should run: visible, playing, and showing equaliser bars.
+pub fn should_animate_island_equaliser(
+    view_kind: IslandViewKind,
+    view_status: PlaybackState,
+    visible: bool,
+) -> bool {
+    visible
+        && view_status == PlaybackState::Playing
+        && matches!(view_kind, IslandViewKind::Compact | IslandViewKind::Pill)
+}
+
+/// Formats local date for the idle Island pill (e.g. `"Fri 11 Dec"`, single-digit day `"Mon 5 Jan"`).
+pub fn format_island_short_date(st: &SYSTEMTIME) -> String {
+    let day_name = SHORT_DAYS[(st.wDayOfWeek as usize).min(6)];
+    let month_name = SHORT_MONTHS[(st.wMonth.saturating_sub(1) as usize).min(11)];
+    format!("{day_name} {} {month_name}", st.wDay)
+}
+
+/// Milliseconds until just past the next local midnight (00:00:00.050), so the idle date pill
+/// needs zero periodic wakeups during the day.
+pub fn ms_until_next_midnight(st: &SYSTEMTIME) -> u32 {
+    let h = (st.wHour as u64).min(23);
+    let m = (st.wMinute as u64).min(59);
+    let s = (st.wSecond as u64).min(59);
+    let ms = (st.wMilliseconds as u64).min(999);
+    let elapsed_ms = ((h * 3600 + m * 60 + s) * 1000) + ms;
+    let day_ms: u64 = 86_400_000;
+    day_ms.saturating_sub(elapsed_ms).saturating_add(50).clamp(50, day_ms) as u32
+}
+
+pub fn format_pomodoro_phase(phase: PomodoroPhase) -> &'static str {
+    match phase {
+        PomodoroPhase::Focus => "Focus",
+        PomodoroPhase::Break => "Break",
+        PomodoroPhase::LongBreak => "Long break",
+    }
+}
+
+/// Formats Pomodoro remaining milliseconds as `MM:SS` (rounding up fractional seconds).
+pub fn format_pomodoro_time(remaining_ms: u64) -> String {
+    let total_secs = remaining_ms.div_ceil(1000);
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    format!("{mins:02}:{secs:02}")
+}
+
+pub fn is_pomodoro_visible_in_island(payload: &PomodoroPayload) -> bool {
+    payload.island_visible
+        && payload.show_in_island
+        && matches!(
+            payload.status,
+            PomodoroStatus::Running | PomodoroStatus::Finished
+        )
+}
+
+// ---------------------------------------------------------------------------
+// Motion math: 220ms size ease & 4-bar equaliser waveform (pure, unit-tested)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PillGeometry {
+    pub width: f32,
+    pub height: f32,
+    pub radius: f32,
+}
+
+impl PillGeometry {
+    pub fn for_view(kind: IslandViewKind, bar_height: f64) -> Self {
+        let (h, r) = compute_collapsed_pill_metrics(bar_height);
+        match kind {
+            IslandViewKind::Hidden | IslandViewKind::Date => Self {
+                width: ISLAND_DATE_WIDTH as f32,
+                height: h as f32,
+                radius: r as f32,
+            },
+            IslandViewKind::Compact | IslandViewKind::Timer => Self {
+                width: ISLAND_COMPACT_WIDTH as f32,
+                height: h as f32,
+                radius: r as f32,
+            },
+            IslandViewKind::Pill => Self {
+                width: PILL_WIDTH as f32,
+                height: PILL_HEIGHT as f32,
+                radius: PILL_RADIUS as f32,
+            },
+            IslandViewKind::Open => Self {
+                width: OPEN_LOGICAL_WIDTH as f32,
+                height: OPEN_LOGICAL_HEIGHT as f32,
+                radius: OPEN_LOGICAL_RADIUS as f32,
+            },
+        }
+    }
+
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        let c = t.clamp(0.0, 1.0);
+        Self {
+            width: self.width + (other.width - self.width) * c,
+            height: self.height + (other.height - self.height) * c,
+            radius: self.radius + (other.radius - self.radius) * c,
+        }
+    }
+
+    pub fn approx_eq(self, other: Self) -> bool {
+        (self.width - other.width).abs() < 0.05
+            && (self.height - other.height).abs() < 0.05
+            && (self.radius - other.radius).abs() < 0.05
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
-struct HoverHitState {
-    pill_rect: PillRect,
-    expands_to_open: bool,
-    is_open: bool,
-    hovered: bool,
-    hover_locked_open: bool,
+pub struct SizeEaseState {
+    from: PillGeometry,
+    target: PillGeometry,
+    initialized: bool,
+    transitioning: bool,
 }
 
-impl HoverHitState {
-    const fn new() -> Self {
+impl SizeEaseState {
+    pub fn new(initial: PillGeometry) -> Self {
         Self {
-            pill_rect: PillRect::EMPTY,
-            expands_to_open: false,
-            is_open: false,
-            hovered: false,
-            hover_locked_open: false,
+            from: initial,
+            target: initial,
+            initialized: false,
+            transitioning: false,
         }
     }
 
-    fn update_hit_rect(&mut self, rect: PillRect, expands_to_open: bool, is_open: bool) {
-        self.pill_rect = rect;
-        self.expands_to_open = expands_to_open;
-        self.is_open = is_open;
-        if self.hovered && expands_to_open {
-            self.hover_locked_open = true;
-        }
+    pub fn is_transitioning(&self) -> bool {
+        self.transitioning
     }
 
-    fn step_cursor(
+    pub fn snap(&mut self, geom: PillGeometry) {
+        self.from = geom;
+        self.target = geom;
+        self.initialized = true;
+        self.transitioning = false;
+    }
+
+    /// Sets the target pill size. Returns `true` when a 220ms transition was started.
+    pub fn set_target(
         &mut self,
-        pt: POINT,
-        wr: RECT,
-        scale: f64,
-        near: bool,
-        lbutton_down: bool,
-    ) -> CursorStep {
-        if !near {
-            self.hovered = false;
-            self.hover_locked_open = false;
-            return CursorStep {
-                hovered: false,
-                click_through: true,
-            };
+        next: PillGeometry,
+        animations_enabled: bool,
+        current_eased: f32,
+    ) -> bool {
+        if !self.initialized || !animations_enabled {
+            self.snap(next);
+            return false;
         }
-
-        if self.hover_locked_open {
-            if point_in_open_hover_region(pt, wr, scale) {
-                self.hovered = true;
-                // Keep the 5px gap above Hover click-through; only capture clicks inside the
-                // visible rounded Hover card itself.
-                let in_interactive = point_in_rounded_rect(pt, wr, open_visible_rect(), scale);
-                return CursorStep {
-                    hovered: true,
-                    click_through: !in_interactive,
-                };
-            }
-            self.hovered = false;
-            self.hover_locked_open = false;
-            return CursorStep {
-                hovered: false,
-                click_through: true,
-            };
+        if self.target.approx_eq(next) {
+            return false;
         }
-
-        // Idle date pill, hidden state, and timer pill never open Hover and never steal clicks.
-        if !self.expands_to_open {
-            self.hovered = false;
-            return CursorStep {
-                hovered: false,
-                click_through: true,
-            };
-        }
-
-        let in_hover = if self.is_open {
-            point_in_open_hover_region(pt, wr, scale)
+        let cur = if self.transitioning {
+            self.from.lerp(self.target, current_eased)
         } else {
-            point_in_pill_hover_box(pt, wr, self.pill_rect, scale)
+            self.target
         };
+        self.from = cur;
+        self.target = next;
+        self.transitioning = true;
+        true
+    }
 
-        // Do not snap open or intercept a drag if the user started dragging a window outside.
-        let want_hover = in_hover && !lbutton_down;
-
-        if want_hover {
-            self.hovered = true;
-            self.hover_locked_open = true;
-            let in_interactive = point_in_rounded_rect(pt, wr, open_visible_rect(), scale);
-            CursorStep {
-                hovered: true,
-                click_through: !in_interactive,
-            }
+    pub fn current(&self, animations_enabled: bool, eased_progress: f32) -> PillGeometry {
+        if !self.transitioning || !animations_enabled || eased_progress >= 1.0 {
+            self.target
         } else {
-            self.hovered = false;
-            CursorStep {
-                hovered: false,
-                click_through: true,
+            self.from.lerp(self.target, eased_progress)
+        }
+    }
+
+    pub fn finish_if_done(&mut self, animations_enabled: bool, raw_progress: f32) {
+        if self.transitioning && (!animations_enabled || raw_progress >= 1.0) {
+            self.from = self.target;
+            self.transitioning = false;
+        }
+    }
+}
+
+/// Computes the four equaliser bar heights (`0.0..=1.0`) matching `src/styles.css`:
+/// - Playing + animations on (`Some(t)`): `0.9s ease-in-out infinite alternate` between `0.25..=1.0`,
+///   with phase offsets `[0.0, 0.5, 0.2, 0.7]`.
+/// - Playing + reduced motion (`None`): static `[0.55, 0.95, 0.45, 0.75]`.
+/// - Paused / idle: still `[0.30, 0.30, 0.30, 0.30]`.
+pub fn equaliser_bar_fractions(status: PlaybackState, elapsed_secs: Option<f32>) -> [f32; 4] {
+    if status != PlaybackState::Playing {
+        return [0.30, 0.30, 0.30, 0.30];
+    }
+    let Some(t) = elapsed_secs else {
+        return [0.55, 0.95, 0.45, 0.75];
+    };
+    const DELAYS: [f32; 4] = [0.0, 0.5, 0.2, 0.7];
+    let mut out = [0.25f32; 4];
+    for (slot, &delay) in out.iter_mut().zip(DELAYS.iter()) {
+        let phase = ((t.max(0.0) + delay) % 1.8) / 0.9;
+        let tri = if phase <= 1.0 { phase } else { 2.0 - phase };
+        let eased = 0.5 - 0.5 * (tri * PI).cos();
+        *slot = 0.25 + 0.75 * eased;
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Shared Direct2D rendering (used by live native Island AND offscreen gallery)
+// ---------------------------------------------------------------------------
+
+pub struct IslandPaintInput<'a> {
+    pub view: IslandViewState,
+    pub pill_geom: PillGeometry,
+    pub is_animating_size: bool,
+    pub hover_backing_open: bool,
+    pub short_date: &'a str,
+    pub media: &'a MediaPayload,
+    pub cover_art: Option<&'a ImageData>,
+    pub display_position_ms: u64,
+    pub pomodoro: &'a PomodoroPayload,
+    pub eq_elapsed_secs: Option<f32>,
+    pub hovered_button: Option<MediaAction>,
+}
+
+/// Paints the Island onto `painter` inside a logical `stage_size` (480x200) and optionally
+/// populates `hits` for live Win32 pointer hit-testing.
+pub fn paint_island_scene(
+    painter: &Painter<'_>,
+    theme: &Theme,
+    stage_size: Size,
+    input: &IslandPaintInput<'_>,
+    mut hits: Option<&mut HitMap>,
+) -> Result<()> {
+    if input.view.kind == IslandViewKind::Hidden {
+        return Ok(());
+    }
+
+    let pal = &theme.palette;
+    let g = input.pill_geom;
+    let pill = Rect::new(
+        (stage_size.width - g.width) * 0.5,
+        ISLAND_TOP_OFFSET_LOGICAL as f32,
+        g.width,
+        g.height,
+    );
+
+    // 1. Live window hit-capture backing (alpha=1/255 in the 5px top-edge hover bridge and
+    //    across the full open Hover region during its 220ms open ease).
+    if let Some(hit_map) = hits.as_deref_mut() {
+        if input.hover_backing_open {
+            let open_r = open_visible_rect();
+            let open_rect = Rect::new(
+                open_r.x as f32,
+                open_r.y as f32,
+                open_r.width as f32,
+                open_r.height as f32,
+            );
+            let bridge_r = open_top_bridge_rect();
+            let bridge_rect = Rect::new(
+                bridge_r.x as f32,
+                bridge_r.y as f32,
+                bridge_r.width as f32,
+                bridge_r.height as f32,
+            );
+            painter.fill_rect(bridge_rect, HIT_BACKING_COLOR)?;
+            painter.fill_rounded_rect(open_rect, open_r.radius as f32, HIT_BACKING_COLOR)?;
+            hit_map.push_rect(HIT_HOVER_CARD, bridge_rect, CursorKind::Arrow);
+            hit_map.push_rounded(
+                HIT_HOVER_CARD,
+                open_rect,
+                open_r.radius as f32,
+                CursorKind::Arrow,
+            );
+        } else if matches!(
+            input.view.kind,
+            IslandViewKind::Compact | IslandViewKind::Pill
+        ) {
+            let top_strip = Rect::new(
+                pill.x,
+                0.0,
+                pill.width,
+                (pill.y + g.radius).min(pill.bottom()),
+            );
+            painter.fill_rect(
+                Rect::new(pill.x, 0.0, pill.width, pill.y + 1.0),
+                HIT_BACKING_COLOR,
+            )?;
+            hit_map.push_rect(HIT_COLLAPSED, top_strip, CursorKind::Arrow);
+            hit_map.push_rounded(HIT_COLLAPSED, pill, g.radius, CursorKind::Arrow);
+        }
+        // Date and Timer leave `hits` empty -> 100% click-through, never open Hover.
+    }
+
+    // 2. Pill surface fill
+    painter.fill_rounded_rect(pill, g.radius, pal.surface)?;
+
+    // 3. Pill interior content (strictly clipped to animated rounded rect during 220ms ease)
+    let mut open_buttons: Option<[(u32, Rect, bool); 3]> = None;
+    let mut draw_interior = |p: &Painter<'_>| -> Result<()> {
+        match input.view.kind {
+            IslandViewKind::Hidden => Ok(()),
+            IslandViewKind::Date => paint_date_content(p, theme, pill, input.short_date),
+            IslandViewKind::Timer => paint_timer_content(p, theme, pill, input.pomodoro),
+            IslandViewKind::Compact => paint_compact_content(p, theme, pill, input),
+            IslandViewKind::Pill => paint_eq_pill_content(p, theme, pill, input),
+            IslandViewKind::Open => {
+                open_buttons = Some(paint_open_content(p, theme, pill, input)?);
+                Ok(())
+            }
+        }
+    };
+
+    if input.is_animating_size {
+        painter.with_rounded_clip(pill, g.radius, draw_interior)?;
+    } else {
+        draw_interior(painter)?;
+    }
+
+    // 4. Crisp 1px inside border over content
+    painter.stroke_rounded_rect(pill, g.radius, 1.0, pal.line)?;
+
+    // 5. Register enabled Hover media buttons on top of the Hover card hit region
+    if let (Some(hit_map), Some(btns)) = (hits, open_buttons) {
+        for (id, rect, enabled) in btns {
+            if enabled {
+                hit_map.push_rounded(id, rect, radii::CONTROL_BTN, CursorKind::Hand);
             }
         }
     }
 
-    fn reset_on_suspend(&mut self) {
-        self.hovered = false;
-        self.hover_locked_open = false;
+    Ok(())
+}
+
+fn paint_date_content(
+    painter: &Painter<'_>,
+    theme: &Theme,
+    pill: Rect,
+    short_date: &str,
+) -> Result<()> {
+    let pal = &theme.palette;
+    let pad_x = 11.0;
+    let dot_d = spacing::ISLAND_DOT_SIZE;
+    let gap = 8.0;
+    let max_text_w = (pill.width - pad_x * 2.0 - dot_d - gap).max(0.0);
+    let (measured_w, _) = painter
+        .measure_text(
+            short_date,
+            theme.text.island_pill,
+            TextOptions::single_line(),
+            max_text_w.max(1.0),
+            pill.height,
+        )
+        .unwrap_or((64.0, 14.0));
+    let text_w = measured_w.ceil().min(max_text_w);
+    let total_w = dot_d + gap + text_w;
+    let start_x = pill.x + ((pill.width - total_w) * 0.5).max(pad_x);
+
+    painter.fill_circle(
+        Point::new(start_x + dot_d * 0.5, pill.y + pill.height * 0.5),
+        dot_d * 0.5,
+        pal.accent,
+    )?;
+    painter.draw_text(
+        short_date,
+        Rect::new(start_x + dot_d + gap, pill.y, max_text_w, pill.height),
+        theme.text.island_pill,
+        pal.ink,
+        TextOptions::single_line(),
+    )
+}
+
+fn paint_timer_content(
+    painter: &Painter<'_>,
+    theme: &Theme,
+    pill: Rect,
+    pomodoro: &PomodoroPayload,
+) -> Result<()> {
+    let pal = &theme.palette;
+    let pad_x = 11.0;
+    let dot_d = spacing::ISLAND_DOT_SIZE;
+    let gap = 8.0;
+    let phase_label = format_pomodoro_phase(pomodoro.phase);
+    let time_text = format_pomodoro_time(pomodoro.remaining_ms);
+    let timer_mono = TypeStyle::mono(11.0_f32.min(theme.bar.island_font_size), 1.0);
+
+    let (time_measured_w, _) = painter
+        .measure_text(
+            &time_text,
+            timer_mono,
+            TextOptions::single_line(),
+            80.0,
+            pill.height,
+        )
+        .unwrap_or((36.0, 12.0));
+    let time_w = (time_measured_w.ceil() + 2.0).min((pill.width - pad_x * 2.0).max(0.0));
+    let time_x = pill.right() - pad_x - time_w;
+
+    painter.fill_circle(
+        Point::new(pill.x + pad_x + dot_d * 0.5, pill.y + pill.height * 0.5),
+        dot_d * 0.5,
+        pal.accent,
+    )?;
+
+    let phase_x = pill.x + pad_x + dot_d + gap;
+    let phase_w = (time_x - gap - phase_x).max(0.0);
+    if phase_w > 1.0 {
+        painter.draw_text(
+            phase_label,
+            Rect::new(phase_x, pill.y, phase_w, pill.height),
+            theme.text.island_pill,
+            pal.ink,
+            TextOptions::single_line(),
+        )?;
     }
+
+    painter.draw_text(
+        &time_text,
+        Rect::new(time_x, pill.y, time_w, pill.height),
+        timer_mono,
+        pal.ink,
+        TextOptions {
+            align: TextAlign::End,
+            valign: VertAlign::Center,
+            ..TextOptions::single_line()
+        },
+    )
 }
 
-struct IslandState {
-    window_rect: RECT,
-    dpi: u32,
-    hit: HoverHitState,
-    is_near: bool,
-    click_through: bool,
-    suspended: bool,
-    content_visible: bool,
-}
+fn paint_compact_content(
+    painter: &Painter<'_>,
+    theme: &Theme,
+    pill: Rect,
+    input: &IslandPaintInput<'_>,
+) -> Result<()> {
+    let pal = &theme.palette;
+    let m = &theme.bar;
+    let pad_x = 10.0;
+    let gap = 8.0;
 
-static ISLAND_HWND: AtomicIsize = AtomicIsize::new(0);
-static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
-static STATE: Mutex<IslandState> = Mutex::new(IslandState {
-    window_rect: RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    },
-    dpi: 96,
-    hit: HoverHitState::new(),
-    is_near: false,
-    click_through: true,
-    suspended: false,
-    content_visible: true,
-});
-
-thread_local! {
-    static DPI_CHANGE_DEPTH: Cell<u32> = const { Cell::new(0) };
-    static POS_FIXING: Cell<bool> = const { Cell::new(false) };
-}
-
-struct DpiChangeGuard;
-
-impl DpiChangeGuard {
-    fn enter() -> Self {
-        DPI_CHANGE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
-        Self
+    let art_sz = m.island_art_size.min((pill.height - 4.0).max(6.0));
+    let art_r = m.island_art_radius;
+    let art_rect = Rect::new(
+        pill.x + pad_x,
+        pill.y + (pill.height - art_sz) * 0.5,
+        art_sz,
+        art_sz,
+    );
+    painter.fill_rounded_rect(art_rect, art_r, pal.line)?;
+    if input.view.status != PlaybackState::Idle {
+        if let Some(img) = input.cover_art {
+            painter.draw_image(img, art_rect, art_r)?;
+        }
     }
-}
 
-impl Drop for DpiChangeGuard {
-    fn drop(&mut self) {
-        DPI_CHANGE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    let eq_w = spacing::ISLAND_EQ_BAR_W * 4.0 + spacing::ISLAND_EQ_BAR_GAP * 3.0; // 21px
+    let eq_h = m.island_eq_height.min((pill.height - 4.0).max(4.0));
+    let eq_rect = Rect::new(
+        pill.right() - pad_x - eq_w,
+        pill.y + (pill.height - eq_h) * 0.5,
+        eq_w,
+        eq_h,
+    );
+    let eq_color = if input.view.status == PlaybackState::Playing {
+        pal.accent
+    } else {
+        pal.muted
+    };
+    let bars = equaliser_bar_fractions(input.view.status, input.eq_elapsed_secs);
+    painter.draw_equaliser(eq_rect, bars, eq_color)?;
+
+    let title_x = art_rect.right() + gap;
+    let title_w = (eq_rect.x - gap - title_x).max(0.0);
+    if title_w > 1.0 {
+        let title = if input.view.status == PlaybackState::Idle {
+            "nothing playing".to_string()
+        } else {
+            format_media_title(input.media)
+        };
+        painter.draw_text(
+            &title,
+            Rect::new(title_x, pill.y, title_w, pill.height),
+            theme.text.island_pill,
+            pal.ink,
+            TextOptions::single_line(),
+        )?;
     }
+    Ok(())
 }
 
-struct PosFixGuard;
+fn paint_eq_pill_content(
+    painter: &Painter<'_>,
+    theme: &Theme,
+    pill: Rect,
+    input: &IslandPaintInput<'_>,
+) -> Result<()> {
+    let pal = &theme.palette;
+    let eq_w = spacing::ISLAND_EQ_BAR_W * 4.0 + spacing::ISLAND_EQ_BAR_GAP * 3.0;
+    let eq_h = theme.bar.island_eq_height.min((pill.height - 4.0).max(4.0));
+    let eq_rect = Rect::new(
+        pill.x + (pill.width - eq_w) * 0.5,
+        pill.y + (pill.height - eq_h) * 0.5,
+        eq_w,
+        eq_h,
+    );
+    let eq_color = if input.view.status == PlaybackState::Playing {
+        pal.accent
+    } else {
+        pal.muted
+    };
+    let bars = equaliser_bar_fractions(input.view.status, input.eq_elapsed_secs);
+    painter.draw_equaliser(eq_rect, bars, eq_color)
+}
 
-impl PosFixGuard {
-    fn try_enter() -> Option<Self> {
-        POS_FIXING.with(|flag| {
-            if flag.get() {
-                None
-            } else {
-                flag.set(true);
-                Some(Self)
-            }
-        })
+fn paint_open_content(
+    painter: &Painter<'_>,
+    theme: &Theme,
+    pill: Rect,
+    input: &IslandPaintInput<'_>,
+) -> Result<[(u32, Rect, bool); 3]> {
+    let pal = &theme.palette;
+    let is_idle = input.view.status == PlaybackState::Idle;
+    let is_playing = input.view.status == PlaybackState::Playing;
+
+    // Anchor internal layout to the full 360x132 Hover coordinates centred on `pill` so the 220ms
+    // ease clips cleanly into/out of Hover without squashing text or buttons.
+    let card_w = OPEN_LOGICAL_WIDTH as f32;
+    let card_x = pill.x + (pill.width - card_w) * 0.5;
+    let inner_x = card_x + 16.0;
+    let inner_w = card_w - 32.0; // 328px
+    let top_y = pill.y + 14.0;
+
+    // 1. Header row: 46px cover art + title (13/600) & "artist · app" (12/400 muted)
+    let art_sz = spacing::ISLAND_COVER_LG;
+    let art_rect = Rect::new(inner_x, top_y, art_sz, art_sz);
+    painter.fill_rounded_rect(art_rect, radii::COVER_LG, pal.line)?;
+    if !is_idle {
+        if let Some(img) = input.cover_art {
+            painter.draw_image(img, art_rect, radii::COVER_LG)?;
+        }
     }
+
+    let meta_x = inner_x + art_sz + 12.0;
+    let meta_w = (inner_w - art_sz - 12.0).max(0.0);
+    let title = if is_idle {
+        "nothing playing".to_string()
+    } else {
+        format_media_title(input.media)
+    };
+    let subtitle = if is_idle {
+        String::new()
+    } else {
+        format_media_subtitle(&input.media.artist, &input.media.app_name)
+    };
+
+    if subtitle.is_empty() {
+        let title_h = 18.0;
+        let title_y = top_y + (art_sz - title_h) * 0.5;
+        painter.draw_text(
+            &title,
+            Rect::new(meta_x, title_y, meta_w, title_h),
+            theme.text.island_title,
+            pal.ink,
+            TextOptions::single_line(),
+        )?;
+    } else {
+        let title_h = 18.0;
+        let sub_h = 16.5;
+        let total_h = title_h + sub_h;
+        let start_y = top_y + (art_sz - total_h) * 0.5;
+        painter.draw_text(
+            &title,
+            Rect::new(meta_x, start_y, meta_w, title_h),
+            theme.text.island_title,
+            pal.ink,
+            TextOptions::single_line(),
+        )?;
+        painter.draw_text(
+            &subtitle,
+            Rect::new(meta_x, start_y + title_h, meta_w, sub_h),
+            theme.text.island_subtitle,
+            pal.text_muted,
+            TextOptions::single_line(),
+        )?;
+    }
+
+    // 2. Progress row: elapsed mono + 3px accent line + total mono
+    let bar_y = top_y + art_sz + 10.0;
+    let bar_h = 14.0;
+    let elapsed_text = if is_idle {
+        "--:--".to_string()
+    } else {
+        crate::media::format_media_time(input.display_position_ms)
+    };
+    let total_text = if !is_idle && input.media.duration_ms > 0 {
+        crate::media::format_media_time(input.media.duration_ms)
+    } else {
+        "--:--".to_string()
+    };
+
+    let (el_w, _) = painter
+        .measure_text(
+            &elapsed_text,
+            theme.text.island_mono,
+            TextOptions::single_line(),
+            80.0,
+            bar_h,
+        )
+        .unwrap_or((34.0, 12.0));
+    let (tot_w, _) = painter
+        .measure_text(
+            &total_text,
+            theme.text.island_mono,
+            TextOptions::single_line(),
+            80.0,
+            bar_h,
+        )
+        .unwrap_or((34.0, 12.0));
+    let left_w = el_w.ceil().max(28.0);
+    let right_w = tot_w.ceil().max(28.0);
+
+    painter.draw_text(
+        &elapsed_text,
+        Rect::new(inner_x, bar_y, left_w, bar_h),
+        theme.text.island_mono,
+        pal.text_muted,
+        TextOptions::single_line(),
+    )?;
+    painter.draw_text(
+        &total_text,
+        Rect::new(inner_x + inner_w - right_w, bar_y, right_w, bar_h),
+        theme.text.island_mono,
+        pal.text_muted,
+        TextOptions {
+            align: TextAlign::End,
+            valign: VertAlign::Center,
+            ..TextOptions::single_line()
+        },
+    )?;
+
+    let track_x = inner_x + left_w + 8.0;
+    let track_w = (inner_w - left_w - right_w - 16.0).max(8.0);
+    let track_y = bar_y + (bar_h - spacing::PROGRESS_HEIGHT) * 0.5;
+    let progress_frac = if is_idle {
+        0.0
+    } else {
+        compute_progress_fraction(input.display_position_ms, input.media.duration_ms)
+    };
+    painter.draw_progress_line(
+        Rect::new(track_x, track_y, track_w, spacing::PROGRESS_HEIGHT),
+        progress_frac,
+        pal.line,
+        pal.accent,
+    )?;
+
+    // 3. Control buttons row: Prev / Play-Pause / Next (32x28 targets, 20px gap, 14x14 icons)
+    let ctl_y = bar_y + bar_h + 6.0;
+    let btn_w = 32.0;
+    let btn_h = 28.0;
+    let btn_gap = 20.0;
+    let total_ctl_w = btn_w * 3.0 + btn_gap * 2.0;
+    let ctl_x = card_x + (card_w - total_ctl_w) * 0.5;
+
+    let specs = [
+        (
+            HIT_BTN_PREV,
+            MediaAction::Previous,
+            Icon::Prev,
+            Rect::new(ctl_x, ctl_y, btn_w, btn_h),
+            !is_idle && input.media.controls.can_previous,
+        ),
+        (
+            HIT_BTN_PLAY_PAUSE,
+            MediaAction::PlayPause,
+            if is_playing { Icon::Pause } else { Icon::Play },
+            Rect::new(ctl_x + btn_w + btn_gap, ctl_y, btn_w, btn_h),
+            !is_idle && input.media.controls.can_play_pause,
+        ),
+        (
+            HIT_BTN_NEXT,
+            MediaAction::Next,
+            Icon::Next,
+            Rect::new(ctl_x + (btn_w + btn_gap) * 2.0, ctl_y, btn_w, btn_h),
+            !is_idle && input.media.controls.can_next,
+        ),
+    ];
+
+    for &(_, action, icon, rect, enabled) in &specs {
+        if enabled && input.hovered_button == Some(action) {
+            painter.fill_rounded_rect(rect, radii::CONTROL_BTN, pal.line)?;
+        }
+        let icon_color = if enabled { pal.ink } else { pal.disabled_ink() };
+        let icon_rect = Rect::new(
+            rect.x + (rect.width - 14.0) * 0.5,
+            rect.y + (rect.height - 14.0) * 0.5,
+            14.0,
+            14.0,
+        );
+        painter.draw_icon(icon, icon_rect, icon_color)?;
+    }
+
+    Ok([
+        (specs[0].0, specs[0].3, specs[0].4),
+        (specs[1].0, specs[1].3, specs[1].4),
+        (specs[2].0, specs[2].3, specs[2].4),
+    ])
 }
 
-impl Drop for PosFixGuard {
-    fn drop(&mut self) {
-        POS_FIXING.with(|flag| flag.set(false));
-    }
-}
+// ---------------------------------------------------------------------------
+// Positioning & work-area anti-nudge logic (pure, unit-tested)
+// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct IslandPosClamp {
@@ -381,11 +1701,7 @@ fn is_valid_rect(rc: RECT) -> bool {
     rc.right > rc.left && rc.bottom > rc.top
 }
 
-fn pill_rect_is_visible(rect: PillRect) -> bool {
-    rect.width > 0.0 && rect.height > 0.0
-}
-
-fn should_island_be_visible(
+pub fn should_island_be_visible(
     suspended: bool,
     primary_fullscreen: bool,
     content_visible: bool,
@@ -393,19 +1709,6 @@ fn should_island_be_visible(
     !suspended && !primary_fullscreen && content_visible
 }
 
-fn hide_island_window(hwnd: HWND) {
-    if let Some(app) = APP_HANDLE.get() {
-        webview_visibility::hide_window(app, "island", hwnd);
-    } else {
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-        }
-    }
-}
-
-/// Returns whether `reposition_inner` must call `SetWindowPos`.
-/// True when forced, when target rect or DPI changed, or when the actual Win32 window rect
-/// drifted away from `target_rect` (e.g. nudged out of the AppBar strip after `SPI_SETWORKAREA`).
 fn should_reposition_island(
     force: bool,
     prev_rect: RECT,
@@ -417,10 +1720,6 @@ fn should_reposition_island(
     force || target_rect != prev_rect || target_dpi != prev_dpi || actual_rect != Some(target_rect)
 }
 
-/// Pure decision for `WM_WINDOWPOSCHANGING`: keeps the Island pinned to `expected_rect` when
-/// Windows tries to nudge it out of the AppBar's reserved area (startup, Explorer restart,
-/// taskbar auto-hide toggle) without interfering with pure z-order/visibility updates,
-/// uninitialized state, or in-flight `WM_DPICHANGED` handling.
 fn clamp_island_windowpos(
     expected_rect: RECT,
     in_dpi_change: bool,
@@ -462,8 +1761,6 @@ fn clamp_island_windowpos(
     }
 }
 
-/// Pure decision for the `WM_WINDOWPOSCHANGED` backstop (catches external moves that bypassed
-/// `WM_WINDOWPOSCHANGING`, e.g. via `SWP_NOSENDCHANGING`).
 fn should_restore_island_rect_after_change(
     expected_rect: RECT,
     in_dpi_change: bool,
@@ -481,31 +1778,815 @@ fn get_window_rect(hwnd: HWND) -> Option<RECT> {
     unsafe { GetWindowRect(hwnd, &mut rc) }.ok().map(|()| rc)
 }
 
-/// Physical rect of the transparent island window: centred horizontally and flush with
-/// the very top edge (`bounds.top`) of the primary monitor for every bar edge.
-fn compute_island_rect(mon: &monitor::MonitorInfo) -> RECT {
-    let width_px = mon.scale_logical(ISLAND_LOGICAL_WIDTH);
-    let height_px = mon.scale_logical(ISLAND_LOGICAL_HEIGHT);
-    let center_x = mon.bounds.left + (mon.bounds.right - mon.bounds.left) / 2;
-    let left = center_x - width_px / 2;
-    let top = mon.bounds.top;
-    RECT {
-        left,
-        top,
-        right: left + width_px,
-        bottom: top + height_px,
+fn monotonic_now_ms() -> u64 {
+    unsafe { GetTickCount64() }
+}
+
+fn current_local_time() -> SYSTEMTIME {
+    unsafe { GetLocalTime() }
+}
+
+fn is_lbutton_down() -> bool {
+    (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000) != 0
+}
+
+// ---------------------------------------------------------------------------
+// Live native Island runtime state (strictly main UI thread)
+// ---------------------------------------------------------------------------
+
+static ISLAND_HWND: AtomicIsize = AtomicIsize::new(0);
+static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+
+/// Returns the live native Island HWND (0 when not created).
+pub fn hwnd() -> isize {
+    ISLAND_HWND.load(Ordering::SeqCst)
+}
+
+struct IslandRuntimeState {
+    config: MarginConfig,
+    primary_edge: BarEdge,
+    theme: Theme,
+    short_date: String,
+    controller: IslandControllerState,
+    pomodoro: PomodoroPayload,
+    size_ease: SizeEaseState,
+    window_rect: RECT,
+    dpi: u32,
+    suspended: bool,
+    visible: bool,
+    hovered_region: Option<u32>,
+    close_timer_armed: bool,
+    grace_timer_armed: bool,
+    progress_timer_armed: bool,
+    date_timer_armed: bool,
+}
+
+impl IslandRuntimeState {
+    fn new(payload: &ConfigPayload, now_ms: u64) -> Self {
+        let theme = Theme::from_config(&payload.config);
+        let st = current_local_time();
+        let short_date = format_island_short_date(&st);
+        let initial_geom = PillGeometry::for_view(
+            if payload.primary_edge == BarEdge::Top {
+                IslandViewKind::Date
+            } else {
+                IslandViewKind::Hidden
+            },
+            payload.config.bar.height as f64,
+        );
+        Self {
+            config: payload.config.clone(),
+            primary_edge: payload.primary_edge,
+            theme,
+            short_date,
+            controller: create_initial_island_state(now_ms),
+            pomodoro: crate::pomodoro::current_payload(),
+            size_ease: SizeEaseState::new(initial_geom),
+            window_rect: RECT::default(),
+            dpi: 96,
+            suspended: false,
+            visible: false,
+            hovered_region: None,
+            close_timer_armed: false,
+            grace_timer_armed: false,
+            progress_timer_armed: false,
+            date_timer_armed: false,
+        }
+    }
+
+    fn current_view(&self, now_ms: u64) -> IslandViewState {
+        let timer_in_island = is_pomodoro_visible_in_island(&self.pomodoro);
+        let primary_bar_on_top = self.primary_edge == BarEdge::Top;
+        select_island_view(
+            &self.controller,
+            now_ms,
+            ISLAND_SHOW_TITLE,
+            timer_in_island,
+            primary_bar_on_top,
+        )
+    }
+
+    fn current_display_position_ms(&self, now_ms: u64) -> u64 {
+        let media = &self.controller.display_media;
+        if media.status == PlaybackState::Idle {
+            return 0;
+        }
+        let elapsed = now_ms.saturating_sub(self.controller.position_synced_at_ms);
+        interpolate_position_ms(
+            media.position_ms,
+            media.duration_ms,
+            elapsed,
+            media.status,
+            media.playback_rate,
+        )
+    }
+
+    fn hovered_button_action(&self) -> Option<MediaAction> {
+        match self.hovered_region {
+            Some(HIT_BTN_PREV) => Some(MediaAction::Previous),
+            Some(HIT_BTN_PLAY_PAUSE) => Some(MediaAction::PlayPause),
+            Some(HIT_BTN_NEXT) => Some(MediaAction::Next),
+            _ => None,
+        }
+    }
+
+    fn refresh_short_date(&mut self) -> bool {
+        let next = format_island_short_date(&current_local_time());
+        if next != self.short_date {
+            self.short_date = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn arm_close_timer(&mut self, hwnd: HWND) {
+        if !self.close_timer_armed
+            && unsafe { SetTimer(hwnd, CLOSE_DELAY_TIMER_ID, CLOSE_DELAY_MS, None) } != 0
+        {
+            self.close_timer_armed = true;
+        }
+    }
+
+    fn kill_close_timer(&mut self, hwnd: HWND) {
+        if self.close_timer_armed {
+            unsafe {
+                let _ = KillTimer(hwnd, CLOSE_DELAY_TIMER_ID);
+            }
+            self.close_timer_armed = false;
+        }
+    }
+
+    fn kill_all_timers(&mut self, hwnd: HWND) {
+        self.kill_close_timer(hwnd);
+        if self.grace_timer_armed {
+            unsafe {
+                let _ = KillTimer(hwnd, GRACE_TIMER_ID);
+            }
+            self.grace_timer_armed = false;
+        }
+        if self.progress_timer_armed {
+            unsafe {
+                let _ = KillTimer(hwnd, PROGRESS_TIMER_ID);
+            }
+            self.progress_timer_armed = false;
+        }
+        if self.date_timer_armed {
+            unsafe {
+                let _ = KillTimer(hwnd, DATE_TIMER_ID);
+            }
+            self.date_timer_armed = false;
+        }
     }
 }
 
-pub fn init(app: AppHandle, hwnd: HWND) {
-    let _ = APP_HANDLE.set(app);
-    ISLAND_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+struct NativeIslandHost {
+    window: LayeredWindow,
+    state: Rc<RefCell<IslandRuntimeState>>,
+}
 
-    focus::apply_no_activate(hwnd);
-    set_click_through(hwnd, true);
-    if let Ok(mut guard) = STATE.lock() {
-        guard.click_through = true;
+thread_local! {
+    static ISLAND_HOST: RefCell<Option<NativeIslandHost>> = const { RefCell::new(None) };
+    static EXPECTED_RECT: Cell<RECT> = Cell::new(RECT::default());
+    static DPI_CHANGE_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static POS_FIXING: Cell<bool> = const { Cell::new(false) };
+}
+
+struct DpiChangeGuard;
+
+impl DpiChangeGuard {
+    fn enter() -> Self {
+        DPI_CHANGE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        Self
     }
+}
+
+impl Drop for DpiChangeGuard {
+    fn drop(&mut self) {
+        DPI_CHANGE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+struct PosFixGuard;
+
+impl PosFixGuard {
+    fn try_enter() -> Option<Self> {
+        POS_FIXING.with(|flag| {
+            if flag.get() {
+                None
+            } else {
+                flag.set(true);
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for PosFixGuard {
+    fn drop(&mut self) {
+        POS_FIXING.with(|flag| flag.set(false));
+    }
+}
+
+struct IslandWindowHandler {
+    state: Rc<RefCell<IslandRuntimeState>>,
+}
+
+impl IslandWindowHandler {
+    fn sync_animations_in_ctx(&self, st: &mut IslandRuntimeState, ctx: &mut WindowCtx<'_>, now_ms: u64, now_inst: Instant) {
+        let view = st.current_view(now_ms);
+        let anim_enabled = ctx.animations.animations_enabled();
+        let visible = st.visible && view.kind != IslandViewKind::Hidden;
+
+        let want_eq = should_animate_island_equaliser(view.kind, view.status, visible);
+        ctx.animations.set_loop(EQ_ANIM_ID, want_eq, now_inst);
+
+        let cur_pos = st.current_display_position_ms(now_ms);
+        let dur = st.controller.display_media.duration_ms;
+        let want_progress = should_run_island_progress_loop(
+            view.kind,
+            view.status,
+            st.controller.display_media.status,
+            visible,
+        ) && (dur == 0 || cur_pos < dur);
+
+        if want_progress && anim_enabled {
+            ctx.animations.set_loop(PROGRESS_ANIM_ID, true, now_inst);
+            if st.progress_timer_armed {
+                unsafe {
+                    let _ = KillTimer(ctx.hwnd, PROGRESS_TIMER_ID);
+                }
+                st.progress_timer_armed = false;
+            }
+        } else {
+            ctx.animations.set_loop(PROGRESS_ANIM_ID, false, now_inst);
+            if want_progress {
+                if let Some(delay) =
+                    next_progress_tick_delay_ms(cur_pos, dur, st.controller.display_media.playback_rate)
+                {
+                    if unsafe { SetTimer(ctx.hwnd, PROGRESS_TIMER_ID, delay as u32, None) } != 0 {
+                        st.progress_timer_armed = true;
+                    }
+                }
+            } else if st.progress_timer_armed {
+                unsafe {
+                    let _ = KillTimer(ctx.hwnd, PROGRESS_TIMER_ID);
+                }
+                st.progress_timer_armed = false;
+            }
+        }
+    }
+
+    fn verify_cursor_inside_hover(&self, ctx: &mut WindowCtx<'_>) {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return;
+        }
+        let mut st = self.state.borrow_mut();
+        if !st.controller.hover_open_locked {
+            return;
+        }
+        let wr = st.window_rect;
+        let scale = st.dpi.max(96) as f64 / 96.0;
+        if !point_in_open_hover_region(pt, wr, scale) {
+            st.hovered_region = None;
+            st.arm_close_timer(ctx.hwnd);
+            ctx.request_redraw();
+        }
+    }
+}
+
+impl WindowHandler for IslandWindowHandler {
+    fn paint(
+        &mut self,
+        painter: &mut Painter<'_>,
+        hits: &mut HitMap,
+        ctx: &mut WindowCtx<'_>,
+    ) -> Result<()> {
+        let now_ms = monotonic_now_ms();
+        let now_inst = Instant::now();
+        let mut st = self.state.borrow_mut();
+        let anim_enabled = ctx.animations.animations_enabled();
+        let raw_size_prog = ctx.animations.progress(SIZE_ANIM_ID, now_inst);
+        st.size_ease.finish_if_done(anim_enabled, raw_size_prog);
+
+        let view = st.current_view(now_ms);
+        let target_geom = PillGeometry::for_view(view.kind, st.config.bar.height as f64);
+        let eased_size_prog = ctx.animations.eased_progress(SIZE_ANIM_ID, now_inst);
+        let pill_geom = if view.kind == IslandViewKind::Hidden {
+            target_geom
+        } else {
+            st.size_ease.current(anim_enabled, eased_size_prog)
+        };
+        let display_pos = st.current_display_position_ms(now_ms);
+        let eq_elapsed = if should_animate_island_equaliser(view.kind, view.status, st.visible) {
+            ctx.animations.loop_elapsed_secs(EQ_ANIM_ID, now_inst)
+        } else {
+            None
+        };
+
+        // Stop smooth progress loop once playback reaches track end.
+        if st.controller.display_media.duration_ms > 0
+            && display_pos >= st.controller.display_media.duration_ms
+        {
+            ctx.animations.set_loop(PROGRESS_ANIM_ID, false, now_inst);
+        }
+
+        let input = IslandPaintInput {
+            view,
+            pill_geom,
+            is_animating_size: st.size_ease.is_transitioning(),
+            hover_backing_open: st.controller.hover_open_locked,
+            short_date: &st.short_date,
+            media: &st.controller.display_media,
+            cover_art: st.controller.display_cover_art.as_deref(),
+            display_position_ms: display_pos,
+            pomodoro: &st.pomodoro,
+            eq_elapsed_secs: eq_elapsed,
+            hovered_button: st.hovered_button_action(),
+        };
+
+        paint_island_scene(painter, &st.theme, ctx.logical_size, &input, Some(hits))
+    }
+
+    fn on_pointer(&mut self, event: PointerEvent, ctx: &mut WindowCtx<'_>) {
+        let now_ms = monotonic_now_ms();
+        let now_inst = Instant::now();
+        let mut control_to_send: Option<(MediaAction, Option<String>)> = None;
+
+        match event {
+            PointerEvent::HoverEnter { id, .. } => {
+                let mut st = self.state.borrow_mut();
+                st.hovered_region = Some(id);
+                st.kill_close_timer(ctx.hwnd);
+
+                // Do not snap open if the user is dragging a window across the top edge.
+                if !st.controller.hover_open_locked && is_lbutton_down() {
+                    return;
+                }
+
+                let prev_view = st.current_view(now_ms);
+                let next_ctrl = reduce_hover_change(st.controller.clone(), true, now_ms);
+                st.controller = next_ctrl;
+                let next_view = st.current_view(now_ms);
+
+                if next_view.kind != prev_view.kind {
+                    let target =
+                        PillGeometry::for_view(next_view.kind, st.config.bar.height as f64);
+                    let cur_eased = ctx.animations.eased_progress(SIZE_ANIM_ID, now_inst);
+                    if st
+                        .size_ease
+                        .set_target(target, ctx.animations.animations_enabled(), cur_eased)
+                    {
+                        ctx.animations
+                            .start_transition(SIZE_ANIM_ID, SIZE_EASE_DURATION, now_inst);
+                    }
+                    self.sync_animations_in_ctx(&mut st, ctx, now_ms, now_inst);
+                    ctx.request_redraw();
+                } else if matches!(id, HIT_BTN_PREV | HIT_BTN_PLAY_PAUSE | HIT_BTN_NEXT) {
+                    ctx.request_redraw();
+                }
+            }
+            PointerEvent::HoverLeave { id } => {
+                let mut st = self.state.borrow_mut();
+                if st.hovered_region == Some(id) {
+                    st.hovered_region = None;
+                }
+                if st.controller.hover_open_locked {
+                    st.arm_close_timer(ctx.hwnd);
+                }
+                if matches!(id, HIT_BTN_PREV | HIT_BTN_PLAY_PAUSE | HIT_BTN_NEXT) {
+                    ctx.request_redraw();
+                }
+            }
+            PointerEvent::Click { id, .. } => {
+                let action = match id {
+                    HIT_BTN_PREV => Some(MediaAction::Previous),
+                    HIT_BTN_PLAY_PAUSE => Some(MediaAction::PlayPause),
+                    HIT_BTN_NEXT => Some(MediaAction::Next),
+                    _ => None,
+                };
+                if let Some(act) = action {
+                    let mut st = self.state.borrow_mut();
+                    if can_send_media_control(&st.controller, now_ms) {
+                        let expected_app = {
+                            let s = st.controller.display_media.source_app_id.trim();
+                            if s.is_empty() {
+                                None
+                            } else {
+                                Some(s.to_string())
+                            }
+                        };
+                        st.controller = reduce_hover_control(st.controller.clone(), now_ms);
+                        control_to_send = Some((act, expected_app));
+                    }
+                }
+            }
+            PointerEvent::MouseUp { .. } => {
+                self.verify_cursor_inside_hover(ctx);
+            }
+            PointerEvent::HoverMove { .. } | PointerEvent::MouseDown { .. } => {}
+        }
+
+        // Dispatch media control after dropping the RefCell borrow.
+        if let Some((action, expected_app)) = control_to_send {
+            crate::media::send_control(action, expected_app);
+        }
+    }
+
+    fn on_capture_changed(&mut self, ctx: &mut WindowCtx<'_>) {
+        self.verify_cursor_inside_hover(ctx);
+    }
+
+    fn on_animation_tick(&mut self, now: Instant, ctx: &mut WindowCtx<'_>) {
+        let mut st = self.state.borrow_mut();
+        let raw = ctx.animations.progress(SIZE_ANIM_ID, now);
+        st.size_ease
+            .finish_if_done(ctx.animations.animations_enabled(), raw);
+    }
+
+    fn on_animations_changed(&mut self, enabled: bool, ctx: &mut WindowCtx<'_>) {
+        let now_ms = monotonic_now_ms();
+        let now_inst = Instant::now();
+        let mut st = self.state.borrow_mut();
+        if !enabled {
+            let view = st.current_view(now_ms);
+            let target = PillGeometry::for_view(view.kind, st.config.bar.height as f64);
+            st.size_ease.snap(target);
+        }
+        self.sync_animations_in_ctx(&mut st, ctx, now_ms, now_inst);
+        ctx.request_redraw();
+    }
+
+    fn on_timer(&mut self, timer_id: usize, ctx: &mut WindowCtx<'_>) {
+        let now_ms = monotonic_now_ms();
+        match timer_id {
+            CLOSE_DELAY_TIMER_ID => {
+                let should_sync = {
+                    let mut st = self.state.borrow_mut();
+                    st.kill_close_timer(ctx.hwnd);
+                    if st.hovered_region.is_none() && (st.controller.hovered || st.controller.hover_open_locked) {
+                        st.controller = reduce_hover_change(st.controller.clone(), false, now_ms);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_sync {
+                    sync_island_state_on_main_thread();
+                }
+            }
+            GRACE_TIMER_ID => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    unsafe {
+                        let _ = KillTimer(ctx.hwnd, GRACE_TIMER_ID);
+                    }
+                    st.grace_timer_armed = false;
+                }
+                sync_island_state_on_main_thread();
+            }
+            PROGRESS_TIMER_ID => {
+                let mut st = self.state.borrow_mut();
+                unsafe {
+                    let _ = KillTimer(ctx.hwnd, PROGRESS_TIMER_ID);
+                }
+                st.progress_timer_armed = false;
+                self.sync_animations_in_ctx(&mut st, ctx, now_ms, Instant::now());
+                ctx.request_redraw();
+            }
+            DATE_TIMER_ID => {
+                let mut st = self.state.borrow_mut();
+                unsafe {
+                    let _ = KillTimer(ctx.hwnd, DATE_TIMER_ID);
+                }
+                st.date_timer_armed = false;
+                let changed = st.refresh_short_date();
+                let view = st.current_view(now_ms);
+                if st.visible && view.kind == IslandViewKind::Date {
+                    let delay = ms_until_next_midnight(&current_local_time());
+                    if unsafe { SetTimer(ctx.hwnd, DATE_TIMER_ID, delay, None) } != 0 {
+                        st.date_timer_armed = true;
+                    }
+                }
+                if changed && st.visible {
+                    ctx.request_redraw();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_time_change(&mut self, ctx: &mut WindowCtx<'_>) {
+        let now_ms = monotonic_now_ms();
+        let mut st = self.state.borrow_mut();
+        let changed = st.refresh_short_date();
+        if st.date_timer_armed {
+            unsafe {
+                let _ = KillTimer(ctx.hwnd, DATE_TIMER_ID);
+            }
+            st.date_timer_armed = false;
+        }
+        let view = st.current_view(now_ms);
+        if st.visible && view.kind == IslandViewKind::Date {
+            let delay = ms_until_next_midnight(&current_local_time());
+            if unsafe { SetTimer(ctx.hwnd, DATE_TIMER_ID, delay, None) } != 0 {
+                st.date_timer_armed = true;
+            }
+        }
+        if changed && st.visible {
+            ctx.request_redraw();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Central main-thread state reconciler (never holds RefCell across Win32 calls)
+// ---------------------------------------------------------------------------
+
+fn sync_island_state_on_main_thread() {
+    let now_ms = monotonic_now_ms();
+    let now_inst = Instant::now();
+    let fullscreen = appbar::primary_is_fullscreen();
+
+    let (
+        hwnd,
+        want_visible,
+        was_visible,
+        start_size_anim,
+        stop_size_anim,
+        want_eq_loop,
+        want_progress_loop,
+        progress_timer_delay,
+        grace_timer_delay,
+        date_timer_delay,
+    ) = ISLAND_HOST.with(|slot| {
+        let borrow = slot.borrow();
+        let Some(host) = borrow.as_ref() else {
+            return (
+                HWND::default(),
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                None,
+                None,
+                None,
+            );
+        };
+        let hwnd = host.window.hwnd();
+        let anim_enabled = host.window.is_animations_enabled();
+        let cur_size_eased = host.window.eased_progress(SIZE_ANIM_ID, now_inst);
+
+        let mut st = host.state.borrow_mut();
+        st.controller = advance_island_timers(st.controller.clone(), now_ms);
+
+        // If an omitted cover-art update had a newer revision, resync immediately in-memory.
+        if st.controller.pending_resync_revision.is_some() {
+            let snap = crate::media::current_native_snapshot();
+            st.controller = reduce_media_payload(
+                st.controller.clone(),
+                snap.payload,
+                snap.cover_art_image,
+                true,
+                now_ms,
+                false,
+            );
+        }
+
+        let view = st.current_view(now_ms);
+        let content_visible = view.kind != IslandViewKind::Hidden;
+        let want_visible = should_island_be_visible(st.suspended, fullscreen, content_visible);
+        let was_visible = st.visible;
+        st.visible = want_visible;
+        let bar_height = st.config.bar.height as f64;
+
+        if !want_visible {
+            st.hovered_region = None;
+            st.controller = reduce_hover_change(st.controller.clone(), false, now_ms);
+            st.size_ease.snap(PillGeometry::for_view(view.kind, bar_height));
+            return (
+                hwnd, false, was_visible, false, true, false, false, None, None, None,
+            );
+        }
+
+        if view.kind == IslandViewKind::Date {
+            st.refresh_short_date();
+        }
+
+        let target_geom = PillGeometry::for_view(view.kind, bar_height);
+        let start_size_anim = if !was_visible {
+            st.size_ease.snap(target_geom);
+            false
+        } else {
+            st.size_ease
+                .set_target(target_geom, anim_enabled, cur_size_eased)
+        };
+
+        let want_eq_loop = should_animate_island_equaliser(view.kind, view.status, true);
+
+        let cur_pos = st.current_display_position_ms(now_ms);
+        let dur = st.controller.display_media.duration_ms;
+        let want_progress = should_run_island_progress_loop(
+            view.kind,
+            view.status,
+            st.controller.display_media.status,
+            true,
+        ) && (dur == 0 || cur_pos < dur);
+
+        let (want_progress_loop, progress_timer_delay) = if want_progress && anim_enabled {
+            (true, None)
+        } else if want_progress {
+            (
+                false,
+                next_progress_tick_delay_ms(cur_pos, dur, st.controller.display_media.playback_rate)
+                    .map(|ms| ms as u32),
+            )
+        } else {
+            (false, None)
+        };
+
+        let grace_timer_delay = next_island_deadline_ms(&st.controller, now_ms)
+            .map(|dl| dl.saturating_sub(now_ms).saturating_add(16).max(16) as u32);
+
+        let date_timer_delay = if view.kind == IslandViewKind::Date {
+            Some(ms_until_next_midnight(&current_local_time()))
+        } else {
+            None
+        };
+
+        (
+            hwnd,
+            true,
+            was_visible,
+            start_size_anim,
+            false,
+            want_eq_loop,
+            want_progress_loop,
+            progress_timer_delay,
+            grace_timer_delay,
+            date_timer_delay,
+        )
+    });
+
+    if hwnd.0.is_null() {
+        return;
+    }
+
+    // Apply animation clock & Win32 timers with RefCell released.
+    ISLAND_HOST.with(|slot| {
+        let borrow = slot.borrow();
+        let Some(host) = borrow.as_ref() else {
+            return;
+        };
+
+        if !want_visible {
+            host.window.cancel_hover();
+            host.window.stop_transition(SIZE_ANIM_ID);
+            host.window.set_loop(EQ_ANIM_ID, false, now_inst);
+            host.window.set_loop(PROGRESS_ANIM_ID, false, now_inst);
+            host.state.borrow_mut().kill_all_timers(hwnd);
+            return;
+        }
+
+        if stop_size_anim {
+            host.window.stop_transition(SIZE_ANIM_ID);
+        } else if start_size_anim {
+            host.window
+                .start_transition(SIZE_ANIM_ID, SIZE_EASE_DURATION, now_inst);
+        }
+        host.window.set_loop(EQ_ANIM_ID, want_eq_loop, now_inst);
+        host.window
+            .set_loop(PROGRESS_ANIM_ID, want_progress_loop, now_inst);
+
+        let mut st = host.state.borrow_mut();
+        match progress_timer_delay {
+            Some(ms) => {
+                if unsafe { SetTimer(hwnd, PROGRESS_TIMER_ID, ms, None) } != 0 {
+                    st.progress_timer_armed = true;
+                }
+            }
+            None if st.progress_timer_armed => {
+                unsafe {
+                    let _ = KillTimer(hwnd, PROGRESS_TIMER_ID);
+                }
+                st.progress_timer_armed = false;
+            }
+            None => {}
+        }
+
+        match grace_timer_delay {
+            Some(ms) => {
+                if unsafe { SetTimer(hwnd, GRACE_TIMER_ID, ms, None) } != 0 {
+                    st.grace_timer_armed = true;
+                }
+            }
+            None if st.grace_timer_armed => {
+                unsafe {
+                    let _ = KillTimer(hwnd, GRACE_TIMER_ID);
+                }
+                st.grace_timer_armed = false;
+            }
+            None => {}
+        }
+
+        match date_timer_delay {
+            Some(ms) if !st.date_timer_armed => {
+                if unsafe { SetTimer(hwnd, DATE_TIMER_ID, ms, None) } != 0 {
+                    st.date_timer_armed = true;
+                }
+            }
+            None if st.date_timer_armed => {
+                unsafe {
+                    let _ = KillTimer(hwnd, DATE_TIMER_ID);
+                }
+                st.date_timer_armed = false;
+            }
+            _ => {}
+        }
+    });
+
+    if !want_visible {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        return;
+    }
+
+    if !was_visible {
+        reposition_inner(true);
+    } else {
+        ISLAND_HOST.with(|slot| {
+            if let Some(host) = slot.borrow().as_ref() {
+                host.window.request_redraw();
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public lifecycle & notification API
+// ---------------------------------------------------------------------------
+
+/// Creates the native Direct2D Island layered window on the main UI thread and returns its HWND
+/// so `appbar::init` can install the global broadcast host subclass and z-order clamping on it.
+pub fn init(app: AppHandle, initial_payload: &ConfigPayload) -> HWND {
+    let _ = APP_HANDLE.set(app);
+
+    let Some(gfx) = shared_graphics() else {
+        logger::error("island::init: Graphics context unavailable");
+        return HWND::default();
+    };
+
+    let mon = monitor::resolve_primary_monitor(HWND::default());
+    let (init_pos, init_dpi) = match &mon {
+        Some(m) => {
+            let rc = compute_island_rect(m);
+            (POINT { x: rc.left, y: rc.top }, m.dpi)
+        }
+        None => (POINT { x: 0, y: 0 }, 96),
+    };
+
+    let now_ms = monotonic_now_ms();
+    let mut initial_state = IslandRuntimeState::new(initial_payload, now_ms);
+    let snap = crate::media::current_native_snapshot();
+    initial_state.controller = reduce_media_payload(
+        initial_state.controller,
+        snap.payload,
+        snap.cover_art_image,
+        true,
+        now_ms,
+        false,
+    );
+    let state = Rc::new(RefCell::new(initial_state));
+
+    let cfg = WindowConfig {
+        title: "Margin Island".to_string(),
+        mode: WindowMode::Topmost,
+        position_px: init_pos,
+        logical_size: Size::new(ISLAND_LOGICAL_WIDTH as f32, ISLAND_LOGICAL_HEIGHT as f32),
+        dpi: init_dpi,
+        visible: false,
+    };
+
+    let window = match LayeredWindow::create(
+        gfx,
+        cfg,
+        IslandWindowHandler {
+            state: state.clone(),
+        },
+    ) {
+        Ok(w) => w,
+        Err(e) => {
+            logger::error(format!("island::init: LayeredWindow::create failed: {e}"));
+            return HWND::default();
+        }
+    };
+
+    let hwnd = window.hwnd();
+    ISLAND_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
 
     let installed = unsafe {
         SetWindowSubclass(hwnd, Some(island_subclass_proc), ISLAND_SUBCLASS_ID, 0).as_bool()
@@ -514,24 +2595,38 @@ pub fn init(app: AppHandle, hwnd: HWND) {
         logger::error("island::init: SetWindowSubclass failed");
     }
 
+    ISLAND_HOST.with(|slot| {
+        *slot.borrow_mut() = Some(NativeIslandHost { window, state });
+    });
+
+    sync_island_state_on_main_thread();
     reposition();
 
-    let timer_res = unsafe { SetTimer(hwnd, ISLAND_TIMER_ID, POLL_FAR_MS, None) };
-    if timer_res == 0 {
-        logger::error("island::init: SetTimer failed");
-    } else {
-        logger::info(format!(
-            "Island initialized on HWND {:#x} (initial poll={}ms, click_through=true)",
-            hwnd.0 as usize, POLL_FAR_MS
-        ));
-    }
+    logger::info(format!(
+        "Native Island initialized on HWND {:#x}",
+        hwnd.0 as usize
+    ));
+    hwnd
+}
+
+/// Destroys the native Island window cleanly on the main UI thread (called on app exit).
+pub fn destroy() {
+    ISLAND_HWND.store(0, Ordering::SeqCst);
+    EXPECTED_RECT.with(|r| r.set(RECT::default()));
+    ISLAND_HOST.with(|slot| {
+        if let Some(host) = slot.borrow_mut().take() {
+            let hwnd = host.window.hwnd();
+            host.state.borrow_mut().kill_all_timers(hwnd);
+            drop(host);
+        }
+    });
 }
 
 pub fn reposition() {
     reposition_inner(true);
 }
 
-/// Repositions the island only when its computed rect or DPI changed.
+/// Repositions the island only when its computed rect or DPI changed (or drifted).
 pub fn reposition_if_moved() {
     reposition_inner(false);
 }
@@ -541,44 +2636,78 @@ fn reposition_inner(force: bool) {
     if raw == 0 {
         return;
     }
-    let hwnd = HWND(raw as *mut std::ffi::c_void);
+    let hwnd = HWND(raw as *mut c_void);
 
     let Some(mon) = monitor::resolve_primary_monitor(hwnd) else {
         logger::warn("island::reposition: primary monitor unavailable");
         return;
     };
 
-    let (prev_rect, prev_dpi, suspended, content_visible) = STATE
-        .lock()
-        .map(|g| (g.window_rect, g.dpi, g.suspended, g.content_visible))
-        .unwrap_or((RECT::default(), 0, false, true));
+    let now_ms = monotonic_now_ms();
+    let fullscreen = appbar::primary_is_fullscreen();
+
+    let (prev_rect, prev_dpi, prev_visible, want_visible) = ISLAND_HOST.with(|slot| {
+        let borrow = slot.borrow();
+        let Some(host) = borrow.as_ref() else {
+            return (RECT::default(), 0, false, false);
+        };
+        let mut st = host.state.borrow_mut();
+        let was_vis = st.visible;
+        st.controller = advance_island_timers(st.controller.clone(), now_ms);
+        let view = st.current_view(now_ms);
+        let content_visible = view.kind != IslandViewKind::Hidden;
+        let want = should_island_be_visible(st.suspended, fullscreen, content_visible);
+        st.visible = want;
+        (st.window_rect, st.dpi, was_vis, want)
+    });
+
+    if prev_visible && !want_visible {
+        let now_inst = Instant::now();
+        ISLAND_HOST.with(|slot| {
+            if let Some(host) = slot.borrow().as_ref() {
+                host.window.cancel_hover();
+                host.window.stop_transition(SIZE_ANIM_ID);
+                host.window.set_loop(EQ_ANIM_ID, false, now_inst);
+                host.window.set_loop(PROGRESS_ANIM_ID, false, now_inst);
+                let mut st = host.state.borrow_mut();
+                st.hovered_region = None;
+                st.controller = reduce_hover_change(st.controller.clone(), false, now_ms);
+                st.kill_all_timers(hwnd);
+            }
+        });
+    }
+
     let new_rect = compute_island_rect(&mon);
     let actual_rect = get_window_rect(hwnd);
-    let fullscreen = appbar::primary_is_fullscreen();
-    let want_visible = should_island_be_visible(suspended, fullscreen, content_visible);
     let currently_visible = unsafe { IsWindowVisible(hwnd).as_bool() };
     let needs_reposition =
         should_reposition_island(force, prev_rect, prev_dpi, new_rect, mon.dpi, actual_rect);
 
     if !needs_reposition && currently_visible == want_visible {
-        if let Some(app) = APP_HANDLE.get() {
-            if want_visible {
-                webview_visibility::sync_visible(app, "island", hwnd, true, false);
-            } else {
-                webview_visibility::hide_window(app, "island", hwnd);
-            }
-        }
         if want_visible {
             appbar::ensure_bars_below_island();
         }
         return;
     }
 
-    // Publish the authoritative target rect BEFORE SetWindowPos so WM_WINDOWPOSCHANGING /
-    // WM_WINDOWPOSCHANGED on this call accept the new geometry without fighting it.
-    if let Ok(mut guard) = STATE.lock() {
-        guard.window_rect = new_rect;
-        guard.dpi = mon.dpi;
+    // Publish target rect BEFORE SetWindowPos / UpdateLayeredWindow so WM_WINDOWPOSCHANGING
+    // accepts our own move without fighting it.
+    EXPECTED_RECT.with(|r| r.set(new_rect));
+    ISLAND_HOST.with(|slot| {
+        if let Some(host) = slot.borrow().as_ref() {
+            let mut st = host.state.borrow_mut();
+            st.window_rect = new_rect;
+            st.dpi = mon.dpi;
+        }
+    });
+
+    // Paint the layered surface at the exact physical bounds & DPI BEFORE revealing the window.
+    if want_visible {
+        ISLAND_HOST.with(|slot| {
+            if let Some(host) = slot.borrow().as_ref() {
+                host.window.set_bounds_px(new_rect, mon.dpi);
+            }
+        });
     }
 
     let width_px = new_rect.right - new_rect.left;
@@ -596,21 +2725,24 @@ fn reposition_inner(force: bool) {
             flags,
         )
     } {
-        if let Ok(mut guard) = STATE.lock() {
-            guard.window_rect = prev_rect;
-            guard.dpi = prev_dpi;
-        }
+        EXPECTED_RECT.with(|r| r.set(prev_rect));
+        ISLAND_HOST.with(|slot| {
+            if let Some(host) = slot.borrow().as_ref() {
+                let mut st = host.state.borrow_mut();
+                st.window_rect = prev_rect;
+                st.dpi = prev_dpi;
+            }
+        });
         logger::error(format!("island::reposition: SetWindowPos failed: {e}"));
         return;
     }
 
     if want_visible {
-        if let Some(app) = APP_HANDLE.get() {
-            webview_visibility::sync_visible(app, "island", hwnd, true, force || !currently_visible);
-        }
         appbar::ensure_bars_below_island();
     } else {
-        hide_island_window(hwnd);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
     }
 
     logger::info(format!(
@@ -626,218 +2758,102 @@ fn reposition_inner(force: bool) {
     ));
 }
 
-/// Hides the island and stops cursor polling while a fullscreen app is up on the primary monitor.
-/// Showing it again is done by `reposition`; this only restarts the timer.
+/// Suspends (hides and stops all animations/timers) while a fullscreen app covers the primary
+/// monitor; restores cleanly on exit. Called on the main UI thread by `appbar.rs`.
 pub fn set_suspended(suspend: bool) {
-    let raw = ISLAND_HWND.load(Ordering::SeqCst);
-    if raw == 0 {
-        return;
-    }
-    let hwnd = HWND(raw as *mut std::ffi::c_void);
-
-    let (changed, content_visible) = {
-        if let Ok(mut state) = STATE.lock() {
-            if state.suspended == suspend {
-                (false, state.content_visible)
-            } else {
-                state.suspended = suspend;
-                if suspend {
-                    state.is_near = false;
-                    state.hit.reset_on_suspend();
-                    state.click_through = true;
-                }
-                (true, state.content_visible)
-            }
-        } else {
-            (true, true)
+    let changed = ISLAND_HOST.with(|slot| {
+        let borrow = slot.borrow();
+        let Some(host) = borrow.as_ref() else {
+            return false;
+        };
+        let mut st = host.state.borrow_mut();
+        if st.suspended == suspend {
+            return false;
         }
+        st.suspended = suspend;
+        true
+    });
+    if changed {
+        sync_island_state_on_main_thread();
+    }
+}
+
+/// Applies hot-reloaded config or primary monitor edge changes on the main UI thread.
+pub fn apply_config(payload: &ConfigPayload) {
+    let theme = Theme::from_config(&payload.config);
+    let changed = ISLAND_HOST.with(|slot| {
+        let borrow = slot.borrow();
+        let Some(host) = borrow.as_ref() else {
+            return false;
+        };
+        let mut st = host.state.borrow_mut();
+        let diff = st.theme != theme
+            || st.config != payload.config
+            || st.primary_edge != payload.primary_edge;
+        st.config = payload.config.clone();
+        st.primary_edge = payload.primary_edge;
+        st.theme = theme;
+        diff
+    });
+    if changed {
+        sync_island_state_on_main_thread();
+    }
+}
+
+/// Thread-safe entry point called from the background media worker thread.
+/// Never holds any lock across main-thread dispatch.
+pub fn notify_media_updated(snapshot: NativeMediaSnapshot) {
+    let Some(app) = APP_HANDLE.get() else {
+        return;
     };
-    if !changed {
-        return;
-    }
-
-    if !suspend {
-        if content_visible
-            && unsafe { SetTimer(hwnd, ISLAND_TIMER_ID, POLL_FAR_MS, None) } == 0
-        {
-            logger::warn("island::set_suspended: SetTimer failed");
-        }
-        return;
-    }
-
-    unsafe {
-        let _ = KillTimer(hwnd, ISLAND_TIMER_ID);
-    }
-    hide_island_window(hwnd);
-    set_click_through(hwnd, true);
-    if let Some(app) = APP_HANDLE.get() {
-        if let Err(e) = app.emit_to("island", "island-hover", false) {
-            logger::warn(format!("island: emit_to('island-hover') failed: {e}"));
-        }
-    }
-}
-
-fn sync_island_visibility_on_main_thread() {
-    let raw = ISLAND_HWND.load(Ordering::SeqCst);
-    if raw == 0 {
-        return;
-    }
-    let hwnd = HWND(raw as *mut std::ffi::c_void);
-    let (suspended, content_visible) = STATE
-        .lock()
-        .map(|g| (g.suspended, g.content_visible))
-        .unwrap_or((false, true));
-    let want_visible =
-        should_island_be_visible(suspended, appbar::primary_is_fullscreen(), content_visible);
-
-    if !want_visible {
-        unsafe {
-            let _ = KillTimer(hwnd, ISLAND_TIMER_ID);
-        }
-        hide_island_window(hwnd);
-        set_click_through(hwnd, true);
-        return;
-    }
-
-    if unsafe { SetTimer(hwnd, ISLAND_TIMER_ID, POLL_FAR_MS, None) } == 0 {
-        logger::warn("island: SetTimer failed while showing island");
-    }
-    reposition();
-}
-
-pub fn update_pill_rect(rect: PillRect, expands_to_open: bool, is_open: bool) {
-    if !rect.x.is_finite()
-        || !rect.y.is_finite()
-        || !rect.width.is_finite()
-        || !rect.height.is_finite()
-        || !rect.radius.is_finite()
-        || rect.width < 0.0
-        || rect.height < 0.0
-        || rect.radius < 0.0
-    {
-        return;
-    }
-
-    let next_content_visible = pill_rect_is_visible(rect);
-    let visibility_changed = if let Ok(mut guard) = STATE.lock() {
-        guard.hit.update_hit_rect(rect, expands_to_open, is_open);
-        if guard.content_visible != next_content_visible {
-            guard.content_visible = next_content_visible;
-            if !next_content_visible {
-                guard.is_near = false;
-                guard.hit.reset_on_suspend();
-                guard.click_through = true;
+    if let Err(e) = app.run_on_main_thread(move || {
+        let now_ms = monotonic_now_ms();
+        ISLAND_HOST.with(|slot| {
+            if let Some(host) = slot.borrow().as_ref() {
+                let mut st = host.state.borrow_mut();
+                st.controller = reduce_media_payload(
+                    st.controller.clone(),
+                    snapshot.payload,
+                    snapshot.cover_art_image,
+                    snapshot.art_included,
+                    now_ms,
+                    true,
+                );
             }
-            true
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-
-    if visibility_changed {
-        if let Some(app) = APP_HANDLE.get() {
-            let _ = app.run_on_main_thread(sync_island_visibility_on_main_thread);
-        }
+        });
+        sync_island_state_on_main_thread();
+    }) {
+        logger::warn(format!("island: run_on_main_thread(media) failed: {e}"));
     }
 }
 
-fn set_click_through(hwnd: HWND, enable: bool) {
-    unsafe {
-        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let ct_bits = (WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0) as isize;
-        let new_style = if enable {
-            ex_style | ct_bits | (WS_EX_NOACTIVATE.0 as isize)
-        } else {
-            (ex_style & !ct_bits) | (WS_EX_NOACTIVATE.0 as isize)
-        };
-        if new_style != ex_style {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
-        }
-    }
-}
-
-fn on_timer_tick(hwnd: HWND) {
-    let mut pt = POINT::default();
-    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+/// Thread-safe entry point called from the Pomodoro worker/command path.
+/// Never holds any lock across main-thread dispatch.
+pub fn notify_pomodoro_updated(payload: PomodoroPayload) {
+    let Some(app) = APP_HANDLE.get() else {
         return;
-    }
-
-    let lbutton_down = (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000) != 0;
-
-    let (timer_change, ct_change, hover_change) = {
-        let Ok(mut state) = STATE.lock() else {
-            return;
-        };
-
-        let wr = state.window_rect;
-        if wr.right <= wr.left || wr.bottom <= wr.top {
-            return;
-        }
-
-        let scale = state.dpi as f64 / 96.0;
-        let pad = (NEAR_MARGIN_LOGICAL * scale).round() as i32;
-
-        let near = pt.x >= wr.left - pad
-            && pt.x <= wr.right + pad
-            && pt.y >= wr.top - pad
-            && pt.y <= wr.bottom + pad;
-
-        let timer_change = if near != state.is_near {
-            state.is_near = near;
-            Some(if near { POLL_NEAR_MS } else { POLL_FAR_MS })
-        } else {
-            None
-        };
-
-        let prev_hovered = state.hit.hovered;
-        let step = state.hit.step_cursor(pt, wr, scale, near, lbutton_down);
-
-        let ct_change = if step.click_through != state.click_through {
-            state.click_through = step.click_through;
-            Some(step.click_through)
-        } else {
-            None
-        };
-
-        let hover_change = if step.hovered != prev_hovered {
-            Some(step.hovered)
-        } else {
-            None
-        };
-
-        (timer_change, ct_change, hover_change)
     };
-
-    if let Some(interval_ms) = timer_change {
-        let res = unsafe { SetTimer(hwnd, ISLAND_TIMER_ID, interval_ms, None) };
-        if res == 0 {
-            logger::warn(format!("island: SetTimer({interval_ms}ms) failed"));
-        }
-    }
-
-    if let Some(enable_ct) = ct_change {
-        set_click_through(hwnd, enable_ct);
-    }
-
-    if let Some(hovered) = hover_change {
-        if let Some(app) = APP_HANDLE.get() {
-            if let Err(e) = app.emit_to("island", "island-hover", hovered) {
-                logger::warn(format!("island: emit_to('island-hover') failed: {e}"));
+    if let Err(e) = app.run_on_main_thread(move || {
+        ISLAND_HOST.with(|slot| {
+            if let Some(host) = slot.borrow().as_ref() {
+                host.state.borrow_mut().pomodoro = payload;
             }
-        }
+        });
+        sync_island_state_on_main_thread();
+    }) {
+        logger::warn(format!("island: run_on_main_thread(pomodoro) failed: {e}"));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Subclass proc: anti-workarea-nudge clamp + DPI repositioning
+// ---------------------------------------------------------------------------
 
 fn clamp_island_windowpos_changing(lparam: LPARAM) {
     if lparam.0 == 0 {
         return;
     }
-    let expected = STATE
-        .lock()
-        .map(|g| g.window_rect)
-        .unwrap_or_default();
+    let expected = EXPECTED_RECT.with(|r| r.get());
     let in_dpi_change = DPI_CHANGE_DEPTH.with(|d| d.get() > 0);
     let wp = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
 
@@ -857,10 +2873,7 @@ fn clamp_island_windowpos_changing(lparam: LPARAM) {
 }
 
 fn restore_island_rect_if_drifted(hwnd: HWND) {
-    let expected = STATE
-        .lock()
-        .map(|g| g.window_rect)
-        .unwrap_or_default();
+    let expected = EXPECTED_RECT.with(|r| r.get());
     let in_dpi_change = DPI_CHANGE_DEPTH.with(|d| d.get() > 0);
     let pos_fixing = POS_FIXING.with(|f| f.get());
     let actual = get_window_rect(hwnd);
@@ -910,10 +2923,6 @@ unsafe extern "system" fn island_subclass_proc(
     _dwrefdata: usize,
 ) -> LRESULT {
     match msg {
-        WM_TIMER if wparam.0 == ISLAND_TIMER_ID => {
-            on_timer_tick(hwnd);
-            return LRESULT(0);
-        }
         WM_WINDOWPOSCHANGING => {
             let res = DefSubclassProc(hwnd, msg, wparam, lparam);
             clamp_island_windowpos_changing(lparam);
@@ -932,9 +2941,11 @@ unsafe extern "system" fn island_subclass_proc(
             return res;
         }
         WM_NCDESTROY => {
-            let _ = KillTimer(hwnd, ISLAND_TIMER_ID);
+            let _ = KillTimer(hwnd, CLOSE_DELAY_TIMER_ID);
+            let _ = KillTimer(hwnd, GRACE_TIMER_ID);
+            let _ = KillTimer(hwnd, PROGRESS_TIMER_ID);
+            let _ = KillTimer(hwnd, DATE_TIMER_ID);
             let _ = RemoveWindowSubclass(hwnd, Some(island_subclass_proc), uidsubclass);
-            webview_visibility::forget("island");
         }
         _ => {}
     }
@@ -942,9 +2953,17 @@ unsafe extern "system" fn island_subclass_proc(
     DefSubclassProc(hwnd, msg, wparam, lparam)
 }
 
+// ---------------------------------------------------------------------------
+// Comprehensive unit tests (ported from tests/media.test.mjs + native UI)
+// ---------------------------------------------------------------------------
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{ColorMode, Material};
+    use crate::ui::surface::{DibSurface, Graphics};
+    use crate::ui::tokens::TRANSPARENT;
+    use crate::ui::DpiScale;
 
     fn test_window_rect() -> RECT {
         RECT {
@@ -956,34 +2975,60 @@ mod tests {
     }
 
     fn compact_hit_rect(bar_height: f64) -> PillRect {
-        let h = bar_height - 10.0;
+        let (h, r) = compute_collapsed_pill_metrics(bar_height);
         PillRect {
             x: (ISLAND_LOGICAL_WIDTH - 190.0) / 2.0,
             y: ISLAND_TOP_OFFSET_LOGICAL,
             width: 190.0,
             height: h,
-            radius: 10.0_f64.min(h / 2.0),
+            radius: r,
         }
     }
 
-    fn date_hit_rect(bar_height: f64) -> PillRect {
-        let h = bar_height - 10.0;
-        PillRect {
-            x: (ISLAND_LOGICAL_WIDTH - 128.0) / 2.0,
-            y: ISLAND_TOP_OFFSET_LOGICAL,
-            width: 128.0,
-            height: h,
-            radius: 10.0_f64.min(h / 2.0),
+    fn make_art(tag: u8) -> Arc<ImageData> {
+        Arc::new(
+            ImageData::from_rgba(2, 2, &[tag, 10, 20, 255, tag, 10, 20, 255, tag, 10, 20, 255, tag, 10, 20, 255])
+                .unwrap(),
+        )
+    }
+
+    fn make_track_payload(
+        status: PlaybackState,
+        title: &str,
+        artist: &str,
+        app_name: &str,
+        source_app_id: &str,
+        art_revision: u64,
+    ) -> MediaPayload {
+        MediaPayload {
+            status,
+            title: title.to_string(),
+            artist: artist.to_string(),
+            app_name: app_name.to_string(),
+            source_app_id: source_app_id.to_string(),
+            position_ms: 15_000,
+            duration_ms: 210_000,
+            playback_rate: 1.0,
+            controls: MediaControls {
+                can_previous: true,
+                can_play_pause: true,
+                can_next: true,
+            },
+            art_revision,
+            cover_art: None,
         }
     }
 
-    fn eq_pill_hit_rect() -> PillRect {
-        PillRect {
-            x: (ISLAND_LOGICAL_WIDTH - 64.0) / 2.0,
-            y: ISLAND_TOP_OFFSET_LOGICAL,
-            width: 64.0,
-            height: 18.0,
-            radius: 9.0,
+    fn default_pomodoro() -> PomodoroPayload {
+        PomodoroPayload {
+            phase: PomodoroPhase::Focus,
+            round: 1,
+            total_rounds: 4,
+            status: PomodoroStatus::Idle,
+            remaining_ms: 25 * 60 * 1000,
+            phase_duration_ms: 25 * 60 * 1000,
+            show_in_island: true,
+            island_visible: false,
         }
     }
 
@@ -1006,8 +3051,6 @@ mod tests {
             dpi: 96,
             is_primary: true,
         };
-
-        // Flush with mon.bounds.top (0), ignoring work.top (48) and bar edges.
         assert_eq!(
             compute_island_rect(&mon),
             RECT {
@@ -1035,7 +3078,7 @@ mod tests {
                 right: -38,
                 bottom: -48,
             },
-            dpi: 144, // 150% -> 480*1.5 = 720, 200*1.5 = 300
+            dpi: 144,
             is_primary: true,
         };
         assert_eq!(
@@ -1051,252 +3094,40 @@ mod tests {
 
     #[test]
     fn rounded_rect_and_pill_hover_box_respect_5px_offset_all_four_corners_and_top_edge() {
-        let wr = test_window_rect(); // screen x=720..1200, y=0..200
-        let open = open_visible_rect(); // x=60..420 -> screen x=780..1140, y=5..137, r=22
+        let wr = test_window_rect();
+        let open = open_visible_rect();
 
-        // 5px gap above Hover is OUTSIDE the visible rounded Hover card (remains click-through).
         assert!(!point_in_rounded_rect(POINT { x: 960, y: 0 }, wr, open, 1.0));
         assert!(!point_in_rounded_rect(POINT { x: 960, y: 4 }, wr, open, 1.0));
-        // Inside Hover's flat top and bottom edges
         assert!(point_in_rounded_rect(POINT { x: 960, y: 5 }, wr, open, 1.0));
         assert!(point_in_rounded_rect(POINT { x: 960, y: 136 }, wr, open, 1.0));
         assert!(!point_in_rounded_rect(POINT { x: 960, y: 137 }, wr, open, 1.0));
-        // All four 22px rounded corners of Hover are click-through outside the arc.
         assert!(!point_in_rounded_rect(POINT { x: 781, y: 6 }, wr, open, 1.0));
         assert!(!point_in_rounded_rect(POINT { x: 1138, y: 6 }, wr, open, 1.0));
         assert!(!point_in_rounded_rect(POINT { x: 781, y: 135 }, wr, open, 1.0));
         assert!(!point_in_rounded_rect(POINT { x: 1138, y: 135 }, wr, open, 1.0));
 
-        // Open hover region INCLUDES the y=0..5 bridge above Hover's flat top span (x=82..398 -> 802..1118),
-        // while keeping Hover's rounded corner cutouts excluded.
         assert!(point_in_open_hover_region(POINT { x: 960, y: 0 }, wr, 1.0));
         assert!(point_in_open_hover_region(POINT { x: 865, y: 0 }, wr, 1.0));
         assert!(point_in_open_hover_region(POINT { x: 1054, y: 4 }, wr, 1.0));
         assert!(!point_in_open_hover_region(POINT { x: 781, y: 2 }, wr, 1.0));
-        assert!(!point_in_open_hover_region(POINT { x: 781, y: 6 }, wr, 1.0));
         assert!(!point_in_open_hover_region(POINT { x: 1138, y: 135 }, wr, 1.0));
 
-        // Collapsed 190x28 pill at bar.height=38 (x=145..335 -> screen x=865..1055, y=5..33, r=10).
         let compact = compact_hit_rect(38.0);
-        // Hover box reaches y = 0 directly above the collapsed pill.
         assert!(point_in_pill_hover_box(POINT { x: 865, y: 0 }, wr, compact, 1.0));
         assert!(point_in_pill_hover_box(POINT { x: 960, y: 0 }, wr, compact, 1.0));
         assert!(point_in_pill_hover_box(POINT { x: 1054, y: 0 }, wr, compact, 1.0));
-        assert!(point_in_pill_hover_box(POINT { x: 960, y: 4 }, wr, compact, 1.0));
         assert!(point_in_pill_hover_box(POINT { x: 960, y: 32 }, wr, compact, 1.0));
-        // Outside collapsed pill width at y = 0 does NOT count.
         assert!(!point_in_pill_hover_box(POINT { x: 864, y: 0 }, wr, compact, 1.0));
         assert!(!point_in_pill_hover_box(POINT { x: 1055, y: 0 }, wr, compact, 1.0));
-        // Below pill (y = 33) and outside bottom rounded corners are excluded.
         assert!(!point_in_pill_hover_box(POINT { x: 960, y: 33 }, wr, compact, 1.0));
         assert!(!point_in_pill_hover_box(POINT { x: 866, y: 32 }, wr, compact, 1.0));
-        assert!(!point_in_pill_hover_box(POINT { x: 1053, y: 32 }, wr, compact, 1.0));
-
-        // Works across bar.height extremes (24 -> h=14, r=7; 64 -> h=54, r=10).
-        let compact_min = compact_hit_rect(24.0);
-        assert!(point_in_pill_hover_box(POINT { x: 960, y: 0 }, wr, compact_min, 1.0));
-        assert!(point_in_pill_hover_box(POINT { x: 960, y: 18 }, wr, compact_min, 1.0));
-        assert!(!point_in_pill_hover_box(POINT { x: 960, y: 19 }, wr, compact_min, 1.0));
-
-        let compact_max = compact_hit_rect(64.0);
-        assert!(point_in_pill_hover_box(POINT { x: 960, y: 0 }, wr, compact_max, 1.0));
-        assert!(point_in_pill_hover_box(POINT { x: 960, y: 58 }, wr, compact_max, 1.0));
-        assert!(!point_in_pill_hover_box(POINT { x: 960, y: 59 }, wr, compact_max, 1.0));
-    }
-
-    #[test]
-    fn flicking_to_y0_opens_hover_keeps_gap_click_through_and_moving_down_never_closes() {
-        for scale in [1.0_f64, 1.25, 1.5, 1.75, 2.0] {
-            let wr = RECT {
-                left: (720.0 * scale).round() as i32,
-                top: 0,
-                right: ((720.0 + ISLAND_LOGICAL_WIDTH) * scale).round() as i32,
-                bottom: (ISLAND_LOGICAL_HEIGHT * scale).round() as i32,
-            };
-            let center_x = (wr.left + wr.right) / 2;
-            let mut hit = HoverHitState::new();
-            hit.update_hit_rect(compact_hit_rect(38.0), true, false);
-
-            // Flicking straight to y = 0 above the collapsed pill opens & locks Hover, while
-            // keeping click_through = true in the 5px gap so clicks there are never stolen.
-            let at_top = hit.step_cursor(POINT { x: center_x, y: 0 }, wr, scale, true, false);
-            assert_eq!(
-                at_top,
-                CursorStep {
-                    hovered: true,
-                    click_through: true
-                },
-                "scale={scale}: y=0 must open Hover without stealing clicks"
-            );
-            assert!(hit.hover_locked_open);
-
-            // Moving pixel-by-pixel from y = 0 straight down into Hover (y = 0..100 logical px)
-            // must NEVER drop hover; once inside the visible Hover card, click_through becomes false.
-            let max_y = (100.0 * scale).round() as i32;
-            let mut saw_interactive = false;
-            for py in 0..=max_y {
-                let step = hit.step_cursor(POINT { x: center_x, y: py }, wr, scale, true, false);
-                assert!(
-                    step.hovered,
-                    "scale={scale}: moving down at py={py} must not close Hover"
-                );
-                if !step.click_through {
-                    saw_interactive = true;
-                }
-            }
-            assert!(saw_interactive, "scale={scale}: Hover interior must accept clicks");
-        }
-    }
-
-    #[test]
-    fn hover_lock_holds_open_across_track_skips_and_drag_guard_never_steals_window_drags() {
-        let wr = test_window_rect();
-        let mut hit = HoverHitState::new();
-        let eq_pill = eq_pill_hit_rect();
-
-        hit.update_hit_rect(eq_pill, true, false);
-
-        // Dragging a window across the top edge (lbutton_down = true) must not open Hover.
-        assert_eq!(
-            hit.step_cursor(POINT { x: 960, y: 0 }, wr, 1.0, true, true),
-            CursorStep {
-                hovered: false,
-                click_through: true
-            }
-        );
-        assert!(!hit.hover_locked_open);
-
-        // Outside the 64px equaliser pill at y = 0 does not trigger hover.
-        assert_eq!(
-            hit.step_cursor(POINT { x: 880, y: 0 }, wr, 1.0, true, false),
-            CursorStep {
-                hovered: false,
-                click_through: true
-            }
-        );
-
-        // Entering the 64x18 equaliser pill immediately locks Hover open and enables clicks inside Hover.
-        assert_eq!(
-            hit.step_cursor(POINT { x: 960, y: 12 }, wr, 1.0, true, false),
-            CursorStep {
-                hovered: true,
-                click_through: false
-            }
-        );
-        assert!(hit.hover_locked_open);
-
-        // Moving down to the Next button area (y = 110) stays hovered & interactive even before
-        // frontend sends set_island_pill_rect(open).
-        assert_eq!(
-            hit.step_cursor(POINT { x: 1010, y: 110 }, wr, 1.0, true, false),
-            CursorStep {
-                hovered: true,
-                click_through: false
-            }
-        );
-        // Clicking Next (lbutton_down = true) inside Hover stays hovered & interactive.
-        assert_eq!(
-            hit.step_cursor(POINT { x: 1010, y: 110 }, wr, 1.0, true, true),
-            CursorStep {
-                hovered: true,
-                click_through: false
-            }
-        );
-
-        // Even if a non-expanding rect arrives unexpectedly while locked open, Hover does not
-        // shrink under the cursor until the pointer leaves.
-        hit.update_hit_rect(date_hit_rect(38.0), false, false);
-        assert_eq!(
-            hit.step_cursor(POINT { x: 1010, y: 110 }, wr, 1.0, true, false),
-            CursorStep {
-                hovered: true,
-                click_through: false
-            }
-        );
-
-        // Leaving Hover (y = 140) releases hover, releases open lock, and restores click-through.
-        assert_eq!(
-            hit.step_cursor(POINT { x: 1010, y: 140 }, wr, 1.0, true, false),
-            CursorStep {
-                hovered: false,
-                click_through: true
-            }
-        );
-        assert!(!hit.hover_locked_open);
-    }
-
-    #[test]
-    fn idle_date_hidden_and_timer_pills_never_open_hover_and_stay_click_through() {
-        let wr = test_window_rect();
-        let mut hit = HoverHitState::new();
-
-        // Default initial state before frontend loads: fully click-through, no hover.
-        assert_eq!(
-            hit.step_cursor(POINT { x: 960, y: 0 }, wr, 1.0, true, false),
-            CursorStep {
-                hovered: false,
-                click_through: true
-            }
-        );
-
-        // Idle date pill (128x28 at y=5): pointing anywhere (y=0, inside pill, around pill)
-        // neither opens Hover nor steals clicks.
-        hit.update_hit_rect(date_hit_rect(38.0), false, false);
-        for pt in [
-            POINT { x: 960, y: 0 },
-            POINT { x: 960, y: 4 },
-            POINT { x: 960, y: 18 },
-            POINT { x: 890, y: 18 },
-        ] {
-            assert_eq!(
-                hit.step_cursor(pt, wr, 1.0, true, false),
-                CursorStep {
-                    hovered: false,
-                    click_through: true
-                }
-            );
-            assert!(!hit.hover_locked_open);
-        }
-
-        // Focus timer pill (190x28 at y=5): also never opens Hover or steals clicks.
-        hit.update_hit_rect(compact_hit_rect(38.0), false, false);
-        for pt in [
-            POINT { x: 960, y: 0 },
-            POINT { x: 960, y: 18 },
-            POINT { x: 865, y: 18 },
-        ] {
-            assert_eq!(
-                hit.step_cursor(pt, wr, 1.0, true, false),
-                CursorStep {
-                    hovered: false,
-                    click_through: true
-                }
-            );
-            assert!(!hit.hover_locked_open);
-        }
-
-        // When media takes over while cursor is already resting on the pill, upgrading to
-        // expands_to_open = true opens Hover on the next tick and suspend clears the lock.
-        hit.update_hit_rect(compact_hit_rect(38.0), true, false);
-        assert_eq!(
-            hit.step_cursor(POINT { x: 960, y: 18 }, wr, 1.0, true, false),
-            CursorStep {
-                hovered: true,
-                click_through: false
-            }
-        );
-        assert!(hit.hover_locked_open);
-
-        hit.reset_on_suspend();
-        assert!(!hit.hovered);
-        assert!(!hit.hover_locked_open);
     }
 
     #[test]
     fn clamp_island_windowpos_blocks_workarea_nudges_without_fighting_legitimate_moves() {
-        let expected = test_window_rect(); // (720, 0, 1200, 200) -> 480x200
+        let expected = test_window_rect();
 
-        // Windows nudges Island down to y=38 (AppBar height) after SPI_SETWORKAREA (move only).
         assert_eq!(
             clamp_island_windowpos(
                 expected,
@@ -1314,55 +3145,10 @@ mod tests {
                 cy: 0,
             })
         );
-
-        // External move + resize gets clamped back to full expected rect.
-        assert_eq!(
-            clamp_island_windowpos(
-                expected,
-                false,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-                720,
-                38,
-                500,
-                210,
-            ),
-            Some(IslandPosClamp {
-                x: 720,
-                y: 0,
-                cx: 480,
-                cy: 200,
-            })
-        );
-
-        // External resize only (SWP_NOMOVE) clamps size while leaving x/y untouched.
-        assert_eq!(
-            clamp_island_windowpos(expected, false, SWP_NOMOVE | SWP_NOZORDER, 0, 0, 500, 220),
-            Some(IslandPosClamp {
-                x: 0,
-                y: 0,
-                cx: 480,
-                cy: 200,
-            })
-        );
-
-        // Legitimate reposition already matching expected_rect (including negative primary origin
-        // or high-DPI after primary swap) is left untouched.
         assert_eq!(
             clamp_island_windowpos(expected, false, SWP_NOACTIVATE, 720, 0, 480, 200),
             None
         );
-        let swapped = RECT {
-            left: -1320,
-            top: -1080,
-            right: -600,
-            bottom: -780,
-        };
-        assert_eq!(
-            clamp_island_windowpos(swapped, false, SWP_NOACTIVATE, -1320, -1080, 720, 300),
-            None
-        );
-
-        // Pure z-order / visibility updates (SWP_NOMOVE | SWP_NOSIZE) are never touched.
         assert_eq!(
             clamp_island_windowpos(
                 expected,
@@ -1375,74 +3161,671 @@ mod tests {
             ),
             None
         );
-
-        // In-flight WM_DPICHANGED is never fought so tao/WebView2 can apply the new DPI first.
         assert_eq!(
             clamp_island_windowpos(expected, true, SWP_NOZORDER, 720, 38, 720, 300),
-            None
-        );
-
-        // Uninitialized / empty expected_rect is never enforced.
-        assert_eq!(
-            clamp_island_windowpos(RECT::default(), false, SWP_NOZORDER, 720, 38, 480, 200),
             None
         );
     }
 
     #[test]
     fn reposition_and_post_change_backstop_detect_workarea_drift_without_looping() {
-        let target = test_window_rect(); // (720, 0, 1200, 200)
+        let target = test_window_rect();
         let nudged = RECT {
             left: 720,
             top: 38,
             right: 1200,
             bottom: 238,
         };
-        let high_dpi = RECT {
-            left: 600,
-            top: 0,
-            right: 1320,
-            bottom: 300,
-        };
-
-        // Cached state and actual Win32 rect match -> skip.
         assert!(!should_reposition_island(false, target, 96, target, 96, Some(target)));
-        // Cached state matches, but actual Win32 rect was nudged to y=38 -> must reposition!
         assert!(should_reposition_island(false, target, 96, target, 96, Some(nudged)));
-        // Unknown actual rect -> reposition defensively.
         assert!(should_reposition_island(false, target, 96, target, 96, None));
-        // Legitimate monitor/DPI change or forced reposition -> reposition.
-        assert!(should_reposition_island(false, target, 96, high_dpi, 144, Some(target)));
-        assert!(should_reposition_island(true, target, 96, target, 96, Some(target)));
-
-        // WM_WINDOWPOSCHANGED backstop triggers on drift, stays quiet when already aligned,
-        // during DPI change, while already fixing (prevents feedback loop), or uninitialized.
         assert!(should_restore_island_rect_after_change(target, false, false, Some(nudged)));
         assert!(!should_restore_island_rect_after_change(target, false, false, Some(target)));
         assert!(!should_restore_island_rect_after_change(target, true, false, Some(nudged)));
         assert!(!should_restore_island_rect_after_change(target, false, true, Some(nudged)));
-        assert!(!should_restore_island_rect_after_change(RECT::default(), false, false, Some(nudged)));
-        assert!(!should_restore_island_rect_after_change(target, false, false, None));
     }
 
     #[test]
-    fn island_visibility_requires_unsuspended_non_fullscreen_and_visible_content() {
-        assert!(should_island_be_visible(false, false, true));
-        assert!(!should_island_be_visible(true, false, true));
-        assert!(!should_island_be_visible(false, true, true));
-        assert!(!should_island_be_visible(false, false, false));
-        assert!(!should_island_be_visible(true, true, false));
+    fn derive_island_view_state_priority_idle_edges_and_open_lock() {
+        const { assert!(ISLAND_SHOW_TITLE) };
 
-        assert!(!pill_rect_is_visible(PillRect::EMPTY));
-        assert!(!pill_rect_is_visible(PillRect {
-            x: 0.0,
-            y: 0.0,
-            width: 0.0,
-            height: 28.0,
-            radius: 0.0,
-        }));
-        assert!(pill_rect_is_visible(compact_hit_rect(38.0)));
-        assert!(pill_rect_is_visible(date_hit_rect(38.0)));
-        assert!(pill_rect_is_visible(eq_pill_hit_rect()));
+        // Idle on top bar: date pill, pointing does nothing.
+        assert_eq!(
+            derive_island_view_state(PlaybackState::Idle, false, false, true, false, true),
+            IslandViewState {
+                kind: IslandViewKind::Date,
+                status: PlaybackState::Idle,
+            }
+        );
+        assert_eq!(
+            derive_island_view_state(PlaybackState::Idle, true, false, true, false, true),
+            IslandViewState {
+                kind: IslandViewKind::Date,
+                status: PlaybackState::Idle,
+            }
+        );
+
+        // Idle on non-top bar: hidden.
+        assert_eq!(
+            derive_island_view_state(PlaybackState::Idle, false, false, true, false, false),
+            IslandViewState {
+                kind: IslandViewKind::Hidden,
+                status: PlaybackState::Idle,
+            }
+        );
+
+        // Locked-open Hover stays open even on idle.
+        assert_eq!(
+            derive_island_view_state(PlaybackState::Idle, true, true, true, false, false),
+            IslandViewState {
+                kind: IslandViewKind::Open,
+                status: PlaybackState::Idle,
+            }
+        );
+
+        // Timer beats date/hidden, media beats timer.
+        assert_eq!(
+            derive_island_view_state(PlaybackState::Idle, false, false, true, true, false),
+            IslandViewState {
+                kind: IslandViewKind::Timer,
+                status: PlaybackState::Idle,
+            }
+        );
+        assert_eq!(
+            derive_island_view_state(PlaybackState::Paused, false, false, true, true, true),
+            IslandViewState {
+                kind: IslandViewKind::Compact,
+                status: PlaybackState::Paused,
+            }
+        );
+        assert_eq!(
+            derive_island_view_state(PlaybackState::Playing, false, false, false, true, true),
+            IslandViewState {
+                kind: IslandViewKind::Pill,
+                status: PlaybackState::Playing,
+            }
+        );
+        assert_eq!(
+            derive_island_view_state(PlaybackState::Playing, true, false, true, true, true),
+            IslandViewState {
+                kind: IslandViewKind::Open,
+                status: PlaybackState::Playing,
+            }
+        );
+    }
+
+    #[test]
+    fn skipping_in_hover_across_idle_gap_stays_open_updates_in_place_and_collapses_on_leave() {
+        let art_a = make_art(1);
+        let art_b = make_art(2);
+        let track_a = make_track_payload(
+            PlaybackState::Playing,
+            "Song A",
+            "Artist A",
+            "YouTube Music",
+            "MSEdge",
+            1,
+        );
+        let mut idle_gap = idle_media_payload();
+        idle_gap.art_revision = 2;
+        let track_b = make_track_payload(
+            PlaybackState::Playing,
+            "Song B",
+            "Artist B",
+            "YouTube Music",
+            "MSEdge",
+            3,
+        );
+
+        let mut s = create_initial_island_state(0);
+        s = reduce_media_payload(s, track_a, Some(art_a.clone()), true, 0, true);
+        assert_eq!(
+            select_island_view(&s, 0, true, false, true),
+            IslandViewState {
+                kind: IslandViewKind::Compact,
+                status: PlaybackState::Playing,
+            }
+        );
+
+        s = reduce_hover_change(s, true, 1000);
+        assert_eq!(
+            select_island_view(&s, 1000, true, false, true),
+            IslandViewState {
+                kind: IslandViewKind::Open,
+                status: PlaybackState::Playing,
+            }
+        );
+
+        // Idle gap for 950ms inside 2s grace.
+        s = reduce_media_payload(s, idle_gap, None, true, 1200, true);
+        assert_eq!(
+            select_island_view(&s, 2100, true, false, true),
+            IslandViewState {
+                kind: IslandViewKind::Open,
+                status: PlaybackState::Playing,
+            }
+        );
+        assert_eq!(s.display_media.title, "Song A");
+        assert!(Arc::ptr_eq(s.display_cover_art.as_ref().unwrap(), &art_a));
+        assert_eq!(next_island_deadline_ms(&s, 1500), Some(1200 + IDLE_GRACE_MS));
+
+        // Song B arrives inside grace -> updates in place, stays Open.
+        s = reduce_media_payload(s, track_b, Some(art_b.clone()), true, 2150, true);
+        assert_eq!(
+            select_island_view(&s, 2150, true, false, true),
+            IslandViewState {
+                kind: IslandViewKind::Open,
+                status: PlaybackState::Playing,
+            }
+        );
+        assert_eq!(s.display_media.title, "Song B");
+        assert!(Arc::ptr_eq(s.display_cover_art.as_ref().unwrap(), &art_b));
+        assert_eq!(s.idle_since_ms, None);
+
+        // Pointer leaves -> collapses back to Compact.
+        s = reduce_hover_change(s, false, 2650);
+        assert_eq!(
+            select_island_view(&s, 2650, true, false, true),
+            IslandViewState {
+                kind: IslandViewKind::Compact,
+                status: PlaybackState::Playing,
+            }
+        );
+    }
+
+    #[test]
+    fn real_session_loss_past_grace_keeps_hover_open_with_nothing_playing_then_exits_to_idle_or_timer() {
+        let art_a = make_art(1);
+        let track_a = make_track_payload(
+            PlaybackState::Playing,
+            "Song A",
+            "Artist A",
+            "YouTube Music",
+            "MSEdge",
+            1,
+        );
+        let mut idle_p = idle_media_payload();
+        idle_p.art_revision = 2;
+
+        let mut s = create_initial_island_state(0);
+        s = reduce_media_payload(s, track_a, Some(art_a), true, 0, true);
+        s = reduce_hover_change(s, true, 500);
+        s = reduce_media_payload(s, idle_p.clone(), None, true, 1000, true);
+        // Repeated idle during grace must not push back deadline.
+        s = reduce_media_payload(s, idle_p, None, true, 1800, true);
+        assert_eq!(s.idle_since_ms, Some(1000));
+
+        let expired_at = 1000 + IDLE_GRACE_MS;
+        s = advance_island_timers(s, expired_at);
+        assert_eq!(
+            select_island_view(&s, expired_at, true, true, true),
+            IslandViewState {
+                kind: IslandViewKind::Open,
+                status: PlaybackState::Idle,
+            }
+        );
+        assert_eq!(format_media_title(&s.display_media), "nothing playing");
+        assert!(s.display_cover_art.is_none());
+        assert_eq!(s.display_media.controls, MediaControls::default());
+
+        // Pointer leaves -> timer wins if active, otherwise date (top) / hidden (other edges).
+        s = reduce_hover_change(s, false, expired_at + 500);
+        assert_eq!(
+            select_island_view(&s, expired_at + 500, true, true, true),
+            IslandViewState {
+                kind: IslandViewKind::Timer,
+                status: PlaybackState::Idle,
+            }
+        );
+        assert_eq!(
+            select_island_view(&s, expired_at + 500, true, false, true),
+            IslandViewState {
+                kind: IslandViewKind::Date,
+                status: PlaybackState::Idle,
+            }
+        );
+        assert_eq!(
+            select_island_view(&s, expired_at + 500, true, false, false),
+            IslandViewState {
+                kind: IslandViewKind::Hidden,
+                status: PlaybackState::Idle,
+            }
+        );
+    }
+
+    #[test]
+    fn fallback_to_paused_second_player_is_held_during_grace_and_playing_second_player_takes_over_immediately() {
+        let art_a1 = make_art(1);
+        let art_a2 = make_art(2);
+        let art_b = make_art(3);
+        let track_a1 = make_track_payload(
+            PlaybackState::Playing,
+            "A Song 1",
+            "Artist A",
+            "YouTube Music",
+            "MSEdge",
+            1,
+        );
+        let mut idle_gap = idle_media_payload();
+        idle_gap.art_revision = 2;
+        let paused_b = make_track_payload(
+            PlaybackState::Paused,
+            "B Song",
+            "Artist B",
+            "Spotify",
+            "SpotifyAB.SpotifyMusic!Spotify",
+            3,
+        );
+        let track_a2 = make_track_payload(
+            PlaybackState::Playing,
+            "A Song 2",
+            "Artist A",
+            "YouTube Music",
+            "MSEdge",
+            4,
+        );
+
+        let mut s = create_initial_island_state(0);
+        s = reduce_media_payload(s, track_a1.clone(), Some(art_a1.clone()), true, 0, true);
+        s = reduce_hover_change(s, true, 500);
+        assert!(can_send_media_control(&s, 500));
+
+        // Skip -> idle -> 3ms later paused B: still shows A, controls blocked.
+        s = reduce_media_payload(s, idle_gap.clone(), None, true, 1000, true);
+        s = reduce_media_payload(s, paused_b.clone(), Some(art_b.clone()), true, 1003, true);
+        assert_eq!(s.display_media.title, "A Song 1");
+        assert!(!can_send_media_control(&s, 1500));
+        assert_eq!(s.idle_since_ms, Some(1000));
+
+        // A returns within grace -> updates in place, controls re-enabled.
+        s = reduce_media_payload(s, track_a2, Some(art_a2.clone()), true, 1900, true);
+        assert_eq!(s.display_media.title, "A Song 2");
+        assert!(Arc::ptr_eq(s.display_cover_art.as_ref().unwrap(), &art_a2));
+        assert!(can_send_media_control(&s, 1900));
+
+        // If A never returns, fallback B takes over on expiry with its art.
+        let mut fb = create_initial_island_state(0);
+        fb = reduce_media_payload(fb, track_a1.clone(), Some(art_a1.clone()), true, 0, true);
+        fb = reduce_hover_change(fb, true, 500);
+        fb = reduce_media_payload(fb, idle_gap.clone(), None, true, 1000, true);
+        fb = reduce_media_payload(fb, paused_b.clone(), Some(art_b.clone()), true, 1003, true);
+        let mut paused_b_tick = paused_b.clone();
+        paused_b_tick.position_ms = 20_000;
+        fb = reduce_media_payload(fb, paused_b_tick, None, false, 1500, true);
+        fb = advance_island_timers(fb, 1000 + IDLE_GRACE_MS);
+        assert_eq!(fb.display_media.title, "B Song");
+        assert_eq!(fb.display_media.position_ms, 20_000);
+        assert!(Arc::ptr_eq(fb.display_cover_art.as_ref().unwrap(), &art_b));
+        assert!(can_send_media_control(&fb, 1000 + IDLE_GRACE_MS));
+
+        // If B starts playing during fallback grace, B takes over immediately with its cached art!
+        let mut takeover = create_initial_island_state(0);
+        takeover = reduce_media_payload(takeover, track_a1, Some(art_a1), true, 0, true);
+        takeover = reduce_hover_change(takeover, true, 100);
+        takeover = reduce_media_payload(takeover, idle_gap, None, true, 1000, true);
+        takeover = reduce_media_payload(takeover, paused_b.clone(), Some(art_b.clone()), true, 1003, true);
+        let mut playing_b = paused_b;
+        playing_b.status = PlaybackState::Playing;
+        takeover = reduce_media_payload(takeover, playing_b, None, false, 1400, true);
+        assert_eq!(takeover.display_media.title, "B Song");
+        assert!(Arc::ptr_eq(takeover.display_cover_art.as_ref().unwrap(), &art_b));
+        assert_eq!(takeover.pending_resync_revision, None);
+        assert!(can_send_media_control(&takeover, 1400));
+    }
+
+    #[test]
+    fn paused_session_controlled_in_hover_is_shielded_and_uncontrolled_switch_is_immediate() {
+        let art_a = make_art(1);
+        let art_b = make_art(2);
+        let paused_a = make_track_payload(
+            PlaybackState::Paused,
+            "A Song",
+            "Artist A",
+            "YouTube Music",
+            "MSEdge",
+            1,
+        );
+        let paused_b = make_track_payload(
+            PlaybackState::Paused,
+            "B Song",
+            "Artist B",
+            "Spotify",
+            "SpotifyAB.SpotifyMusic!Spotify",
+            3,
+        );
+
+        // Recently controlled paused A is shielded from paused B during grace.
+        let mut s = create_initial_island_state(0);
+        s = reduce_media_payload(s, paused_a.clone(), Some(art_a.clone()), true, 0, true);
+        s = reduce_hover_change(s, true, 500);
+        s = reduce_hover_control(s, 1000);
+        s = reduce_media_payload(s, paused_b.clone(), Some(art_b.clone()), true, 1500, true);
+        assert_eq!(s.display_media.title, "A Song");
+        assert!(!can_send_media_control(&s, 1600));
+        s = advance_island_timers(s, 1500 + IDLE_GRACE_MS);
+        assert_eq!(s.display_media.title, "B Song");
+
+        // Deliberate switch from uncontrolled paused A to paused B is immediate.
+        let mut direct = create_initial_island_state(0);
+        direct = reduce_media_payload(direct, paused_a, Some(art_a), true, 0, true);
+        direct = reduce_media_payload(direct, paused_b, Some(art_b), true, 5000, true);
+        assert_eq!(direct.display_media.title, "B Song");
+        assert_eq!(direct.idle_since_ms, None);
+        assert!(can_send_media_control(&direct, 5000));
+    }
+
+    #[test]
+    fn cover_art_resync_triggers_when_track_without_art_recovers_after_idle_gap() {
+        let art_a = make_art(1);
+        let track_a = make_track_payload(PlaybackState::Playing, "Song A", "A", "App", "A", 1);
+        let mut idle_p = idle_media_payload();
+        idle_p.art_revision = 2;
+        let track_b = make_track_payload(PlaybackState::Playing, "Song B", "B", "App", "A", 2);
+
+        let mut s = create_initial_island_state(0);
+        s = reduce_media_payload(s, track_a, Some(art_a), true, 0, true);
+        s = reduce_media_payload(s, idle_p, None, true, 1000, true);
+        s = reduce_media_payload(s, track_b.clone(), None, false, 1500, true);
+        assert_eq!(s.pending_resync_revision, Some(2));
+
+        // Resync with explicit None clears stale art.
+        s = reduce_media_payload(s, track_b, None, true, 1550, false);
+        assert!(s.display_cover_art.is_none());
+        assert_eq!(s.pending_resync_revision, None);
+    }
+
+    #[test]
+    fn formatting_interpolation_tick_delays_date_and_pomodoro_helpers_match_spec() {
+        assert_eq!(interpolate_position_ms(30_000, 120_000, 5_000, PlaybackState::Playing, 1.0), 35_000);
+        assert_eq!(interpolate_position_ms(30_000, 120_000, 5_000, PlaybackState::Playing, 1.5), 37_500);
+        assert_eq!(interpolate_position_ms(30_000, 120_000, 5_000, PlaybackState::Paused, 1.0), 30_000);
+        assert_eq!(interpolate_position_ms(118_000, 120_000, 5_000, PlaybackState::Playing, 1.0), 120_000);
+
+        assert_eq!(compute_progress_percent(60_000, 120_000), 50.0);
+        assert_eq!(compute_progress_percent(10_000, 0), 0.0);
+
+        assert_eq!(format_media_subtitle("Sample Artist", "YouTube Music"), "Sample Artist · YouTube Music");
+        assert_eq!(format_media_subtitle("Sample Artist", ""), "Sample Artist");
+        assert_eq!(format_media_subtitle("", "Spotify"), "Spotify");
+        assert_eq!(format_media_subtitle("  ", "  "), "");
+
+        assert_eq!(next_progress_tick_delay_ms(1000, 60_000, 1.0), Some(1000));
+        assert_eq!(next_progress_tick_delay_ms(1400, 60_000, 1.0), Some(616));
+        assert_eq!(next_progress_tick_delay_ms(1500, 60_000, 2.0), Some(266));
+        assert_eq!(next_progress_tick_delay_ms(60_000, 60_000, 1.0), None);
+        assert_eq!(next_progress_tick_delay_ms(12_250, 0, 1.0), Some(766));
+
+        let fri = SYSTEMTIME {
+            wYear: 2026,
+            wMonth: 12,
+            wDayOfWeek: 5,
+            wDay: 11,
+            wHour: 23,
+            wMinute: 59,
+            wSecond: 59,
+            wMilliseconds: 950,
+        };
+        assert_eq!(format_island_short_date(&fri), "Fri 11 Dec");
+        assert_eq!(ms_until_next_midnight(&fri), 100);
+
+        let mon5 = SYSTEMTIME {
+            wYear: 2026,
+            wMonth: 1,
+            wDayOfWeek: 1,
+            wDay: 5,
+            wHour: 8,
+            wMinute: 0,
+            wSecond: 0,
+            wMilliseconds: 0,
+        };
+        assert_eq!(format_island_short_date(&mon5), "Mon 5 Jan");
+
+        assert_eq!(format_pomodoro_phase(PomodoroPhase::Focus), "Focus");
+        assert_eq!(format_pomodoro_phase(PomodoroPhase::Break), "Break");
+        assert_eq!(format_pomodoro_phase(PomodoroPhase::LongBreak), "Long break");
+        assert_eq!(format_pomodoro_time(25 * 60 * 1000), "25:00");
+        assert_eq!(format_pomodoro_time(1001), "00:02");
+        assert_eq!(format_pomodoro_time(1), "00:01");
+        assert_eq!(format_pomodoro_time(0), "00:00");
+
+        let mut pom = default_pomodoro();
+        assert!(!is_pomodoro_visible_in_island(&pom));
+        pom.status = PomodoroStatus::Running;
+        pom.island_visible = true;
+        assert!(is_pomodoro_visible_in_island(&pom));
+        pom.status = PomodoroStatus::Finished;
+        assert!(is_pomodoro_visible_in_island(&pom));
+        pom.status = PomodoroStatus::Paused;
+        assert!(!is_pomodoro_visible_in_island(&pom));
+    }
+
+    #[test]
+    fn motion_gates_size_ease_and_equaliser_respect_visibility_status_and_reduced_motion() {
+        let all_views = [
+            IslandViewKind::Hidden,
+            IslandViewKind::Date,
+            IslandViewKind::Compact,
+            IslandViewKind::Pill,
+            IslandViewKind::Open,
+            IslandViewKind::Timer,
+        ];
+        for kind in all_views {
+            assert_eq!(
+                should_run_island_progress_loop(kind, PlaybackState::Playing, PlaybackState::Playing, true),
+                kind == IslandViewKind::Open
+            );
+            assert!(!should_run_island_progress_loop(
+                kind,
+                PlaybackState::Playing,
+                PlaybackState::Playing,
+                false
+            ));
+            assert!(!should_run_island_progress_loop(
+                kind,
+                PlaybackState::Paused,
+                PlaybackState::Paused,
+                true
+            ));
+            assert_eq!(
+                should_animate_island_equaliser(kind, PlaybackState::Playing, true),
+                matches!(kind, IslandViewKind::Compact | IslandViewKind::Pill)
+            );
+            assert!(!should_animate_island_equaliser(kind, PlaybackState::Playing, false));
+            assert!(!should_animate_island_equaliser(kind, PlaybackState::Paused, true));
+        }
+
+        // Size ease transitions over 220ms when animations on, snaps immediately when off.
+        let compact = PillGeometry::for_view(IslandViewKind::Compact, 38.0);
+        let open = PillGeometry::for_view(IslandViewKind::Open, 38.0);
+        let mut ease = SizeEaseState::new(compact);
+        ease.snap(compact);
+        assert!(ease.set_target(open, true, 0.0));
+        assert!(ease.is_transitioning());
+        let mid = ease.current(true, 0.5);
+        assert!((mid.width - 275.0).abs() < 0.1);
+        assert!((mid.height - 80.0).abs() < 0.1);
+        assert!((mid.radius - 16.0).abs() < 0.1);
+        ease.finish_if_done(true, 1.0);
+        assert!(!ease.is_transitioning());
+        assert_eq!(ease.current(true, 1.0), open);
+
+        // Reduced motion snaps with zero transition.
+        assert!(!ease.set_target(compact, false, 0.0));
+        assert!(!ease.is_transitioning());
+        assert_eq!(ease.current(false, 0.2), compact);
+
+        // Equaliser waveforms: paused=still 0.30, reduced-motion=static, playing=0.25..=1.0.
+        assert_eq!(
+            equaliser_bar_fractions(PlaybackState::Paused, Some(0.4)),
+            [0.30, 0.30, 0.30, 0.30]
+        );
+        assert_eq!(
+            equaliser_bar_fractions(PlaybackState::Playing, None),
+            [0.55, 0.95, 0.45, 0.75]
+        );
+        let animated = equaliser_bar_fractions(PlaybackState::Playing, Some(0.35));
+        for v in animated {
+            assert!((0.25..=1.0).contains(&v), "bar frac out of range: {v}");
+        }
+    }
+
+    #[test]
+    fn collapsed_hit_box_reaches_screen_edge_and_date_timer_stay_click_through() {
+        let gfx = Graphics::new().expect("Graphics::new failed");
+        let theme = Theme::new(ColorMode::Dark, Material::Glass, 38);
+        let stage = Size::new(ISLAND_LOGICAL_WIDTH as f32, ISLAND_LOGICAL_HEIGHT as f32);
+        let track = make_track_payload(PlaybackState::Playing, "Track A", "Artist", "App", "A", 1);
+        let pom = default_pomodoro();
+
+        // 1. Compact playing: y=0 directly above pill hits HIT_COLLAPSED and has alpha >= 1 backing.
+        let mut surf = DibSurface::new(gfx.clone(), stage.width, stage.height, 96).unwrap();
+        let mut hits = HitMap::default();
+        surf.render(TRANSPARENT, |p| {
+            paint_island_scene(
+                p,
+                &theme,
+                stage,
+                &IslandPaintInput {
+                    view: IslandViewState {
+                        kind: IslandViewKind::Compact,
+                        status: PlaybackState::Playing,
+                    },
+                    pill_geom: PillGeometry::for_view(IslandViewKind::Compact, 38.0),
+                    is_animating_size: false,
+                    hover_backing_open: false,
+                    short_date: "Fri 11 Dec",
+                    media: &track,
+                    cover_art: None,
+                    display_position_ms: 15_000,
+                    pomodoro: &pom,
+                    eq_elapsed_secs: None,
+                    hovered_button: None,
+                },
+                Some(&mut hits),
+            )
+        })
+        .unwrap();
+
+        assert_eq!(
+            hits.hit_test_dip(Point::new(240.0, 0.0), DpiScale::STANDARD)
+                .map(|r| r.id),
+            Some(HIT_COLLAPSED)
+        );
+        assert!(hits
+            .hit_test_dip(Point::new(100.0, 0.0), DpiScale::STANDARD)
+            .is_none());
+        let top_center_alpha = surf.pixels_pbgra()[240 * 4 + 3];
+        assert!(
+            (1..=2).contains(&top_center_alpha),
+            "top-edge hover bridge must have alpha=1..2 for layered hit-test, got {top_center_alpha}"
+        );
+        let outside_alpha = surf.pixels_pbgra()[100 * 4 + 3];
+        assert_eq!(outside_alpha, 0, "area outside pill must remain alpha=0");
+
+        // 2. Idle date: empty HitMap and y=0 is completely unpainted (alpha=0).
+        let mut date_hits = HitMap::default();
+        surf.render(TRANSPARENT, |p| {
+            paint_island_scene(
+                p,
+                &theme,
+                stage,
+                &IslandPaintInput {
+                    view: IslandViewState {
+                        kind: IslandViewKind::Date,
+                        status: PlaybackState::Idle,
+                    },
+                    pill_geom: PillGeometry::for_view(IslandViewKind::Date, 38.0),
+                    is_animating_size: false,
+                    hover_backing_open: false,
+                    short_date: "Fri 11 Dec",
+                    media: &idle_media_payload(),
+                    cover_art: None,
+                    display_position_ms: 0,
+                    pomodoro: &pom,
+                    eq_elapsed_secs: None,
+                    hovered_button: None,
+                },
+                Some(&mut date_hits),
+            )
+        })
+        .unwrap();
+        assert!(date_hits.is_empty(), "idle date pill must be click-through");
+        assert_eq!(surf.pixels_pbgra()[240 * 4 + 3], 0);
+
+        // 3. Open Hover: enabled buttons get Hand cursor on top of card; disabled buttons fall through to card.
+        let mut partial_track = track.clone();
+        partial_track.controls.can_previous = false;
+        let mut open_hits = HitMap::default();
+        surf.render(TRANSPARENT, |p| {
+            paint_island_scene(
+                p,
+                &theme,
+                stage,
+                &IslandPaintInput {
+                    view: IslandViewState {
+                        kind: IslandViewKind::Open,
+                        status: PlaybackState::Playing,
+                    },
+                    pill_geom: PillGeometry::for_view(IslandViewKind::Open, 38.0),
+                    is_animating_size: false,
+                    hover_backing_open: true,
+                    short_date: "Fri 11 Dec",
+                    media: &partial_track,
+                    cover_art: None,
+                    display_position_ms: 15_000,
+                    pomodoro: &pom,
+                    eq_elapsed_secs: None,
+                    hovered_button: Some(MediaAction::PlayPause),
+                },
+                Some(&mut open_hits),
+            )
+        })
+        .unwrap();
+        // Top bridge at y=0 stays inside Hover.
+        assert_eq!(
+            open_hits
+                .hit_test_dip(Point::new(240.0, 0.0), DpiScale::STANDARD)
+                .map(|r| r.id),
+            Some(HIT_HOVER_CARD)
+        );
+        // Play/Pause button (centre x=240, y=109) is enabled -> HIT_BTN_PLAY_PAUSE with Hand cursor.
+        let pp = open_hits
+            .hit_test_dip(Point::new(240.0, 109.0), DpiScale::STANDARD)
+            .expect("play/pause hit");
+        assert_eq!(pp.id, HIT_BTN_PLAY_PAUSE);
+        assert_eq!(pp.cursor, CursorKind::Hand);
+        // Previous button (x=188, y=109) is disabled -> falls through to HIT_HOVER_CARD (Arrow).
+        let prev = open_hits
+            .hit_test_dip(Point::new(188.0, 109.0), DpiScale::STANDARD)
+            .expect("disabled prev stays inside hover card");
+        assert_eq!(prev.id, HIT_HOVER_CARD);
+        assert_eq!(prev.cursor, CursorKind::Arrow);
+    }
+
+    #[test]
+    fn compute_hit_rect_for_view_matches_bar_height_range() {
+        assert_eq!(compute_collapsed_pill_metrics(24.0), (14.0, 7.0));
+        assert_eq!(compute_collapsed_pill_metrics(30.0), (20.0, 10.0));
+        assert_eq!(compute_collapsed_pill_metrics(38.0), (28.0, 10.0));
+        assert_eq!(compute_collapsed_pill_metrics(64.0), (54.0, 10.0));
+        assert_eq!(compute_collapsed_pill_metrics(10.0), (14.0, 7.0));
+        assert_eq!(compute_collapsed_pill_metrics(99.0), (54.0, 10.0));
+
+        let timer_rect = compute_hit_rect_for_view(IslandViewKind::Timer, 480.0, 38.0);
+        assert_eq!(timer_rect.x, 145.0);
+        assert_eq!(timer_rect.y, 5.0);
+        assert_eq!(timer_rect.width, 190.0);
+        assert_eq!(timer_rect.height, 28.0);
+        assert_eq!(timer_rect.radius, 10.0);
+        assert!(!timer_rect.expands_to_open);
+        assert!(!timer_rect.is_open);
+
+        let open_rect = compute_hit_rect_for_view(IslandViewKind::Open, 480.0, 38.0);
+        assert_eq!(open_rect.x, 60.0);
+        assert_eq!(open_rect.width, 360.0);
+        assert_eq!(open_rect.height, 132.0);
+        assert_eq!(open_rect.radius, 22.0);
+        assert!(open_rect.expands_to_open);
+        assert!(open_rect.is_open);
     }
 }

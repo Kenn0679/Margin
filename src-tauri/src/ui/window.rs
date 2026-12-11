@@ -284,6 +284,11 @@ impl AnimationClock {
         );
     }
 
+    /// Cancels an active finite transition (e.g. when the animated element is hidden).
+    pub fn stop_transition(&mut self, id: u32) {
+        self.finite.remove(&id);
+    }
+
     /// Enables or disables a looping animation (e.g. Island equaliser bars while playing).
     pub fn set_loop(&mut self, id: u32, active: bool, now: Instant) {
         if active {
@@ -429,6 +434,10 @@ pub trait WindowHandler {
     fn on_timer(&mut self, _timer_id: usize, _ctx: &mut WindowCtx<'_>) {}
 
     fn on_time_change(&mut self, _ctx: &mut WindowCtx<'_>) {}
+
+    fn on_animations_changed(&mut self, _enabled: bool, _ctx: &mut WindowCtx<'_>) {}
+
+    fn on_capture_changed(&mut self, _ctx: &mut WindowCtx<'_>) {}
 }
 
 struct WindowInner {
@@ -690,11 +699,40 @@ impl LayeredWindow {
         }
     }
 
+    /// Cancels an active finite animation and disarms the animation timer if idle.
+    pub fn stop_transition(&self, id: u32) {
+        unsafe {
+            if let Some(inner) = inner_mut(self.hwnd) {
+                inner.animations.stop_transition(id);
+                inner.animations.sync_timer(self.hwnd);
+            }
+        }
+    }
+
+    /// Enables or disables a looping animation on this window's `AnimationClock`, syncing the
+    /// Win32 animation timer immediately so stopping all loops drops idle CPU to zero.
+    pub fn set_loop(&self, id: u32, active: bool, now: Instant) {
+        unsafe {
+            if let Some(inner) = inner_mut(self.hwnd) {
+                inner.animations.set_loop(id, active, now);
+                inner.animations.sync_timer(self.hwnd);
+            }
+        }
+    }
+
     pub fn is_animations_enabled(&self) -> bool {
         unsafe {
             inner_mut(self.hwnd)
                 .map(|inner| inner.animations.animations_enabled())
                 .unwrap_or(false)
+        }
+    }
+
+    pub fn eased_progress(&self, id: u32, now: Instant) -> f32 {
+        unsafe {
+            inner_mut(self.hwnd)
+                .map(|inner| inner.animations.eased_progress(id, now))
+                .unwrap_or(1.0)
         }
     }
 
@@ -919,6 +957,19 @@ unsafe extern "system" fn wnd_proc(
         WM_CAPTURECHANGED => {
             if let Some(inner) = inner_mut(hwnd) {
                 inner.pointer.on_cancel();
+                let mut dirty = false;
+                let mut ctx = WindowCtx {
+                    hwnd,
+                    dpi: inner.dpi,
+                    logical_size: inner.logical_size,
+                    animations: &mut inner.animations,
+                    dirty: &mut dirty,
+                };
+                inner.handler.on_capture_changed(&mut ctx);
+                inner.animations.sync_timer(hwnd);
+                if dirty {
+                    inner.schedule_redraw(hwnd);
+                }
             }
             return LRESULT(0);
         }
@@ -955,8 +1006,19 @@ unsafe extern "system" fn wnd_proc(
                 let enabled = system_animations_enabled();
                 if enabled != inner.animations.animations_enabled() {
                     inner.animations.set_animations_enabled(enabled);
+                    let mut dirty = true;
+                    let mut ctx = WindowCtx {
+                        hwnd,
+                        dpi: inner.dpi,
+                        logical_size: inner.logical_size,
+                        animations: &mut inner.animations,
+                        dirty: &mut dirty,
+                    };
+                    inner.handler.on_animations_changed(enabled, &mut ctx);
                     inner.animations.sync_timer(hwnd);
-                    inner.schedule_redraw(hwnd);
+                    if dirty {
+                        inner.schedule_redraw(hwnd);
+                    }
                 }
             }
             return LRESULT(0);

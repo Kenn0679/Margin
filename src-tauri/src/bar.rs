@@ -1115,27 +1115,12 @@ struct NativeBarHandle {
 }
 
 thread_local! {
-    static SHARED_GFX: RefCell<Option<Rc<Graphics>>> = const { RefCell::new(None) };
     static NATIVE_BARS: RefCell<HashMap<isize, NativeBarHandle>> = RefCell::new(HashMap::new());
     static TOOLTIP_HOST: RefCell<Option<TooltipHost>> = const { RefCell::new(None) };
 }
 
 fn shared_graphics() -> Option<Rc<Graphics>> {
-    SHARED_GFX.with(|slot| {
-        if let Some(gfx) = slot.borrow().as_ref() {
-            return Some(gfx.clone());
-        }
-        match Graphics::new() {
-            Ok(gfx) => {
-                *slot.borrow_mut() = Some(gfx.clone());
-                Some(gfx)
-            }
-            Err(e) => {
-                logger::error(format!("bar: failed to initialize Direct2D/DirectWrite Graphics: {e}"));
-                None
-            }
-        }
-    })
+    crate::ui::surface::shared_graphics()
 }
 
 fn show_tooltip_on_main_thread(
@@ -1567,6 +1552,10 @@ pub fn notify_active_app_changed() {
                 (v_changed, started, refresh_tip, st.hidden)
             };
 
+            if visual.is_none() {
+                handle.window.stop_transition(APP_SWITCH_ANIM_ID);
+            }
+
             if !hidden {
                 if start_anim {
                     handle
@@ -1877,5 +1866,47 @@ mod tests {
         assert!(snap.outgoing.is_none());
         assert_eq!(snap.incoming.unwrap().1, 1.0);
         assert_eq!(snap.incoming.unwrap().2, 1.0);
+    }
+
+    #[test]
+    fn bare_desktop_hides_active_app_pill_with_no_hit_area() {
+        let gfx = Graphics::new().expect("Graphics::new failed");
+        let cfg = MarginConfig::default();
+        let theme = Theme::from_config(&cfg);
+        let mut surf = crate::ui::surface::DibSurface::new(gfx, 400.0, 38.0, 96).unwrap();
+        let mut hits = HitMap::default();
+
+        surf.render(crate::ui::tokens::TRANSPARENT, |p| {
+            let layout = paint_bar_scene(
+                p,
+                &theme,
+                &cfg,
+                BarEdge::Top,
+                Size::new(400.0, 38.0),
+                "14:28",
+                None,
+                false,
+                Some(&mut hits),
+            )?;
+            assert!(
+                layout.find(ModuleKind::ActiveApp).is_none(),
+                "active-app pill must be absent on bare desktop"
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(
+            hits.is_empty(),
+            "bare desktop bar must have no active-app hit area"
+        );
+        assert!(hits
+            .hit_test_dip(Point::new(20.0, 19.0), DpiScale::STANDARD)
+            .is_none());
+
+        // Verify the pixels where the 46x28 active-app pill would have sat are completely transparent.
+        let pixels = surf.pixels_pbgra();
+        let idx = (19 * 400 + 20) * 4;
+        assert_eq!(pixels[idx + 3], 0, "pill area must be unpainted (alpha=0)");
     }
 }

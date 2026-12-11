@@ -55,11 +55,3 @@ export function formatPomodoroTime(remainingMs: number): string {
   const seconds = totalSeconds % 60;
   return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
-
-export function isPomodoroVisibleInIsland(payload: PomodoroPayload): boolean {
-  return Boolean(
-    payload.island_visible &&
-      payload.show_in_island &&
-      (payload.status === "running" || payload.status === "finished"),
-  );
-}

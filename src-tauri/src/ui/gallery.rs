@@ -13,6 +13,12 @@ use crate::bar::{
     AppCrossfadeState, AppPillVisual,
 };
 use crate::config::{BarEdge, ClockDigits, ColorMode, MarginConfig, Material};
+use crate::island::{
+    idle_media_payload, paint_island_scene, IslandPaintInput, IslandViewKind, IslandViewState,
+    PillGeometry,
+};
+use crate::media::{MediaAction, MediaControls, MediaPayload, PlaybackState};
+use crate::pomodoro::{PomodoroPayload, PomodoroPhase, PomodoroStatus};
 use crate::ui::draw::{Icon, Painter};
 use crate::ui::fonts::{inspect_resolved_runs, TextAlign, TextOptions, VertAlign};
 use crate::ui::surface::{DibSurface, Graphics, ImageData};
@@ -727,6 +733,419 @@ fn draw_bar_pill_edge_gallery(
     Ok(out_path)
 }
 
+fn draw_island_states_gallery(
+    gfx: &std::rc::Rc<Graphics>,
+    dpi: u32,
+    filename: &str,
+) -> Result<PathBuf> {
+    let sheet_w = 880.0;
+    let sheet_h = 820.0;
+    let out_path = gallery_dir().join(filename);
+    let cover = sample_cover_art();
+
+    let dark_glass = Theme::new(ColorMode::Dark, Material::Glass, 38);
+    let light_glass = Theme::new(ColorMode::Light, Material::Glass, 38);
+    let dark_solid = Theme::new(ColorMode::Dark, Material::Solid, 38);
+    let light_solid = Theme::new(ColorMode::Light, Material::Solid, 38);
+
+    let playing_track = MediaPayload {
+        status: PlaybackState::Playing,
+        title: "Chiều Hôm Ấy — Acoustic Live".to_string(),
+        artist: "JayKii".to_string(),
+        app_name: "YouTube Music".to_string(),
+        source_app_id: "MSEdge".to_string(),
+        position_ms: 84_000,
+        duration_ms: 225_000,
+        playback_rate: 1.0,
+        controls: MediaControls {
+            can_previous: true,
+            can_play_pause: true,
+            can_next: true,
+        },
+        art_revision: 1,
+        cover_art: None,
+    };
+    let paused_track = MediaPayload {
+        status: PlaybackState::Paused,
+        title: "Midnight Rain".to_string(),
+        artist: "Sample Artist".to_string(),
+        app_name: "Spotify".to_string(),
+        source_app_id: "Spotify".to_string(),
+        position_ms: 112_000,
+        duration_ms: 198_000,
+        playback_rate: 1.0,
+        controls: MediaControls {
+            can_previous: false,
+            can_play_pause: true,
+            can_next: true,
+        },
+        art_revision: 2,
+        cover_art: None,
+    };
+    let idle_track = idle_media_payload();
+
+    let focus_pom = PomodoroPayload {
+        phase: PomodoroPhase::Focus,
+        round: 2,
+        total_rounds: 4,
+        status: PomodoroStatus::Running,
+        remaining_ms: (24 * 60 + 18) * 1000,
+        phase_duration_ms: 25 * 60 * 1000,
+        show_in_island: true,
+        island_visible: true,
+    };
+    let long_break_pom = PomodoroPayload {
+        phase: PomodoroPhase::LongBreak,
+        round: 4,
+        total_rounds: 4,
+        status: PomodoroStatus::Finished,
+        remaining_ms: 15 * 60 * 1000,
+        phase_duration_ms: 15 * 60 * 1000,
+        show_in_island: true,
+        island_visible: true,
+    };
+
+    let render_island_tile = |theme: &Theme,
+                              stage_w: f32,
+                              stage_h: f32,
+                              input: &IslandPaintInput<'_>|
+     -> Result<ImageData> {
+        let mut surf = DibSurface::new(gfx.clone(), stage_w, stage_h, dpi)?;
+        surf.render(crate::ui::tokens::TRANSPARENT, |bp| {
+            paint_island_scene(bp, theme, Size::new(stage_w, stage_h), input, None)
+        })?;
+        Ok(ImageData {
+            width: surf.width_px() as u32,
+            height: surf.height_px() as u32,
+            pbgra: surf.pixels_pbgra().to_vec(),
+        })
+    };
+
+    DibSurface::render_to_png(
+        gfx.clone(),
+        sheet_w,
+        sheet_h,
+        dpi,
+        rgb(0x1E, 0x20, 0x24),
+        &out_path,
+        |p| {
+            let label_style = dark_glass.text.widget_mono_detail;
+            let label_dark_bg = rgb(0xD4, 0xD4, 0xCE);
+            let label_light_bg = rgb(0x2B, 0x2B, 0x29);
+
+            p.draw_text(
+                &format!(
+                    "NATIVE ISLAND STATES GALLERY · {}% ({dpi} DPI)",
+                    dpi * 100 / 96
+                ),
+                Rect::new(16.0, 12.0, 848.0, 18.0),
+                label_style,
+                label_dark_bg,
+                TextOptions::default(),
+            )?;
+
+            // --- Row 1 & Row 2: Collapsed states across Dark Glass & Light Glass ---
+            for (row_idx, (theme, bg, y0)) in [
+                (&dark_glass, rgb(0x2A, 0x2C, 0x30), 38.0f32),
+                (&light_glass, rgb(0xCE, 0xD1, 0xD6), 132.0f32),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let cap_col = if row_idx == 0 {
+                    label_dark_bg
+                } else {
+                    label_light_bg
+                };
+                p.fill_rounded_rect(Rect::new(16.0, y0, 848.0, 84.0), 12.0, bg)?;
+                let heading = if row_idx == 0 {
+                    "DARK · GLASS — COLLAPSED STATES"
+                } else {
+                    "LIGHT · GLASS — COLLAPSED STATES"
+                };
+                p.draw_text(
+                    heading,
+                    Rect::new(28.0, y0 + 8.0, 320.0, 14.0),
+                    label_style,
+                    cap_col,
+                    TextOptions::default(),
+                )?;
+
+                let collapsed_specs: [(&str, f32, IslandPaintInput<'_>); 5] = [
+                    (
+                        "idle date",
+                        140.0,
+                        IslandPaintInput {
+                            view: IslandViewState {
+                                kind: IslandViewKind::Date,
+                                status: PlaybackState::Idle,
+                            },
+                            pill_geom: PillGeometry::for_view(IslandViewKind::Date, 38.0),
+                            is_animating_size: false,
+                            hover_backing_open: false,
+                            short_date: "Fri 11 Dec",
+                            media: &idle_track,
+                            cover_art: None,
+                            display_position_ms: 0,
+                            pomodoro: &focus_pom,
+                            eq_elapsed_secs: None,
+                            hovered_button: None,
+                        },
+                    ),
+                    (
+                        "playing",
+                        202.0,
+                        IslandPaintInput {
+                            view: IslandViewState {
+                                kind: IslandViewKind::Compact,
+                                status: PlaybackState::Playing,
+                            },
+                            pill_geom: PillGeometry::for_view(IslandViewKind::Compact, 38.0),
+                            is_animating_size: false,
+                            hover_backing_open: false,
+                            short_date: "Fri 11 Dec",
+                            media: &playing_track,
+                            cover_art: Some(&cover),
+                            display_position_ms: 84_000,
+                            pomodoro: &focus_pom,
+                            eq_elapsed_secs: Some(0.35),
+                            hovered_button: None,
+                        },
+                    ),
+                    (
+                        "paused (no art)",
+                        202.0,
+                        IslandPaintInput {
+                            view: IslandViewState {
+                                kind: IslandViewKind::Compact,
+                                status: PlaybackState::Paused,
+                            },
+                            pill_geom: PillGeometry::for_view(IslandViewKind::Compact, 38.0),
+                            is_animating_size: false,
+                            hover_backing_open: false,
+                            short_date: "Fri 11 Dec",
+                            media: &paused_track,
+                            cover_art: None,
+                            display_position_ms: 112_000,
+                            pomodoro: &focus_pom,
+                            eq_elapsed_secs: None,
+                            hovered_button: None,
+                        },
+                    ),
+                    (
+                        "focus timer",
+                        202.0,
+                        IslandPaintInput {
+                            view: IslandViewState {
+                                kind: IslandViewKind::Timer,
+                                status: PlaybackState::Idle,
+                            },
+                            pill_geom: PillGeometry::for_view(IslandViewKind::Timer, 38.0),
+                            is_animating_size: false,
+                            hover_backing_open: false,
+                            short_date: "Fri 11 Dec",
+                            media: &idle_track,
+                            cover_art: None,
+                            display_position_ms: 0,
+                            pomodoro: if row_idx == 0 {
+                                &focus_pom
+                            } else {
+                                &long_break_pom
+                            },
+                            eq_elapsed_secs: None,
+                            hovered_button: None,
+                        },
+                    ),
+                    (
+                        "eq pill",
+                        76.0,
+                        IslandPaintInput {
+                            view: IslandViewState {
+                                kind: IslandViewKind::Pill,
+                                status: if row_idx == 0 {
+                                    PlaybackState::Playing
+                                } else {
+                                    PlaybackState::Paused
+                                },
+                            },
+                            pill_geom: PillGeometry::for_view(IslandViewKind::Pill, 38.0),
+                            is_animating_size: false,
+                            hover_backing_open: false,
+                            short_date: "Fri 11 Dec",
+                            media: &playing_track,
+                            cover_art: None,
+                            display_position_ms: 0,
+                            pomodoro: &focus_pom,
+                            eq_elapsed_secs: if row_idx == 0 { Some(0.4) } else { None },
+                            hovered_button: None,
+                        },
+                    ),
+                ];
+
+                let mut cx = 24.0;
+                for (cap, tile_w, input) in &collapsed_specs {
+                    let tile = render_island_tile(theme, *tile_w, 38.0, input)?;
+                    p.draw_image(&tile, Rect::new(cx, y0 + 24.0, *tile_w, 38.0), 0.0)?;
+                    p.draw_text(
+                        cap,
+                        Rect::new(cx + 6.0, y0 + 64.0, *tile_w - 6.0, 14.0),
+                        label_style,
+                        cap_col,
+                        TextOptions::default(),
+                    )?;
+                    cx += *tile_w + 2.0;
+                }
+            }
+
+            // --- Row 3: Hover 360x132 (Playing + Hover button highlight, Dark Glass & Light Glass) ---
+            for (col_idx, (theme, bg, x0, heading)) in [
+                (&dark_glass, rgb(0x2A, 0x2C, 0x30), 16.0f32, "HOVER · PLAYING · DARK GLASS"),
+                (&light_glass, rgb(0xCE, 0xD1, 0xD6), 448.0f32, "HOVER · PLAYING · LIGHT GLASS"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let cap_col = if col_idx == 0 {
+                    label_dark_bg
+                } else {
+                    label_light_bg
+                };
+                p.fill_rounded_rect(Rect::new(x0, 228.0, 416.0, 184.0), 12.0, bg)?;
+                p.draw_text(
+                    heading,
+                    Rect::new(x0 + 16.0, 238.0, 380.0, 14.0),
+                    label_style,
+                    cap_col,
+                    TextOptions::default(),
+                )?;
+                let tile = render_island_tile(
+                    theme,
+                    380.0,
+                    148.0,
+                    &IslandPaintInput {
+                        view: IslandViewState {
+                            kind: IslandViewKind::Open,
+                            status: PlaybackState::Playing,
+                        },
+                        pill_geom: PillGeometry::for_view(IslandViewKind::Open, 38.0),
+                        is_animating_size: false,
+                        hover_backing_open: false,
+                        short_date: "Fri 11 Dec",
+                        media: &playing_track,
+                        cover_art: Some(&cover),
+                        display_position_ms: 84_000,
+                        pomodoro: &focus_pom,
+                        eq_elapsed_secs: None,
+                        hovered_button: Some(MediaAction::PlayPause),
+                    },
+                )?;
+                p.draw_image(&tile, Rect::new(x0 + 18.0, 256.0, 380.0, 148.0), 0.0)?;
+            }
+
+            // --- Row 4: Hover Paused (disabled prev, no art, Dark Solid) & "nothing playing" (Light Solid) ---
+            p.fill_rounded_rect(Rect::new(16.0, 424.0, 416.0, 184.0), 12.0, rgb(0x2A, 0x2C, 0x30))?;
+            p.draw_text(
+                "HOVER · PAUSED (PREV DISABLED, NO ART) · DARK SOLID",
+                Rect::new(32.0, 434.0, 384.0, 14.0),
+                label_style,
+                label_dark_bg,
+                TextOptions::default(),
+            )?;
+            let paused_hover = render_island_tile(
+                &dark_solid,
+                380.0,
+                148.0,
+                &IslandPaintInput {
+                    view: IslandViewState {
+                        kind: IslandViewKind::Open,
+                        status: PlaybackState::Paused,
+                    },
+                    pill_geom: PillGeometry::for_view(IslandViewKind::Open, 38.0),
+                    is_animating_size: false,
+                    hover_backing_open: false,
+                    short_date: "Fri 11 Dec",
+                    media: &paused_track,
+                    cover_art: None,
+                    display_position_ms: 112_000,
+                    pomodoro: &focus_pom,
+                    eq_elapsed_secs: None,
+                    hovered_button: Some(MediaAction::Next),
+                },
+            )?;
+            p.draw_image(&paused_hover, Rect::new(34.0, 452.0, 380.0, 148.0), 0.0)?;
+
+            p.fill_rounded_rect(Rect::new(448.0, 424.0, 416.0, 184.0), 12.0, rgb(0xCE, 0xD1, 0xD6))?;
+            p.draw_text(
+                "HOVER · NOTHING PLAYING (LOCKED OPEN) · LIGHT SOLID",
+                Rect::new(464.0, 434.0, 384.0, 14.0),
+                label_style,
+                label_light_bg,
+                TextOptions::default(),
+            )?;
+            let nothing_hover = render_island_tile(
+                &light_solid,
+                380.0,
+                148.0,
+                &IslandPaintInput {
+                    view: IslandViewState {
+                        kind: IslandViewKind::Open,
+                        status: PlaybackState::Idle,
+                    },
+                    pill_geom: PillGeometry::for_view(IslandViewKind::Open, 38.0),
+                    is_animating_size: false,
+                    hover_backing_open: false,
+                    short_date: "Fri 11 Dec",
+                    media: &idle_track,
+                    cover_art: None,
+                    display_position_ms: 0,
+                    pomodoro: &focus_pom,
+                    eq_elapsed_secs: None,
+                    hovered_button: None,
+                },
+            )?;
+            p.draw_image(&nothing_hover, Rect::new(466.0, 452.0, 380.0, 148.0), 0.0)?;
+
+            // --- Row 5: Mid-transition 220ms ease frame (50% compact -> Hover, clipped cleanly) ---
+            p.fill_rounded_rect(Rect::new(16.0, 620.0, 848.0, 184.0), 12.0, rgb(0x2A, 0x2C, 0x30))?;
+            p.draw_text(
+                "220ms SIZE EASE MID-TRANSITION (50% COMPACT -> HOVER, ROUNDED CLIP)",
+                Rect::new(32.0, 630.0, 600.0, 14.0),
+                label_style,
+                label_dark_bg,
+                TextOptions::default(),
+            )?;
+            let mid_geom = PillGeometry::for_view(IslandViewKind::Compact, 38.0)
+                .lerp(PillGeometry::for_view(IslandViewKind::Open, 38.0), 0.5);
+            let mid_tile = render_island_tile(
+                &dark_glass,
+                380.0,
+                148.0,
+                &IslandPaintInput {
+                    view: IslandViewState {
+                        kind: IslandViewKind::Open,
+                        status: PlaybackState::Playing,
+                    },
+                    pill_geom: mid_geom,
+                    is_animating_size: true,
+                    hover_backing_open: false,
+                    short_date: "Fri 11 Dec",
+                    media: &playing_track,
+                    cover_art: Some(&cover),
+                    display_position_ms: 84_000,
+                    pomodoro: &focus_pom,
+                    eq_elapsed_secs: None,
+                    hovered_button: None,
+                },
+            )?;
+            p.draw_image(&mid_tile, Rect::new(250.0, 648.0, 380.0, 148.0), 0.0)?;
+
+            Ok(())
+        },
+    )?;
+
+    Ok(out_path)
+}
+
 #[test]
 fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
     let gfx = Graphics::new().expect("Graphics::new failed");
@@ -738,12 +1157,18 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         draw_bar_pill_edge_gallery(&gfx, 96, "bar-pill-states-100.png").expect("100% bar PNG failed");
     let bar_125 =
         draw_bar_pill_edge_gallery(&gfx, 120, "bar-pill-states-125.png").expect("125% bar PNG failed");
+    let island_100 = draw_island_states_gallery(&gfx, 96, "island-states-100.png")
+        .expect("100% island PNG failed");
+    let island_125 = draw_island_states_gallery(&gfx, 120, "island-states-125.png")
+        .expect("125% island PNG failed");
 
     for (path, expected_w, expected_h) in [
         (&png_100, 800u32, 1096u32),
         (&png_125, 1000u32, 1370u32),
         (&bar_100, 880u32, 620u32),
         (&bar_125, 1100u32, 775u32),
+        (&island_100, 880u32, 820u32),
+        (&island_125, 1100u32, 1025u32),
     ] {
         let bytes = std::fs::read(path).expect("sample sheet PNG must exist");
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "valid PNG signature");

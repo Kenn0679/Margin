@@ -69,15 +69,22 @@ mod tests {
         let mut config: Config =
             serde_json::from_str(include_str!("../tauri.conf.json")).expect("parse tauri.conf.json");
         assert!(
-            !config.app.windows.is_empty(),
-            "expected at least the island window in tauri.conf.json"
+            config.app.windows.is_empty(),
+            "tauri.conf.json must not declare a static web Island window"
         );
 
-        // Also simulate a second window added later with stale/different browser args.
-        let mut extra = config.app.windows[0].clone();
-        extra.label = "future-window".to_string();
-        extra.additional_browser_args = Some("--some-other-arg".to_string());
-        config.app.windows.push(extra);
+        // Simulate static windows with default or stale browser args and verify apply_to_config normalizes them.
+        let mut w1: tauri::utils::config::WindowConfig = serde_json::from_value(serde_json::json!({
+            "label": "synthetic-1",
+            "url": "index.html?view=widgets&widget=clock"
+        }))
+        .expect("parse synthetic WindowConfig");
+        w1.additional_browser_args = None;
+        let mut w2 = w1.clone();
+        w2.label = "synthetic-2".to_string();
+        w2.additional_browser_args = Some("--some-other-arg".to_string());
+        config.app.windows.push(w1);
+        config.app.windows.push(w2);
 
         let urls_before: Vec<WebviewUrl> =
             config.app.windows.iter().map(|w| w.url.clone()).collect();

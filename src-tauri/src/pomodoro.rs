@@ -475,9 +475,7 @@ fn emit_payload(app: &AppHandle, payload: &PomodoroPayload, notify_island: bool)
         }
     }
     if notify_island {
-        if let Err(e) = app.emit_to("island", "pomodoro-updated", payload) {
-            logger::warn(format!("pomodoro: emit_to('island') failed: {e}"));
-        }
+        crate::island::notify_pomodoro_updated(payload.clone());
     }
 }
 

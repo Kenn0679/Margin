@@ -23,31 +23,8 @@ mod webview_config;
 mod webview_visibility;
 mod widgets;
 
-use tauri::{Manager, RunEvent};
+use tauri::RunEvent;
 use windows::Win32::Foundation::HWND;
-
-#[tauri::command]
-fn set_island_pill_rect(
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-    radius: f64,
-    expands_to_open: bool,
-    is_open: bool,
-) {
-    island::update_pill_rect(
-        island::PillRect {
-            x,
-            y,
-            width,
-            height,
-            radius,
-        },
-        expands_to_open,
-        is_open,
-    );
-}
 
 #[tauri::command]
 fn get_config_state() -> config::ConfigPayload {
@@ -164,7 +141,6 @@ fn main() {
             logger::info(format!("second instance blocked (argc={})", argv.len()));
         }))
         .invoke_handler(tauri::generate_handler![
-            set_island_pill_rect,
             get_config_state,
             ack_config_applied,
             get_media_state,
@@ -192,22 +168,8 @@ fn main() {
             notes::init(app.handle().clone());
             weather::init(app.handle().clone(), &initial_cfg.widgets, config_loaded);
 
-            let island_hwnd = if let Some(island_window) = app.get_webview_window("island") {
-                match island_window.hwnd() {
-                    Ok(raw_hwnd) => {
-                        let hwnd = HWND(raw_hwnd.0);
-                        island::init(app.handle().clone(), hwnd);
-                        hwnd
-                    }
-                    Err(e) => {
-                        logger::error(format!("Failed to get HWND for 'island': {e}"));
-                        HWND::default()
-                    }
-                }
-            } else {
-                logger::error("Failed to get 'island' webview window");
-                HWND::default()
-            };
+            let initial_payload = config::current_payload();
+            let island_hwnd = island::init(app.handle().clone(), &initial_payload);
 
             guard::spawn();
             appbar::init(app.handle().clone(), island_hwnd);
@@ -236,7 +198,14 @@ fn main() {
             appbar::trigger_initial_reconcile();
             widgets::trigger_initial_create();
         }
-        RunEvent::ExitRequested { .. } | RunEvent::Exit => {
+        RunEvent::ExitRequested { code, api, .. } => {
+            // Closing all desktop widget WebView2 windows (e.g. toggling Desktop widgets off)
+            // must not exit Margin while the tray, native bar, and native Island are running.
+            if code.is_none() {
+                api.prevent_exit();
+            }
+        }
+        RunEvent::Exit => {
             logger::info("App exiting; removing AppBars");
             active_window::shutdown();
             widgets::shutdown();
@@ -246,6 +215,7 @@ fn main() {
             batteries::shutdown();
             media::shutdown();
             appbar::unregister_all();
+            island::destroy();
             bar::destroy_all_bars();
         }
         _ => {}

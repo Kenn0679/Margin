@@ -525,8 +525,6 @@ struct PendingAck {
     emit_ms: Option<u128>,
     expected_windows: HashSet<String>,
     acked_windows: HashSet<String>,
-    max_bar_ack_ms: Option<u128>,
-    island_ack_ms: Option<u128>,
     widgets_ack_ms: Option<u128>,
 }
 
@@ -1246,12 +1244,8 @@ pub fn ack_applied(window: &str, revision: u64) {
 
     let ack_ms = pending.started_at.elapsed().as_millis();
     pending.acked_windows.insert(window.to_string());
-    if window == "island" {
-        pending.island_ack_ms = Some(ack_ms);
-    } else if window == "widgets" || window.starts_with("widgets-") {
+    if window == "widgets" || window.starts_with("widgets-") {
         pending.widgets_ack_ms = Some(pending.widgets_ack_ms.map_or(ack_ms, |m| m.max(ack_ms)));
-    } else {
-        pending.max_bar_ack_ms = Some(pending.max_bar_ack_ms.map_or(ack_ms, |m| m.max(ack_ms)));
     }
 
     if pending.acked_windows.len() >= pending.expected_windows.len() {
@@ -1260,11 +1254,9 @@ pub fn ack_applied(window: &str, revision: u64) {
             let emit_ms = pending
                 .emit_ms
                 .unwrap_or_else(|| pending.emit_started_at.elapsed().as_millis());
-            let bar_ms = pending.max_bar_ack_ms.unwrap_or(0);
-            let island_ms = pending.island_ack_ms.unwrap_or(0);
             let widgets_ms = pending.widgets_ack_ms.unwrap_or(0);
             logger::info(format!(
-                "config applied in {elapsed_ms} ms (rev={revision}; read={} ms, parse={} ms, emit={emit_ms} ms, bar ack={bar_ms} ms, island ack={island_ms} ms, widgets ack={widgets_ms} ms)",
+                "config applied in {elapsed_ms} ms (rev={revision}; read={} ms, parse={} ms, emit={emit_ms} ms, widgets ack={widgets_ms} ms)",
                 pending.read_ms, pending.parse_ms
             ));
         } else {
@@ -1341,7 +1333,6 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant, allow_supp
             .map(|(_, label)| label)
             .collect();
         let mut expected_windows: HashSet<String> = HashSet::new();
-        expected_windows.insert("island".to_string());
         for label in &emit_widgets_labels {
             expected_windows.insert(label.clone());
         }
@@ -1349,19 +1340,21 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant, allow_supp
         let parse_ms = parse_start.elapsed().as_millis();
         guard.revision += 1;
         let rev = guard.revision;
-        guard.pending_ack = Some(PendingAck {
-            revision: rev,
-            started_at,
-            read_ms,
-            parse_ms,
-            emit_started_at: Instant::now(),
-            emit_ms: None,
-            expected_windows,
-            acked_windows: HashSet::new(),
-            max_bar_ack_ms: None,
-            island_ack_ms: None,
-            widgets_ack_ms: None,
-        });
+        guard.pending_ack = if expected_windows.is_empty() {
+            None
+        } else {
+            Some(PendingAck {
+                revision: rev,
+                started_at,
+                read_ms,
+                parse_ms,
+                emit_started_at: Instant::now(),
+                emit_ms: None,
+                expected_windows,
+                acked_windows: HashSet::new(),
+                widgets_ack_ms: None,
+            })
+        };
 
         (guard.payload(), bar_changed, reload_ok, rev, emit_widgets_labels)
     };
@@ -1378,6 +1371,7 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant, allow_supp
     if let Err(e) = app.run_on_main_thread(move || {
         tray::sync_with_config(&payload_for_main.config);
         crate::bar::apply_config_to_all_bars(&payload_for_main);
+        crate::island::apply_config(&payload_for_main);
     }) {
         logger::warn(format!("config reload: run_on_main_thread failed: {e}"));
     }
@@ -1387,16 +1381,18 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant, allow_supp
         appbar::request_reconcile(appbar::ReconcileReason::ConfigChanged);
     }
 
-    if let Err(e) = app.emit_to("island", "config-updated", &payload) {
-        logger::warn(format!("config reload: emit_to('island') failed: {e}"));
-    }
     for label in &emit_widgets_labels {
         if let Err(e) = app.emit_to(label, "config-updated", &payload) {
             logger::warn(format!("config reload: emit_to('{label}') failed: {e}"));
         }
     }
     let emit_ms = emit_start.elapsed().as_millis();
-    {
+    if emit_widgets_labels.is_empty() {
+        logger::info(format!(
+            "config applied in {} ms (rev={rev})",
+            started_at.elapsed().as_millis()
+        ));
+    } else {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         if let Some(pending) = guard.pending_ack.as_mut() {
             if pending.revision == rev {

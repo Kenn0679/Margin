@@ -88,14 +88,6 @@ export function formatClock(date: Date, format: string): string {
   return out;
 }
 
-export function formatIslandShortDate(date: Date): string {
-  return `${SHORT_DAYS[date.getDay()]} ${date.getDate()} ${SHORT_MONTHS[date.getMonth()]}`;
-}
-
-export function formatIslandFullDate(date: Date): string {
-  return `${FULL_DAYS[date.getDay()]}, ${date.getDate()} ${FULL_MONTHS[date.getMonth()]} ${date.getFullYear()}`;
-}
-
 /**
  * Formats the long English date for the desktop clock widget (e.g. "Friday, 11 December").
  */

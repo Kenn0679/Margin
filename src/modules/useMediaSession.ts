@@ -2,39 +2,37 @@ import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
-  IslandControllerState,
   MediaAction,
   MediaPayload,
-  advanceIslandTimers,
+  MediaSessionState,
+  advanceMediaTimers,
   canSendMediaControl,
-  createInitialIslandState,
+  createInitialMediaState,
   isSafeCoverArtUri,
-  nextIslandDeadlineMs,
-  reduceHoverChange,
-  reduceHoverControl,
+  nextMediaDeadlineMs,
+  reduceMediaControl,
   reduceMediaPayload,
 } from "./media";
 
 export interface MediaSessionController {
-  state: IslandControllerState;
-  effectiveState: IslandControllerState;
+  state: MediaSessionState;
+  effectiveState: MediaSessionState;
   nowMs: number;
   media: MediaPayload;
   safeCoverArt: string | null;
   canControl: boolean;
   sendControl: (action: MediaAction) => void;
-  setHovered: (hovered: boolean) => void;
   markArtBroken: (uri: string) => void;
 }
 
 /**
- * Shared media session hook used by both the Island and the desktop Now playing widget.
+ * Media session hook for the desktop Now playing widget.
  * Owns event subscription, late-load initial fetch, cover-art resync, grace-timer expiry,
  * safe cover-art validation, and expected_source_app_id-guarded control dispatch.
  */
 export function useMediaSession(): MediaSessionController {
-  const [state, setState] = useState<IslandControllerState>(() =>
-    createInitialIslandState(performance.now()),
+  const [state, setState] = useState<MediaSessionState>(() =>
+    createInitialMediaState(performance.now()),
   );
   const [brokenArtUri, setBrokenArtUri] = useState<string | null>(null);
   const [timerTick, setTimerTick] = useState(0);
@@ -92,8 +90,8 @@ export function useMediaSession(): MediaSessionController {
   }, [state.pendingResyncRevision]);
 
   const nowMs = performance.now();
-  const effectiveState = advanceIslandTimers(state, nowMs);
-  const nextDeadline = nextIslandDeadlineMs(state, nowMs);
+  const effectiveState = advanceMediaTimers(state, nowMs);
+  const nextDeadline = nextMediaDeadlineMs(state, nowMs);
 
   // Drive idle-grace / fallback-grace expiry cleanly.
   useEffect(() => {
@@ -102,7 +100,7 @@ export function useMediaSession(): MediaSessionController {
     }
     const delay = Math.max(0, Math.ceil(nextDeadline - performance.now()) + 16);
     const id = window.setTimeout(() => {
-      setState((prev) => advanceIslandTimers(prev, performance.now()));
+      setState((prev) => advanceMediaTimers(prev, performance.now()));
       setTimerTick((n) => n + 1);
     }, delay);
     return () => window.clearTimeout(id);
@@ -117,7 +115,7 @@ export function useMediaSession(): MediaSessionController {
         return;
       }
       const clickAt = performance.now();
-      setState((prev) => reduceHoverControl(prev, clickAt));
+      setState((prev) => reduceMediaControl(prev, clickAt));
       void invoke("media_control", {
         action,
         expectedSourceAppId: controlAppId || null,
@@ -127,10 +125,6 @@ export function useMediaSession(): MediaSessionController {
     },
     [canControl, controlAppId],
   );
-
-  const setHovered = useCallback((hovered: boolean) => {
-    setState((prev) => reduceHoverChange(prev, hovered, performance.now()));
-  }, []);
 
   const markArtBroken = useCallback((uri: string) => {
     setBrokenArtUri(uri);
@@ -153,7 +147,6 @@ export function useMediaSession(): MediaSessionController {
     safeCoverArt,
     canControl,
     sendControl,
-    setHovered,
     markArtBroken,
   };
 }

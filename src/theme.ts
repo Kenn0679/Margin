@@ -74,10 +74,8 @@ export interface ConfigPayload {
   primary_edge: BarEdge;
 }
 
-const THEME_CSS_ELEMENT_ID = "margin-theme-css";
 const USER_CSS_ELEMENT_ID = "margin-user-css";
 
-// Appending an existing node moves it, so call order is the order in <head>.
 function setStyle(id: string, css: string) {
   const el = document.getElementById(id) ?? document.createElement("style");
   el.id = id;
@@ -85,30 +83,18 @@ function setStyle(id: string, css: string) {
   document.head.appendChild(el);
 }
 
-// Runtime variables live in @layer theme so unlayered user.css always wins cleanly.
-function runtimeThemeCss(config: MarginConfig): string {
-  return `@layer theme { :root { --bar-h: ${config.bar.height}px; } }`;
-}
-
-export function resolveEffectiveEdge(payload: ConfigPayload): BarEdge {
-  return payload.primary_edge ?? payload.config.bar.edge;
-}
-
-export function applyConfigPayload(payload: ConfigPayload, effectiveEdge: BarEdge) {
+export function applyConfigPayload(payload: ConfigPayload) {
   const root = document.documentElement;
   const { config } = payload;
 
   root.dataset.material = config.appearance.material;
   root.dataset.mode = config.appearance.mode;
-  root.dataset.edge = effectiveEdge;
 
-  setStyle(THEME_CSS_ELEMENT_ID, runtimeThemeCss(config));
   setStyle(USER_CSS_ELEMENT_ID, payload.user_css);
 }
 
 export function useMarginConfig(windowLabel: string) {
   const [config, setConfig] = useState<MarginConfig | null>(null);
-  const [effectiveEdge, setEffectiveEdge] = useState<BarEdge>("top");
   const [revision, setRevision] = useState<number>(0);
 
   useEffect(() => {
@@ -123,10 +109,8 @@ export function useMarginConfig(windowLabel: string) {
       }
       if (payload.revision >= latestRevision) {
         latestRevision = payload.revision;
-        const edge = resolveEffectiveEdge(payload);
-        applyConfigPayload(payload, edge);
+        applyConfigPayload(payload);
         setConfig(payload.config);
-        setEffectiveEdge(edge);
         setRevision(payload.revision);
       }
       if (ack) {
@@ -163,5 +147,5 @@ export function useMarginConfig(windowLabel: string) {
     };
   }, [windowLabel]);
 
-  return { config, effectiveEdge, revision };
+  return { config, revision };
 }

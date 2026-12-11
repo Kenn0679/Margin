@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,14 +19,26 @@ use windows::Media::Control::{
     PlaybackInfoChangedEventArgs, SessionsChangedEventArgs, TimelinePropertiesChangedEventArgs,
 };
 use windows::Storage::Streams::DataReader;
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+    WICDecodeMetadataCacheOnDemand,
+};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY};
 
 use crate::logger;
+use crate::ui::surface::ImageData;
 
 /// Maximum cover art payload we accept from an external media player (512 KiB).
 pub const MAX_COVER_ART_BYTES: usize = 512 * 1024;
+/// Maximum source pixel dimension accepted before decoding (blocks decompression bombs).
+pub const MAX_COVER_ART_SRC_DIM: u32 = 4096;
+/// Maximum source pixel area accepted before decoding (16 megapixels).
+pub const MAX_COVER_ART_SRC_PIXELS: u64 = 16 * 1024 * 1024;
+/// Maximum decoded pixel dimension kept in memory for the native Island (46 DIP at >250% DPI).
+pub const MAX_COVER_ART_DECODED_PX: u32 = 128;
 const MAX_TEXT_CHARS: usize = 256;
 const WINDOWS_TO_UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
 const TICKS_PER_MS: i64 = 10_000;
@@ -163,6 +176,87 @@ pub fn encode_cover_art_data_uri(bytes: &[u8]) -> Option<String> {
     Some(format!("data:{mime};base64,{encoded}"))
 }
 
+/// Computes bounded decoded dimensions for untrusted cover art, preserving aspect ratio while
+/// capping the longest side at [`MAX_COVER_ART_DECODED_PX`] and rejecting degenerate or huge
+/// decompression-bomb source dimensions.
+pub fn bounded_cover_art_size(src_w: u32, src_h: u32) -> Option<(u32, u32)> {
+    if src_w == 0
+        || src_h == 0
+        || src_w > MAX_COVER_ART_SRC_DIM
+        || src_h > MAX_COVER_ART_SRC_DIM
+    {
+        return None;
+    }
+    let area = (src_w as u64).checked_mul(src_h as u64)?;
+    if area > MAX_COVER_ART_SRC_PIXELS {
+        return None;
+    }
+    let max_dim = src_w.max(src_h);
+    if max_dim <= MAX_COVER_ART_DECODED_PX {
+        return Some((src_w, src_h));
+    }
+    let scale = MAX_COVER_ART_DECODED_PX as f64 / max_dim as f64;
+    let dst_w = ((src_w as f64 * scale).round() as u32).clamp(1, MAX_COVER_ART_DECODED_PX);
+    let dst_h = ((src_h as f64 * scale).round() as u32).clamp(1, MAX_COVER_ART_DECODED_PX);
+    Some((dst_w, dst_h))
+}
+
+/// Decodes untrusted raster cover-art bytes via WIC into a bounded premultiplied BGRA32 bitmap
+/// (`<= 128x128`, <= 64 KiB). Runs strictly on the background media worker thread (never UI).
+pub fn decode_cover_art_bounded(bytes: &[u8], wic: &IWICImagingFactory) -> Option<ImageData> {
+    if bytes.is_empty() || bytes.len() > MAX_COVER_ART_BYTES {
+        return None;
+    }
+    sniff_image_mime(bytes)?;
+
+    unsafe {
+        let stream = wic.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+        let decoder = wic
+            .CreateDecoderFromStream(&stream, ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let mut src_w = 0u32;
+        let mut src_h = 0u32;
+        frame.GetSize(&mut src_w, &mut src_h).ok()?;
+
+        let (dst_w, dst_h) = bounded_cover_art_size(src_w, src_h)?;
+        let base_src: IWICBitmapSource = windows::core::Interface::cast(&frame).ok()?;
+        let source: IWICBitmapSource = if dst_w != src_w || dst_h != src_h {
+            let scaler = wic.CreateBitmapScaler().ok()?;
+            scaler
+                .Initialize(&base_src, dst_w, dst_h, WICBitmapInterpolationModeFant)
+                .ok()?;
+            windows::core::Interface::cast(&scaler).ok()?
+        } else {
+            base_src
+        };
+
+        let converter = wic.CreateFormatConverter().ok()?;
+        converter
+            .Initialize(
+                &source,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+
+        let stride = dst_w.checked_mul(4)?;
+        let byte_len = (stride as usize).checked_mul(dst_h as usize)?;
+        let mut pbgra = vec![0u8; byte_len];
+        converter.CopyPixels(ptr::null(), stride, &mut pbgra).ok()?;
+
+        Some(ImageData {
+            width: dst_w,
+            height: dst_h,
+            pbgra,
+        })
+    }
+}
+
 /// Pure fallback formatter when `SHCreateItemFromParsingName` cannot resolve an AUMID.
 pub fn format_source_app_fallback(aumid: &str) -> String {
     let trimmed = aumid.trim();
@@ -274,6 +368,14 @@ pub struct MediaPayload {
     pub cover_art: Option<Option<String>>,
 }
 
+/// Snapshot handed directly to the native Direct2D Island (with pre-decoded bounded cover art).
+#[derive(Debug, Clone)]
+pub struct NativeMediaSnapshot {
+    pub payload: MediaPayload,
+    pub cover_art_image: Option<Arc<ImageData>>,
+    pub art_included: bool,
+}
+
 struct StoredMediaState {
     status: PlaybackState,
     track: Option<TrackIdentity>,
@@ -285,6 +387,7 @@ struct StoredMediaState {
     controls: MediaControls,
     art_revision: u64,
     cover_art: Option<String>,
+    decoded_cover_art: Option<Arc<ImageData>>,
 }
 
 impl Default for StoredMediaState {
@@ -300,6 +403,7 @@ impl Default for StoredMediaState {
             controls: MediaControls::default(),
             art_revision: 0,
             cover_art: None,
+            decoded_cover_art: None,
         }
     }
 }
@@ -395,11 +499,22 @@ pub fn shutdown() {
     }
 }
 
-/// Non-blocking snapshot for the island frontend (always includes current cover art).
+/// Non-blocking snapshot for the desktop Now Playing widget (always includes current cover art URI).
 pub fn current_payload() -> MediaPayload {
     let now = Instant::now();
     let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
     guard.to_payload(now, true)
+}
+
+/// Non-blocking snapshot for the native Island (always includes pre-decoded bounded cover art).
+pub fn current_native_snapshot() -> NativeMediaSnapshot {
+    let now = Instant::now();
+    let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+    NativeMediaSnapshot {
+        payload: guard.to_payload(now, false),
+        cover_art_image: guard.decoded_cover_art.clone(),
+        art_included: true,
+    }
 }
 
 /// Returns true when a playback control request is allowed to target `current_aumid`.
@@ -539,6 +654,7 @@ struct WorkerModel {
     last_timeline_updated_ticks: i64,
     last_art_bytes: Option<Vec<u8>>,
     cover_art_uri: Option<String>,
+    decoded_cover_art: Option<Arc<ImageData>>,
     art_revision: u64,
     app_name_cache: HashMap<String, String>,
 }
@@ -556,6 +672,7 @@ impl Default for WorkerModel {
             last_timeline_updated_ticks: 0,
             last_art_bytes: None,
             cover_art_uri: None,
+            decoded_cover_art: None,
             art_revision: 0,
             app_name_cache: HashMap::new(),
         }
@@ -566,8 +683,9 @@ impl WorkerModel {
     fn reset_to_idle(&mut self) -> bool {
         let was_active = self.status != PlaybackState::Idle
             || self.track.is_some()
-            || self.cover_art_uri.is_some();
-        let art_changed = self.cover_art_uri.is_some();
+            || self.cover_art_uri.is_some()
+            || self.decoded_cover_art.is_some();
+        let art_changed = self.cover_art_uri.is_some() || self.decoded_cover_art.is_some();
 
         self.status = PlaybackState::Idle;
         self.track = None;
@@ -579,6 +697,7 @@ impl WorkerModel {
         self.last_timeline_updated_ticks = 0;
         self.last_art_bytes = None;
         self.cover_art_uri = None;
+        self.decoded_cover_art = None;
         if art_changed {
             self.art_revision = self.art_revision.wrapping_add(1);
         }
@@ -836,7 +955,7 @@ fn execute_control(session: &GlobalSystemMediaTransportControlsSession, action: 
 
 fn publish_state(app: &AppHandle, model: &WorkerModel, art_changed: bool) {
     let now = Instant::now();
-    let (payload, log_line) = {
+    let (payload, native_snapshot, log_line) = {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         let prev_status = guard.status;
         let prev_track = guard.track.clone();
@@ -852,7 +971,9 @@ fn publish_state(app: &AppHandle, model: &WorkerModel, art_changed: bool) {
         guard.controls = model.controls.clone();
         guard.art_revision = model.art_revision;
         guard.cover_art = model.cover_art_uri.clone();
+        guard.decoded_cover_art = model.decoded_cover_art.clone();
 
+        // Untrusted track titles and artists MUST NEVER be written to any log.
         let log_line = if prev_status != model.status || track_changed {
             match model.status {
                 PlaybackState::Idle => Some("media: idle (no active session)".to_string()),
@@ -862,33 +983,34 @@ fn publish_state(app: &AppHandle, model: &WorkerModel, art_changed: bool) {
                     } else {
                         "paused"
                     };
-                    let title = model
-                        .track
-                        .as_ref()
-                        .map(|t| t.title.as_str())
-                        .unwrap_or("");
                     let dur = format_media_time(model.duration_ms);
-                    Some(format!(
-                        "media: {state_str} '{}' ({dur}) via {}",
-                        title, model.app_name
-                    ))
+                    Some(format!("media: {state_str} ({dur}) via {}", model.app_name))
                 }
             }
         } else {
             None
         };
 
-        (guard.to_payload(now, art_changed), log_line)
+        let web_payload = guard.to_payload(now, art_changed);
+        let native_snapshot = NativeMediaSnapshot {
+            payload: guard.to_payload(now, false),
+            cover_art_image: if art_changed {
+                guard.decoded_cover_art.clone()
+            } else {
+                None
+            },
+            art_included: art_changed,
+        };
+        (web_payload, native_snapshot, log_line)
     };
 
-    // Lock is released before logging or emitting to webviews.
+    // Lock is released before logging, dispatching to the native Island, or emitting to widgets.
     if let Some(msg) = log_line {
         logger::info(msg);
     }
 
-    if let Err(e) = app.emit_to("island", "media-updated", &payload) {
-        logger::warn(format!("media: emit_to('island', 'media-updated') failed: {e}"));
-    }
+    crate::island::notify_media_updated(native_snapshot);
+
     for label in crate::widgets::media_window_labels() {
         if let Err(e) = app.emit_to(&label, "media-updated", &payload) {
             logger::warn(format!(
@@ -902,6 +1024,7 @@ fn refresh_session_state(
     app: &AppHandle,
     hooked: &HookedSession,
     model: &mut WorkerModel,
+    wic: Option<&IWICImagingFactory>,
     read_props: bool,
     read_playback: bool,
     read_timeline_now: bool,
@@ -912,7 +1035,7 @@ fn refresh_session_state(
     if read_playback {
         let (status, rate, controls) = read_playback_info(&hooked.session, prev_status);
         if status == PlaybackState::Idle {
-            let had_art = model.cover_art_uri.is_some();
+            let had_art = model.cover_art_uri.is_some() || model.decoded_cover_art.is_some();
             if model.reset_to_idle() {
                 publish_state(app, model, had_art);
             }
@@ -961,15 +1084,28 @@ fn refresh_session_state(
                     let new_uri = new_art_bytes
                         .as_deref()
                         .and_then(encode_cover_art_data_uri);
+                    let new_decoded = match (new_art_bytes.as_deref(), wic) {
+                        (Some(raw), Some(factory)) => {
+                            decode_cover_art_bounded(raw, factory).map(Arc::new)
+                        }
+                        _ => None,
+                    };
                     model.last_art_bytes = new_art_bytes;
-                    if new_uri != model.cover_art_uri {
+                    let uri_changed = new_uri != model.cover_art_uri;
+                    let decoded_changed =
+                        new_decoded.is_some() != model.decoded_cover_art.is_some() || uri_changed;
+                    if uri_changed || decoded_changed {
                         model.cover_art_uri = new_uri;
+                        model.decoded_cover_art = new_decoded;
                         model.art_revision = model.art_revision.wrapping_add(1);
                         art_changed = true;
                     }
-                } else if track_changed && model.cover_art_uri.is_some() && new_art_bytes.is_none()
+                } else if track_changed
+                    && (model.cover_art_uri.is_some() || model.decoded_cover_art.is_some())
+                    && new_art_bytes.is_none()
                 {
                     model.cover_art_uri = None;
+                    model.decoded_cover_art = None;
                     model.art_revision = model.art_revision.wrapping_add(1);
                     art_changed = true;
                 }
@@ -984,7 +1120,9 @@ fn refresh_session_state(
                 if different_session {
                     model.track = Some(TrackIdentity::new(&hooked.aumid, "", ""));
                     model.last_art_bytes = None;
-                    if model.cover_art_uri.take().is_some() {
+                    let had_uri = model.cover_art_uri.take().is_some();
+                    let had_dec = model.decoded_cover_art.take().is_some();
+                    if had_uri || had_dec {
                         model.art_revision = model.art_revision.wrapping_add(1);
                         art_changed = true;
                     }
@@ -1010,6 +1148,7 @@ fn refresh_session_state(
 }
 
 /// Returns `true` if the session was switched or detached (and state was already refreshed).
+#[allow(clippy::too_many_arguments)]
 fn attach_current_session(
     app: &AppHandle,
     manager: &GlobalSystemMediaTransportControlsSessionManager,
@@ -1017,6 +1156,7 @@ fn attach_current_session(
     current: &mut Option<HookedSession>,
     generation: &mut u64,
     model: &mut WorkerModel,
+    wic: Option<&IWICImagingFactory>,
     force_reattach: bool,
 ) -> bool {
     let next_session = manager.GetCurrentSession().ok();
@@ -1026,7 +1166,7 @@ fn attach_current_session(
             if let Some(old) = current.take() {
                 old.detach();
             }
-            let had_art = model.cover_art_uri.is_some();
+            let had_art = model.cover_art_uri.is_some() || model.decoded_cover_art.is_some();
             if model.reset_to_idle() {
                 publish_state(app, model, had_art);
             }
@@ -1047,7 +1187,7 @@ fn attach_current_session(
             }
             *generation = generation.wrapping_add(1);
             let hooked = HookedSession::attach(session, *generation, tx);
-            refresh_session_state(app, &hooked, model, true, true, true);
+            refresh_session_state(app, &hooked, model, wic, true, true, true);
             *current = Some(hooked);
             true
         }
@@ -1060,6 +1200,8 @@ fn run_media_worker(
     rx: mpsc::Receiver<MediaCmd>,
 ) {
     let _com = ComRoGuard::init_mta();
+    let wic: Option<IWICImagingFactory> =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok() };
 
     let manager = match GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
         .and_then(|op| op.get())
@@ -1109,6 +1251,7 @@ fn run_media_worker(
         &mut current,
         &mut generation,
         &mut model,
+        wic.as_ref(),
         true,
     );
 
@@ -1164,6 +1307,7 @@ fn run_media_worker(
                 &mut current,
                 &mut generation,
                 &mut model,
+                wic.as_ref(),
                 current_session_changed,
             )
         } else {
@@ -1176,6 +1320,7 @@ fn run_media_worker(
                     &app,
                     hooked,
                     &mut model,
+                    wic.as_ref(),
                     props_changed,
                     playback_changed,
                     timeline_changed,
@@ -1421,5 +1566,59 @@ mod tests {
         assert!(control_matches_session("Spotify.exe", None));
         assert!(control_matches_session("Spotify.exe", Some("")));
         assert!(control_matches_session("Spotify.exe", Some("   ")));
+    }
+
+    #[test]
+    fn bounded_cover_art_size_scales_down_and_rejects_bombs() {
+        assert_eq!(bounded_cover_art_size(0, 100), None);
+        assert_eq!(bounded_cover_art_size(100, 0), None);
+        assert_eq!(bounded_cover_art_size(MAX_COVER_ART_SRC_DIM + 1, 100), None);
+        assert_eq!(bounded_cover_art_size(100, MAX_COVER_ART_SRC_DIM + 1), None);
+
+        // Within limit: preserved as-is.
+        assert_eq!(bounded_cover_art_size(64, 64), Some((64, 64)));
+        assert_eq!(bounded_cover_art_size(128, 96), Some((128, 96)));
+
+        // Larger than 128px: downscaled preserving aspect ratio.
+        assert_eq!(bounded_cover_art_size(512, 512), Some((128, 128)));
+        assert_eq!(bounded_cover_art_size(1000, 500), Some((128, 64)));
+        assert_eq!(bounded_cover_art_size(300, 600), Some((64, 128)));
+    }
+
+    #[test]
+    fn decode_cover_art_bounded_decodes_and_scales_png_and_rejects_svg() {
+        let gfx = crate::ui::surface::Graphics::new().expect("Graphics::new failed");
+        let wic: IWICImagingFactory =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+                .expect("WIC factory");
+
+        // Render a 256x128 synthetic PNG via DibSurface -> temp file -> read bytes.
+        let tmp = std::env::temp_dir().join(format!(
+            "margin-cover-art-test-{}.png",
+            std::process::id()
+        ));
+        crate::ui::surface::DibSurface::render_to_png(
+            gfx,
+            256.0,
+            128.0,
+            96,
+            crate::ui::tokens::rgb(0xE0, 0x40, 0x2F),
+            &tmp,
+            |_| Ok(()),
+        )
+        .expect("write test PNG");
+        let png_bytes = std::fs::read(&tmp).expect("read test PNG");
+        let _ = std::fs::remove_file(&tmp);
+
+        let decoded = decode_cover_art_bounded(&png_bytes, &wic).expect("decode bounded PNG");
+        assert_eq!((decoded.width, decoded.height), (128, 64));
+        assert_eq!(decoded.pbgra.len(), (128 * 64 * 4) as usize);
+
+        // SVG and oversized payloads are rejected before touching WIC.
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg'><rect width='10' height='10'/></svg>";
+        assert!(decode_cover_art_bounded(svg, &wic).is_none());
+        let mut oversized = vec![0u8; MAX_COVER_ART_BYTES + 1];
+        oversized[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        assert!(decode_cover_art_bounded(&oversized, &wic).is_none());
     }
 }

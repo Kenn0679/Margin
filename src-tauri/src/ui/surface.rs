@@ -1,6 +1,7 @@
 //! Shared Direct2D / DirectWrite / WIC graphics context and premultiplied 32bpp DIB surface
 //! backing both per-pixel transparent `UpdateLayeredWindow` windows and offscreen PNG export.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::fs;
 use std::mem::size_of;
@@ -258,6 +259,32 @@ pub(crate) fn unpremultiply_bgra(pbgra: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+thread_local! {
+    static SHARED_GFX: RefCell<Option<Rc<Graphics>>> = const { RefCell::new(None) };
+}
+
+/// Returns the main-thread-local shared Direct2D/DirectWrite/WIC `Graphics` context,
+/// initializing it once across all native UI surfaces (bar, tooltip, island).
+pub(crate) fn shared_graphics() -> Option<Rc<Graphics>> {
+    SHARED_GFX.with(|slot| {
+        if let Some(gfx) = slot.borrow().as_ref() {
+            return Some(gfx.clone());
+        }
+        match Graphics::new() {
+            Ok(gfx) => {
+                *slot.borrow_mut() = Some(gfx.clone());
+                Some(gfx)
+            }
+            Err(e) => {
+                crate::logger::error(format!(
+                    "ui: failed to initialize Direct2D/DirectWrite Graphics: {e}"
+                ));
+                None
+            }
+        }
+    })
 }
 
 /// Top-down 32bpp premultiplied BGRA DIB + memory DC + `ID2D1DCRenderTarget`.

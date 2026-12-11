@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 use windows::core::w;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -792,18 +792,13 @@ fn reconcile_bars(app: &AppHandle, reason: ReconcileReason) {
         });
     }
 
-    // 5. Notify island if primary monitor's effective edge changed (e.g. primary swap).
-    if let Some(payload) = primary_payload_update {
-        if let Err(e) = app.emit_to("island", "config-updated", &payload) {
-            logger::warn(format!(
-                "reconcile: emit_to('island', 'config-updated') failed: {e}"
-            ));
-        }
-    }
-
-    // 6. Re-check foreground first so a primary swap onto a fullscreen monitor does not briefly
-    // flash the island, then sync island suspension and position.
+    // 5 & 6. Notify native Island if primary monitor's effective edge changed, re-check foreground
+    // first so a primary swap onto a fullscreen monitor does not briefly flash the island, then
+    // sync island suspension and position.
     let _ = run_on_main_thread_sync(app, move || {
+        if let Some(payload) = primary_payload_update {
+            crate::island::apply_config(&payload);
+        }
         check_foreground();
         crate::island::set_suspended(primary_is_fullscreen());
         crate::island::reposition();
@@ -2289,6 +2284,28 @@ struct MonitorFullscreenSnapshot {
     fullscreen: bool,
 }
 
+/// Returns `true` if `raw` is any of Margin's own top-level windows (bars, tooltip, island, or
+/// desktop widgets). Never holds `bars_lock()` while calling into other modules.
+pub fn is_own_hwnd(raw: isize) -> bool {
+    if raw == 0 {
+        return false;
+    }
+    if HOST_HWND.load(Ordering::SeqCst) == raw
+        || crate::island::hwnd() == raw
+        || crate::bar::tooltip_hwnd() == raw
+    {
+        return true;
+    }
+    let is_bar = bars_lock()
+        .lock()
+        .map(|map| map.contains_key(&raw))
+        .unwrap_or(false);
+    if is_bar {
+        return true;
+    }
+    crate::widgets::all_hwnds().contains(&raw)
+}
+
 fn snapshot_monitors_for_fullscreen() -> (Vec<MonitorFullscreenSnapshot>, HashSet<isize>) {
     let (mut snaps, bar_monitors, mut own) = {
         let map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
@@ -2360,10 +2377,16 @@ fn evaluate_foreground(hint: HWND, via: &'static str) {
 
             if via == "foreground" {
                 crate::active_window::on_foreground(target);
+            } else {
+                crate::active_window::verify_tracked_alive_or_sync(fg);
             }
 
             retarget_location_hook(target);
         }
+    } else if via == "foreground" {
+        crate::active_window::clear_active_app();
+    } else {
+        crate::active_window::verify_tracked_alive_or_sync(fg);
     }
 
     if monitors.is_empty() {
