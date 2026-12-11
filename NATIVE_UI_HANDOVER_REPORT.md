@@ -10,8 +10,9 @@ Branch `native-ui`. Nothing is pushed or merged. No build from this branch has b
 | N2 | Native bar, icon-only app pill, tooltip | done (`fe30756`) |
 | N3-N4 | Native Island, remove bar and Island web views | done |
 | N5 | Native Clock, Weather, System, Batteries cards; tooltip delay and bar clock font | done |
-| N6 | Native Now Playing and Focus timer cards | in progress |
-| N7 | Notes (native EDIT), Edit Widgets mode, resize, 8px grid, Alt+E, bar context menu | waiting |
+| N6 | Native Now Playing and Focus timer cards | done |
+| N7a | Notes with native EDIT control | in progress |
+| N7b | Edit Widgets mode, resize, 8px grid, Alt+E, bar context menu | waiting |
 | N8a | Layout modes, Zen Rail chips, Settings window | waiting |
 | N8b | Remove WebView2 and Tauri completely | waiting |
 | N9 | App Launcher (Alt+Space) | waiting |
@@ -50,6 +51,11 @@ Branch `native-ui`. Nothing is pushed or merged. No build from this branch has b
 - Native Clock, Weather, System and Batteries cards (`src-tauri/src/ui/widgets.rs`) in every state; off-screen renders in `target/ui-gallery/widgets-states-*.png`.
 - Locked cards let every click through to the desktop. Native cards have no cursor polling (zero idle CPU); they recover from an Explorer restart through its broadcast, so an unusual shell change without one is only noticed at the next display or config event.
 - Not checked live: drag across a 100% to 125% seam, Win+D, Explorer restart, fullscreen cover and uncover.
+
+### N6 Now Playing and Focus timer
+- Native cards reusing the Island's media logic; every old JavaScript test has a Rust counterpart (`target/ui-gallery/widgets2-states-*.png`).
+- Not checked live: clicking the buttons without stealing focus, real track skips and cover art, the timer's end sound, show/hide when playback starts and stops.
+- Cover art decodes at up to 128px, so it is lightly upscaled above 200% display scaling.
 
 ## Part 5: launcher and Dock
 
