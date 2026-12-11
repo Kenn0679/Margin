@@ -52,6 +52,9 @@ Glass note: WebView2 `backdrop-filter` does not blur the desktop behind a transp
 - Desktop widgets: two Ink cards on the primary monitor's desktop, top centre, 120px below the top of the work area, 320px wide, 16px apart. They sit above the wallpaper and desktop icons and below every app window, and stay visible on Win+D. Radius 20px, padding 18px 20px, 1px line border, fill follows Material and Mode. Transparent areas never block desktop clicks.
   - Clock & date: time HH:mm in Inter 72px/600 tabular, line height 1; 8px below, an 8px accent dot and "Friday, 11 December" 15px/500 muted.
   - Now playing: 64px cover art (radius 10) beside title 16px/600 and "artist · app" 13px muted, both truncated; 3px accent progress line with elapsed and total in JetBrains Mono 11px (display only); previous, play/pause, next centred (44x36 targets, disabled when the player does not allow it). Hidden when nothing is playing or paused; same track-skip grace as the Island.
+  - System monitor: label "System" 13px muted; two rows, CPU and RAM: name 13px/600, value in JetBrains Mono 11.5px (CPU percent; RAM used / total GB and percent), under each a 3px accent bar on a line-colour track. Usage only, no temperatures.
+  - Batteries: label "Batteries" 13px muted; up to four columns of 56px rings (5px stroke, line-colour track), device icon in the centre, name 11px truncated and percent in JetBrains Mono under each. Arc accent when normal or charging (charging adds a small bolt), warn at 20% or less (warn #E8962B dark, #B96A0B light; widgets only). This PC first; without a battery its ring is the track only with the caption "Plugged in". Only connected Bluetooth devices that report a level; more than four wrap to a second row.
+  - Each widget can be switched on or off by itself; "Desktop widgets" stays the master switch.
   - No motion on widgets.
 - Workspaces and system status appear in the preview as future modules; they are not part of the current scope.
 
