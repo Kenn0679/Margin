@@ -1,6 +1,6 @@
 Mirror of .claude/DESIGN_FROZEN.md. Do not edit; on conflict the frozen file wins.
 
-STATUS: FROZEN (2026-12-11)
+STATUS: FROZEN (2026-12-11, icon-only app pill; native Direct2D rendering)
 
 # Margin design: "Ink"
 
@@ -41,9 +41,9 @@ Glass note: WebView2 `backdrop-filter` does not blur the desktop behind a transp
 - Bar thickness: `bar.height`, default 38. Window is transparent; only modules are painted.
 - Module 28px thick, radius 10px, side padding 11px, 1px line border; 5px from the screen edge, 6px between modules.
 - Zones: start, center, end (the existing modules_left / center / right).
-- Left/right edges: zones stack top to bottom; modules are 28px wide; window title and status text rotate (reading bottom-to-top on the left, top-to-bottom on the right) and truncate with an ellipsis; clock stacks HH over MM.
+- Left/right edges: zones stack top to bottom; modules are 28px wide; status text rotates (reading bottom-to-top on the left, top-to-bottom on the right) and truncates with an ellipsis; clock stacks HH over MM.
 - Bar monitors: primary monitor only (default). A Primary / Secondary / Both choice comes later with the display options.
-- Window title module: at most 360px with an ellipsis, and never closer than 12px to the Island; pointing at it shows the full title.
+- Active app module: an icon-only pill, 46x28, radius 10, 1px line border; no window title text in the bar. A 16px app icon (sharp at the monitor's DPI) with a soft, low-opacity radial glow behind it tinted to the icon's dominant colour, and a 4px accent dot beside the icon. Hidden when no app window is active. Pointing at it shows a floating tooltip "App Name · Window Title" (12px, one line, ellipsis, same fill and border, radius 8) next to the pill on the screen side: below on a top bar, above on a bottom bar, beside on a left or right bar. On left/right edges the pill is 28 wide x 46 tall with the dot below the icon.
 - Island: a pill in line with the bar modules, centred on the primary monitor, above the bar and all windows: top 5px from the screen edge, height bar.height - 10 (28px by default), radius 10px on all corners, 1px line border on all sides, fill follows Material and Mode; hidden while a fullscreen app is on that monitor. Names: **Island** is any collapsed view, **Hover** is the open controls. The pointer hit-box of the collapsed Island reaches the screen edge, so the 5px gap above it counts.
   - Idle (no media session, no timer): when the primary bar is on the top edge, a pill about 128px wide with the red dot and the date "Fri 11 Dec"; pointing at it does nothing. When the bar is on another edge, hidden.
   - Playing: 190px wide with 18px cover art, title truncated with an ellipsis, and four bouncing accent equaliser bars (3px wide, 3px apart, up to 10px tall). It does not shrink.
@@ -73,4 +73,4 @@ Glass note: WebView2 `backdrop-filter` does not blur the desktop behind a transp
 
 ## States and motion
 - Focus ring: 2px accent, 2px offset.
-- Island size changes ease in 220ms; equaliser bars loop while playing. Under prefers-reduced-motion both are off. No other motion.
+- Island size changes ease in 220ms; equaliser bars loop while playing. Under prefers-reduced-motion both are off. Switching the active app crossfades the app pill's icon and glow with a slight scale-in over 120ms; off under reduced motion (Windows "show animations" off). No other motion.
