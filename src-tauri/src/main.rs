@@ -8,6 +8,7 @@ mod focus;
 mod guard;
 mod island;
 mod logger;
+mod media;
 mod monitor;
 mod tray;
 
@@ -40,6 +41,16 @@ fn get_active_window() -> active_window::ActiveWindowPayload {
     active_window::current()
 }
 
+#[tauri::command]
+fn get_media_state() -> media::MediaPayload {
+    media::current_payload()
+}
+
+#[tauri::command]
+fn media_control(action: media::MediaAction) {
+    media::send_control(action);
+}
+
 fn main() {
     logger::init("core.log");
     std::panic::set_hook(Box::new(|info| {
@@ -62,10 +73,13 @@ fn main() {
             set_island_pill_rect,
             get_config_state,
             ack_config_applied,
-            get_active_window
+            get_active_window,
+            get_media_state,
+            media_control
         ])
         .setup(move |app| {
             active_window::init(app.handle().clone());
+            media::init(app.handle().clone());
 
             let island_hwnd = if let Some(island_window) = app.get_webview_window("island") {
                 match island_window.hwnd() {
@@ -111,6 +125,7 @@ fn main() {
         }
         RunEvent::ExitRequested { .. } | RunEvent::Exit => {
             logger::info("App exiting; removing AppBars");
+            media::shutdown();
             appbar::unregister_all();
         }
         _ => {}

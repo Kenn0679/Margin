@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -19,13 +20,15 @@ use windows::Win32::UI::Shell::{
     ABN_POSCHANGED, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, KillTimer, RegisterWindowMessageW, SetTimer, SetWindowPos,
-    ShowWindow, CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
-    EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, OBJID_WINDOW,
-    SET_WINDOW_POS_FLAGS, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCDESTROY,
-    WM_SETTINGCHANGE, WM_TIMER, WS_CAPTION, WS_MAXIMIZE,
+    GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer,
+    RegisterWindowMessageW, SetTimer, SetWindowPos, ShowWindow, CHILDID_SELF,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE,
+    GWL_STYLE, GW_HWNDPREV, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, OBJID_WINDOW,
+    SET_WINDOW_POS_FLAGS, SPI_SETWORKAREA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WINDOWPOS, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCDESTROY, WM_SETTINGCHANGE,
+    WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WS_CAPTION, WS_EX_TOPMOST, WS_MAXIMIZE,
 };
 
 use crate::config::{BarConfig, BarEdge};
@@ -112,6 +115,10 @@ static RECONCILE_TX: OnceLock<mpsc::Sender<ReconcileReason>> = OnceLock::new();
 static BAR_LABEL_SEQ: AtomicU64 = AtomicU64::new(0);
 static INITIAL_RECONCILE_TRIGGERED: AtomicBool = AtomicBool::new(false);
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static ZORDER_FIXING: Cell<bool> = const { Cell::new(false) };
+}
 
 fn bars_lock() -> &'static Mutex<HashMap<isize, BarEntry>> {
     BARS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -736,6 +743,7 @@ pub fn bar_labels() -> Vec<String> {
     labels
 }
 
+#[cfg(test)]
 pub fn primary_bar_rect() -> Option<RECT> {
     let guard = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
     guard
@@ -753,7 +761,7 @@ pub fn primary_is_fullscreen() -> bool {
         .unwrap_or(false)
 }
 
-/// SetWindowPos flags for a bar or island given its fullscreen hidden state.
+/// SetWindowPos flags for a bar given its fullscreen hidden state.
 pub fn show_flags_for(fullscreen: bool) -> SET_WINDOW_POS_FLAGS {
     if fullscreen {
         SWP_NOACTIVATE
@@ -762,9 +770,243 @@ pub fn show_flags_for(fullscreen: bool) -> SET_WINDOW_POS_FLAGS {
     }
 }
 
-/// SetWindowPos flags for the island (follows the primary monitor's fullscreen state).
-pub fn primary_show_flags() -> SET_WINDOW_POS_FLAGS {
-    show_flags_for(primary_is_fullscreen())
+/// Returns `(hwnd_insert_after, flags)` for positioning the island window.
+/// When shown (`!fullscreen`), raises the island to the top of the topmost band without
+/// activating or stealing focus (using `HWND_TOP` when already `WS_EX_TOPMOST` so Windows
+/// actually promotes it above other topmost windows like the Margin bars).
+/// When hidden for primary fullscreen, leaves visibility and z-order untouched.
+pub fn island_window_pos_params(
+    island_hwnd: HWND,
+    fullscreen: bool,
+) -> (HWND, SET_WINDOW_POS_FLAGS) {
+    if fullscreen {
+        (HWND::default(), SWP_NOACTIVATE | SWP_NOZORDER)
+    } else if is_window_topmost(island_hwnd) {
+        (HWND_TOP, SWP_NOACTIVATE | SWP_SHOWWINDOW)
+    } else {
+        (HWND_TOPMOST, SWP_NOACTIVATE | SWP_SHOWWINDOW)
+    }
+}
+
+fn is_window_topmost(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    (ex_style & WS_EX_TOPMOST.0) != 0
+}
+
+/// Returns true if `candidate` currently sits strictly above `reference` in Win32 z-order.
+/// Walks upward (`GW_HWNDPREV`) from `reference`, which is short because `reference` is topmost.
+fn is_window_above(candidate: HWND, reference: HWND) -> bool {
+    if candidate.0.is_null() || reference.0.is_null() || candidate == reference {
+        return false;
+    }
+    let mut cur = reference;
+    for _ in 0..512 {
+        match unsafe { GetWindow(cur, GW_HWNDPREV) } {
+            Ok(prev) if !prev.0.is_null() => {
+                if prev == candidate {
+                    return true;
+                }
+                if prev == cur {
+                    break;
+                }
+                cur = prev;
+            }
+            _ => break,
+        }
+    }
+    false
+}
+
+fn is_island_shown_and_topmost(island_hwnd: HWND) -> bool {
+    !island_hwnd.0.is_null()
+        && unsafe { IsWindow(island_hwnd).as_bool() }
+        && unsafe { IsWindowVisible(island_hwnd).as_bool() }
+        && is_window_topmost(island_hwnd)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BarZOrderAction {
+    Keep,
+    InsertAfterIsland,
+}
+
+struct BarZOrderContext {
+    island_hwnd: isize,
+    bar_hwnd: isize,
+    island_shown_and_topmost: bool,
+    bar_is_topmost: bool,
+    bar_visible_or_showing: bool,
+    flags: SET_WINDOW_POS_FLAGS,
+    insert_after: isize,
+}
+
+fn decide_bar_zorder_action(
+    ctx: &BarZOrderContext,
+    insert_after_is_above_island: impl FnOnce() -> bool,
+    bar_is_currently_above_island: impl FnOnce() -> bool,
+) -> BarZOrderAction {
+    if ctx.island_hwnd == 0
+        || ctx.bar_hwnd == 0
+        || ctx.bar_hwnd == ctx.island_hwnd
+        || !ctx.island_shown_and_topmost
+        || !ctx.bar_is_topmost
+        || !ctx.bar_visible_or_showing
+    {
+        return BarZOrderAction::Keep;
+    }
+
+    if (ctx.flags & SWP_NOZORDER).0 != 0 {
+        return if bar_is_currently_above_island() {
+            BarZOrderAction::InsertAfterIsland
+        } else {
+            BarZOrderAction::Keep
+        };
+    }
+
+    // Never interfere with explicit demotions or already-correct placement.
+    if ctx.insert_after == ctx.island_hwnd
+        || ctx.insert_after == HWND_BOTTOM.0 as isize
+        || ctx.insert_after == HWND_NOTOPMOST.0 as isize
+    {
+        return BarZOrderAction::Keep;
+    }
+
+    if ctx.insert_after == HWND_TOPMOST.0 as isize
+        || ctx.insert_after == HWND_TOP.0 as isize
+        || insert_after_is_above_island()
+    {
+        BarZOrderAction::InsertAfterIsland
+    } else {
+        BarZOrderAction::Keep
+    }
+}
+
+fn place_bar_below_island(bar_hwnd: HWND, island_hwnd: HWND) {
+    let entered = ZORDER_FIXING.with(|flag| {
+        if flag.get() {
+            false
+        } else {
+            flag.set(true);
+            true
+        }
+    });
+    if !entered {
+        return;
+    }
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            ZORDER_FIXING.with(|flag| flag.set(false));
+        }
+    }
+    let _guard = ResetGuard;
+
+    if let Err(e) = unsafe {
+        SetWindowPos(
+            bar_hwnd,
+            island_hwnd,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    } {
+        logger::warn(format!(
+            "appbar: failed to place bar HWND {:#x} below island HWND {:#x}: {e}",
+            bar_hwnd.0 as usize, island_hwnd.0 as usize
+        ));
+    }
+}
+
+/// Keeps a Margin bar below the island during `WM_WINDOWPOSCHANGING` without extra `SetWindowPos`
+/// calls, preventing any bar raise (from our code, Explorer, WebView2, or user interaction) from
+/// covering the island.
+fn clamp_bar_windowpos_changing(bar_hwnd: HWND, lparam: LPARAM) {
+    if lparam.0 == 0 {
+        return;
+    }
+    let island_raw = HOST_HWND.load(Ordering::SeqCst);
+    let island_hwnd = HWND(island_raw as *mut c_void);
+    let wp = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
+    let flags = wp.flags;
+    let bar_visible_or_showing = (flags & SWP_HIDEWINDOW).0 == 0
+        && (unsafe { IsWindowVisible(bar_hwnd).as_bool() } || (flags & SWP_SHOWWINDOW).0 != 0);
+
+    let ctx = BarZOrderContext {
+        island_hwnd: island_raw,
+        bar_hwnd: bar_hwnd.0 as isize,
+        island_shown_and_topmost: is_island_shown_and_topmost(island_hwnd),
+        bar_is_topmost: is_window_topmost(bar_hwnd),
+        bar_visible_or_showing,
+        flags,
+        insert_after: wp.hwndInsertAfter.0 as isize,
+    };
+
+    let insert_after_hwnd = wp.hwndInsertAfter;
+    let action = decide_bar_zorder_action(
+        &ctx,
+        || is_window_above(insert_after_hwnd, island_hwnd),
+        || is_window_above(bar_hwnd, island_hwnd),
+    );
+    if action == BarZOrderAction::InsertAfterIsland {
+        wp.hwndInsertAfter = island_hwnd;
+        wp.flags = SET_WINDOW_POS_FLAGS(wp.flags.0 & !SWP_NOZORDER.0);
+    }
+}
+
+/// Backstop on `WM_WINDOWPOSCHANGED` for cases that bypassed `WM_WINDOWPOSCHANGING`
+/// (e.g. `SWP_NOSENDCHANGING` or a bar that was just promoted to `WS_EX_TOPMOST`).
+fn fix_bar_above_island_if_needed(bar_hwnd: HWND) {
+    let island_raw = HOST_HWND.load(Ordering::SeqCst);
+    if island_raw == 0 || island_raw == bar_hwnd.0 as isize {
+        return;
+    }
+    let island_hwnd = HWND(island_raw as *mut c_void);
+    if !is_island_shown_and_topmost(island_hwnd) {
+        return;
+    }
+    if !unsafe { IsWindowVisible(bar_hwnd).as_bool() } || !is_window_topmost(bar_hwnd) {
+        return;
+    }
+    if is_window_above(bar_hwnd, island_hwnd) {
+        place_bar_below_island(bar_hwnd, island_hwnd);
+    }
+}
+
+/// Ensures every currently visible Margin bar sits below the island in z-order.
+/// No-op when the island is hidden (e.g. during primary fullscreen) or already above all bars.
+pub fn ensure_bars_below_island() {
+    let island_raw = HOST_HWND.load(Ordering::SeqCst);
+    if island_raw == 0 {
+        return;
+    }
+    let island_hwnd = HWND(island_raw as *mut c_void);
+    if primary_is_fullscreen() || !is_island_shown_and_topmost(island_hwnd) {
+        return;
+    }
+
+    let bar_hwnds: Vec<isize> = {
+        let map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
+        map.keys()
+            .copied()
+            .filter(|&h| h != 0 && h != island_raw)
+            .collect()
+    };
+
+    for raw in bar_hwnds {
+        let bar_hwnd = HWND(raw as *mut c_void);
+        if unsafe { IsWindow(bar_hwnd).as_bool() }
+            && unsafe { IsWindowVisible(bar_hwnd).as_bool() }
+            && is_window_topmost(bar_hwnd)
+            && is_window_above(bar_hwnd, island_hwnd)
+        {
+            place_bar_below_island(bar_hwnd, island_hwnd);
+        }
+    }
 }
 
 fn register_abm_new(hwnd: HWND, edge: BarEdge) {
@@ -1717,6 +1959,16 @@ unsafe extern "system" fn bar_subclass_proc(
     }
 
     match msg {
+        WM_WINDOWPOSCHANGING => {
+            let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+            clamp_bar_windowpos_changing(hwnd, lparam);
+            return res;
+        }
+        WM_WINDOWPOSCHANGED => {
+            let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+            fix_bar_above_island_if_needed(hwnd);
+            return res;
+        }
         WM_DPICHANGED => {
             // Let tao/WebView2 update its internal scale factor first, then enforce our AppBar rect.
             let res = DefSubclassProc(hwnd, msg, wparam, lparam);
@@ -2112,5 +2364,439 @@ mod tests {
         assert_eq!(plan.to_move[0].edge, BarEdge::Left);
         assert_eq!(plan.to_move[1].monitor.name, "DISPLAY1");
         assert_eq!(plan.to_move[1].edge, BarEdge::Top);
+    }
+
+    #[test]
+    fn bar_zorder_decision_covers_raises_demotions_fullscreen_and_no_loop() {
+        use super::{
+            decide_bar_zorder_action, BarZOrderAction, BarZOrderContext, HWND_BOTTOM,
+            HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SET_WINDOW_POS_FLAGS, SWP_HIDEWINDOW,
+            SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        };
+
+        let base = BarZOrderContext {
+            island_hwnd: 0x100,
+            bar_hwnd: 0x200,
+            island_shown_and_topmost: true,
+            bar_is_topmost: true,
+            bar_visible_or_showing: true,
+            flags: SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            insert_after: HWND_TOPMOST.0 as isize,
+        };
+
+        // Raising bar via HWND_TOPMOST or HWND_TOP clamps below island.
+        assert_eq!(
+            decide_bar_zorder_action(&base, || false, || false),
+            BarZOrderAction::InsertAfterIsland
+        );
+        let top = BarZOrderContext {
+            insert_after: HWND_TOP.0 as isize,
+            ..base
+        };
+        assert_eq!(
+            decide_bar_zorder_action(&top, || false, || false),
+            BarZOrderAction::InsertAfterIsland
+        );
+
+        // Already inserted after island -> no-op (prevents feedback loop).
+        let after_island = BarZOrderContext {
+            insert_after: 0x100,
+            ..base
+        };
+        assert_eq!(
+            decide_bar_zorder_action(&after_island, || true, || true),
+            BarZOrderAction::Keep
+        );
+
+        // Demotions must never be overridden.
+        for demote in [HWND_BOTTOM.0 as isize, HWND_NOTOPMOST.0 as isize] {
+            let ctx = BarZOrderContext {
+                insert_after: demote,
+                ..base
+            };
+            assert_eq!(
+                decide_bar_zorder_action(&ctx, || true, || true),
+                BarZOrderAction::Keep
+            );
+        }
+
+        // Specific HWND above island clamps; specific HWND below island stays untouched.
+        let other = BarZOrderContext {
+            insert_after: 0x300,
+            ..base
+        };
+        assert_eq!(
+            decide_bar_zorder_action(&other, || true, || false),
+            BarZOrderAction::InsertAfterIsland
+        );
+        assert_eq!(
+            decide_bar_zorder_action(&other, || false, || false),
+            BarZOrderAction::Keep
+        );
+
+        // SWP_NOZORDER stays Keep when bar is already below island, self-heals if above.
+        let no_z = BarZOrderContext {
+            flags: SWP_NOACTIVATE | SWP_NOZORDER,
+            ..base
+        };
+        assert_eq!(
+            decide_bar_zorder_action(&no_z, || false, || false),
+            BarZOrderAction::Keep
+        );
+        assert_eq!(
+            decide_bar_zorder_action(&no_z, || false, || true),
+            BarZOrderAction::InsertAfterIsland
+        );
+
+        // Hidden island (fullscreen), hiding bar, or non-topmost bar -> Keep.
+        let island_hidden = BarZOrderContext {
+            island_shown_and_topmost: false,
+            ..base
+        };
+        assert_eq!(
+            decide_bar_zorder_action(&island_hidden, || true, || true),
+            BarZOrderAction::Keep
+        );
+        let bar_hiding = BarZOrderContext {
+            bar_visible_or_showing: false,
+            flags: SWP_NOACTIVATE | SWP_HIDEWINDOW,
+            ..base
+        };
+        assert_eq!(
+            decide_bar_zorder_action(&bar_hiding, || true, || true),
+            BarZOrderAction::Keep
+        );
+        let bar_not_topmost = BarZOrderContext {
+            bar_is_topmost: false,
+            ..base
+        };
+        assert_eq!(
+            decide_bar_zorder_action(&bar_not_topmost, || true, || true),
+            BarZOrderAction::Keep
+        );
+        let same_hwnd = BarZOrderContext {
+            bar_hwnd: 0x100,
+            flags: SET_WINDOW_POS_FLAGS(0),
+            ..base
+        };
+        assert_eq!(
+            decide_bar_zorder_action(&same_hwnd, || true, || true),
+            BarZOrderAction::Keep
+        );
+    }
+
+    #[test]
+    fn win32_island_stays_above_bars_across_raises_and_fullscreen_restore() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use windows::core::w;
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetForegroundWindow, IsWindowVisible, SetWindowPos,
+            ShowWindow, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+            WM_WINDOWPOSCHANGING, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            WS_EX_TRANSPARENT, WS_POPUP,
+        };
+
+        use super::{
+            bar_subclass_proc, ensure_bars_below_island, is_window_above, is_window_topmost,
+            island_window_pos_params, APPBAR_SUBCLASS_ID, HOST_HWND,
+        };
+
+        const COUNT_SUBCLASS_ID: usize = 9001;
+        static CHANGING_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "system" fn count_changing_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+            uidsubclass: usize,
+            _dwrefdata: usize,
+        ) -> LRESULT {
+            if msg == WM_WINDOWPOSCHANGING {
+                CHANGING_COUNT.fetch_add(1, Ordering::SeqCst);
+            }
+            if msg == super::WM_NCDESTROY {
+                let _ = RemoveWindowSubclass(hwnd, Some(count_changing_proc), uidsubclass);
+            }
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
+
+        fn create_dummy_topmost(visible: bool) -> HWND {
+            let style = if visible {
+                WS_POPUP | windows::Win32::UI::WindowsAndMessaging::WS_VISIBLE
+            } else {
+                WS_POPUP
+            };
+            unsafe {
+                CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+                    w!("STATIC"),
+                    w!("margin-zorder-test"),
+                    style,
+                    -32000,
+                    -32000,
+                    0,
+                    0,
+                    HWND::default(),
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("CreateWindowExW for dummy topmost window")
+        }
+
+        struct Cleanup {
+            prev_host: isize,
+            hwnds: Vec<HWND>,
+            bar_keys: Vec<isize>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                HOST_HWND.store(self.prev_host, Ordering::SeqCst);
+                {
+                    let mut map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
+                    for k in &self.bar_keys {
+                        map.remove(k);
+                    }
+                }
+                for &h in &self.hwnds {
+                    if !h.0.is_null() {
+                        let _ = unsafe { DestroyWindow(h) };
+                    }
+                }
+            }
+        }
+
+        let fg_before = unsafe { GetForegroundWindow() };
+
+        // 1. Startup order: island created and shown BEFORE bars.
+        let island = create_dummy_topmost(true);
+        let bar1 = create_dummy_topmost(false);
+        let bar2 = create_dummy_topmost(false);
+
+        let prev_host = HOST_HWND.swap(island.0 as isize, Ordering::SeqCst);
+        let _cleanup = Cleanup {
+            prev_host,
+            hwnds: vec![bar1, bar2, island],
+            bar_keys: vec![bar1.0 as isize, bar2.0 as isize],
+        };
+
+        {
+            let mut map = bars_lock().lock().unwrap();
+            for (idx, &b) in [bar1, bar2].iter().enumerate() {
+                map.insert(
+                    b.0 as isize,
+                    BarEntry {
+                        label: format!("test-bar-{idx}"),
+                        monitor_name: format!("TEST_DISPLAY_{idx}"),
+                        hwnd: b.0 as isize,
+                        is_primary: false,
+                        bounds: RECT::default(),
+                        work: RECT::default(),
+                        dpi: 96,
+                        logical_height: 38,
+                        registered: false,
+                        registered_edge: None,
+                        last_rect: None,
+                        repositioning: false,
+                        fullscreen: false,
+                        fullscreen_hwnd: 0,
+                    },
+                );
+            }
+        }
+
+        // Install bar_subclass_proc (plus a WM_WINDOWPOSCHANGING counter on bar1).
+        unsafe {
+            assert!(
+                SetWindowSubclass(bar1, Some(bar_subclass_proc), APPBAR_SUBCLASS_ID, 0).as_bool()
+            );
+            assert!(
+                SetWindowSubclass(bar1, Some(count_changing_proc), COUNT_SUBCLASS_ID, 0).as_bool()
+            );
+            assert!(
+                SetWindowSubclass(bar2, Some(bar_subclass_proc), APPBAR_SUBCLASS_ID, 0).as_bool()
+            );
+        }
+
+        // 2. Showing both bars with HWND_TOPMOST keeps both strictly below island.
+        unsafe {
+            SetWindowPos(
+                bar1,
+                HWND_TOPMOST,
+                -32000,
+                -32000,
+                1,
+                1,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+            .unwrap();
+            SetWindowPos(
+                bar2,
+                HWND_TOPMOST,
+                -32000,
+                -32000,
+                1,
+                1,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+            .unwrap();
+        }
+        assert!(is_window_above(island, bar1), "island must be above bar1 after show");
+        assert!(is_window_above(island, bar2), "island must be above bar2 after show");
+        assert!(is_window_topmost(bar1), "bar1 must stay topmost");
+        assert!(is_window_topmost(bar2), "bar2 must stay topmost");
+
+        // 3. Raising bar1 via HWND_TOPMOST / HWND_TOP / SWP_NOSENDCHANGING stays below island
+        //    with no SetWindowPos feedback loop.
+        CHANGING_COUNT.store(0, Ordering::SeqCst);
+        unsafe {
+            SetWindowPos(
+                bar1,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            CHANGING_COUNT.load(Ordering::SeqCst),
+            1,
+            "WM_WINDOWPOSCHANGING must not cause a SetWindowPos feedback loop"
+        );
+        assert!(is_window_above(island, bar1), "island must stay above bar1 after HWND_TOPMOST");
+
+        unsafe {
+            SetWindowPos(
+                bar1,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+            .unwrap();
+        }
+        assert!(is_window_above(island, bar1), "island must stay above bar1 after HWND_TOP");
+
+        unsafe {
+            SetWindowPos(
+                bar1,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+            )
+            .unwrap();
+        }
+        assert!(
+            is_window_above(island, bar1),
+            "WM_WINDOWPOSCHANGED backstop must keep island above bar1 even with SWP_NOSENDCHANGING"
+        );
+
+        // 4. Demoting bar1 to non-topmost then re-promoting to HWND_TOPMOST restores topmost
+        //    AND keeps bar1 below island.
+        unsafe {
+            SetWindowPos(
+                bar1,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+            .unwrap();
+            assert!(!is_window_topmost(bar1));
+            SetWindowPos(
+                bar1,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+            .unwrap();
+        }
+        assert!(is_window_topmost(bar1), "re-promoted bar1 must regain WS_EX_TOPMOST");
+        assert!(
+            is_window_above(island, bar1),
+            "re-promoted bar1 must still sit below island"
+        );
+
+        // 5. Fullscreen hide & restore: hiding island keeps it hidden during fullscreen
+        //    reposition; showing bar1 then restoring island puts island above both bars.
+        unsafe {
+            let _ = ShowWindow(island, SW_HIDE);
+            let _ = ShowWindow(bar1, SW_HIDE);
+            // Fullscreen reposition on island must NOT show it or touch z-order.
+            let (fs_after, fs_flags) = island_window_pos_params(island, true);
+            assert_eq!(fs_flags, SWP_NOACTIVATE | SWP_NOZORDER);
+            SetWindowPos(island, fs_after, -32000, -32000, 1, 1, fs_flags).unwrap();
+            assert!(!IsWindowVisible(island).as_bool(), "island must stay hidden in fullscreen");
+
+            // Secondary bar2 raises while island is hidden.
+            SetWindowPos(
+                bar2,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+            .unwrap();
+            // Primary bar1 reappears first when leaving fullscreen (island still hidden).
+            SetWindowPos(
+                bar1,
+                HWND_TOPMOST,
+                -32000,
+                -32000,
+                1,
+                1,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+            .unwrap();
+
+            // Island restores via island_window_pos_params (HWND_TOP when already topmost)
+            // and immediately sits above both bars even before the backstop runs.
+            let (restore_after, restore_flags) = island_window_pos_params(island, false);
+            assert_eq!(restore_after, HWND_TOP);
+            SetWindowPos(island, restore_after, -32000, -32000, 1, 1, restore_flags).unwrap();
+            assert!(
+                is_window_above(island, bar1) && is_window_above(island, bar2),
+                "raising island with HWND_TOP must place it above both bars"
+            );
+            ensure_bars_below_island();
+        }
+        assert!(unsafe { IsWindowVisible(island).as_bool() }, "island must be visible after restore");
+        assert!(is_window_topmost(island), "island must stay topmost after restore");
+        assert!(
+            is_window_above(island, bar1),
+            "island must be above bar1 after fullscreen restore"
+        );
+        assert!(
+            is_window_above(island, bar2),
+            "island must be above bar2 after fullscreen restore"
+        );
+
+        // 6. Focus must never be stolen by any of the above z-order operations.
+        let fg_after = unsafe { GetForegroundWindow() };
+        assert_eq!(
+            fg_after.0 as usize,
+            fg_before.0 as usize,
+            "z-order enforcement must never activate or steal focus"
+        );
     }
 }

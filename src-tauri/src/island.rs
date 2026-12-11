@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use serde::Deserialize;
 use tauri::{AppHandle, Emitter};
@@ -8,16 +9,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowLongPtrW, KillTimer, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, GWL_EXSTYLE, HWND_TOPMOST, SW_HIDE, WM_NCDESTROY, WM_TIMER, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+    ShowWindow, GWL_EXSTYLE, SW_HIDE, WM_NCDESTROY, WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TRANSPARENT,
 };
 
-use crate::config::BarEdge;
-use crate::{appbar, focus, logger, monitor};
+use crate::media::PlaybackState;
+use crate::{appbar, focus, logger, media, monitor};
 
 const ISLAND_LOGICAL_WIDTH: f64 = 480.0;
 const ISLAND_LOGICAL_HEIGHT: f64 = 200.0;
 const NEAR_MARGIN_LOGICAL: f64 = 40.0;
+
+pub const HOT_ZONE_LOGICAL_WIDTH: f64 = 220.0;
+pub const HOT_ZONE_LOGICAL_HEIGHT: f64 = 6.0;
+pub const COMPACT_REVEAL_DURATION: Duration = Duration::from_secs(3);
 
 const POLL_NEAR_MS: u32 = 16; // ~60 Hz when cursor is near the island
 const POLL_FAR_MS: u32 = 250; // 4 Hz when cursor is far away
@@ -25,7 +30,55 @@ const POLL_FAR_MS: u32 = 250; // 4 Hz when cursor is far away
 const ISLAND_SUBCLASS_ID: usize = 3001;
 const ISLAND_TIMER_ID: usize = 3002;
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IslandViewState {
+    Hidden,
+    Peek,
+    CompactPlaying,
+    CompactPaused,
+    LinePlaying,
+    LinePaused,
+    OpenPlaying,
+    OpenPaused,
+}
+
+/// Derives the island's visual state from playback status, hover state, and time elapsed
+/// since the last play start or track change.
+pub fn derive_island_view_state(
+    media_status: PlaybackState,
+    hovered: bool,
+    elapsed_since_change: Option<Duration>,
+) -> IslandViewState {
+    match media_status {
+        PlaybackState::Idle => {
+            if hovered {
+                IslandViewState::Peek
+            } else {
+                IslandViewState::Hidden
+            }
+        }
+        PlaybackState::Playing => {
+            if hovered {
+                IslandViewState::OpenPlaying
+            } else if elapsed_since_change.is_some_and(|d| d < COMPACT_REVEAL_DURATION) {
+                IslandViewState::CompactPlaying
+            } else {
+                IslandViewState::LinePlaying
+            }
+        }
+        PlaybackState::Paused => {
+            if hovered {
+                IslandViewState::OpenPaused
+            } else if elapsed_since_change.is_some_and(|d| d < COMPACT_REVEAL_DURATION) {
+                IslandViewState::CompactPaused
+            } else {
+                IslandViewState::LinePaused
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 pub struct PillRect {
     pub x: f64,
     pub y: f64,
@@ -34,10 +87,106 @@ pub struct PillRect {
     pub radius: f64,
 }
 
+const fn default_hot_zone_rect() -> PillRect {
+    PillRect {
+        x: (ISLAND_LOGICAL_WIDTH - HOT_ZONE_LOGICAL_WIDTH) / 2.0,
+        y: 0.0,
+        width: HOT_ZONE_LOGICAL_WIDTH,
+        height: HOT_ZONE_LOGICAL_HEIGHT,
+        radius: 0.0,
+    }
+}
+
+pub const fn default_hit_rect_for_view(view: IslandViewState) -> PillRect {
+    match view {
+        IslandViewState::Hidden | IslandViewState::LinePlaying | IslandViewState::LinePaused => {
+            default_hot_zone_rect()
+        }
+        IslandViewState::Peek => PillRect {
+            x: (ISLAND_LOGICAL_WIDTH - 200.0) / 2.0,
+            y: 0.0,
+            width: 200.0,
+            height: 30.0,
+            radius: 15.0,
+        },
+        IslandViewState::CompactPlaying | IslandViewState::CompactPaused => PillRect {
+            x: (ISLAND_LOGICAL_WIDTH - 190.0) / 2.0,
+            y: 0.0,
+            width: 190.0,
+            height: 30.0,
+            radius: 15.0,
+        },
+        IslandViewState::OpenPlaying | IslandViewState::OpenPaused => PillRect {
+            x: (ISLAND_LOGICAL_WIDTH - 360.0) / 2.0,
+            y: 0.0,
+            width: 360.0,
+            height: 132.0,
+            radius: 22.0,
+        },
+    }
+}
+
+/// Returns true if `pt` is inside either the reported visible notch shape or the top-centre
+/// hot zone (`220x6`), preventing edge flicker during peek/compact/open transitions while
+/// keeping everything outside clickable.
+pub fn point_in_island_hit_region(pt: POINT, wr: RECT, notch: PillRect, scale: f64) -> bool {
+    point_in_notch(pt, wr, notch, scale) || point_in_notch(pt, wr, default_hot_zone_rect(), scale)
+}
+
+/// Tests whether physical screen point `pt` falls inside the logical notch `rect`
+/// (square top corners, rounded bottom corners with radius `rect.radius`) inside window `wr`.
+pub fn point_in_notch(pt: POINT, wr: RECT, rect: PillRect, scale: f64) -> bool {
+    if rect.width <= 0.0 || rect.height <= 0.0 || scale <= 0.0 {
+        return false;
+    }
+
+    let left = wr.left as f64 + rect.x * scale;
+    let top = wr.top as f64 + rect.y * scale;
+    let right = wr.left as f64 + (rect.x + rect.width) * scale;
+    let bottom = wr.top as f64 + (rect.y + rect.height) * scale;
+
+    if pt.x < left.floor() as i32
+        || pt.x >= right.ceil() as i32
+        || pt.y < top.floor() as i32
+        || pt.y >= bottom.ceil() as i32
+    {
+        return false;
+    }
+
+    let r = (rect.radius * scale)
+        .min((right - left) * 0.5)
+        .min(bottom - top)
+        .max(0.0);
+    if r <= 0.0 {
+        return true;
+    }
+
+    let px = pt.x as f64 + 0.5;
+    let py = pt.y as f64 + 0.5;
+    let corner_y = bottom - r;
+    if py <= corner_y {
+        return true;
+    }
+
+    if px < left + r {
+        let dx = (left + r) - px;
+        let dy = py - corner_y;
+        return dx * dx + dy * dy <= r * r;
+    }
+    if px > right - r {
+        let dx = px - (right - r);
+        let dy = py - corner_y;
+        return dx * dx + dy * dy <= r * r;
+    }
+
+    true
+}
+
 struct IslandState {
     window_rect: RECT,
     dpi: u32,
     pill_rect: PillRect,
+    has_frontend_rect: bool,
     is_near: bool,
     click_through: bool,
     hovered: bool,
@@ -54,64 +203,28 @@ static STATE: Mutex<IslandState> = Mutex::new(IslandState {
         bottom: 0,
     },
     dpi: 96,
-    pill_rect: PillRect {
-        x: 185.0,
-        y: 4.0,
-        width: 110.0,
-        height: 30.0,
-        radius: 15.0,
-    },
+    pill_rect: default_hot_zone_rect(),
+    has_frontend_rect: false,
     is_near: false,
     click_through: true,
     hovered: false,
     suspended: false,
 });
 
-/// Anchor strip that the island sits directly below.
-/// For a top bar this is the bar itself (falling back to the top of the primary monitor before
-/// the first AppBar reposition). For other edges the island stays horizontally centred on the
-/// full monitor bounds at the top of the work area (so a top-docked taskbar is not covered).
-/// Note: vertical offset (4px under a top bar, 12px otherwise) is applied inside the island UI
-/// via `.island-stage`, so `top = anchor.bottom` directly with no double gap.
-fn island_anchor(mon: &monitor::MonitorInfo, edge: BarEdge, last_bar: Option<RECT>) -> RECT {
-    match edge {
-        BarEdge::Top => last_bar.unwrap_or(RECT {
-            left: mon.bounds.left,
-            top: mon.bounds.top,
-            right: mon.bounds.right,
-            bottom: mon.bounds.top + mon.bar_height_px(),
-        }),
-        BarEdge::Bottom | BarEdge::Left | BarEdge::Right => RECT {
-            left: mon.bounds.left,
-            top: mon.work.top,
-            right: mon.bounds.right,
-            bottom: mon.work.top,
-        },
-    }
-}
-
-/// Physical rect of the transparent click-through island window for a given anchor strip.
-fn island_rect(anchor: RECT, mon: &monitor::MonitorInfo) -> RECT {
+/// Physical rect of the transparent island window: centred horizontally and flush with
+/// the very top edge (`bounds.top`) of the primary monitor for every bar edge.
+fn compute_island_rect(mon: &monitor::MonitorInfo) -> RECT {
     let width_px = mon.scale_logical(ISLAND_LOGICAL_WIDTH);
     let height_px = mon.scale_logical(ISLAND_LOGICAL_HEIGHT);
-    let center_x = anchor.left + (anchor.right - anchor.left) / 2;
+    let center_x = mon.bounds.left + (mon.bounds.right - mon.bounds.left) / 2;
     let left = center_x - width_px / 2;
-    let top = anchor.bottom;
+    let top = mon.bounds.top;
     RECT {
         left,
         top,
         right: left + width_px,
         bottom: top + height_px,
     }
-}
-
-fn compute_island_rect(
-    mon: &monitor::MonitorInfo,
-    edge: BarEdge,
-    last_bar: Option<RECT>,
-) -> RECT {
-    let anchor = island_anchor(mon, edge, last_bar);
-    island_rect(anchor, mon)
 }
 
 pub fn init(app: AppHandle, hwnd: HWND) {
@@ -147,8 +260,7 @@ pub fn reposition() {
     reposition_inner(true);
 }
 
-/// Repositions the island only when its computed rect or DPI changed (used after work-area
-/// notifications where the bar itself did not move).
+/// Repositions the island only when its computed rect or DPI changed.
 pub fn reposition_if_moved() {
     reposition_inner(false);
 }
@@ -169,28 +281,36 @@ fn reposition_inner(force: bool) {
         .lock()
         .map(|g| (g.window_rect, g.dpi))
         .unwrap_or((RECT::default(), 0));
-    let primary_edge = crate::config::effective_edge(&mon.name);
-    let new_rect = compute_island_rect(&mon, primary_edge, appbar::primary_bar_rect());
+    let new_rect = compute_island_rect(&mon);
     if !force && new_rect == prev_rect && mon.dpi == prev_dpi {
+        if !appbar::primary_is_fullscreen() {
+            appbar::ensure_bars_below_island();
+        }
         return;
     }
 
     let width_px = new_rect.right - new_rect.left;
     let height_px = new_rect.bottom - new_rect.top;
+    let fullscreen = appbar::primary_is_fullscreen();
+    let (insert_after, flags) = appbar::island_window_pos_params(hwnd, fullscreen);
 
     if let Err(e) = unsafe {
         SetWindowPos(
             hwnd,
-            HWND_TOPMOST,
+            insert_after,
             new_rect.left,
             new_rect.top,
             width_px,
             height_px,
-            appbar::primary_show_flags(),
+            flags,
         )
     } {
         logger::error(format!("island::reposition: SetWindowPos failed: {e}"));
         return;
+    }
+
+    if !fullscreen {
+        appbar::ensure_bars_below_island();
     }
 
     if let Ok(mut guard) = STATE.lock() {
@@ -199,9 +319,8 @@ fn reposition_inner(force: bool) {
     }
 
     logger::info(format!(
-        "Island positioned: primary={} edge={} rect=({}, {}, {}, {}) size={}x{} dpi={}",
+        "Island positioned: primary={} rect=({}, {}, {}, {}) size={}x{} dpi={}",
         mon.name,
-        primary_edge.as_str(),
         new_rect.left,
         new_rect.top,
         new_rect.right,
@@ -276,6 +395,7 @@ pub fn update_pill_rect(rect: PillRect) {
 
     if let Ok(mut guard) = STATE.lock() {
         guard.pill_rect = rect;
+        guard.has_frontend_rect = true;
     }
 }
 
@@ -302,6 +422,19 @@ fn on_timer_tick(hwnd: HWND) {
 
     let lbutton_down = (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000) != 0;
 
+    // Read fallback media status outside STATE lock so we never hold a lock across modules.
+    let (has_frontend_rect, prev_hovered) = STATE
+        .lock()
+        .map(|s| (s.has_frontend_rect, s.hovered))
+        .unwrap_or((true, false));
+    let fallback_rect = if has_frontend_rect {
+        None
+    } else {
+        let (status, elapsed) = media::current_status_and_reveal_elapsed();
+        let view = derive_island_view_state(status, prev_hovered, elapsed);
+        Some(default_hit_rect_for_view(view))
+    };
+
     let (timer_change, ct_change, hover_change) = {
         let Ok(mut state) = STATE.lock() else {
             return;
@@ -327,18 +460,18 @@ fn on_timer_tick(hwnd: HWND) {
             None
         };
 
+        let hit_rect = if state.has_frontend_rect {
+            state.pill_rect
+        } else {
+            fallback_rect.unwrap_or(state.pill_rect)
+        };
         let in_pill = if near {
-            let p = state.pill_rect;
-            let p_left = wr.left + (p.x * scale).floor() as i32;
-            let p_top = wr.top + (p.y * scale).floor() as i32;
-            let p_right = wr.left + ((p.x + p.width) * scale).ceil() as i32;
-            let p_bottom = wr.top + ((p.y + p.height) * scale).ceil() as i32;
-            pt.x >= p_left && pt.x < p_right && pt.y >= p_top && pt.y < p_bottom
+            point_in_island_hit_region(pt, wr, hit_rect, scale)
         } else {
             false
         };
 
-        // Do not snap open or intercept a drag if the user started dragging a window outside the pill.
+        // Do not snap open or intercept a drag if the user started dragging a window outside the notch.
         let want_hover = if !state.hovered && in_pill && lbutton_down {
             false
         } else {
@@ -411,58 +544,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn island_top_edge_matches_bar_and_fallback() {
-        monitor::set_bar_logical_height(38);
-        let mon = monitor::MonitorInfo {
-            name: "DISPLAY1".to_string(),
-            bounds: RECT {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1080,
-            },
-            work: RECT {
-                left: 0,
-                top: 38,
-                right: 1920,
-                bottom: 1032,
-            },
-            dpi: 96,
-            is_primary: true,
-        };
-        let bar = RECT {
-            left: 48,
-            top: 0,
-            right: 1920,
-            bottom: 38,
-        };
-
-        // With explicit bar rect (e.g. left taskbar pushes bar.left to 48)
-        assert_eq!(
-            compute_island_rect(&mon, BarEdge::Top, Some(bar)),
-            RECT {
-                left: 744,
-                top: 38,
-                right: 1224,
-                bottom: 238
-            }
-        );
-
-        // Fallback when last_bar is None
-        assert_eq!(
-            compute_island_rect(&mon, BarEdge::Top, None),
-            RECT {
-                left: 720,
-                top: 38,
-                right: 1200,
-                bottom: 238
-            }
-        );
-    }
-
-    #[test]
-    fn island_non_top_edges_center_on_monitor_at_work_top() {
-        // Primary monitor with a 48px top-docked taskbar and a left bar shrinking work.left.
+    fn island_sits_flush_at_primary_monitor_top_center() {
         let mon = monitor::MonitorInfo {
             name: "DISPLAY1".to_string(),
             bounds: RECT {
@@ -475,52 +557,26 @@ mod tests {
                 left: 38,
                 top: 48,
                 right: 1920,
-                bottom: 1080,
+                bottom: 1032,
             },
             dpi: 96,
             is_primary: true,
         };
-        let bar_left = RECT {
-            left: 0,
-            top: 48,
-            right: 38,
-            bottom: 1080,
-        };
-        let bar_right = RECT {
-            left: 1882,
-            top: 48,
-            right: 1920,
-            bottom: 1080,
-        };
-        let bar_bottom = RECT {
-            left: 0,
-            top: 1042,
-            right: 1920,
-            bottom: 1080,
-        };
 
-        for (edge, bar) in [
-            (BarEdge::Bottom, Some(bar_bottom)),
-            (BarEdge::Left, Some(bar_left)),
-            (BarEdge::Right, Some(bar_right)),
-            (BarEdge::Left, None),
-        ] {
-            // Centered on mon.bounds (center_x = 960), top at work.top (48)
-            assert_eq!(
-                compute_island_rect(&mon, edge, bar),
-                RECT {
-                    left: 720,
-                    top: 48,
-                    right: 1200,
-                    bottom: 248
-                },
-                "edge={edge:?}"
-            );
-        }
+        // Flush with mon.bounds.top (0), ignoring work.top (48) and bar edges.
+        assert_eq!(
+            compute_island_rect(&mon),
+            RECT {
+                left: 720,
+                top: 0,
+                right: 1200,
+                bottom: 200
+            }
+        );
     }
 
     #[test]
-    fn island_non_top_edge_with_negative_monitor_origin() {
+    fn island_handles_negative_monitor_origin_and_high_dpi() {
         let mon = monitor::MonitorInfo {
             name: "DISPLAY2".to_string(),
             bounds: RECT {
@@ -531,21 +587,144 @@ mod tests {
             },
             work: RECT {
                 left: -1920,
-                top: -1080,
+                top: -1042,
                 right: -38,
                 bottom: -48,
             },
-            dpi: 96,
+            dpi: 144, // 150% -> 480*1.5 = 720, 200*1.5 = 300
             is_primary: true,
         };
         assert_eq!(
-            compute_island_rect(&mon, BarEdge::Right, None),
+            compute_island_rect(&mon),
             RECT {
-                left: -1200,
+                left: -1320,
                 top: -1080,
-                right: -720,
-                bottom: -880
+                right: -600,
+                bottom: -780
             }
         );
+    }
+
+    #[test]
+    fn view_state_derives_from_media_hover_and_time_since_track_change() {
+        // Idle
+        assert_eq!(
+            derive_island_view_state(PlaybackState::Idle, false, None),
+            IslandViewState::Hidden
+        );
+        assert_eq!(
+            derive_island_view_state(PlaybackState::Idle, true, None),
+            IslandViewState::Peek
+        );
+
+        // Playing: < 3s -> compact, >= 3s -> shrunk line, hovered -> open
+        assert_eq!(
+            derive_island_view_state(
+                PlaybackState::Playing,
+                false,
+                Some(Duration::from_millis(0))
+            ),
+            IslandViewState::CompactPlaying
+        );
+        assert_eq!(
+            derive_island_view_state(
+                PlaybackState::Playing,
+                false,
+                Some(Duration::from_millis(2999))
+            ),
+            IslandViewState::CompactPlaying
+        );
+        assert_eq!(
+            derive_island_view_state(
+                PlaybackState::Playing,
+                false,
+                Some(Duration::from_millis(3000))
+            ),
+            IslandViewState::LinePlaying
+        );
+        assert_eq!(
+            derive_island_view_state(PlaybackState::Playing, false, None),
+            IslandViewState::LinePlaying
+        );
+        assert_eq!(
+            derive_island_view_state(
+                PlaybackState::Playing,
+                true,
+                Some(Duration::from_millis(500))
+            ),
+            IslandViewState::OpenPlaying
+        );
+        assert_eq!(
+            derive_island_view_state(
+                PlaybackState::Playing,
+                true,
+                Some(Duration::from_secs(10))
+            ),
+            IslandViewState::OpenPlaying
+        );
+
+        // Paused: mirrors playing with paused variants
+        assert_eq!(
+            derive_island_view_state(
+                PlaybackState::Paused,
+                false,
+                Some(Duration::from_millis(1200))
+            ),
+            IslandViewState::CompactPaused
+        );
+        assert_eq!(
+            derive_island_view_state(
+                PlaybackState::Paused,
+                false,
+                Some(Duration::from_millis(3000))
+            ),
+            IslandViewState::LinePaused
+        );
+        assert_eq!(
+            derive_island_view_state(
+                PlaybackState::Paused,
+                true,
+                Some(Duration::from_secs(10))
+            ),
+            IslandViewState::OpenPaused
+        );
+    }
+
+    #[test]
+    fn notch_hit_test_respects_square_top_and_rounded_bottom_corners() {
+        let wr = RECT {
+            left: 720,
+            top: 0,
+            right: 1200,
+            bottom: 200,
+        };
+        let open = default_hit_rect_for_view(IslandViewState::OpenPlaying);
+        // open is x=60..420 -> screen x=780..1140, y=0..132, bottom radius 22
+
+        // Top-left square corner IS inside the notch
+        assert!(point_in_notch(POINT { x: 780, y: 0 }, wr, open, 1.0));
+        // Top-right square corner IS inside the notch
+        assert!(point_in_notch(POINT { x: 1139, y: 0 }, wr, open, 1.0));
+        // Bottom-left outside the 22px rounded corner is click-through (false)
+        assert!(!point_in_notch(POINT { x: 781, y: 131 }, wr, open, 1.0));
+        // Bottom-right outside the 22px rounded corner is click-through (false)
+        assert!(!point_in_notch(POINT { x: 1138, y: 131 }, wr, open, 1.0));
+        // Bottom center is inside
+        assert!(point_in_notch(POINT { x: 960, y: 131 }, wr, open, 1.0));
+
+        // Hot zone (220x6 at top center: x=130..350 -> screen x=850..1070, y=0..6)
+        let hot = default_hit_rect_for_view(IslandViewState::Hidden);
+        assert!(point_in_notch(POINT { x: 850, y: 0 }, wr, hot, 1.0));
+        assert!(point_in_notch(POINT { x: 1069, y: 5 }, wr, hot, 1.0));
+        assert!(!point_in_notch(POINT { x: 960, y: 6 }, wr, hot, 1.0));
+        assert!(!point_in_notch(POINT { x: 849, y: 2 }, wr, hot, 1.0));
+
+        // Combined hit region keeps the 220x6 hot-zone wings active during peek (200x30)
+        // so entering at x=855, y=2 does not flicker when peek opens.
+        let peek = default_hit_rect_for_view(IslandViewState::Peek);
+        assert!(point_in_island_hit_region(POINT { x: 855, y: 2 }, wr, peek, 1.0));
+        assert!(point_in_island_hit_region(POINT { x: 960, y: 25 }, wr, peek, 1.0));
+        assert!(!point_in_island_hit_region(POINT { x: 855, y: 12 }, wr, peek, 1.0));
+        assert!(!point_in_island_hit_region(POINT { x: 960, y: 31 }, wr, peek, 1.0));
     }
 }

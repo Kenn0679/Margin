@@ -305,93 +305,346 @@
     padding: 0;
   }
 
-  /* Island window — transparent stage, single painted pill */
+  /* Island window — transparent stage, top-flush notch */
   .island-stage {
+    position: relative;
     box-sizing: border-box;
     width: 100%;
     height: 100%;
-    padding-top: 12px;
-    display: flex;
-    justify-content: center;
-    align-items: flex-start;
     background: transparent;
+    overflow: hidden;
   }
 
-  .island-stage[data-edge="top"] {
-    padding-top: 4px;
-  }
-
-  .island-pill {
-    box-sizing: border-box;
+  .island-notch {
+    position: absolute;
+    top: 0;
+    left: 50%;
+    translate: -50% 0;
+    width: 190px;
     height: 30px;
-    padding: 0 14px;
-    border-radius: 99px;
-    display: inline-flex;
-    align-items: center;
-    gap: 10px;
+    overflow: hidden;
+    box-sizing: border-box;
     font-family: var(--font-sans);
+    color: var(--ink);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-top: 0;
+    border-radius: 0 0 15px 15px;
+    cursor: default;
+
+    @media (prefers-reduced-motion: no-preference) {
+      transition:
+        width 220ms ease,
+        height 220ms ease,
+        transform 220ms ease,
+        border-radius 220ms ease,
+        background-color 220ms ease,
+        border-color 220ms ease;
+    }
+  }
+
+  .island-notch[data-view="hidden"] {
+    width: 200px;
+    height: 30px;
+    border-radius: 0 0 15px 15px;
+    transform: translateY(-110%);
+    visibility: hidden;
+    pointer-events: none;
+
+    @media (prefers-reduced-motion: no-preference) {
+      transition:
+        transform 220ms ease,
+        width 220ms ease,
+        height 220ms ease,
+        border-radius 220ms ease,
+        visibility 0s 220ms;
+    }
+  }
+
+  .island-notch[data-view="peek"] {
+    width: 200px;
+    height: 30px;
+    border-radius: 0 0 15px 15px;
+    transform: translateY(0);
+    visibility: visible;
+  }
+
+  .island-notch[data-view="compact"] {
+    width: 190px;
+    height: 30px;
+    border-radius: 0 0 15px 15px;
+    transform: translateY(0);
+    visibility: visible;
+  }
+
+  .island-notch[data-view="line"] {
+    width: 120px;
+    height: 3px;
+    border-radius: 0 0 3px 3px;
+    border-color: transparent;
+    background: var(--accent);
+    transform: translateY(0);
+    visibility: visible;
+  }
+
+  .island-notch[data-view="line"][data-status="paused"] {
+    background: var(--muted);
+  }
+
+  .island-notch[data-view="open"] {
+    width: 360px;
+    height: 132px;
+    border-radius: 0 0 22px 22px;
+    transform: translateY(0);
+    visibility: visible;
+  }
+
+  .island-compact,
+  .island-full,
+  .island-empty {
+    position: absolute;
+    inset: 0;
+    display: none;
+    box-sizing: border-box;
+  }
+
+  .island-notch[data-view="compact"] .island-compact {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 0 10px;
     font-size: 12px;
     font-weight: 600;
-    line-height: 1;
+  }
+
+  .island-notch[data-view="peek"] .island-empty {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 0 10px;
+    font-size: 12px;
+    font-weight: 600;
     white-space: nowrap;
-    max-width: calc(100% - 16px);
-    overflow: hidden;
-    cursor: default;
   }
 
-  .island-pill[data-expanded="true"] {
-    height: 64px;
-    border-radius: 20px;
-    padding: 0 20px;
-    gap: 16px;
+  .island-notch[data-view="open"] .island-full {
+    display: block;
+    padding: 14px 16px 10px;
   }
 
-  .live {
+  .island-dot {
     width: 7px;
     height: 7px;
-    border-radius: 99px;
+    border-radius: 9px;
     background: var(--accent);
     flex: none;
   }
 
-  .island-date {
+  .island-empty-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .island-art {
+    width: 20px;
+    height: 20px;
+    border-radius: 5px;
+    background: var(--line);
+    overflow: hidden;
+    flex: none;
+    display: block;
+  }
+
+  .island-art-lg {
+    width: 46px;
+    height: 46px;
+    border-radius: 10px;
+  }
+
+  .island-art-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .island-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .island-eq {
+    display: flex;
+    gap: 2px;
+    align-items: flex-end;
+    height: 12px;
     flex: none;
   }
 
-  .island-more {
+  .island-eq i {
+    display: block;
+    width: 3px;
+    height: 100%;
+    background: var(--accent);
+    transform-origin: bottom;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .island-notch[data-status="playing"] .island-eq i {
+      animation: island-eq 0.9s ease-in-out infinite alternate;
+    }
+
+    .island-notch[data-status="playing"] .island-eq i:nth-child(2) {
+      animation-delay: -0.5s;
+    }
+
+    .island-notch[data-status="playing"] .island-eq i:nth-child(3) {
+      animation-delay: -0.2s;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .island-notch[data-status="playing"] .island-eq i:nth-child(1) {
+      transform: scaleY(0.55);
+    }
+
+    .island-notch[data-status="playing"] .island-eq i:nth-child(2) {
+      transform: scaleY(0.95);
+    }
+
+    .island-notch[data-status="playing"] .island-eq i:nth-child(3) {
+      transform: scaleY(0.45);
+    }
+  }
+
+  .island-notch[data-status="paused"] .island-eq i {
+    animation: none;
+    transform: scaleY(0.3);
+    background: var(--muted);
+  }
+
+  @keyframes island-eq {
+    from {
+      transform: scaleY(0.25);
+    }
+    to {
+      transform: scaleY(1);
+    }
+  }
+
+  .island-head {
     display: flex;
-    flex-direction: column;
-    align-items: flex-start;
+    gap: 12px;
+    align-items: center;
+  }
+
+  .island-meta {
+    min-width: 0;
+    flex: 1;
+    line-height: 1.35;
+  }
+
+  .island-title {
+    display: block;
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .island-sub {
+    display: block;
+    font-size: 12px;
+    font-weight: 400;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .island-bar {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    margin-top: 10px;
     font-family: var(--font-mono);
     font-size: 11px;
     font-weight: 400;
-    color: var(--text-muted);
-    line-height: 1.6;
-    min-width: 0;
-    overflow: hidden;
-  }
-
-  .island-full-date,
-  .island-time {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    max-width: 100%;
-  }
-
-  .island-time {
     font-variant-numeric: tabular-nums;
+    color: var(--text-muted);
+  }
+
+  .island-track {
+    flex: 1;
+    height: 3px;
+    border-radius: 3px;
+    background: var(--line);
+    overflow: hidden;
+  }
+
+  .island-track span {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+    border-radius: 3px;
+  }
+
+  .island-ctl {
+    display: flex;
+    justify-content: center;
+    gap: 20px;
+    margin-top: 6px;
+  }
+
+  .island-ctl button {
+    width: 32px;
+    height: 28px;
+    border: 0;
+    background: none;
+    color: var(--ink);
+    cursor: pointer;
+    border-radius: 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+  }
+
+  .island-ctl button:hover:not(:disabled) {
+    background: var(--line);
+  }
+
+  .island-ctl button:disabled {
+    opacity: 0.35;
+    cursor: default;
   }
 
   @media (forced-colors: active) {
-    .surf {
+    .surf,
+    .island-notch {
       background: Canvas;
       color: CanvasText;
       border-color: CanvasText;
     }
 
-    .live,
+    .island-notch[data-view="line"],
+    .island-dot,
+    .island-eq i,
+    .island-track span,
     .config-error-dot {
       background: Highlight;
+      forced-color-adjust: none;
+    }
+
+    .island-notch[data-view="line"][data-status="paused"],
+    .island-notch[data-status="paused"] .island-eq i {
+      background: GrayText;
       forced-color-adjust: none;
     }
   }
