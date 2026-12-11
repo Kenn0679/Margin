@@ -1,71 +1,29 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useMarginConfig } from "./theme";
-import { useClock } from "./modules/clock";
+import { BarEdge, ClockDigits, useMarginConfig } from "./theme";
+import { splitStackedClock, useClock, useIslandDateTime } from "./modules/clock";
+import { DotMatrixText, isDotMatrixCompatible } from "./modules/dotDigits";
 
 function isIslandView(): boolean {
   return new URLSearchParams(window.location.search).get("view") === "island";
 }
 
-function PrevIcon() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-      <rect x="2.5" y="3" width="1.8" height="10" rx="0.9" />
-      <path d="M13.2 3.4a.8.8 0 0 0-1.22-.68L5.4 7.32a.8.8 0 0 0 0 1.36l6.58 4.6a.8.8 0 0 0 1.22-.68V3.4z" />
-    </svg>
-  );
-}
-
-function NextIcon() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-      <rect x="11.7" y="3" width="1.8" height="10" rx="0.9" />
-      <path d="M2.8 3.4a.8.8 0 0 1 1.22-.68l6.58 4.6a.8.8 0 0 1 0 1.36l-6.58 4.6A.8.8 0 0 1 2.8 12.6V3.4z" />
-    </svg>
-  );
-}
-
-function PlayIcon() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-      <path d="M4.2 2.9a.9.9 0 0 1 1.38-.76l8.1 5.1a.9.9 0 0 1 0 1.52l-8.1 5.1A.9.9 0 0 1 4.2 13.1V2.9z" />
-    </svg>
-  );
-}
-
-function PauseIcon() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-      <rect x="3.5" y="2.8" width="3.2" height="10.4" rx="1.1" />
-      <rect x="9.3" y="2.8" width="3.2" height="10.4" rx="1.1" />
-    </svg>
-  );
-}
-
-function MusicNoteIcon() {
-  return (
-    <svg width="20" height="20" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-      <path d="M12.5 2.2a.75.75 0 0 0-.89-.73l-5.5 1.1A.75.75 0 0 0 5.5 3.3v6.54a2.25 2.25 0 1 0 1.25 2.01V6.1l4.5-.9v3.64a2.25 2.25 0 1 0 1.25 2.01V2.2z" />
-    </svg>
-  );
-}
-
 function IslandView() {
-  const { revision } = useMarginConfig("island");
-
+  const { config, revision } = useMarginConfig("island");
   const pillRef = useRef<HTMLDivElement | null>(null);
   const rafRef = useRef<number | null>(null);
 
   const [expanded, setExpanded] = useState(false);
-  const [playing, setPlaying] = useState(false);
-  const shortClock = useClock("%H:%M");
+  const { shortDate, fullDate, time } = useIslandDateTime();
+  const barEdge: BarEdge = config?.bar.edge ?? "top";
 
   const reportPillRect = useCallback(() => {
     const el = pillRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
-    const radius = parseFloat(window.getComputedStyle(el).borderTopLeftRadius) || 17;
+    const rawRadius = parseFloat(window.getComputedStyle(el).borderTopLeftRadius) || 15;
+    const radius = Math.min(rawRadius, rect.height / 2, rect.width / 2);
     void invoke("set_island_pill_rect", {
       x: rect.left,
       y: rect.top,
@@ -76,11 +34,6 @@ function IslandView() {
       console.error("set_island_pill_rect failed:", err);
     });
   }, []);
-
-  useEffect(() => {
-    const frame = window.requestAnimationFrame(() => reportPillRect());
-    return () => window.cancelAnimationFrame(frame);
-  }, [revision, reportPillRect]);
 
   const stopRaf = useCallback(() => {
     if (rafRef.current !== null) {
@@ -100,15 +53,36 @@ function IslandView() {
   }, [reportPillRect]);
 
   useEffect(() => {
+    const frame = window.requestAnimationFrame(() => reportPillRect());
+    return () => window.cancelAnimationFrame(frame);
+  }, [revision, expanded, barEdge, shortDate, fullDate, time, reportPillRect]);
+
+  useEffect(() => {
     reportPillRect();
 
+    let fontsDisposed = false;
+    if (document.fonts) {
+      void document.fonts.ready.then(() => {
+        if (!fontsDisposed) {
+          reportPillRect();
+        }
+      });
+    }
+
     const el = pillRef.current;
+    let resizeObserver: ResizeObserver | undefined;
+    if (el && typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(() => reportPillRect());
+      resizeObserver.observe(el);
+    }
+
     const onTransitionRun = (e: TransitionEvent) => {
       if (e.target !== el) return;
       if (
         e.propertyName === "width" ||
         e.propertyName === "height" ||
-        e.propertyName === "border-radius"
+        e.propertyName === "border-radius" ||
+        e.propertyName === "padding"
       ) {
         startRaf();
       }
@@ -118,7 +92,8 @@ function IslandView() {
       if (
         e.propertyName === "width" ||
         e.propertyName === "height" ||
-        e.propertyName === "border-radius"
+        e.propertyName === "border-radius" ||
+        e.propertyName === "padding"
       ) {
         stopRaf();
         reportPillRect();
@@ -130,6 +105,7 @@ function IslandView() {
       el.addEventListener("transitionend", onTransitionDone);
       el.addEventListener("transitioncancel", onTransitionDone);
     }
+    window.addEventListener("resize", reportPillRect);
 
     let unlisten: (() => void) | undefined;
     let disposed = false;
@@ -148,76 +124,38 @@ function IslandView() {
 
     return () => {
       disposed = true;
+      fontsDisposed = true;
       stopRaf();
+      resizeObserver?.disconnect();
       if (el) {
         el.removeEventListener("transitionrun", onTransitionRun);
         el.removeEventListener("transitionend", onTransitionDone);
         el.removeEventListener("transitioncancel", onTransitionDone);
       }
+      window.removeEventListener("resize", reportPillRect);
       if (unlisten) unlisten();
     };
   }, [reportPillRect, startRaf, stopRaf]);
 
   return (
-    <div className="island-stage">
+    <main className="island-stage" data-edge={barEdge}>
       <div
         ref={pillRef}
-        className={expanded ? "island-pill expanded" : "island-pill"}
+        className="island-pill surf"
+        data-expanded={expanded ? "true" : "false"}
+        role="group"
+        aria-label={expanded ? `${fullDate}, ${time}` : shortDate}
       >
-        <div className="pill-compact">
-          <div className="pill-art-mini" aria-hidden="true" />
-          <div className="pill-compact-center">
-            <span className="pill-compact-time">{shortClock}</span>
-            {playing && <span className="pill-playing-dot" aria-hidden="true" />}
-          </div>
-          <span className={playing ? "pill-eq playing" : "pill-eq"} aria-hidden="true">
-            <i />
-            <i />
-            <i />
+        <span className="live" aria-hidden="true" />
+        <span className="island-date">{shortDate}</span>
+        {expanded && (
+          <span className="island-more">
+            <span className="island-full-date">{fullDate}</span>
+            <span className="island-time">{time}</span>
           </span>
-        </div>
-
-        <div className="pill-expanded">
-          <div className="now-playing-top">
-            <div className="album-art" aria-hidden="true">
-              <span className="album-art-label">M83</span>
-              <span className="album-art-glyph">
-                <MusicNoteIcon />
-              </span>
-            </div>
-            <div className="track-info">
-              <div className="track-title">Midnight City</div>
-              <div className="track-artist">M83 — Hurry Up, We&apos;re Dreaming</div>
-            </div>
-          </div>
-
-          <div className="progress-row">
-            <span className="time-label">1:42</span>
-            <div className="progress-track">
-              <div className="progress-fill" />
-            </div>
-            <span className="time-label">4:03</span>
-          </div>
-
-          <div className="media-controls">
-            <button type="button" className="media-btn" aria-label="Previous track">
-              <PrevIcon />
-            </button>
-            <button
-              type="button"
-              className="media-btn media-btn-primary"
-              aria-label={playing ? "Pause" : "Play"}
-              onClick={() => setPlaying((p) => !p)}
-            >
-              {playing ? <PauseIcon /> : <PlayIcon />}
-            </button>
-            <button type="button" className="media-btn" aria-label="Next track">
-              <NextIcon />
-            </button>
-          </div>
-        </div>
+        )}
       </div>
-    </div>
+    </main>
   );
 }
 
@@ -226,7 +164,7 @@ export default function App() {
     return <IslandView />;
   }
 
-  return <TopBarView />;
+  return <BarView />;
 }
 
 interface ActiveWindowPayload {
@@ -282,49 +220,108 @@ function ActiveWindowModule({ active }: { active: ActiveWindowPayload }) {
     return null;
   }
   const text = process && title ? `${process} — ${title}` : process || title;
-  return <span className="module-active-window">{text}</span>;
+  return (
+    <div className="mod surf mod-title" title={text}>
+      {text}
+    </div>
+  );
 }
 
-function ClockModule({ format }: { format: string }) {
-  const clock = useClock(format);
-  return <span className="clock">{clock}</span>;
+function ClockModule({
+  format,
+  digits,
+  isSide,
+}: {
+  format: string;
+  digits: ClockDigits;
+  isSide: boolean;
+}) {
+  const clockText = useClock(format);
+  const useDot = digits === "dot" && isDotMatrixCompatible(clockText);
+  const stackedParts = isSide ? splitStackedClock(clockText) : null;
+
+  return (
+    <div className="mod surf mod-clock" role="group" aria-label={clockText}>
+      {stackedParts ? (
+        <span className="clock-stacked" aria-hidden="true">
+          {stackedParts.map((part, idx) =>
+            useDot ? (
+              <DotMatrixText key={idx} text={part} />
+            ) : (
+              <span key={idx} className="clock-plain">
+                {part}
+              </span>
+            )
+          )}
+        </span>
+      ) : (
+        <span className="clock-inline" aria-hidden="true">
+          {useDot ? (
+            <DotMatrixText text={clockText} />
+          ) : (
+            <span className="clock-plain">{clockText}</span>
+          )}
+        </span>
+      )}
+    </div>
+  );
 }
 
-function TopBarView() {
+function BarView() {
   const { config, configError } = useMarginConfig("bar");
   const activeWindow = useActiveWindow();
 
+  const edge: BarEdge = config?.bar.edge ?? "top";
+  const isSide = edge === "left" || edge === "right";
   const modulesLeft = config?.bar.modules_left ?? DEFAULT_MODULES_LEFT;
   const modulesCenter = config?.bar.modules_center ?? DEFAULT_MODULES_CENTER;
   const modulesRight = config?.bar.modules_right ?? DEFAULT_MODULES_RIGHT;
   const clockFormat = config?.modules.clock.format ?? "%H:%M";
+  const clockDigits: ClockDigits = config?.modules.clock.digits ?? "inter";
+  const hasCenter = modulesCenter.length > 0;
 
   const renderModule = (name: string) => {
     switch (name) {
       case "active_window":
         return <ActiveWindowModule key={name} active={activeWindow} />;
       case "clock":
-        return <ClockModule key={name} format={clockFormat} />;
+        return (
+          <ClockModule
+            key={name}
+            format={clockFormat}
+            digits={clockDigits}
+            isSide={isSide}
+          />
+        );
       default:
         return null;
     }
   };
 
   return (
-    <div className="bar">
-      <div className="bar-left">{modulesLeft.map(renderModule)}</div>
-      <div className="bar-center">{modulesCenter.map(renderModule)}</div>
-      <div className="bar-right">
+    <main
+      className={isSide ? "bar bar-side" : "bar"}
+      data-edge={edge}
+      data-has-center={hasCenter ? "true" : "false"}
+      aria-label="Margin bar"
+    >
+      <div className="bar-zone bar-start">{modulesLeft.map(renderModule)}</div>
+      {hasCenter && (
+        <div className="bar-zone bar-center">{modulesCenter.map(renderModule)}</div>
+      )}
+      <div className="bar-zone bar-end">
         {configError !== null && (
-          <span
-            className="config-error-dot"
+          <div
+            className="mod surf mod-error"
             title={configError}
             role="status"
             aria-label={`Config error: ${configError}`}
-          />
+          >
+            <span className="config-error-dot" aria-hidden="true" />
+          </div>
         )}
         {modulesRight.map(renderModule)}
       </div>
-    </div>
+    </main>
   );
 }

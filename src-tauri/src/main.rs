@@ -9,9 +9,7 @@ mod guard;
 mod island;
 mod logger;
 mod monitor;
-mod theme;
 mod tray;
-mod wallpaper;
 
 use tauri::{Manager, RunEvent};
 use windows::Win32::Foundation::HWND;
@@ -88,7 +86,6 @@ fn main() {
                 match island_window.hwnd() {
                     Ok(raw_hwnd) => {
                         let hwnd = HWND(raw_hwnd.0 as *mut std::ffi::c_void);
-                        island::set_glass_mode(initial_cfg.general.theme == config::ThemeKind::Glass);
                         island::init(app.handle().clone(), hwnd);
                     }
                     Err(e) => {
@@ -99,14 +96,12 @@ fn main() {
                 logger::error("Failed to get 'island' webview window");
             }
 
-            theme::apply_window_effects(app.handle(), &initial_cfg);
             tray::init(app.handle(), &initial_cfg);
             // A broken config must not remove the user's autostart entry.
             if config_loaded {
                 autostart::apply(initial_cfg.general.autostart);
             }
             config::start_watcher(app.handle().clone());
-            wallpaper::start_worker(app.handle().clone());
             appbar::check_foreground();
 
             Ok(())

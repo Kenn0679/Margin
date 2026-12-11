@@ -20,10 +20,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsIconic, IsWindowVisible, KillTimer, RegisterWindowMessageW, SetTimer, SetWindowPos,
     ShowWindow, CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
     EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE,
-    GWL_STYLE, HWND_TOPMOST, OBJID_WINDOW, SET_WINDOW_POS_FLAGS, SPI_SETDESKWALLPAPER,
-    SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCDESTROY, WM_SETTINGCHANGE,
-    WM_TIMER, WS_CAPTION, WS_MAXIMIZE,
+    GWL_STYLE, HWND_TOPMOST, OBJID_WINDOW, SET_WINDOW_POS_FLAGS, SPI_SETWORKAREA, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_HIDE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_NCDESTROY, WM_SETTINGCHANGE, WM_TIMER, WS_CAPTION, WS_MAXIMIZE,
 };
 
 use crate::config::BarEdge;
@@ -295,18 +294,11 @@ fn reposition_inner(hwnd: HWND, force: bool) -> Result<(), String> {
         return Err(format!("SetWindowPos failed: {e}"));
     }
 
-    let rect_changed = if let Ok(mut guard) = LAST_RECT.lock() {
-        let changed = *guard != Some(abd.rc);
+    if let Ok(mut guard) = LAST_RECT.lock() {
         *guard = Some(abd.rc);
-        changed
-    } else {
-        true
-    };
+    }
 
     crate::island::reposition();
-    if edge_changed || rect_changed {
-        crate::wallpaper::refresh_async();
-    }
 
     logger::info(format!(
         "AppBar positioned: edge={} rect=({}, {}, {}, {}) size={}x{} dpi={} primary_bounds=({}, {}, {}, {})",
@@ -832,12 +824,6 @@ unsafe extern "system" fn appbar_subclass_proc(
                 let res = DefSubclassProc(hwnd, msg, wparam, lparam);
                 logger::info("WM_SETTINGCHANGE(SPI_SETWORKAREA) received; verifying AppBar pos");
                 reposition(hwnd, false);
-                return res;
-            }
-            if wparam.0 == SPI_SETDESKWALLPAPER.0 as usize {
-                let res = DefSubclassProc(hwnd, msg, wparam, lparam);
-                logger::info("WM_SETTINGCHANGE(SPI_SETDESKWALLPAPER) received; refreshing wallpaper auto-ink");
-                crate::wallpaper::refresh_async();
                 return res;
             }
         }

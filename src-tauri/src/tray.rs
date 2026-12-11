@@ -11,45 +11,27 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-use crate::config::{BackdropPreset, MarginConfig, ThemeKind};
+use crate::config::{ClockDigits, ColorMode, MarginConfig, Material};
 use crate::{appbar, config, logger};
 
 struct TrayHandles {
     tray: TrayIcon<Wry>,
-    theme_cozy: CheckMenuItem<Wry>,
-    theme_glass: CheckMenuItem<Wry>,
-    preset_paper: CheckMenuItem<Wry>,
-    preset_frosted: CheckMenuItem<Wry>,
-    preset_mist: CheckMenuItem<Wry>,
-    preset_smoke: CheckMenuItem<Wry>,
-    preset_clear: CheckMenuItem<Wry>,
+    material_glass: CheckMenuItem<Wry>,
+    material_solid: CheckMenuItem<Wry>,
+    mode_dark: CheckMenuItem<Wry>,
+    mode_light: CheckMenuItem<Wry>,
+    digits_inter: CheckMenuItem<Wry>,
+    digits_dot: CheckMenuItem<Wry>,
     autostart: CheckMenuItem<Wry>,
 }
 
 static TRAY_HANDLES: OnceLock<Mutex<TrayHandles>> = OnceLock::new();
 
-fn theme_label(theme: ThemeKind) -> &'static str {
-    match theme {
-        ThemeKind::Cozy => "cozy",
-        ThemeKind::Glass => "glass",
-    }
-}
-
-fn preset_label(preset: BackdropPreset) -> &'static str {
-    match preset {
-        BackdropPreset::Paper => "paper",
-        BackdropPreset::Frosted => "frosted",
-        BackdropPreset::Mist => "mist",
-        BackdropPreset::Smoke => "smoke",
-        BackdropPreset::Clear => "clear",
-    }
-}
-
 fn tooltip_for(cfg: &MarginConfig) -> String {
     format!(
         "Margin – {} / {}",
-        theme_label(cfg.general.theme),
-        preset_label(cfg.backdrop.preset)
+        cfg.appearance.material.as_str(),
+        cfg.appearance.mode.as_str()
     )
 }
 
@@ -79,102 +61,89 @@ fn open_with_shell(path: &Path) {
 }
 
 pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
-    let theme_cozy = match CheckMenuItem::with_id(
+    let material_glass = match CheckMenuItem::with_id(
         app,
-        "theme_cozy",
-        "Cozy",
+        "material_glass",
+        "Glass",
         true,
-        initial_cfg.general.theme == ThemeKind::Cozy,
+        initial_cfg.appearance.material == Material::Glass,
         None::<&str>,
     ) {
         Ok(i) => i,
         Err(e) => {
-            logger::error(format!("tray: failed to create theme_cozy item: {e}"));
+            logger::error(format!("tray: failed to create material_glass item: {e}"));
             return;
         }
     };
-    let theme_glass = match CheckMenuItem::with_id(
+    let material_solid = match CheckMenuItem::with_id(
         app,
-        "theme_glass",
-        "Glass",
+        "material_solid",
+        "Solid",
         true,
-        initial_cfg.general.theme == ThemeKind::Glass,
+        initial_cfg.appearance.material == Material::Solid,
         None::<&str>,
     ) {
         Ok(i) => i,
         Err(e) => {
-            logger::error(format!("tray: failed to create theme_glass item: {e}"));
+            logger::error(format!("tray: failed to create material_solid item: {e}"));
             return;
         }
     };
 
-    let preset_paper = match CheckMenuItem::with_id(
+    let mode_dark = match CheckMenuItem::with_id(
         app,
-        "preset_paper",
-        "Paper",
+        "mode_dark",
+        "Dark",
         true,
-        initial_cfg.backdrop.preset == BackdropPreset::Paper,
+        initial_cfg.appearance.mode == ColorMode::Dark,
         None::<&str>,
     ) {
         Ok(i) => i,
         Err(e) => {
-            logger::error(format!("tray: failed to create preset_paper item: {e}"));
+            logger::error(format!("tray: failed to create mode_dark item: {e}"));
             return;
         }
     };
-    let preset_frosted = match CheckMenuItem::with_id(
+    let mode_light = match CheckMenuItem::with_id(
         app,
-        "preset_frosted",
-        "Frosted",
+        "mode_light",
+        "Light",
         true,
-        initial_cfg.backdrop.preset == BackdropPreset::Frosted,
+        initial_cfg.appearance.mode == ColorMode::Light,
         None::<&str>,
     ) {
         Ok(i) => i,
         Err(e) => {
-            logger::error(format!("tray: failed to create preset_frosted item: {e}"));
+            logger::error(format!("tray: failed to create mode_light item: {e}"));
             return;
         }
     };
-    let preset_mist = match CheckMenuItem::with_id(
+
+    let digits_inter = match CheckMenuItem::with_id(
         app,
-        "preset_mist",
-        "Mist",
+        "digits_inter",
+        "Inter",
         true,
-        initial_cfg.backdrop.preset == BackdropPreset::Mist,
+        initial_cfg.modules.clock.digits == ClockDigits::Inter,
         None::<&str>,
     ) {
         Ok(i) => i,
         Err(e) => {
-            logger::error(format!("tray: failed to create preset_mist item: {e}"));
+            logger::error(format!("tray: failed to create digits_inter item: {e}"));
             return;
         }
     };
-    let preset_smoke = match CheckMenuItem::with_id(
+    let digits_dot = match CheckMenuItem::with_id(
         app,
-        "preset_smoke",
-        "Smoke",
+        "digits_dot",
+        "Dot matrix",
         true,
-        initial_cfg.backdrop.preset == BackdropPreset::Smoke,
+        initial_cfg.modules.clock.digits == ClockDigits::Dot,
         None::<&str>,
     ) {
         Ok(i) => i,
         Err(e) => {
-            logger::error(format!("tray: failed to create preset_smoke item: {e}"));
-            return;
-        }
-    };
-    let preset_clear = match CheckMenuItem::with_id(
-        app,
-        "preset_clear",
-        "Clear",
-        true,
-        initial_cfg.backdrop.preset == BackdropPreset::Clear,
-        None::<&str>,
-    ) {
-        Ok(i) => i,
-        Err(e) => {
-            logger::error(format!("tray: failed to create preset_clear item: {e}"));
+            logger::error(format!("tray: failed to create digits_dot item: {e}"));
             return;
         }
     };
@@ -195,31 +164,28 @@ pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
     };
 
     let menu_res = (|| -> tauri::Result<Menu<Wry>> {
-        let theme_sub = Submenu::with_items(app, "Theme", true, &[&theme_cozy, &theme_glass])?;
-        let bg_sub = Submenu::with_items(
-            app,
-            "Background",
-            true,
-            &[
-                &preset_paper,
-                &preset_frosted,
-                &preset_mist,
-                &preset_smoke,
-                &preset_clear,
-            ],
-        )?;
-        let open_config = MenuItem::with_id(app, "open_config", "Open config.toml", true, None::<&str>)?;
-        let open_user_css = MenuItem::with_id(app, "open_user_css", "Open user.css", true, None::<&str>)?;
-        let open_logs = MenuItem::with_id(app, "open_logs", "Open logs folder", true, None::<&str>)?;
-        let reload = MenuItem::with_id(app, "reload_config", "Reload config", true, None::<&str>)?;
+        let material_sub =
+            Submenu::with_items(app, "Material", true, &[&material_glass, &material_solid])?;
+        let mode_sub = Submenu::with_items(app, "Mode", true, &[&mode_dark, &mode_light])?;
+        let digits_sub =
+            Submenu::with_items(app, "Clock digits", true, &[&digits_inter, &digits_dot])?;
+        let open_config =
+            MenuItem::with_id(app, "open_config", "Open config.toml", true, None::<&str>)?;
+        let open_user_css =
+            MenuItem::with_id(app, "open_user_css", "Open user.css", true, None::<&str>)?;
+        let open_logs =
+            MenuItem::with_id(app, "open_logs", "Open logs folder", true, None::<&str>)?;
+        let reload =
+            MenuItem::with_id(app, "reload_config", "Reload config", true, None::<&str>)?;
         let sep = PredefinedMenuItem::separator(app)?;
         let quit = MenuItem::with_id(app, "quit", "Quit Margin", true, None::<&str>)?;
 
         Menu::with_items(
             app,
             &[
-                &theme_sub,
-                &bg_sub,
+                &material_sub,
+                &mode_sub,
+                &digits_sub,
                 &autostart,
                 &open_config,
                 &open_user_css,
@@ -253,13 +219,12 @@ pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
         Ok(tray) => {
             let _ = TRAY_HANDLES.set(Mutex::new(TrayHandles {
                 tray,
-                theme_cozy,
-                theme_glass,
-                preset_paper,
-                preset_frosted,
-                preset_mist,
-                preset_smoke,
-                preset_clear,
+                material_glass,
+                material_solid,
+                mode_dark,
+                mode_light,
+                digits_inter,
+                digits_dot,
                 autostart,
             }));
             logger::info("System tray icon initialized");
@@ -279,27 +244,23 @@ pub fn sync_with_config(cfg: &MarginConfig) {
     };
 
     let _ = handles
-        .theme_cozy
-        .set_checked(cfg.general.theme == ThemeKind::Cozy);
+        .material_glass
+        .set_checked(cfg.appearance.material == Material::Glass);
     let _ = handles
-        .theme_glass
-        .set_checked(cfg.general.theme == ThemeKind::Glass);
-
+        .material_solid
+        .set_checked(cfg.appearance.material == Material::Solid);
     let _ = handles
-        .preset_paper
-        .set_checked(cfg.backdrop.preset == BackdropPreset::Paper);
+        .mode_dark
+        .set_checked(cfg.appearance.mode == ColorMode::Dark);
     let _ = handles
-        .preset_frosted
-        .set_checked(cfg.backdrop.preset == BackdropPreset::Frosted);
+        .mode_light
+        .set_checked(cfg.appearance.mode == ColorMode::Light);
     let _ = handles
-        .preset_mist
-        .set_checked(cfg.backdrop.preset == BackdropPreset::Mist);
+        .digits_inter
+        .set_checked(cfg.modules.clock.digits == ClockDigits::Inter);
     let _ = handles
-        .preset_smoke
-        .set_checked(cfg.backdrop.preset == BackdropPreset::Smoke);
-    let _ = handles
-        .preset_clear
-        .set_checked(cfg.backdrop.preset == BackdropPreset::Clear);
+        .digits_dot
+        .set_checked(cfg.modules.clock.digits == ClockDigits::Dot);
     let _ = handles.autostart.set_checked(cfg.general.autostart);
 
     let _ = handles.tray.set_tooltip(Some(tooltip_for(cfg)));
@@ -320,13 +281,12 @@ fn apply_config_edit(section: &str, key: &str, value: impl Into<toml_edit::Value
 
 fn handle_menu_event(app: &AppHandle, id: &str) {
     match id {
-        "theme_cozy" => apply_config_edit("general", "theme", "cozy"),
-        "theme_glass" => apply_config_edit("general", "theme", "glass"),
-        "preset_paper" => apply_config_edit("backdrop", "preset", "paper"),
-        "preset_frosted" => apply_config_edit("backdrop", "preset", "frosted"),
-        "preset_mist" => apply_config_edit("backdrop", "preset", "mist"),
-        "preset_smoke" => apply_config_edit("backdrop", "preset", "smoke"),
-        "preset_clear" => apply_config_edit("backdrop", "preset", "clear"),
+        "material_glass" => apply_config_edit("appearance", "material", "glass"),
+        "material_solid" => apply_config_edit("appearance", "material", "solid"),
+        "mode_dark" => apply_config_edit("appearance", "mode", "dark"),
+        "mode_light" => apply_config_edit("appearance", "mode", "light"),
+        "digits_inter" => apply_config_edit("modules.clock", "digits", "inter"),
+        "digits_dot" => apply_config_edit("modules.clock", "digits", "dot"),
         "autostart" => {
             let next = !config::current_payload().config.general.autostart;
             apply_config_edit("general", "autostart", next);
