@@ -15,6 +15,7 @@ mod notes;
 mod pomodoro;
 mod system_stats;
 mod tray;
+mod weather;
 mod widgets;
 
 use tauri::{Manager, RunEvent};
@@ -136,6 +137,11 @@ fn notes_end_input(restore_previous: bool) {
     widgets::end_notes_input(restore_previous);
 }
 
+#[tauri::command]
+fn get_weather_state() -> weather::WeatherPayload {
+    weather::current_payload()
+}
+
 fn main() {
     logger::init("core.log");
     std::panic::set_hook(Box::new(|info| {
@@ -172,7 +178,8 @@ fn main() {
             notes_toggle,
             notes_remove,
             notes_begin_input,
-            notes_end_input
+            notes_end_input,
+            get_weather_state
         ])
         .setup(move |app| {
             active_window::init(app.handle().clone());
@@ -181,6 +188,7 @@ fn main() {
             batteries::init(app.handle().clone());
             pomodoro::init(app.handle().clone(), &initial_cfg.widgets);
             notes::init(app.handle().clone());
+            weather::init(app.handle().clone(), &initial_cfg.widgets);
 
             let island_hwnd = if let Some(island_window) = app.get_webview_window("island") {
                 match island_window.hwnd() {
@@ -229,6 +237,7 @@ fn main() {
         RunEvent::ExitRequested { .. } | RunEvent::Exit => {
             logger::info("App exiting; removing AppBars");
             widgets::shutdown();
+            weather::shutdown();
             pomodoro::shutdown();
             system_stats::shutdown();
             batteries::shutdown();

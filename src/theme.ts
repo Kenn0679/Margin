@@ -6,6 +6,7 @@ export type Material = "glass" | "solid";
 export type ColorMode = "dark" | "light";
 export type BarEdge = "top" | "bottom" | "left" | "right";
 export type ClockDigits = "inter" | "dot";
+export type WeatherUnits = "celsius" | "fahrenheit";
 
 export interface MonitorBarOverride {
   edge?: BarEdge;
@@ -23,6 +24,11 @@ export interface PomodoroWidgetConfig extends WidgetSlotConfig {
   break_minutes: number;
   long_break_minutes: number;
   show_in_island: boolean;
+}
+
+export interface WeatherWidgetConfig extends WidgetSlotConfig {
+  city?: string;
+  units: WeatherUnits;
 }
 
 export interface MarginConfig {
@@ -56,6 +62,7 @@ export interface MarginConfig {
     batteries: WidgetSlotConfig;
     pomodoro: PomodoroWidgetConfig;
     notes: WidgetSlotConfig;
+    weather: WeatherWidgetConfig;
   };
 }
 

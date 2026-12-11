@@ -37,6 +37,14 @@ import {
   shouldCancelNoteFocusKeyDown,
   shouldSubmitNoteKeyDown,
 } from "../src/modules/notes.ts";
+import {
+  INITIAL_WEATHER_PAYLOAD,
+  WEATHER_ICON_SIZE,
+  formatHighLow,
+  formatOfflineTime,
+  formatTemperature,
+  formatWeatherAriaLabel,
+} from "../src/modules/weather.ts";
 
 test("systemStats formats CPU percent, GiB values, and RAM summary safely", () => {
   assert.equal(formatCpuPercent(null), "--%");
@@ -217,4 +225,57 @@ test("notes helpers enforce caps, open count, untrusted text, and IME-safe Enter
   assert.equal(shouldCancelNoteFocusKeyDown({ key: "Escape" }, true), false);
   assert.equal(shouldCancelNoteFocusKeyDown({ key: "Escape", keyCode: 229 }, false), false);
   assert.equal(shouldCancelNoteFocusKeyDown({ key: "Enter" }, false), false);
+});
+
+test("weather helpers format temperatures, high/low, offline timestamps, and aria labels", () => {
+  assert.equal(WEATHER_ICON_SIZE, 40);
+  assert.equal(formatTemperature(31.4), "31°");
+  assert.equal(formatTemperature(-0.2), "0°");
+  assert.equal(formatTemperature(-5.6), "-6°");
+  assert.equal(formatTemperature(null), "--°");
+  assert.equal(formatTemperature(Number.NaN), "--°");
+
+  assert.equal(formatHighLow(33, 25), "H 33° · L 25°");
+  assert.equal(formatHighLow(33, null), "H 33°");
+  assert.equal(formatHighLow(null, 25), "L 25°");
+  assert.equal(formatHighLow(null, null), null);
+
+  assert.equal(formatOfflineTime("14:30"), "Offline · 14:30");
+  assert.equal(formatOfflineTime("  "), "Offline");
+  assert.equal(formatOfflineTime(null), null);
+
+  assert.equal(
+    formatWeatherAriaLabel(INITIAL_WEATHER_PAYLOAD),
+    "Weather: Set a city in config.toml",
+  );
+  assert.equal(
+    formatWeatherAriaLabel({
+      status: "unavailable",
+      configured_city: "Ho Chi Minh City",
+      units: "celsius",
+      offline: true,
+      reading: null,
+    }),
+    "Ho Chi Minh City: Weather unavailable",
+  );
+  assert.equal(
+    formatWeatherAriaLabel({
+      status: "ready",
+      configured_city: "Ho Chi Minh City",
+      units: "celsius",
+      offline: true,
+      reading: {
+        city: "Ho Chi Minh City",
+        temperature: 31,
+        high: 34,
+        low: 26,
+        units: "celsius",
+        weather_code: 2,
+        condition: "Partly cloudy",
+        icon: "partly_cloudy_day",
+        updated_at: "14:30",
+      },
+    }),
+    "Ho Chi Minh City: 31°C, Partly cloudy, H 34° · L 26°, Offline · 14:30",
+  );
 });

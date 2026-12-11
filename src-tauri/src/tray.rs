@@ -29,6 +29,7 @@ struct TrayHandles {
     widget_show_batteries: CheckMenuItem<Wry>,
     widget_show_pomodoro: CheckMenuItem<Wry>,
     widget_show_notes: CheckMenuItem<Wry>,
+    widget_show_weather: CheckMenuItem<Wry>,
     widgets_locked: CheckMenuItem<Wry>,
     autostart: CheckMenuItem<Wry>,
 }
@@ -261,6 +262,22 @@ pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
             return;
         }
     };
+    let widget_show_weather = match CheckMenuItem::with_id(
+        app,
+        "widget_show_weather",
+        "Weather",
+        true,
+        initial_cfg.widgets.weather.enabled,
+        None::<&str>,
+    ) {
+        Ok(i) => i,
+        Err(e) => {
+            logger::error(format!(
+                "tray: failed to create widget_show_weather item: {e}"
+            ));
+            return;
+        }
+    };
 
     let widgets_locked = match CheckMenuItem::with_id(
         app,
@@ -309,6 +326,7 @@ pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
                 &widget_show_batteries,
                 &widget_show_pomodoro,
                 &widget_show_notes,
+                &widget_show_weather,
             ],
         )?;
         let open_config =
@@ -377,6 +395,7 @@ pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
                 widget_show_batteries,
                 widget_show_pomodoro,
                 widget_show_notes,
+                widget_show_weather,
                 widgets_locked,
                 autostart,
             }));
@@ -435,6 +454,9 @@ pub fn sync_with_config(cfg: &MarginConfig) {
     let _ = handles
         .widget_show_notes
         .set_checked(cfg.widgets.notes.enabled);
+    let _ = handles
+        .widget_show_weather
+        .set_checked(cfg.widgets.weather.enabled);
     let _ = handles.widgets_locked.set_checked(cfg.widgets.locked);
     let _ = handles.autostart.set_checked(cfg.general.autostart);
 
@@ -489,6 +511,10 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
         "widget_show_notes" => {
             let next = !config::current_payload().config.widgets.notes.enabled;
             apply_config_edit("widgets.notes", "enabled", next);
+        }
+        "widget_show_weather" => {
+            let next = !config::current_payload().config.widgets.weather.enabled;
+            apply_config_edit("widgets.weather", "enabled", next);
         }
         "widgets_locked" => {
             let next = !config::current_payload().config.widgets.locked;

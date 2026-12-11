@@ -41,6 +41,10 @@ digits = "inter"          # inter | dot
 [widgets]
 enabled = true            # show desktop widgets on the primary monitor
 locked = false            # prevent dragging desktop widgets
+
+# [widgets.weather]
+# city = "Ho Chi Minh City"
+# units = "celsius"         # celsius | fahrenheit
 "##;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +229,90 @@ impl PomodoroWidgetConfig {
     }
 }
 
+pub const MAX_WEATHER_CITY_CHARS: usize = 100;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WeatherUnits {
+    #[default]
+    Celsius,
+    Fahrenheit,
+}
+
+impl WeatherUnits {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Celsius => "celsius",
+            Self::Fahrenheit => "fahrenheit",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WeatherWidgetConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub city: Option<String>,
+    pub units: WeatherUnits,
+}
+
+impl Default for WeatherWidgetConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            monitor: None,
+            x: None,
+            y: None,
+            city: None,
+            units: WeatherUnits::Celsius,
+        }
+    }
+}
+
+impl WeatherWidgetConfig {
+    pub fn position(&self) -> Option<WidgetPosition> {
+        match (&self.monitor, self.x, self.y) {
+            (Some(monitor), Some(x), Some(y)) => Some(WidgetPosition {
+                monitor: monitor.clone(),
+                x,
+                y,
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn set_position(&mut self, pos: Option<WidgetPosition>) {
+        match pos {
+            Some(p) => {
+                self.monitor = Some(p.monitor);
+                self.x = Some(p.x);
+                self.y = Some(p.y);
+            }
+            None => {
+                self.monitor = None;
+                self.x = None;
+                self.y = None;
+            }
+        }
+    }
+
+    /// Returns the trimmed city name when configured, or `None` when unset or blank.
+    pub fn configured_city(&self) -> Option<&str> {
+        self.city
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WidgetsConfig {
@@ -236,6 +324,7 @@ pub struct WidgetsConfig {
     pub batteries: WidgetSlotConfig,
     pub pomodoro: PomodoroWidgetConfig,
     pub notes: WidgetSlotConfig,
+    pub weather: WeatherWidgetConfig,
 }
 
 impl Default for WidgetsConfig {
@@ -249,6 +338,7 @@ impl Default for WidgetsConfig {
             batteries: WidgetSlotConfig::default(),
             pomodoro: PomodoroWidgetConfig::default(),
             notes: WidgetSlotConfig::default(),
+            weather: WeatherWidgetConfig::default(),
         }
     }
 }
@@ -277,10 +367,11 @@ impl WidgetsConfig {
     }
 
     pub fn is_widget_enabled(&self, key: &str) -> bool {
-        if key == "pomodoro" {
-            return self.pomodoro.enabled;
+        match key {
+            "pomodoro" => self.pomodoro.enabled,
+            "weather" => self.weather.enabled,
+            _ => self.slot(key).is_some_and(|slot| slot.enabled),
         }
-        self.slot(key).is_some_and(|slot| slot.enabled)
     }
 
     pub fn is_widget_active(&self, key: &str) -> bool {
@@ -288,22 +379,31 @@ impl WidgetsConfig {
     }
 
     pub fn position(&self, key: &str) -> Option<WidgetPosition> {
-        if key == "pomodoro" {
-            return self.pomodoro.position();
+        match key {
+            "pomodoro" => self.pomodoro.position(),
+            "weather" => self.weather.position(),
+            _ => self.slot(key).and_then(WidgetSlotConfig::position),
         }
-        self.slot(key).and_then(WidgetSlotConfig::position)
     }
 
     pub fn set_position(&mut self, key: &str, pos: Option<WidgetPosition>) -> bool {
-        if key == "pomodoro" {
-            self.pomodoro.set_position(pos);
-            return true;
+        match key {
+            "pomodoro" => {
+                self.pomodoro.set_position(pos);
+                true
+            }
+            "weather" => {
+                self.weather.set_position(pos);
+                true
+            }
+            _ => {
+                let Some(slot) = self.slot_mut(key) else {
+                    return false;
+                };
+                slot.set_position(pos);
+                true
+            }
         }
-        let Some(slot) = self.slot_mut(key) else {
-            return false;
-        };
-        slot.set_position(pos);
-        true
     }
 }
 
@@ -653,6 +753,7 @@ pub fn parse_and_validate_with_warnings(
         validate_widget_slot(name, slot)?;
     }
     validate_pomodoro_widget(&cfg.widgets.pomodoro)?;
+    validate_weather_widget(&cfg.widgets.weather)?;
 
     Ok((cfg, removed))
 }
@@ -693,6 +794,22 @@ fn validate_pomodoro_widget(pom: &PomodoroWidgetConfig) -> Result<(), String> {
         if !(MIN_POMODORO_MINUTES..=MAX_POMODORO_MINUTES).contains(&value) {
             return Err(format!(
                 "widgets.pomodoro.{field} must be in {MIN_POMODORO_MINUTES}..={MAX_POMODORO_MINUTES} (got {value})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_weather_widget(weather: &WeatherWidgetConfig) -> Result<(), String> {
+    validate_widget_slot_fields("weather", &weather.monitor, weather.x, weather.y)?;
+    if let Some(ref city) = weather.city {
+        // Never include the city string in validation errors because errors are logged.
+        if city.chars().any(|c| c.is_control()) {
+            return Err("widgets.weather.city must not contain control characters".to_string());
+        }
+        if city.trim().chars().count() > MAX_WEATHER_CITY_CHARS {
+            return Err(format!(
+                "widgets.weather.city must be at most {MAX_WEATHER_CITY_CHARS} characters"
             ));
         }
     }
@@ -1151,6 +1268,7 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant, allow_supp
     if reload_ok {
         crate::autostart::apply(payload.config.general.autostart);
         crate::pomodoro::apply_config(&payload.config.widgets);
+        crate::weather::apply_config(&payload.config.widgets);
         crate::widgets::apply_config(&payload.config.widgets);
     }
 
@@ -1869,7 +1987,15 @@ mod tests {
         // Defaults: locked = false, per-widget enabled = true, missing positions = None.
         let empty = parse_and_validate("").expect("empty config");
         assert!(!empty.widgets.locked);
-        for key in ["clock", "now_playing", "system", "batteries", "pomodoro", "notes"] {
+        for key in [
+            "clock",
+            "now_playing",
+            "system",
+            "batteries",
+            "pomodoro",
+            "notes",
+            "weather",
+        ] {
             assert!(empty.widgets.is_widget_enabled(key));
             assert!(empty.widgets.is_widget_active(key));
             assert!(empty.widgets.position(key).is_none());
@@ -1952,8 +2078,8 @@ mod tests {
             "[widgets.clock]\nmonitor = \"DISPLAY1\"\nx = 99999\ny = 20\n",
             "[widgets.clock]\nmonitor = \"DISPLAY1\"\nx = 10\ny = 20\nextra = 1\n",
             "[widgets.now_playing]\nmonitor = \"DISPLAY1\"\nx = \"10\"\ny = 20\n",
-            "[widgets.weather]\nmonitor = \"DISPLAY1\"\nx = 10\ny = 20\n",
-            "[widgets.weather]\nenabled = false\n",
+            "[widgets.unknown_widget]\nmonitor = \"DISPLAY1\"\nx = 10\ny = 20\n",
+            "[widgets.unknown_widget]\nenabled = false\n",
         ] {
             assert!(
                 parse_and_validate(bad).is_err(),
@@ -2285,5 +2411,113 @@ mod tests {
         let parsed = parse_and_validate(&toggled).expect("valid patched config");
         assert!(!parsed.widgets.notes.enabled);
         assert_eq!(parsed.widgets.notes.position(), Some(pos));
+    }
+
+    #[test]
+    fn weather_widget_config_defaults_validates_and_preserves_settings_on_patches() {
+        let empty = parse_and_validate("").expect("empty config");
+        assert!(empty.widgets.weather.enabled);
+        assert!(empty.widgets.weather.city.is_none());
+        assert!(empty.widgets.weather.configured_city().is_none());
+        assert_eq!(empty.widgets.weather.units, WeatherUnits::Celsius);
+        assert!(empty.widgets.weather.position().is_none());
+        assert!(empty.widgets.is_widget_active("weather"));
+
+        // Default config leaves city unset so no network request happens out of the box.
+        let default_cfg = parse_and_validate(DEFAULT_CONFIG_TOML).expect("default config");
+        assert!(default_cfg.widgets.weather.enabled);
+        assert!(default_cfg.widgets.weather.configured_city().is_none());
+        assert_eq!(default_cfg.widgets.weather.units, WeatherUnits::Celsius);
+
+        // Blank / whitespace-only city is accepted and normalized to None (no request).
+        let blank_city = parse_and_validate("[widgets.weather]\ncity = \"   \"\n")
+            .expect("whitespace city should parse");
+        assert!(blank_city.widgets.weather.configured_city().is_none());
+
+        // Valid city, fahrenheit units, and position.
+        let valid = parse_and_validate(
+            r#"
+            [widgets.weather]
+            enabled = true
+            city = "  Ho Chi Minh City  "
+            units = "fahrenheit"
+            monitor = "DISPLAY1"
+            x = 1136
+            y = 476
+            "#,
+        )
+        .expect("valid weather config");
+        assert!(valid.widgets.weather.enabled);
+        assert_eq!(
+            valid.widgets.weather.configured_city(),
+            Some("Ho Chi Minh City")
+        );
+        assert_eq!(valid.widgets.weather.units, WeatherUnits::Fahrenheit);
+        assert_eq!(
+            valid.widgets.position("weather"),
+            Some(WidgetPosition {
+                monitor: "DISPLAY1".to_string(),
+                x: 1136,
+                y: 476,
+            })
+        );
+
+        // Invalid units, types, control chars, overly long city, partial position, unknown keys.
+        let too_long_city = format!(
+            "[widgets.weather]\ncity = \"{}\"\n",
+            "a".repeat(MAX_WEATHER_CITY_CHARS + 1)
+        );
+        for bad in [
+            "[widgets.weather]\nunits = \"kelvin\"\n",
+            "[widgets.weather]\nunits = \"CELSIUS\"\n",
+            "[widgets.weather]\nunits = \"C\"\n",
+            "[widgets.weather]\nunits = 1\n",
+            "[widgets.weather]\ncity = 123\n",
+            "[widgets.weather]\ncity = \"Hanoi\\nEvil\"\n",
+            "[widgets.weather]\nenabled = \"true\"\n",
+            "[widgets.weather]\nmonitor = \"DISPLAY1\"\nx = 10\n",
+            "[widgets.weather]\nprovider = \"other\"\n",
+            too_long_city.as_str(),
+        ] {
+            let err = parse_and_validate(bad).expect_err(&format!(
+                "expected invalid weather config to be rejected: {bad}"
+            ));
+            // Validation errors must never echo the city text (errors are logged).
+            assert!(
+                !err.contains("Hanoi") && !err.contains("Evil"),
+                "error leaked city text: {err}"
+            );
+        }
+
+        // Patching position and toggling enabled preserve city, units, and comments.
+        let initial =
+            "# Header\n[widgets.weather]\ncity = \"Ho Chi Minh City\" # home\nunits = \"celsius\"\n";
+        let pos = WidgetPosition {
+            monitor: "DISPLAY1".to_string(),
+            x: 1136,
+            y: 476,
+        };
+        let with_pos = patch_widget_position_toml(initial, "weather", &pos)
+            .expect("saving weather position should succeed");
+        assert!(with_pos.contains("# home"));
+        let parsed = parse_and_validate(&with_pos).expect("valid");
+        assert_eq!(
+            parsed.widgets.weather.configured_city(),
+            Some("Ho Chi Minh City")
+        );
+        assert_eq!(parsed.widgets.weather.units, WeatherUnits::Celsius);
+        assert_eq!(parsed.widgets.weather.position(), Some(pos.clone()));
+
+        let disabled = patch_toml_value(&with_pos, "widgets.weather", "enabled", false)
+            .expect("toggling weather enabled should succeed");
+        assert!(disabled.contains("# home"));
+        let parsed2 = parse_and_validate(&disabled).expect("valid");
+        assert!(!parsed2.widgets.weather.enabled);
+        assert!(!parsed2.widgets.is_widget_active("weather"));
+        assert_eq!(
+            parsed2.widgets.weather.configured_city(),
+            Some("Ho Chi Minh City")
+        );
+        assert_eq!(parsed2.widgets.weather.position(), Some(pos));
     }
 }

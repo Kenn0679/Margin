@@ -54,9 +54,19 @@ import {
   shouldCancelNoteFocusKeyDown,
   shouldSubmitNoteKeyDown,
 } from "./modules/notes";
+import {
+  INITIAL_WEATHER_PAYLOAD,
+  WEATHER_ICON_SIZE,
+  WeatherIcon,
+  WeatherPayload,
+  formatHighLow,
+  formatOfflineTime,
+  formatTemperature,
+  formatWeatherAriaLabel,
+} from "./modules/weather";
 
 type AppView = "island" | "widgets" | "bar";
-type WidgetKind = "clock" | "now_playing" | "system" | "batteries" | "pomodoro" | "notes";
+type WidgetKind = "clock" | "now_playing" | "system" | "batteries" | "pomodoro" | "notes" | "weather";
 
 function parseWidgetKind(raw: string | null): WidgetKind {
   switch (raw) {
@@ -70,6 +80,8 @@ function parseWidgetKind(raw: string | null): WidgetKind {
       return "pomodoro";
     case "notes":
       return "notes";
+    case "weather":
+      return "weather";
     case "clock":
     default:
       return "clock";
@@ -1583,6 +1595,207 @@ function NotesWidgetView({ windowLabel }: { windowLabel: string }) {
   );
 }
 
+function useWeather(): WeatherPayload {
+  const [weather, setWeather] = useState<WeatherPayload>(INITIAL_WEATHER_PAYLOAD);
+
+  useEffect(() => {
+    let disposed = false;
+    let receivedEvent = false;
+    let unlisten: (() => void) | undefined;
+
+    void listen<WeatherPayload>("weather-updated", (event) => {
+      if (!disposed) {
+        receivedEvent = true;
+        setWeather(event.payload);
+      }
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+
+    void invoke<WeatherPayload>("get_weather_state")
+      .then((payload) => {
+        if (!disposed && !receivedEvent) {
+          setWeather(payload);
+        }
+      })
+      .catch((err) => {
+        console.error("get_weather_state failed:", err);
+      });
+
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  return weather;
+}
+
+function WeatherConditionIcon({ icon }: { icon: WeatherIcon }) {
+  const common = {
+    className: "widget-weather-icon",
+    width: WEATHER_ICON_SIZE,
+    height: WEATHER_ICON_SIZE,
+    viewBox: "0 0 40 40",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 2,
+    strokeLinecap: "round" as const,
+    strokeLinejoin: "round" as const,
+    "aria-hidden": true,
+  };
+
+  switch (icon) {
+    case "clear_day":
+      return (
+        <svg {...common}>
+          <circle cx="20" cy="20" r="7" />
+          <path d="M20 5.5v3.5M20 31v3.5M5.5 20H9M31 20h3.5M9.75 9.75l2.5 2.5M27.75 27.75l2.5 2.5M30.25 9.75l-2.5 2.5M12.25 27.75l-2.5 2.5" />
+        </svg>
+      );
+    case "clear_night":
+      return (
+        <svg {...common}>
+          <path d="M27.5 24.5A10.5 10.5 0 0 1 15.5 12.5a10.5 10.5 0 1 0 12 12Z" />
+        </svg>
+      );
+    case "partly_cloudy_day":
+      return (
+        <svg {...common}>
+          <path d="M15.5 18a5 5 0 1 1 7.6-4.2" />
+          <path d="M17 7.5v2M10.5 10.5l1.4 1.4M8 17h2M23.5 10.5l-1.4 1.4" />
+          <path d="M13 30h16.5a5.5 5.5 0 0 0 .8-10.94A7.5 7.5 0 0 0 15.7 18a5.5 5.5 0 0 0-2.7 12Z" />
+        </svg>
+      );
+    case "partly_cloudy_night":
+      return (
+        <svg {...common}>
+          <path d="M19.5 15.5a6.5 6.5 0 0 1-5-8.7 6.5 6.5 0 1 0 8.2 8.2" />
+          <path d="M13 30h16.5a5.5 5.5 0 0 0 .8-10.94A7.5 7.5 0 0 0 15.7 18a5.5 5.5 0 0 0-2.7 12Z" />
+        </svg>
+      );
+    case "fog":
+      return (
+        <svg {...common}>
+          <path d="M11 23h18a5 5 0 0 0 .7-9.95A7 7 0 0 0 16 12a5 5 0 0 0-5 11Z" />
+          <path d="M9 27.5h22M12 32h16" />
+        </svg>
+      );
+    case "drizzle":
+      return (
+        <svg {...common}>
+          <path d="M11 24h18a5 5 0 0 0 .7-9.95A7 7 0 0 0 16 13a5 5 0 0 0-5 11Z" />
+          <path d="M14.5 29l-1 2.5M20.5 29l-1 2.5M26.5 29l-1 2.5" />
+        </svg>
+      );
+    case "rain":
+      return (
+        <svg {...common}>
+          <path d="M11 23h18a5 5 0 0 0 .7-9.95A7 7 0 0 0 16 12a5 5 0 0 0-5 11Z" />
+          <path d="M14.5 27.5 12.5 33M20.5 27.5 18.5 33M26.5 27.5 24.5 33" />
+        </svg>
+      );
+    case "snow":
+      return (
+        <svg {...common}>
+          <path d="M11 23h18a5 5 0 0 0 .7-9.95A7 7 0 0 0 16 12a5 5 0 0 0-5 11Z" />
+          <path d="M14 28.5v4M12.3 29.5l3.4 2M15.7 29.5l-3.4 2" />
+          <path d="M26 28.5v4M24.3 29.5l3.4 2M27.7 29.5l-3.4 2" />
+          <circle cx="20" cy="30.5" r="0.75" fill="currentColor" stroke="none" />
+        </svg>
+      );
+    case "thunderstorm":
+      return (
+        <svg {...common}>
+          <path d="M11 22.5h18a5 5 0 0 0 .7-9.95A7 7 0 0 0 16 11.5a5 5 0 0 0-5 11Z" />
+          <path d="M21 23l-3.5 6h4l-2 5.5" />
+        </svg>
+      );
+    case "cloudy":
+    default:
+      return (
+        <svg {...common}>
+          <path d="M10.5 28h19a6 6 0 0 0 .85-11.94A8.5 8.5 0 0 0 13.7 15a6 6 0 0 0-3.2 13Z" />
+        </svg>
+      );
+  }
+}
+
+function WeatherWidgetView({ windowLabel }: { windowLabel: string }) {
+  const weather = useWeather();
+  const cardRef = useRef<HTMLElement | null>(null);
+  const { locked, preventFocusSteal, handleCardMouseDown } = useWidgetWindow({
+    windowLabel,
+    widgetId: "weather",
+    cardRef,
+    visible: true,
+  });
+
+  const reading = weather.reading;
+  const hiloText = reading ? formatHighLow(reading.high, reading.low) : null;
+  const offlineText = weather.offline && reading ? formatOfflineTime(reading.updated_at) : null;
+  const ariaLabel = formatWeatherAriaLabel(weather);
+
+  return (
+    <main className="widgets-stage" onMouseDown={preventFocusSteal}>
+      <section
+        className="widget-card widget-weather"
+        ref={cardRef}
+        data-draggable={!locked ? "true" : undefined}
+        aria-label={ariaLabel}
+        onMouseDown={handleCardMouseDown}
+      >
+        {weather.status === "no_city" ? (
+          <div className="widget-weather-message">Set a city in config.toml</div>
+        ) : reading ? (
+          <>
+            <div className="widget-weather-city" title={reading.city}>
+              {reading.city}
+            </div>
+            <div className="widget-weather-main">
+              <span className="widget-weather-temp">{formatTemperature(reading.temperature)}</span>
+              <WeatherConditionIcon icon={reading.icon} />
+            </div>
+            <div className="widget-weather-condition" title={reading.condition}>
+              {reading.condition}
+            </div>
+            {(hiloText || offlineText) && (
+              <div className="widget-weather-footer">
+                {hiloText && <span className="widget-weather-hilo">{hiloText}</span>}
+                {offlineText && <span className="widget-weather-offline">{offlineText}</span>}
+              </div>
+            )}
+          </>
+        ) : weather.status === "unavailable" ? (
+          <>
+            {weather.configured_city && (
+              <div className="widget-weather-city" title={weather.configured_city}>
+                {weather.configured_city}
+              </div>
+            )}
+            <div className="widget-weather-message">Weather unavailable</div>
+          </>
+        ) : (
+          <>
+            {weather.configured_city && (
+              <div className="widget-weather-city" title={weather.configured_city}>
+                {weather.configured_city}
+              </div>
+            )}
+            <div className="widget-weather-main">
+              <span className="widget-weather-temp">--°</span>
+            </div>
+          </>
+        )}
+      </section>
+    </main>
+  );
+}
+
 function WidgetsView({
   windowLabel,
   widgetKind,
@@ -1601,6 +1814,8 @@ function WidgetsView({
       return <PomodoroWidgetView windowLabel={windowLabel} />;
     case "notes":
       return <NotesWidgetView windowLabel={windowLabel} />;
+    case "weather":
+      return <WeatherWidgetView windowLabel={windowLabel} />;
     case "clock":
     default:
       return <ClockWidgetView windowLabel={windowLabel} />;

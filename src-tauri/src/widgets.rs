@@ -17,11 +17,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, FindWindowW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindow,
     GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, KillTimer,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_HWNDPARENT,
-    GWL_EXSTYLE, GW_OWNER, HWND_BOTTOM, MA_NOACTIVATE, SET_WINDOW_POS_FLAGS, SM_SWAPBUTTON,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, WA_INACTIVE, WINDOWPOS, WM_ACTIVATE, WM_DPICHANGED, WM_MOUSEACTIVATE, WM_NCDESTROY,
-    WM_TIMER, WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    GWL_EXSTYLE, GW_OWNER, HWND_BOTTOM, MA_NOACTIVATE, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, SET_WINDOW_POS_FLAGS, SM_SWAPBUTTON, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WA_INACTIVE, WINDOWPOS,
+    WM_ACTIVATE, WM_DPICHANGED, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_POWERBROADCAST, WM_TIMER,
+    WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 use crate::config::{WidgetPosition, WidgetsConfig};
@@ -31,13 +32,13 @@ pub const WIDGET_LOGICAL_WIDTH: f64 = 320.0;
 pub const WIDGET_TOP_OFFSET_LOGICAL: f64 = 120.0;
 pub const WIDGET_STACK_GAP_LOGICAL: f64 = 16.0;
 pub const WIDGET_CARD_RADIUS_LOGICAL: f64 = 20.0;
-pub const WIDGETS_PER_DEFAULT_COLUMN: usize = 2;
 pub const DEFAULT_CLOCK_LOGICAL_HEIGHT: f64 = 136.0;
 pub const DEFAULT_NOW_PLAYING_LOGICAL_HEIGHT: f64 = 180.0;
 pub const DEFAULT_SYSTEM_LOGICAL_HEIGHT: f64 = 128.0;
 pub const DEFAULT_BATTERIES_LOGICAL_HEIGHT: f64 = 158.0;
 pub const DEFAULT_POMODORO_LOGICAL_HEIGHT: f64 = 162.0;
 pub const DEFAULT_NOTES_LOGICAL_HEIGHT: f64 = 120.0;
+pub const DEFAULT_WEATHER_LOGICAL_HEIGHT: f64 = 156.0;
 
 pub const SNAP_THRESHOLD_LOGICAL: f64 = 12.0;
 pub const SNAP_MARGIN_LOGICAL: f64 = 16.0;
@@ -74,16 +75,18 @@ pub enum WidgetId {
     Batteries,
     Pomodoro,
     Notes,
+    Weather,
 }
 
 impl WidgetId {
-    pub const ALL: [WidgetId; 6] = [
+    pub const ALL: [WidgetId; 7] = [
         WidgetId::Clock,
         WidgetId::NowPlaying,
         WidgetId::System,
         WidgetId::Batteries,
         WidgetId::Pomodoro,
         WidgetId::Notes,
+        WidgetId::Weather,
     ];
 
     pub const fn key(self) -> &'static str {
@@ -94,6 +97,7 @@ impl WidgetId {
             Self::Batteries => "batteries",
             Self::Pomodoro => "pomodoro",
             Self::Notes => "notes",
+            Self::Weather => "weather",
         }
     }
 
@@ -105,6 +109,7 @@ impl WidgetId {
             Self::Batteries => "Margin Batteries",
             Self::Pomodoro => "Margin Focus Timer",
             Self::Notes => "Margin Notes",
+            Self::Weather => "Margin Weather",
         }
     }
 
@@ -116,12 +121,18 @@ impl WidgetId {
             Self::Batteries => (WIDGET_LOGICAL_WIDTH, DEFAULT_BATTERIES_LOGICAL_HEIGHT),
             Self::Pomodoro => (WIDGET_LOGICAL_WIDTH, DEFAULT_POMODORO_LOGICAL_HEIGHT),
             Self::Notes => (WIDGET_LOGICAL_WIDTH, DEFAULT_NOTES_LOGICAL_HEIGHT),
+            Self::Weather => (WIDGET_LOGICAL_WIDTH, DEFAULT_WEATHER_LOGICAL_HEIGHT),
         }
     }
 
     pub const fn default_visible(self) -> bool {
         match self {
-            Self::Clock | Self::System | Self::Batteries | Self::Pomodoro | Self::Notes => true,
+            Self::Clock
+            | Self::System
+            | Self::Batteries
+            | Self::Pomodoro
+            | Self::Notes
+            | Self::Weather => true,
             Self::NowPlaying => false,
         }
     }
@@ -134,26 +145,24 @@ impl WidgetId {
             Self::Batteries => 1 << 3,
             Self::Pomodoro => 1 << 4,
             Self::Notes => 1 << 5,
-        }
-    }
-
-    pub const fn default_slot_index(self) -> usize {
-        match self {
-            Self::Clock => 0,
-            Self::NowPlaying => 1,
-            Self::System => 2,
-            Self::Batteries => 3,
-            Self::Pomodoro => 4,
-            Self::Notes => 5,
+            Self::Weather => 1 << 6,
         }
     }
 
     pub const fn default_column(self) -> usize {
-        self.default_slot_index() / WIDGETS_PER_DEFAULT_COLUMN
+        match self {
+            Self::Clock | Self::NowPlaying => 0,
+            Self::System | Self::Batteries | Self::Weather => 1,
+            Self::Pomodoro | Self::Notes => 2,
+        }
     }
 
     pub const fn default_row(self) -> usize {
-        self.default_slot_index() % WIDGETS_PER_DEFAULT_COLUMN
+        match self {
+            Self::Clock | Self::System | Self::Pomodoro => 0,
+            Self::NowPlaying | Self::Batteries | Self::Notes => 1,
+            Self::Weather => 2,
+        }
     }
 
     pub fn default_column_predecessors(self) -> Vec<WidgetId> {
@@ -182,6 +191,7 @@ impl WidgetId {
             Self::Batteries => 4,
             Self::Pomodoro => 5,
             Self::Notes => 6,
+            Self::Weather => 7,
         }
     }
 
@@ -193,6 +203,7 @@ impl WidgetId {
             4 => Some(Self::Batteries),
             5 => Some(Self::Pomodoro),
             6 => Some(Self::Notes),
+            7 => Some(Self::Weather),
             _ => None,
         }
     }
@@ -1279,8 +1290,9 @@ fn any_widget_active() -> bool {
 }
 
 fn sync_sampler_activity() {
-    let (system_exists, batteries_exists) = if SHUTTING_DOWN.load(Ordering::SeqCst) {
-        (false, false)
+    let (system_exists, batteries_exists, weather_exists) = if SHUTTING_DOWN.load(Ordering::SeqCst)
+    {
+        (false, false, false)
     } else {
         let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         let sys = is_widget_active(WidgetId::System)
@@ -1293,11 +1305,17 @@ fn sync_sampler_activity() {
                 .instances
                 .get(&WidgetId::Batteries)
                 .is_some_and(|i| i.hwnd != 0);
-        (sys, bat)
+        let wx = is_widget_active(WidgetId::Weather)
+            && guard
+                .instances
+                .get(&WidgetId::Weather)
+                .is_some_and(|i| i.hwnd != 0);
+        (sys, bat, wx)
     };
 
     crate::system_stats::set_active(system_exists);
     crate::batteries::set_active(batteries_exists);
+    crate::weather::set_active(weather_exists);
 }
 
 fn state_lock() -> &'static Mutex<WidgetsManagerState> {
@@ -1427,6 +1445,9 @@ pub fn apply_config(cfg: &WidgetsConfig) {
         if (next_mask & WidgetId::Batteries.bit()) == 0 {
             crate::batteries::set_active(false);
         }
+        if (next_mask & WidgetId::Weather.bit()) == 0 {
+            crate::weather::set_active(false);
+        }
         if (next_mask & WidgetId::Notes.bit()) == 0 && NOTES_ALLOW_ACTIVATE.load(Ordering::SeqCst) {
             end_notes_input(false);
         }
@@ -1466,6 +1487,7 @@ pub fn shutdown() {
     }
     crate::system_stats::set_active(false);
     crate::batteries::set_active(false);
+    crate::weather::set_active(false);
     send_cmd(WidgetCmd::Shutdown);
 }
 
@@ -2542,6 +2564,14 @@ unsafe extern "system" fn widget_subclass_proc(
             }
             return LRESULT(0);
         }
+        WM_POWERBROADCAST => {
+            let ev = wparam.0 as u32;
+            if WidgetId::from_ref_data(dwrefdata) == Some(WidgetId::Weather)
+                && (ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND)
+            {
+                crate::weather::on_system_resume();
+            }
+        }
         WM_NCDESTROY => {
             let _ = KillTimer(hwnd, WIDGET_TIMER_ID);
             let _ = RemoveWindowSubclass(hwnd, Some(widget_subclass_proc), uidsubclass);
@@ -3148,7 +3178,28 @@ mod tests {
         assert_eq!(notes.left, 464);
         assert_eq!(notes.top, 320 + 16);
 
-        // Pairwise non-overlap across all 6 slots.
+        // Weather sits below Batteries in the right column (column 1, row 2).
+        let weather = compute_default_widget_rect(
+            WidgetId::Weather,
+            &mon,
+            320.0,
+            DEFAULT_WEATHER_LOGICAL_HEIGHT,
+            &[128.0, 158.0],
+        );
+        assert_eq!(WidgetId::Weather.default_column(), 1);
+        assert_eq!(WidgetId::Weather.default_row(), 2);
+        assert_eq!(
+            WidgetId::Weather.default_column_predecessors(),
+            vec![WidgetId::System, WidgetId::Batteries]
+        );
+        assert!(WidgetId::Batteries.has_default_column_dependents());
+        assert!(!WidgetId::Weather.has_default_column_dependents());
+        assert_eq!(weather.left, 1136);
+        assert_eq!(weather.top, 460 + 16); // below Batteries (bottom 460) + 16px gap
+        assert_eq!(weather.right, 1456);
+        assert_eq!(weather.bottom, 476 + DEFAULT_WEATHER_LOGICAL_HEIGHT as i32);
+
+        // Pairwise non-overlap across all 7 slots.
         let all_rects = [
             clock,
             now_playing,
@@ -3156,6 +3207,7 @@ mod tests {
             batteries,
             pomodoro,
             notes,
+            weather,
         ];
         for i in 0..all_rects.len() {
             for j in (i + 1)..all_rects.len() {
@@ -3936,7 +3988,8 @@ mod tests {
             | WidgetId::System.bit()
             | WidgetId::Batteries.bit()
             | WidgetId::Pomodoro.bit()
-            | WidgetId::Notes.bit();
+            | WidgetId::Notes.bit()
+            | WidgetId::Weather.bit();
 
         let mut st = WorkerState::new(0);
         assert_eq!(
@@ -4065,12 +4118,14 @@ mod tests {
                 | WidgetId::Batteries.bit()
                 | WidgetId::Pomodoro.bit()
                 | WidgetId::Notes.bit()
+                | WidgetId::Weather.bit()
         );
 
         cfg.system.enabled = false;
         cfg.batteries.enabled = false;
         cfg.pomodoro.enabled = false;
         cfg.notes.enabled = false;
+        cfg.weather.enabled = false;
         assert_eq!(
             active_mask_for_config(&cfg),
             WidgetId::Clock.bit() | WidgetId::NowPlaying.bit()
