@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, WebviewUrl};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -1289,33 +1289,89 @@ fn any_widget_active() -> bool {
     ACTIVE_MASK.load(Ordering::SeqCst) != 0
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SamplerActivity {
+    active: bool,
+    paused: bool,
+}
+
+fn decide_sampler_activity(
+    shutting_down: bool,
+    widget_enabled: bool,
+    hwnd_exists: bool,
+    monitor_name: &str,
+    monitor_is_fullscreen: impl FnOnce(&str) -> bool,
+) -> SamplerActivity {
+    if shutting_down || !widget_enabled || !hwnd_exists {
+        return SamplerActivity {
+            active: false,
+            paused: false,
+        };
+    }
+    let paused = !monitor_name.is_empty() && monitor_is_fullscreen(monitor_name);
+    SamplerActivity {
+        active: true,
+        paused,
+    }
+}
+
 fn sync_sampler_activity() {
-    let (system_exists, batteries_exists, weather_exists) = if SHUTTING_DOWN.load(Ordering::SeqCst)
-    {
-        (false, false, false)
-    } else {
-        let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-        let sys = is_widget_active(WidgetId::System)
-            && guard
+    let shutting_down = SHUTTING_DOWN.load(Ordering::SeqCst);
+    let (sys_enabled, sys_hwnd, sys_monitor, bat_enabled, bat_hwnd, bat_monitor, weather_exists) =
+        if shutting_down {
+            (false, false, String::new(), false, false, String::new(), false)
+        } else {
+            let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+            let (sys_hwnd, sys_monitor) = guard
                 .instances
                 .get(&WidgetId::System)
-                .is_some_and(|i| i.hwnd != 0);
-        let bat = is_widget_active(WidgetId::Batteries)
-            && guard
+                .map(|i| (i.hwnd != 0, i.monitor_name.clone()))
+                .unwrap_or((false, String::new()));
+            let (bat_hwnd, bat_monitor) = guard
                 .instances
                 .get(&WidgetId::Batteries)
-                .is_some_and(|i| i.hwnd != 0);
-        let wx = is_widget_active(WidgetId::Weather)
-            && guard
-                .instances
-                .get(&WidgetId::Weather)
-                .is_some_and(|i| i.hwnd != 0);
-        (sys, bat, wx)
-    };
+                .map(|i| (i.hwnd != 0, i.monitor_name.clone()))
+                .unwrap_or((false, String::new()));
+            let wx = is_widget_active(WidgetId::Weather)
+                && guard
+                    .instances
+                    .get(&WidgetId::Weather)
+                    .is_some_and(|i| i.hwnd != 0);
+            (
+                is_widget_active(WidgetId::System),
+                sys_hwnd,
+                sys_monitor,
+                is_widget_active(WidgetId::Batteries),
+                bat_hwnd,
+                bat_monitor,
+                wx,
+            )
+        };
 
-    crate::system_stats::set_active(system_exists);
-    crate::batteries::set_active(batteries_exists);
+    let sys = decide_sampler_activity(
+        shutting_down,
+        sys_enabled,
+        sys_hwnd,
+        &sys_monitor,
+        crate::appbar::is_monitor_fullscreen,
+    );
+    let bat = decide_sampler_activity(
+        shutting_down,
+        bat_enabled,
+        bat_hwnd,
+        &bat_monitor,
+        crate::appbar::is_monitor_fullscreen,
+    );
+
+    crate::system_stats::set_state(sys.active, sys.paused);
+    crate::batteries::set_state(bat.active, bat.paused);
     crate::weather::set_active(weather_exists);
+}
+
+/// Re-evaluates whether CPU/RAM and battery samplers should pause or resume after a monitor's
+/// fullscreen state changes.
+pub fn on_fullscreen_changed() {
+    sync_sampler_activity();
 }
 
 fn state_lock() -> &'static Mutex<WidgetsManagerState> {
@@ -1914,7 +1970,7 @@ fn build_widget_window(
     logical_h: f64,
 ) -> Result<tauri::WebviewWindow, tauri::Error> {
     let url = format!("index.html?view=widgets&widget={}&label={label}", id.key());
-    WebviewWindowBuilder::new(app, label, WebviewUrl::App(url.into()))
+    crate::webview_config::window_builder(app, label, WebviewUrl::App(url.into()))
         .title(id.title())
         .inner_size(logical_w, logical_h)
         .position(0.0, 0.0)
@@ -2121,16 +2177,23 @@ fn reposition_widget_on_main_thread(id: WidgetId, force: bool) {
         if force || resolved.rect != prev_rect || resolved.dpi != prev_dpi {
             let _ = apply_window_rect(hwnd, resolved.rect, false);
         }
-        {
+        let monitor_changed = {
             let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
             if let Some(inst) = guard.instances.get_mut(&id) {
+                let changed = inst.monitor_name != resolved.monitor_name;
                 inst.window_rect = resolved.rect;
                 inst.dpi = resolved.dpi;
                 inst.monitor_name = resolved.monitor_name;
                 inst.in_card = false;
                 inst.is_near = false;
                 inst.click_through = true;
+                changed
+            } else {
+                false
             }
+        };
+        if monitor_changed && matches!(id, WidgetId::System | WidgetId::Batteries) {
+            sync_sampler_activity();
         }
         let _ = unsafe { SetTimer(hwnd, WIDGET_TIMER_ID, POLL_FAR_MS, None) };
         return;
@@ -2152,13 +2215,21 @@ fn reposition_widget_on_main_thread(id: WidgetId, force: bool) {
         webview_visibility::sync_visible(app, lbl, hwnd, true, force || !currently_visible);
     }
 
-    {
+    let monitor_changed = {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         if let Some(inst) = guard.instances.get_mut(&id) {
+            let changed = inst.monitor_name != resolved.monitor_name;
             inst.window_rect = resolved.rect;
             inst.dpi = resolved.dpi;
             inst.monitor_name = resolved.monitor_name.clone();
+            changed
+        } else {
+            false
         }
+    };
+
+    if monitor_changed && matches!(id, WidgetId::System | WidgetId::Batteries) {
+        sync_sampler_activity();
     }
 
     sync_cursor_click_through(hwnd, id);
@@ -2488,6 +2559,9 @@ fn on_timer_tick(hwnd: HWND, id: WidgetId) {
             let _ = apply_window_rect(hwnd, rect, false);
             let _ = unsafe { SetTimer(hwnd, WIDGET_TIMER_ID, POLL_NEAR_MS, None) };
             sync_cursor_click_through(hwnd, id);
+            if matches!(id, WidgetId::System | WidgetId::Batteries) {
+                sync_sampler_activity();
+            }
             logger::info(format!(
                 "Widget '{}' dropped: monitor={} logical=({}, {})",
                 id.key(),
@@ -4160,5 +4234,60 @@ mod tests {
 
         cfg.enabled = false;
         assert_eq!(active_mask_for_config(&cfg), 0);
+    }
+
+    #[test]
+    fn decide_sampler_activity_pauses_only_when_widgets_monitor_is_fullscreen() {
+        let is_fs = |mon: &str| mon == "DISPLAY1";
+
+        // Disabled, missing window, or shutting down -> inactive (never paused).
+        assert_eq!(
+            decide_sampler_activity(true, true, true, "DISPLAY1", is_fs),
+            SamplerActivity {
+                active: false,
+                paused: false,
+            }
+        );
+        assert_eq!(
+            decide_sampler_activity(false, false, true, "DISPLAY1", is_fs),
+            SamplerActivity {
+                active: false,
+                paused: false,
+            }
+        );
+        assert_eq!(
+            decide_sampler_activity(false, true, false, "DISPLAY1", is_fs),
+            SamplerActivity {
+                active: false,
+                paused: false,
+            }
+        );
+
+        // Active on fullscreen monitor -> paused.
+        assert_eq!(
+            decide_sampler_activity(false, true, true, "DISPLAY1", is_fs),
+            SamplerActivity {
+                active: true,
+                paused: true,
+            }
+        );
+
+        // Active on another non-fullscreen monitor -> running.
+        assert_eq!(
+            decide_sampler_activity(false, true, true, "DISPLAY2", is_fs),
+            SamplerActivity {
+                active: true,
+                paused: false,
+            }
+        );
+
+        // Unpositioned empty monitor name -> running (never spuriously paused).
+        assert_eq!(
+            decide_sampler_activity(false, true, true, "", is_fs),
+            SamplerActivity {
+                active: true,
+                paused: false,
+            }
+        );
     }
 }

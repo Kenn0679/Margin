@@ -16,6 +16,7 @@ mod pomodoro;
 mod system_stats;
 mod tray;
 mod weather;
+mod webview_config;
 mod webview_visibility;
 mod widgets;
 
@@ -157,6 +158,9 @@ fn main() {
         let _ = config::set_primary_monitor(Some(&primary.name));
     }
 
+    let mut context = tauri::generate_context!();
+    webview_config::apply_to_config(context.config_mut());
+
     let app = match tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|_app, argv, _cwd| {
             logger::info(format!("second instance blocked (argc={})", argv.len()));
@@ -221,7 +225,7 @@ fn main() {
 
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
     {
         Ok(app) => app,
         Err(e) => {

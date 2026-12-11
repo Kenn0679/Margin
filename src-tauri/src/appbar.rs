@@ -7,7 +7,7 @@ use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl};
 use windows::core::w;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -107,6 +107,8 @@ pub struct ReconcilePlan {
 static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
 static BARS: OnceLock<Mutex<HashMap<isize, BarEntry>>> = OnceLock::new();
+static MONITOR_FULLSCREEN: OnceLock<Mutex<HashMap<String, TrackedMonitorFullscreen>>> =
+    OnceLock::new();
 static CALLBACK_MSG: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static FOREGROUND_HOOK: AtomicIsize = AtomicIsize::new(0);
@@ -138,12 +140,60 @@ struct TopWindowWatchers {
     by_pid: HashMap<u32, PidWatcherHooks>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrackedMonitorFullscreen {
+    bounds: RECT,
+    fullscreen: bool,
+    deciding_hwnd: isize,
+}
+
 fn top_watchers_lock() -> &'static Mutex<TopWindowWatchers> {
     TOP_WATCHERS.get_or_init(|| Mutex::new(TopWindowWatchers::default()))
 }
 
 fn bars_lock() -> &'static Mutex<HashMap<isize, BarEntry>> {
     BARS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn monitor_fullscreen_lock() -> &'static Mutex<HashMap<String, TrackedMonitorFullscreen>> {
+    MONITOR_FULLSCREEN.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn sync_tracked_monitors(
+    tracked: &mut HashMap<String, TrackedMonitorFullscreen>,
+    monitors: &[MonitorInfo],
+) -> bool {
+    let mut removed_fullscreen = false;
+    let connected: HashSet<&str> = monitors.iter().map(|m| m.name.as_str()).collect();
+    tracked.retain(|name, entry| {
+        let keep = connected.contains(name.as_str());
+        if !keep && entry.fullscreen {
+            removed_fullscreen = true;
+        }
+        keep
+    });
+
+    for mon in monitors {
+        tracked
+            .entry(mon.name.clone())
+            .and_modify(|e| e.bounds = mon.bounds)
+            .or_insert(TrackedMonitorFullscreen {
+                bounds: mon.bounds,
+                fullscreen: false,
+                deciding_hwnd: 0,
+            });
+    }
+    removed_fullscreen
+}
+
+fn lookup_monitor_fullscreen(
+    tracked: &HashMap<String, TrackedMonitorFullscreen>,
+    monitor_name: &str,
+) -> Option<bool> {
+    if monitor_name.is_empty() {
+        return Some(false);
+    }
+    tracked.get(monitor_name).map(|e| e.fullscreen)
 }
 
 fn edge_to_abe(edge: BarEdge) -> u32 {
@@ -509,7 +559,7 @@ fn build_bar_window(
         .max(100.0);
     let logical_h = monitor::bar_logical_height().max(24.0);
 
-    WebviewWindowBuilder::new(app, label, WebviewUrl::App(url.into()))
+    crate::webview_config::window_builder(app, label, WebviewUrl::App(url.into()))
         .title(format!("Margin Bar ({})", monitor.name))
         .inner_size(logical_w, logical_h)
         .position(0.0, 0.0)
@@ -563,6 +613,12 @@ fn reconcile_bars(app: &AppHandle, reason: ReconcileReason) {
     }
 
     let monitors = monitor::enumerate_monitors();
+    {
+        let mut tracked = monitor_fullscreen_lock()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        sync_tracked_monitors(&mut tracked, &monitors);
+    }
     let bar_cfg = crate::config::current_bar_config();
 
     if matches!(
@@ -819,6 +875,28 @@ pub fn primary_is_fullscreen() -> bool {
     guard
         .values()
         .find(|e| e.is_primary)
+        .map(|e| e.fullscreen)
+        .unwrap_or(false)
+}
+
+/// Returns whether a fullscreen window is currently covering `monitor_name`, using the
+/// existing event-driven fullscreen state tracked for all connected monitors.
+pub fn is_monitor_fullscreen(monitor_name: &str) -> bool {
+    if monitor_name.is_empty() {
+        return false;
+    }
+    if let Some(fs) = lookup_monitor_fullscreen(
+        &monitor_fullscreen_lock()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()),
+        monitor_name,
+    ) {
+        return fs;
+    }
+    let guard = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
+    guard
+        .values()
+        .find(|e| e.monitor_name == monitor_name)
         .map(|e| e.fullscreen)
         .unwrap_or(false)
 }
@@ -1355,6 +1433,23 @@ fn set_bar_fullscreen(hwnd: HWND, entering: bool, via: &'static str, subject: HW
         return;
     };
 
+    {
+        let mut tracked = monitor_fullscreen_lock()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        tracked
+            .entry(monitor_name.clone())
+            .and_modify(|e| {
+                e.bounds = mon_rc;
+                e.fullscreen = entering;
+            })
+            .or_insert(TrackedMonitorFullscreen {
+                bounds: mon_rc,
+                fullscreen: entering,
+                deciding_hwnd: 0,
+            });
+    }
+
     let class = if subject.0.is_null() {
         String::new()
     } else {
@@ -1405,6 +1500,7 @@ fn set_bar_fullscreen(hwnd: HWND, entering: bool, via: &'static str, subject: HW
             crate::island::reposition_if_moved();
         }
     }
+    crate::widgets::on_fullscreen_changed();
 }
 
 fn unregister_bar(hwnd: HWND) {
@@ -1472,6 +1568,13 @@ pub fn unregister_all() {
             "ABM_REMOVE called for {} HWND {:#x}",
             mon_name, raw_hwnd as usize
         ));
+    }
+
+    {
+        let mut tracked = monitor_fullscreen_lock()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        tracked.clear();
     }
 
     guard::update_bar_hwnds(&[]);
@@ -1691,13 +1794,23 @@ fn retarget_top_window_watchers(deciding_hwnds: &[isize]) {
 }
 
 fn refresh_top_window_watchers_from_bars() {
-    let deciding: Vec<isize> = {
+    let mut deciding: Vec<isize> = {
         let map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
         map.values()
             .map(|e| e.deciding_hwnd)
             .filter(|&h| h != 0)
             .collect()
     };
+    {
+        let tracked = monitor_fullscreen_lock()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for entry in tracked.values() {
+            if entry.deciding_hwnd != 0 && !deciding.contains(&entry.deciding_hwnd) {
+                deciding.push(entry.deciding_hwnd);
+            }
+        }
+    }
     retarget_top_window_watchers(&deciding);
 }
 
@@ -2227,30 +2340,50 @@ fn log_near_fullscreen_once(target: HWND, work: RECT, own_hwnds: &HashSet<isize>
     }
 }
 
-struct BarFullscreenSnapshot {
-    hwnd: isize,
+struct MonitorFullscreenSnapshot {
+    bar_hwnd: Option<isize>,
     monitor_name: String,
     bounds: RECT,
     work: RECT,
     fullscreen: bool,
 }
 
-fn snapshot_bars_for_fullscreen() -> (Vec<BarFullscreenSnapshot>, HashSet<isize>) {
-    let (snaps, mut own) = {
+fn snapshot_monitors_for_fullscreen() -> (Vec<MonitorFullscreenSnapshot>, HashSet<isize>) {
+    let (mut snaps, bar_monitors, mut own) = {
         let map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
         let own: HashSet<isize> = map.keys().copied().collect();
-        let snaps = map
+        let mut bar_monitors = HashSet::with_capacity(map.len());
+        let snaps: Vec<MonitorFullscreenSnapshot> = map
             .values()
-            .map(|e| BarFullscreenSnapshot {
-                hwnd: e.hwnd,
-                monitor_name: e.monitor_name.clone(),
-                bounds: e.bounds,
-                work: e.work,
-                fullscreen: e.fullscreen,
+            .map(|e| {
+                bar_monitors.insert(e.monitor_name.clone());
+                MonitorFullscreenSnapshot {
+                    bar_hwnd: Some(e.hwnd),
+                    monitor_name: e.monitor_name.clone(),
+                    bounds: e.bounds,
+                    work: e.work,
+                    fullscreen: e.fullscreen,
+                }
             })
             .collect();
-        (snaps, own)
+        (snaps, bar_monitors, own)
     };
+    {
+        let tracked = monitor_fullscreen_lock()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for (name, entry) in tracked.iter() {
+            if !bar_monitors.contains(name) {
+                snaps.push(MonitorFullscreenSnapshot {
+                    bar_hwnd: None,
+                    monitor_name: name.clone(),
+                    bounds: entry.bounds,
+                    work: entry.bounds,
+                    fullscreen: entry.fullscreen,
+                });
+            }
+        }
+    }
     let host = HOST_HWND.load(Ordering::SeqCst);
     if host != 0 {
         own.insert(host);
@@ -2262,7 +2395,7 @@ fn snapshot_bars_for_fullscreen() -> (Vec<BarFullscreenSnapshot>, HashSet<isize>
 }
 
 fn evaluate_foreground(hint: HWND, via: &'static str) {
-    let (bars, own_hwnds) = snapshot_bars_for_fullscreen();
+    let (monitors, own_hwnds) = snapshot_monitors_for_fullscreen();
 
     let fg = unsafe { GetForegroundWindow() };
     let target = if !fg.0.is_null() { fg } else { hint };
@@ -2288,7 +2421,7 @@ fn evaluate_foreground(hint: HWND, via: &'static str) {
         }
     }
 
-    if bars.is_empty() {
+    if monitors.is_empty() {
         retarget_top_window_watchers(&[]);
         return;
     }
@@ -2300,14 +2433,14 @@ fn evaluate_foreground(hint: HWND, via: &'static str) {
         inspect_window_candidate(target, &own_hwnds, own_pid)
     };
 
-    let undecided_bounds: Vec<RECT> = bars
+    let undecided_bounds: Vec<RECT> = monitors
         .iter()
-        .filter(|bar| {
+        .filter(|mon| {
             !fg_candidate
                 .as_ref()
-                .is_some_and(|w| is_real_app_window(w) && window_on_monitor(w, bar.bounds))
+                .is_some_and(|w| is_real_app_window(w) && window_on_monitor(w, mon.bounds))
         })
-        .map(|bar| bar.bounds)
+        .map(|mon| mon.bounds)
         .collect();
 
     let z_order = if undecided_bounds.is_empty() {
@@ -2316,46 +2449,95 @@ fn evaluate_foreground(hint: HWND, via: &'static str) {
         enumerate_top_windows_for_bounds(&undecided_bounds, &own_hwnds, own_pid)
     };
 
-    let mut deciding_hwnds = Vec::with_capacity(bars.len());
-    for bar in bars {
-        let decision = decide_monitor_fullscreen(bar.bounds, fg_candidate.as_ref(), &z_order);
+    let mut deciding_hwnds = Vec::with_capacity(monitors.len());
+    let mut barless_fullscreen_changed = false;
+    for mon in monitors {
+        let decision = decide_monitor_fullscreen(mon.bounds, fg_candidate.as_ref(), &z_order);
         let decided_by_fg = decision.deciding_hwnd != 0
             && fg_candidate
                 .as_ref()
                 .is_some_and(|w| w.hwnd == decision.deciding_hwnd);
 
-        if !decision.fullscreen && decided_by_fg {
-            log_near_fullscreen_once(target, bar.work, &own_hwnds);
-        }
-
-        {
-            let mut map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(entry) = map.get_mut(&bar.hwnd) {
-                entry.deciding_hwnd = decision.deciding_hwnd;
+        if let Some(bar_hwnd) = mon.bar_hwnd {
+            if !decision.fullscreen && decided_by_fg {
+                log_near_fullscreen_once(target, mon.work, &own_hwnds);
             }
-        }
 
-        if decision.deciding_hwnd != 0 {
-            deciding_hwnds.push(decision.deciding_hwnd);
-        }
+            {
+                let mut map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(entry) = map.get_mut(&bar_hwnd) {
+                    entry.deciding_hwnd = decision.deciding_hwnd;
+                }
+            }
+            {
+                let mut tracked = monitor_fullscreen_lock()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                tracked
+                    .entry(mon.monitor_name.clone())
+                    .and_modify(|e| {
+                        e.bounds = mon.bounds;
+                        e.deciding_hwnd = decision.deciding_hwnd;
+                        e.fullscreen = decision.fullscreen;
+                    })
+                    .or_insert(TrackedMonitorFullscreen {
+                        bounds: mon.bounds,
+                        fullscreen: decision.fullscreen,
+                        deciding_hwnd: decision.deciding_hwnd,
+                    });
+            }
 
-        if decision.fullscreen != bar.fullscreen {
-            let subject = if decision.deciding_hwnd != 0 {
-                HWND(decision.deciding_hwnd as *mut c_void)
-            } else {
-                target
-            };
-            let effective_via = if decided_by_fg { via } else { "zorder" };
-            set_bar_fullscreen(
-                HWND(bar.hwnd as *mut c_void),
-                decision.fullscreen,
-                effective_via,
-                subject,
-            );
+            if decision.deciding_hwnd != 0 {
+                deciding_hwnds.push(decision.deciding_hwnd);
+            }
+
+            if decision.fullscreen != mon.fullscreen {
+                let subject = if decision.deciding_hwnd != 0 {
+                    HWND(decision.deciding_hwnd as *mut c_void)
+                } else {
+                    target
+                };
+                let effective_via = if decided_by_fg { via } else { "zorder" };
+                set_bar_fullscreen(
+                    HWND(bar_hwnd as *mut c_void),
+                    decision.fullscreen,
+                    effective_via,
+                    subject,
+                );
+            }
+        } else {
+            {
+                let mut tracked = monitor_fullscreen_lock()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if let Some(entry) = tracked.get_mut(&mon.monitor_name) {
+                    entry.deciding_hwnd = decision.deciding_hwnd;
+                    entry.fullscreen = decision.fullscreen;
+                }
+            }
+
+            if decision.deciding_hwnd != 0 {
+                deciding_hwnds.push(decision.deciding_hwnd);
+            }
+
+            if decision.fullscreen != mon.fullscreen {
+                barless_fullscreen_changed = true;
+                let effective_via = if decided_by_fg { via } else { "zorder" };
+                logger::info(format!(
+                    "fullscreen={} monitor={} primary=false via={} hwnd={:#x}",
+                    decision.fullscreen,
+                    mon.monitor_name,
+                    effective_via,
+                    decision.deciding_hwnd as usize
+                ));
+            }
         }
     }
 
     retarget_top_window_watchers(&deciding_hwnds);
+    if barless_fullscreen_changed {
+        crate::widgets::on_fullscreen_changed();
+    }
 }
 
 unsafe extern "system" fn foreground_event_proc(
@@ -2406,6 +2588,21 @@ fn handle_taskbar_created() {
             .collect()
     };
 
+    let had_barless_fullscreen = {
+        let mut tracked = monitor_fullscreen_lock()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut any = false;
+        for entry in tracked.values_mut() {
+            if entry.fullscreen {
+                any = true;
+            }
+            entry.fullscreen = false;
+            entry.deciding_hwnd = 0;
+        }
+        any
+    };
+
     let fg = unsafe { GetForegroundWindow() };
     for (raw_hwnd, mon_name) in &bars_to_restore {
         let hwnd = HWND(*raw_hwnd as *mut c_void);
@@ -2421,6 +2618,9 @@ fn handle_taskbar_created() {
     if bars_to_restore.is_empty() {
         crate::island::set_suspended(false);
         crate::island::reposition();
+    }
+    if had_barless_fullscreen {
+        crate::widgets::on_fullscreen_changed();
     }
 
     check_foreground();
@@ -2510,8 +2710,8 @@ unsafe extern "system" fn bar_subclass_proc(
             ABN_FULLSCREENAPP => {
                 let entering = lparam.0 != 0;
                 let key = hwnd.0 as isize;
-                let (bars, own_hwnds) = snapshot_bars_for_fullscreen();
-                let Some(this_bar) = bars.iter().find(|b| b.hwnd == key) else {
+                let (monitors, own_hwnds) = snapshot_monitors_for_fullscreen();
+                let Some(this_bar) = monitors.iter().find(|b| b.bar_hwnd == Some(key)) else {
                     return LRESULT(0);
                 };
 
@@ -2554,6 +2754,8 @@ unsafe extern "system" fn bar_subclass_proc(
                         if fg_real.is_some() {
                             refresh_top_window_watchers_from_bars();
                         }
+                    } else if fg_covers_any_other {
+                        schedule_fullscreen_recheck();
                     }
                 } else if this_bar.fullscreen {
                     let z_order = if fg_on_this {
@@ -2579,6 +2781,8 @@ unsafe extern "system" fn bar_subclass_proc(
                         ));
                     }
                     refresh_top_window_watchers_from_bars();
+                } else if monitors.iter().any(|m| m.bar_hwnd.is_none() && m.fullscreen) {
+                    schedule_fullscreen_recheck();
                 }
             }
             other => {
@@ -2627,9 +2831,10 @@ mod tests {
         abn_entering_applies_to_bar, abn_should_show, bars_lock, decide_monitor_fullscreen,
         filter_bar_monitors, finalize_bar_rect, is_capture_tool, is_foreground_window_move,
         is_ordinary_maximized, is_real_app_window, is_tracked_top_window_event,
-        is_window_lifecycle_event, plan_bar_reconcile, plan_bar_reconcile_for_mode,
-        primary_bar_rect, propose_bar_rect, skip_if_rect_unchanged, BarAdd, BarEntry,
-        BarMonitorsMode, BarMove, ExistingBar, FullscreenDecision, ReconcilePlan, WindowCandidate,
+        is_window_lifecycle_event, lookup_monitor_fullscreen, plan_bar_reconcile,
+        plan_bar_reconcile_for_mode, primary_bar_rect, propose_bar_rect, skip_if_rect_unchanged,
+        sync_tracked_monitors, BarAdd, BarEntry, BarMonitorsMode, BarMove, ExistingBar,
+        FullscreenDecision, ReconcilePlan, TrackedMonitorFullscreen, WindowCandidate,
         EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
         EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
         WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -3203,6 +3408,38 @@ mod tests {
         assert!(!abn_should_show(false, true));
         assert!(!abn_should_show(true, false));
         assert!(!abn_should_show(true, true));
+    }
+
+    #[test]
+    fn sync_tracked_monitors_preserves_fullscreen_updates_bounds_and_drops_unplugged() {
+        let mut tracked = std::collections::HashMap::<String, TrackedMonitorFullscreen>::new();
+        let m1 = mon("DISPLAY1", 0, 0, 1920, 1080, 96, true);
+        let m2 = mon("DISPLAY2", 1920, 0, 3840, 1080, 144, false);
+
+        assert!(!sync_tracked_monitors(&mut tracked, &[m1.clone(), m2.clone()]));
+        assert_eq!(lookup_monitor_fullscreen(&tracked, "DISPLAY1"), Some(false));
+        assert_eq!(lookup_monitor_fullscreen(&tracked, "DISPLAY2"), Some(false));
+        assert_eq!(lookup_monitor_fullscreen(&tracked, ""), Some(false));
+        assert_eq!(lookup_monitor_fullscreen(&tracked, "UNKNOWN"), None);
+
+        // Simulate fullscreen on DISPLAY2 (barless secondary) and bounds change on DISPLAY1.
+        tracked.get_mut("DISPLAY2").unwrap().fullscreen = true;
+        tracked.get_mut("DISPLAY2").unwrap().deciding_hwnd = 0x5555;
+        let m1_resized = mon("DISPLAY1", 0, 0, 2560, 1440, 120, true);
+        let m3 = mon("DISPLAY3", -1920, 0, 0, 1080, 96, false);
+
+        assert!(!sync_tracked_monitors(
+            &mut tracked,
+            &[m1_resized.clone(), m2.clone(), m3.clone()]
+        ));
+        assert_eq!(tracked["DISPLAY1"].bounds, m1_resized.bounds);
+        assert_eq!(lookup_monitor_fullscreen(&tracked, "DISPLAY2"), Some(true));
+        assert_eq!(tracked["DISPLAY2"].deciding_hwnd, 0x5555);
+        assert_eq!(lookup_monitor_fullscreen(&tracked, "DISPLAY3"), Some(false));
+
+        // Unplugging a fullscreen monitor removes it and reports `removed_fullscreen = true`.
+        assert!(sync_tracked_monitors(&mut tracked, &[m1_resized, m3]));
+        assert_eq!(lookup_monitor_fullscreen(&tracked, "DISPLAY2"), None);
     }
 
     #[test]

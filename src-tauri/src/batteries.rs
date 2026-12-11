@@ -118,8 +118,64 @@ pub struct RawBluetoothNode {
 
 enum BatteryCmd {
     SetActive(bool),
+    SetState { active: bool, paused: bool },
     DeviceChanged,
     Shutdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct BatteryWorkerState {
+    active: bool,
+    paused: bool,
+    ever_sampled_while_active: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatteryTransition {
+    NoOp,
+    StartInitial,
+    Resume,
+    Pause,
+    Deactivate,
+}
+
+impl BatteryWorkerState {
+    const fn is_running(self) -> bool {
+        self.active && !self.paused
+    }
+
+    fn apply_batch(
+        &mut self,
+        next_active: bool,
+        next_paused: bool,
+        saw_pause_or_deactivate: bool,
+    ) -> BatteryTransition {
+        let was_active = self.active;
+        let was_running = self.is_running();
+        self.active = next_active;
+        self.paused = next_paused;
+        let is_running = self.is_running();
+
+        if !next_active {
+            self.ever_sampled_while_active = false;
+            if was_active {
+                BatteryTransition::Deactivate
+            } else {
+                BatteryTransition::NoOp
+            }
+        } else if is_running && (!was_running || saw_pause_or_deactivate) {
+            if !self.ever_sampled_while_active {
+                self.ever_sampled_while_active = true;
+                BatteryTransition::StartInitial
+            } else {
+                BatteryTransition::Resume
+            }
+        } else if was_running && !is_running {
+            BatteryTransition::Pause
+        } else {
+            BatteryTransition::NoOp
+        }
+    }
 }
 
 static LATEST: OnceLock<Mutex<BatteriesPayload>> = OnceLock::new();
@@ -751,6 +807,15 @@ pub fn set_active(active: bool) {
     }
 }
 
+pub fn set_state(active: bool, paused: bool) {
+    if SHUTTING_DOWN.load(Ordering::SeqCst) {
+        return;
+    }
+    if let Some(tx) = CMD_TX.get() {
+        let _ = tx.send(BatteryCmd::SetState { active, paused });
+    }
+}
+
 pub fn shutdown() {
     SHUTTING_DOWN.store(true, Ordering::SeqCst);
     if let Some(tx) = CMD_TX.get() {
@@ -792,89 +857,129 @@ fn sample_and_publish(app: &AppHandle) {
 }
 
 fn run_worker(app: AppHandle, tx: mpsc::Sender<BatteryCmd>, rx: mpsc::Receiver<BatteryCmd>) {
-    let mut active = false;
+    let mut state = BatteryWorkerState::default();
     let mut notify_reg: Option<DeviceChangeRegistration> = None;
     let mut next_poll_at: Option<Instant> = None;
     let mut pending_change_at: Option<Instant> = None;
     let mut first_change_at: Option<Instant> = None;
+    let mut batch: Vec<BatteryCmd> = Vec::with_capacity(4);
 
     loop {
         if SHUTTING_DOWN.load(Ordering::SeqCst) {
             break;
         }
 
-        if !active {
-            notify_reg = None;
-            next_poll_at = None;
-            pending_change_at = None;
-            first_change_at = None;
-
+        let (first_cmd, timed_out) = if !state.is_running() {
             match rx.recv() {
-                Ok(BatteryCmd::SetActive(true)) => {
-                    active = true;
-                    notify_reg = DeviceChangeRegistration::register(tx.clone());
-                    // Publish fast PC power status immediately, then enumerate Bluetooth off-thread.
-                    let pc_only = BatteriesPayload {
-                        devices: vec![pc_battery_entry(read_pc_power_status())],
-                    };
-                    publish_and_emit(&app, pc_only);
-                    sample_and_publish(&app);
-                    next_poll_at = Some(Instant::now() + POLL_INTERVAL);
-                }
-                Ok(BatteryCmd::SetActive(false) | BatteryCmd::DeviceChanged) => {}
-                Ok(BatteryCmd::Shutdown) | Err(_) => break,
+                Ok(cmd) => (Some(cmd), false),
+                Err(_) => break,
             }
-            continue;
+        } else {
+            let now = Instant::now();
+            let next_deadline = match (next_poll_at, pending_change_at) {
+                (Some(p), Some(c)) => p.min(c),
+                (Some(p), None) => p,
+                (None, Some(c)) => c,
+                (None, None) => now + POLL_INTERVAL,
+            };
+            let wait = next_deadline.saturating_duration_since(now);
+            match rx.recv_timeout(wait) {
+                Ok(cmd) => (Some(cmd), false),
+                Err(mpsc::RecvTimeoutError::Timeout) => (None, true),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        };
+
+        batch.clear();
+        if let Some(cmd) = first_cmd {
+            batch.push(cmd);
+        }
+        while let Ok(cmd) = rx.try_recv() {
+            batch.push(cmd);
         }
 
-        let now = Instant::now();
-        let next_deadline = match (next_poll_at, pending_change_at) {
-            (Some(p), Some(c)) => p.min(c),
-            (Some(p), None) => p,
-            (None, Some(c)) => c,
-            (None, None) => now + POLL_INTERVAL,
-        };
-        let wait = next_deadline.saturating_duration_since(now);
+        let mut stop = false;
+        let mut desired_active = state.active;
+        let mut desired_paused = state.paused;
+        let mut saw_pause_or_deactivate = false;
+        let mut saw_device_changed = false;
+        for cmd in batch.drain(..) {
+            match cmd {
+                BatteryCmd::SetActive(next) => {
+                    if !next {
+                        saw_pause_or_deactivate = true;
+                    }
+                    desired_active = next;
+                }
+                BatteryCmd::SetState { active, paused } => {
+                    if !active || paused {
+                        saw_pause_or_deactivate = true;
+                    }
+                    desired_active = active;
+                    desired_paused = paused;
+                }
+                BatteryCmd::DeviceChanged => {
+                    saw_device_changed = true;
+                }
+                BatteryCmd::Shutdown => {
+                    stop = true;
+                    break;
+                }
+            }
+        }
+        if stop || SHUTTING_DOWN.load(Ordering::SeqCst) {
+            break;
+        }
 
-        match rx.recv_timeout(wait) {
-            Ok(BatteryCmd::SetActive(false)) => {
-                active = false;
+        match state.apply_batch(desired_active, desired_paused, saw_pause_or_deactivate) {
+            BatteryTransition::StartInitial => {
+                notify_reg = DeviceChangeRegistration::register(tx.clone());
+                pending_change_at = None;
+                first_change_at = None;
+                // Publish fast PC power status immediately, then enumerate Bluetooth off-thread.
+                let pc_only = BatteriesPayload {
+                    devices: vec![pc_battery_entry(read_pc_power_status())],
+                };
+                publish_and_emit(&app, pc_only);
+                sample_and_publish(&app);
+                next_poll_at = Some(Instant::now() + POLL_INTERVAL);
+            }
+            BatteryTransition::Resume => {
+                notify_reg = DeviceChangeRegistration::register(tx.clone());
+                pending_change_at = None;
+                first_change_at = None;
+                // Sample once immediately on resume without clearing previously known BT devices.
+                sample_and_publish(&app);
+                next_poll_at = Some(Instant::now() + POLL_INTERVAL);
+            }
+            BatteryTransition::Pause => {
                 notify_reg = None;
+                next_poll_at = None;
+                pending_change_at = None;
+                first_change_at = None;
+            }
+            BatteryTransition::Deactivate => {
+                notify_reg = None;
+                next_poll_at = None;
+                pending_change_at = None;
+                first_change_at = None;
                 *latest_lock().lock().unwrap_or_else(|p| p.into_inner()) =
                     BatteriesPayload::default();
             }
-            Ok(BatteryCmd::SetActive(true)) => {}
-            Ok(BatteryCmd::DeviceChanged) => {
-                let ts = Instant::now();
-                let first = *first_change_at.get_or_insert(ts);
-                let max_deadline = first + DEVICE_CHANGE_MAX_WAIT;
-                pending_change_at = Some((ts + DEVICE_CHANGE_DEBOUNCE).min(max_deadline));
-            }
-            Ok(BatteryCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let mut stop = false;
-                while let Ok(cmd) = rx.try_recv() {
-                    match cmd {
-                        BatteryCmd::SetActive(next) => active = next,
-                        BatteryCmd::DeviceChanged => {}
-                        BatteryCmd::Shutdown => {
-                            stop = true;
-                            break;
-                        }
+            BatteryTransition::NoOp => {
+                if state.is_running() {
+                    if timed_out {
+                        pending_change_at = None;
+                        first_change_at = None;
+                        sample_and_publish(&app);
+                        next_poll_at = Some(Instant::now() + POLL_INTERVAL);
+                    } else if saw_device_changed {
+                        let ts = Instant::now();
+                        let first = *first_change_at.get_or_insert(ts);
+                        let max_deadline = first + DEVICE_CHANGE_MAX_WAIT;
+                        pending_change_at = Some((ts + DEVICE_CHANGE_DEBOUNCE).min(max_deadline));
                     }
                 }
-                if stop || SHUTTING_DOWN.load(Ordering::SeqCst) {
-                    break;
-                }
-                if !active {
-                    notify_reg = None;
-                    continue;
-                }
-
-                pending_change_at = None;
-                first_change_at = None;
-                sample_and_publish(&app);
-                next_poll_at = Some(Instant::now() + POLL_INTERVAL);
             }
         }
     }
@@ -1142,5 +1247,44 @@ mod tests {
         assert_eq!(classify_bt_device_kind(Some(0x002508)), BatteryDeviceKind::Gamepad);
         assert_eq!(classify_bt_device_kind(Some(0x5A020C)), BatteryDeviceKind::Phone);
         assert_eq!(classify_bt_device_kind(None), BatteryDeviceKind::Bluetooth);
+    }
+
+    #[test]
+    fn battery_worker_state_handles_pause_resume_initial_and_deactivate() {
+        let mut s = BatteryWorkerState::default();
+        assert!(!s.is_running());
+
+        // Starting while already fullscreen stays paused without sampling.
+        assert_eq!(s.apply_batch(true, true, true), BatteryTransition::NoOp);
+        assert!(!s.is_running());
+
+        // First unpause runs initial start (PC-only + full BT sample).
+        assert_eq!(
+            s.apply_batch(true, false, false),
+            BatteryTransition::StartInitial
+        );
+        assert!(s.is_running());
+
+        // Redundant unpaused update does not re-poll or reset 45s cadence.
+        assert_eq!(s.apply_batch(true, false, false), BatteryTransition::NoOp);
+
+        // Fullscreen pauses polling without clearing cached devices.
+        assert_eq!(s.apply_batch(true, true, true), BatteryTransition::Pause);
+        assert!(!s.is_running());
+
+        // Subsequent unpause runs Resume (single immediate sample, no PC-only flicker).
+        assert_eq!(s.apply_batch(true, false, false), BatteryTransition::Resume);
+        assert!(s.is_running());
+
+        // Coalesced pause+resume in one batch still triggers immediate Resume sample.
+        assert_eq!(s.apply_batch(true, false, true), BatteryTransition::Resume);
+
+        // Disabling resets initial-sample state so re-enabling later runs StartInitial again.
+        assert_eq!(s.apply_batch(false, false, true), BatteryTransition::Deactivate);
+        assert!(!s.is_running());
+        assert_eq!(
+            s.apply_batch(true, false, false),
+            BatteryTransition::StartInitial
+        );
     }
 }

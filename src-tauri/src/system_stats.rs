@@ -33,7 +33,60 @@ pub struct SystemStatsPayload {
 
 enum SystemCmd {
     SetActive(bool),
+    SetState { active: bool, paused: bool },
     Shutdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct SamplerState {
+    active: bool,
+    paused: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SamplerTransition {
+    NoOp,
+    StartInitial,
+    Resume,
+    Pause,
+    Deactivate,
+}
+
+impl SamplerState {
+    const fn is_running(self) -> bool {
+        self.active && !self.paused
+    }
+
+    fn apply_batch(
+        &mut self,
+        next_active: bool,
+        next_paused: bool,
+        saw_pause_or_deactivate: bool,
+    ) -> SamplerTransition {
+        let was_active = self.active;
+        let was_running = self.is_running();
+        self.active = next_active;
+        self.paused = next_paused;
+        let is_running = self.is_running();
+
+        if !next_active {
+            if was_active {
+                SamplerTransition::Deactivate
+            } else {
+                SamplerTransition::NoOp
+            }
+        } else if is_running && (!was_running || saw_pause_or_deactivate) {
+            if was_active {
+                SamplerTransition::Resume
+            } else {
+                SamplerTransition::StartInitial
+            }
+        } else if was_running && !is_running {
+            SamplerTransition::Pause
+        } else {
+            SamplerTransition::NoOp
+        }
+    }
 }
 
 static LATEST: OnceLock<Mutex<SystemStatsPayload>> = OnceLock::new();
@@ -143,6 +196,15 @@ pub fn set_active(active: bool) {
     }
 }
 
+pub fn set_state(active: bool, paused: bool) {
+    if SHUTTING_DOWN.load(Ordering::SeqCst) {
+        return;
+    }
+    if let Some(tx) = CMD_TX.get() {
+        let _ = tx.send(SystemCmd::SetState { active, paused });
+    }
+}
+
 pub fn shutdown() {
     SHUTTING_DOWN.store(true, Ordering::SeqCst);
     if let Some(tx) = CMD_TX.get() {
@@ -206,80 +268,119 @@ fn sample_and_publish(app: &AppHandle, prev_cpu: &mut Option<CpuTimes>) {
 }
 
 fn run_worker(app: AppHandle, rx: mpsc::Receiver<SystemCmd>) {
-    let mut active = false;
+    let mut state = SamplerState::default();
     let mut prev_cpu: Option<CpuTimes> = None;
     let mut next_sample_at: Option<Instant> = None;
+    let mut batch: Vec<SystemCmd> = Vec::with_capacity(4);
 
     loop {
         if SHUTTING_DOWN.load(Ordering::SeqCst) {
             break;
         }
 
-        if !active {
+        let (first_cmd, timed_out) = if !state.is_running() {
             match rx.recv() {
-                Ok(SystemCmd::SetActive(true)) => {
-                    active = true;
-                    prev_cpu = read_cpu_times();
-                    if let Some((used, total, pct)) = read_memory_usage() {
-                        publish_and_emit(
-                            &app,
-                            SystemStatsPayload {
-                                cpu_percent: None,
-                                ram_used_bytes: used,
-                                ram_total_bytes: total,
-                                ram_percent: pct,
-                            },
-                        );
-                    }
-                    next_sample_at = Some(Instant::now() + INITIAL_CPU_WARMUP);
-                }
-                Ok(SystemCmd::SetActive(false)) => {}
-                Ok(SystemCmd::Shutdown) | Err(_) => break,
+                Ok(cmd) => (Some(cmd), false),
+                Err(_) => break,
             }
-            continue;
+        } else {
+            let wait = next_sample_at
+                .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or(SAMPLE_INTERVAL);
+            match rx.recv_timeout(wait) {
+                Ok(cmd) => (Some(cmd), false),
+                Err(mpsc::RecvTimeoutError::Timeout) => (None, true),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        };
+
+        batch.clear();
+        if let Some(cmd) = first_cmd {
+            batch.push(cmd);
+        }
+        while let Ok(cmd) = rx.try_recv() {
+            batch.push(cmd);
         }
 
-        let wait = next_sample_at
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
-            .unwrap_or(SAMPLE_INTERVAL);
+        let mut stop = false;
+        let mut desired_active = state.active;
+        let mut desired_paused = state.paused;
+        let mut saw_pause_or_deactivate = false;
+        for cmd in batch.drain(..) {
+            match cmd {
+                SystemCmd::SetActive(next) => {
+                    if !next {
+                        saw_pause_or_deactivate = true;
+                    }
+                    desired_active = next;
+                }
+                SystemCmd::SetState { active, paused } => {
+                    if !active || paused {
+                        saw_pause_or_deactivate = true;
+                    }
+                    desired_active = active;
+                    desired_paused = paused;
+                }
+                SystemCmd::Shutdown => {
+                    stop = true;
+                    break;
+                }
+            }
+        }
+        if stop || SHUTTING_DOWN.load(Ordering::SeqCst) {
+            break;
+        }
 
-        match rx.recv_timeout(wait) {
-            Ok(SystemCmd::SetActive(false)) => {
-                active = false;
+        match state.apply_batch(desired_active, desired_paused, saw_pause_or_deactivate) {
+            SamplerTransition::StartInitial => {
+                prev_cpu = read_cpu_times();
+                if let Some((used, total, pct)) = read_memory_usage() {
+                    publish_and_emit(
+                        &app,
+                        SystemStatsPayload {
+                            cpu_percent: None,
+                            ram_used_bytes: used,
+                            ram_total_bytes: total,
+                            ram_percent: pct,
+                        },
+                    );
+                }
+                next_sample_at = Some(Instant::now() + INITIAL_CPU_WARMUP);
+            }
+            SamplerTransition::Resume => {
+                prev_cpu = read_cpu_times();
+                if let Some((used, total, pct)) = read_memory_usage() {
+                    let existing_cpu = latest_lock()
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .cpu_percent;
+                    publish_and_emit(
+                        &app,
+                        SystemStatsPayload {
+                            cpu_percent: existing_cpu,
+                            ram_used_bytes: used,
+                            ram_total_bytes: total,
+                            ram_percent: pct,
+                        },
+                    );
+                }
+                next_sample_at = Some(Instant::now() + INITIAL_CPU_WARMUP);
+            }
+            SamplerTransition::Pause => {
+                prev_cpu = None;
+                next_sample_at = None;
+            }
+            SamplerTransition::Deactivate => {
                 prev_cpu = None;
                 next_sample_at = None;
                 let mut guard = latest_lock().lock().unwrap_or_else(|p| p.into_inner());
                 guard.cpu_percent = None;
             }
-            Ok(SystemCmd::SetActive(true)) => {
-                // Already active; keep cadence steady.
-            }
-            Ok(SystemCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Drain any queued state transition before sampling so a disable takes effect immediately.
-                let mut stop = false;
-                while let Ok(cmd) = rx.try_recv() {
-                    match cmd {
-                        SystemCmd::SetActive(next) => active = next,
-                        SystemCmd::Shutdown => {
-                            stop = true;
-                            break;
-                        }
-                    }
+            SamplerTransition::NoOp => {
+                if timed_out && state.is_running() {
+                    sample_and_publish(&app, &mut prev_cpu);
+                    next_sample_at = Some(Instant::now() + SAMPLE_INTERVAL);
                 }
-                if stop || SHUTTING_DOWN.load(Ordering::SeqCst) {
-                    break;
-                }
-                if !active {
-                    prev_cpu = None;
-                    next_sample_at = None;
-                    let mut guard = latest_lock().lock().unwrap_or_else(|p| p.into_inner());
-                    guard.cpu_percent = None;
-                    continue;
-                }
-
-                sample_and_publish(&app, &mut prev_cpu);
-                next_sample_at = Some(Instant::now() + SAMPLE_INTERVAL);
             }
         }
     }
@@ -420,5 +521,48 @@ mod tests {
         assert_eq!(compute_memory_usage(0, 0), (0, 0, 0));
         // Avail > Total anomaly -> saturating_sub yields 0 used, 0%.
         assert_eq!(compute_memory_usage(100, 200), (0, 100, 0));
+    }
+
+    #[test]
+    fn sampler_state_handles_pause_resume_disable_and_startup_while_fullscreen() {
+        let mut s = SamplerState::default();
+        assert!(!s.is_running());
+
+        // Starting while already fullscreen stays paused without sampling.
+        assert_eq!(s.apply_batch(true, true, true), SamplerTransition::NoOp);
+        assert!(!s.is_running());
+
+        // Leaving fullscreen resumes immediately.
+        assert_eq!(s.apply_batch(true, false, false), SamplerTransition::Resume);
+        assert!(s.is_running());
+
+        // Redundant active+unpaused update keeps cadence steady.
+        assert_eq!(s.apply_batch(true, false, false), SamplerTransition::NoOp);
+
+        // Entering fullscreen pauses sampling.
+        assert_eq!(s.apply_batch(true, true, true), SamplerTransition::Pause);
+        assert!(!s.is_running());
+
+        // Redundant pause is a no-op.
+        assert_eq!(s.apply_batch(true, true, true), SamplerTransition::NoOp);
+
+        // Exiting fullscreen triggers immediate resume sample.
+        assert_eq!(s.apply_batch(true, false, false), SamplerTransition::Resume);
+        assert!(s.is_running());
+
+        // Rapid pause+resume coalesced in one batch still triggers Resume so we sample fresh.
+        assert_eq!(s.apply_batch(true, false, true), SamplerTransition::Resume);
+
+        // Disabling while paused still deactivates cleanly.
+        assert_eq!(s.apply_batch(true, true, true), SamplerTransition::Pause);
+        assert_eq!(s.apply_batch(false, true, true), SamplerTransition::Deactivate);
+        assert!(!s.is_running());
+
+        // Re-enabling while unpaused starts fresh initial warmup.
+        assert_eq!(
+            s.apply_batch(true, false, false),
+            SamplerTransition::StartInitial
+        );
+        assert!(s.is_running());
     }
 }
