@@ -6,17 +6,21 @@ import { splitStackedClock, useClock, useIslandDateTime } from "./modules/clock"
 import { DotMatrixText, isDotMatrixCompatible } from "./modules/dotDigits";
 import {
   CLOSE_DELAY_MS,
-  COMPACT_DURATION_MS,
-  IDLE_MEDIA_PAYLOAD,
+  IslandControllerState,
   MediaAction,
   MediaPayload,
+  advanceIslandTimers,
   computeHitRectForView,
   computeProgressPercent,
-  deriveIslandViewState,
+  createInitialIslandState,
   formatMediaSubtitle,
   formatMediaTime,
   interpolatePositionMs,
-  mergeCoverArt,
+  nextIslandDeadlineMs,
+  reduceHoverChange,
+  reduceHoverControl,
+  reduceMediaPayload,
+  selectIslandView,
 } from "./modules/media";
 
 function getViewParams(): { isIsland: boolean; monitorName: string | null; windowLabel: string } {
@@ -31,61 +35,15 @@ function IslandView() {
   const { revision } = useMarginConfig("island", null);
   const { shortDate } = useIslandDateTime();
 
-  const [hovered, setHovered] = useState(false);
-  const [media, setMedia] = useState<MediaPayload>(IDLE_MEDIA_PAYLOAD);
-  const [coverArt, setCoverArt] = useState<string | null>(null);
-  const [artBroken, setArtBroken] = useState(false);
-  const [compactTick, setCompactTick] = useState(0);
+  const [island, setIsland] = useState<IslandControllerState>(() =>
+    createInitialIslandState(performance.now()),
+  );
+  const [brokenArtUri, setBrokenArtUri] = useState<string | null>(null);
+  const [timerTick, setTimerTick] = useState(0);
   const [displayPositionMs, setDisplayPositionMs] = useState(0);
 
-  const syncedAtRef = useRef<number>(performance.now());
-  const revealAnchorRef = useRef<{ seq: number; perfMs: number } | null>(null);
-  const artRevisionRef = useRef<number>(0);
-  const coverArtRef = useRef<string | null>(null);
   const closeTimerRef = useRef<number | null>(null);
   const trackFillRef = useRef<HTMLSpanElement | null>(null);
-
-  const applyMediaPayload = useCallback(
-    (payload: MediaPayload, allowResync: boolean) => {
-      const now = performance.now();
-      syncedAtRef.current = now;
-
-      if (payload.status === "idle" || payload.reveal_elapsed_ms === null) {
-        revealAnchorRef.current = null;
-      } else if (
-        revealAnchorRef.current === null ||
-        revealAnchorRef.current.seq !== payload.reveal_seq
-      ) {
-        revealAnchorRef.current = {
-          seq: payload.reveal_seq,
-          perfMs: now - payload.reveal_elapsed_ms,
-        };
-      }
-
-      const merged = mergeCoverArt(coverArtRef.current, artRevisionRef.current, payload);
-      if (
-        merged.artRevision !== artRevisionRef.current ||
-        payload.cover_art !== undefined
-      ) {
-        artRevisionRef.current = merged.artRevision;
-        coverArtRef.current = merged.coverArt;
-        setCoverArt(merged.coverArt);
-        setArtBroken(false);
-      }
-
-      setMedia(payload);
-      setDisplayPositionMs(payload.position_ms);
-
-      if (merged.needsResync && allowResync) {
-        void invoke<MediaPayload>("get_media_state")
-          .then((full) => applyMediaPayload(full, false))
-          .catch((err) => {
-            console.error("get_media_state resync failed:", err);
-          });
-      }
-    },
-    [],
-  );
 
   useEffect(() => {
     let disposed = false;
@@ -100,12 +58,12 @@ function IslandView() {
           window.clearTimeout(closeTimerRef.current);
           closeTimerRef.current = null;
         }
-        setHovered(true);
+        setIsland((prev) => reduceHoverChange(prev, true, performance.now()));
       } else if (closeTimerRef.current === null) {
         closeTimerRef.current = window.setTimeout(() => {
           closeTimerRef.current = null;
           if (!disposed) {
-            setHovered(false);
+            setIsland((prev) => reduceHoverChange(prev, false, performance.now()));
           }
         }, CLOSE_DELAY_MS);
       }
@@ -119,7 +77,7 @@ function IslandView() {
 
     void listen<MediaPayload>("media-updated", (event) => {
       if (!disposed) {
-        applyMediaPayload(event.payload, true);
+        setIsland((prev) => reduceMediaPayload(prev, event.payload, performance.now(), true));
       }
     }).then((fn) => {
       if (disposed) {
@@ -132,7 +90,7 @@ function IslandView() {
     void invoke<MediaPayload>("get_media_state")
       .then((payload) => {
         if (!disposed) {
-          applyMediaPayload(payload, false);
+          setIsland((prev) => reduceMediaPayload(prev, payload, performance.now(), false));
         }
       })
       .catch((err) => {
@@ -148,29 +106,45 @@ function IslandView() {
       if (unlistenHover) unlistenHover();
       if (unlistenMedia) unlistenMedia();
     };
-  }, [applyMediaPayload]);
+  }, []);
 
-  // Re-evaluate compact -> line transition once 3s have elapsed since play start / track change.
+  // Resync cover art if an omitted update reported a newer art_revision.
   useEffect(() => {
-    if (media.status === "idle" || revealAnchorRef.current === null) {
+    if (island.pendingResyncRevision === null) {
       return;
     }
-    const elapsed = Math.max(0, performance.now() - revealAnchorRef.current.perfMs);
-    const remaining = COMPACT_DURATION_MS - elapsed;
-    if (remaining <= 0) {
-      return;
-    }
-    const id = window.setTimeout(() => {
-      setCompactTick((n) => n + 1);
-    }, Math.ceil(remaining) + 16);
-    return () => window.clearTimeout(id);
-  }, [media.status, media.reveal_seq, media.reveal_elapsed_ms, hovered, compactTick]);
+    let cancelled = false;
+    void invoke<MediaPayload>("get_media_state")
+      .then((full) => {
+        if (!cancelled) {
+          setIsland((prev) => reduceMediaPayload(prev, full, performance.now(), false));
+        }
+      })
+      .catch((err) => {
+        console.error("get_media_state resync failed:", err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [island.pendingResyncRevision]);
 
-  const elapsedSinceReveal =
-    revealAnchorRef.current !== null
-      ? Math.max(0, performance.now() - revealAnchorRef.current.perfMs)
-      : null;
-  const view = deriveIslandViewState(media.status, hovered, elapsedSinceReveal);
+  const nowMs = performance.now();
+  const effectiveIsland = advanceIslandTimers(island, nowMs);
+  const view = selectIslandView(effectiveIsland, nowMs);
+  const nextDeadline = nextIslandDeadlineMs(island, nowMs);
+
+  // Drive idle-grace expiry and 3s compact -> pill transitions cleanly.
+  useEffect(() => {
+    if (nextDeadline === null) {
+      return;
+    }
+    const delay = Math.max(0, Math.ceil(nextDeadline - performance.now()) + 16);
+    const id = window.setTimeout(() => {
+      setIsland((prev) => advanceIslandTimers(prev, performance.now()));
+      setTimerTick((n) => n + 1);
+    }, delay);
+    return () => window.clearTimeout(id);
+  }, [nextDeadline, timerTick]);
 
   // Keep Rust click-through hit region synced with the active notch state / hot zone.
   const reportHitRect = useCallback(() => {
@@ -181,6 +155,8 @@ function IslandView() {
       width: rect.width,
       height: rect.height,
       radius: rect.radius,
+      includeHotZone: rect.includeHotZone,
+      expandsToOpen: rect.expandsToOpen,
     }).catch((err) => {
       console.error("set_island_pill_rect failed:", err);
     });
@@ -192,9 +168,21 @@ function IslandView() {
     return () => window.removeEventListener("resize", reportHitRect);
   }, [reportHitRect, revision]);
 
-  // Smooth progress interpolation only while the notch is open and playing.
+  const media = effectiveIsland.displayMedia;
+  const coverArt = effectiveIsland.displayCoverArt;
+  const syncedAtMs = effectiveIsland.positionSyncedAtMs;
+
+  // Smooth progress interpolation only while Hover is open and playing.
   useEffect(() => {
     if (view.kind !== "open") {
+      return;
+    }
+
+    if (view.status === "idle") {
+      setDisplayPositionMs(0);
+      if (trackFillRef.current) {
+        trackFillRef.current.style.width = "0%";
+      }
       return;
     }
 
@@ -202,7 +190,7 @@ function IslandView() {
       interpolatePositionMs(
         media.position_ms,
         media.duration_ms,
-        performance.now() - syncedAtRef.current,
+        performance.now() - syncedAtMs,
         media.status,
         media.playback_rate,
       );
@@ -240,25 +228,47 @@ function IslandView() {
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
     };
-  }, [view.kind, media]);
+  }, [view.kind, view.status, media, syncedAtMs]);
 
-  const sendControl = useCallback((action: MediaAction) => {
-    void invoke("media_control", { action }).catch((err) => {
-      console.error("media_control failed:", err);
-    });
-  }, []);
+  const canControl =
+    effectiveIsland.displayMedia.status !== "idle" &&
+    effectiveIsland.idleSinceMs === null;
+  const controlAppId = effectiveIsland.displayMedia.source_app_id;
+
+  const sendControl = useCallback(
+    (action: MediaAction) => {
+      if (!canControl) {
+        return;
+      }
+      const clickAt = performance.now();
+      setIsland((prev) => reduceHoverControl(prev, clickAt));
+      void invoke("media_control", {
+        action,
+        expectedSourceAppId: controlAppId || null,
+      }).catch((err) => {
+        console.error("media_control failed:", err);
+      });
+    },
+    [canControl, controlAppId],
+  );
 
   const preventFocusSteal = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
   }, []);
 
-  const displayTitle = media.title || media.app_name || "Now playing";
-  const subtitle = formatMediaSubtitle(media.artist, media.app_name);
-  const isPlaying = media.status === "playing";
-  const progressPct = computeProgressPercent(displayPositionMs, media.duration_ms);
-  const elapsedText = formatMediaTime(displayPositionMs);
-  const totalText = media.duration_ms > 0 ? formatMediaTime(media.duration_ms) : "--:--";
-  const hasArt = coverArt !== null && !artBroken;
+  const isIdle = view.status === "idle";
+  const displayTitle = isIdle
+    ? "nothing playing"
+    : media.title || media.app_name || "Now playing";
+  const subtitle = isIdle ? "" : formatMediaSubtitle(media.artist, media.app_name);
+  const isPlaying = view.status === "playing";
+  const progressPct = isIdle
+    ? 0
+    : computeProgressPercent(displayPositionMs, media.duration_ms);
+  const elapsedText = isIdle ? "--:--" : formatMediaTime(displayPositionMs);
+  const totalText =
+    !isIdle && media.duration_ms > 0 ? formatMediaTime(media.duration_ms) : "--:--";
+  const hasArt = !isIdle && coverArt !== null && brokenArtUri !== coverArt;
 
   return (
     <main className="island-stage">
@@ -268,7 +278,7 @@ function IslandView() {
         data-status={view.status}
         role="region"
         aria-label={
-          view.status === "idle"
+          isIdle
             ? `${shortDate} · nothing playing`
             : `${displayTitle}${subtitle ? ` — ${subtitle}` : ""}`
         }
@@ -283,12 +293,21 @@ function IslandView() {
                 src={coverArt}
                 alt=""
                 draggable={false}
-                onError={() => setArtBroken(true)}
+                onError={() => setBrokenArtUri(coverArt)}
               />
             )}
           </span>
           <span className="island-name">{displayTitle}</span>
           <span className="island-eq" aria-hidden="true">
+            <i />
+            <i />
+            <i />
+          </span>
+        </div>
+
+        <div className="island-pill" aria-hidden="true">
+          <span className="island-pill-eq">
+            <i />
             <i />
             <i />
             <i />
@@ -309,7 +328,7 @@ function IslandView() {
                   src={coverArt}
                   alt=""
                   draggable={false}
-                  onError={() => setArtBroken(true)}
+                  onError={() => setBrokenArtUri(coverArt)}
                 />
               )}
             </span>
@@ -337,7 +356,7 @@ function IslandView() {
             <button
               type="button"
               aria-label="Previous"
-              disabled={!media.controls.can_previous}
+              disabled={isIdle || !media.controls.can_previous}
               onMouseDown={preventFocusSteal}
               onClick={() => sendControl("previous")}
             >
@@ -349,7 +368,7 @@ function IslandView() {
             <button
               type="button"
               aria-label={isPlaying ? "Pause" : "Play"}
-              disabled={!media.controls.can_play_pause}
+              disabled={isIdle || !media.controls.can_play_pause}
               onMouseDown={preventFocusSteal}
               onClick={() => sendControl("play_pause")}
             >
@@ -367,7 +386,7 @@ function IslandView() {
             <button
               type="button"
               aria-label="Next"
-              disabled={!media.controls.can_next}
+              disabled={isIdle || !media.controls.can_next}
               onMouseDown={preventFocusSteal}
               onClick={() => sendControl("next")}
             >

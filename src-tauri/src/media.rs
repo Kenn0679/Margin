@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -283,6 +283,7 @@ pub struct MediaPayload {
     pub title: String,
     pub artist: String,
     pub app_name: String,
+    pub source_app_id: String,
     pub position_ms: u64,
     pub duration_ms: u64,
     pub playback_rate: f64,
@@ -354,15 +355,16 @@ impl StoredMediaState {
     }
 
     fn to_payload(&self, now: Instant, include_cover_art: bool) -> MediaPayload {
-        let (title, artist) = match &self.track {
-            Some(t) => (t.title.clone(), t.artist.clone()),
-            None => (String::new(), String::new()),
+        let (source_app_id, title, artist) = match &self.track {
+            Some(t) => (t.source_app_id.clone(), t.title.clone(), t.artist.clone()),
+            None => (String::new(), String::new(), String::new()),
         };
         MediaPayload {
             status: self.status,
             title,
             artist,
             app_name: self.app_name.clone(),
+            source_app_id,
             position_ms: self.live_position_ms(now),
             duration_ms: self.duration_ms,
             playback_rate: self.playback_rate,
@@ -387,7 +389,7 @@ enum MediaCmd {
     MediaPropertiesChanged(u64),
     PlaybackInfoChanged(u64),
     TimelinePropertiesChanged(u64),
-    Control(MediaAction),
+    Control(MediaAction, Option<String>),
     Shutdown,
 }
 
@@ -429,25 +431,29 @@ pub fn current_payload() -> MediaPayload {
     guard.to_payload(now, true)
 }
 
-/// Non-blocking status + time since last reveal for island hit-testing fallback.
-pub fn current_status_and_reveal_elapsed() -> (PlaybackState, Option<Duration>) {
-    let now = Instant::now();
-    let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-    (
-        guard.status,
-        guard
-            .reveal_at
-            .map(|t| now.saturating_duration_since(t)),
-    )
+/// Returns true when a playback control request is allowed to target `current_aumid`.
+/// When `expected_source_app_id` is provided (non-empty), a mismatch prevents a click
+/// intended for player A from accidentally controlling a fallback session B.
+pub fn control_matches_session(
+    current_aumid: &str,
+    expected_source_app_id: Option<&str>,
+) -> bool {
+    match expected_source_app_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(expected) => current_aumid.trim() == expected,
+        None => true,
+    }
 }
 
 /// Queues a playback control action to run on the GSMTC worker thread without blocking UI.
-pub fn send_control(action: MediaAction) {
+pub fn send_control(action: MediaAction, expected_source_app_id: Option<String>) {
     if SHUTTING_DOWN.load(Ordering::SeqCst) {
         return;
     }
     if let Some(tx) = WORKER_TX.get() {
-        let _ = tx.send(MediaCmd::Control(action));
+        let _ = tx.send(MediaCmd::Control(action, expected_source_app_id));
     }
 }
 
@@ -1148,7 +1154,7 @@ fn run_media_worker(
         let mut props_changed = false;
         let mut playback_changed = false;
         let mut timeline_changed = false;
-        let mut controls_queue: Vec<MediaAction> = Vec::new();
+        let mut controls_queue: Vec<(MediaAction, Option<String>)> = Vec::new();
 
         let mut ingest = |cmd: MediaCmd, active_gen: u64| -> bool {
             match cmd {
@@ -1166,7 +1172,9 @@ fn run_media_worker(
                 MediaCmd::MediaPropertiesChanged(_)
                 | MediaCmd::PlaybackInfoChanged(_)
                 | MediaCmd::TimelinePropertiesChanged(_) => {}
-                MediaCmd::Control(action) => controls_queue.push(action),
+                MediaCmd::Control(action, expected_source_app_id) => {
+                    controls_queue.push((action, expected_source_app_id));
+                }
             }
             false
         };
@@ -1210,9 +1218,18 @@ fn run_media_worker(
             }
         }
 
-        for action in controls_queue {
+        for (action, expected_source_app_id) in controls_queue {
             if let Some(hooked) = current.as_ref() {
-                execute_control(&hooked.session, action);
+                if control_matches_session(&hooked.aumid, expected_source_app_id.as_deref()) {
+                    execute_control(&hooked.session, action);
+                } else {
+                    logger::info(format!(
+                        "media: ignored {:?} control targeting '{}' while current session is '{}'",
+                        action,
+                        expected_source_app_id.as_deref().unwrap_or(""),
+                        hooked.aumid
+                    ));
+                }
             }
         }
     }
@@ -1458,6 +1475,7 @@ mod tests {
             title: "Night Drive".to_string(),
             artist: "Sample".to_string(),
             app_name: "Spotify".to_string(),
+            source_app_id: "SpotifyAB.SpotifyMusic!Spotify".to_string(),
             position_ms: 10_000,
             duration_ms: 200_000,
             playback_rate: 1.0,
@@ -1473,6 +1491,12 @@ mod tests {
         };
         let json = serde_json::to_value(&unchanged).unwrap();
         assert!(json.get("cover_art").is_none());
+        assert_eq!(
+            json.get("source_app_id"),
+            Some(&serde_json::Value::String(
+                "SpotifyAB.SpotifyMusic!Spotify".to_string()
+            ))
+        );
 
         let cleared = MediaPayload {
             cover_art: Some(None),
@@ -1480,5 +1504,15 @@ mod tests {
         };
         let json_cleared = serde_json::to_value(&cleared).unwrap();
         assert_eq!(json_cleared.get("cover_art"), Some(&serde_json::Value::Null));
+    }
+
+    #[test]
+    fn control_matches_session_guards_against_fallback_player_mismatch() {
+        assert!(control_matches_session("MSEdge", Some("MSEdge")));
+        assert!(control_matches_session(" MSEdge ", Some("MSEdge")));
+        assert!(!control_matches_session("Spotify.exe", Some("MSEdge")));
+        assert!(control_matches_session("Spotify.exe", None));
+        assert!(control_matches_session("Spotify.exe", Some("")));
+        assert!(control_matches_session("Spotify.exe", Some("   ")));
     }
 }

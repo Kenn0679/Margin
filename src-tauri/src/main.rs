@@ -16,14 +16,26 @@ use tauri::{Manager, RunEvent};
 use windows::Win32::Foundation::HWND;
 
 #[tauri::command]
-fn set_island_pill_rect(x: f64, y: f64, width: f64, height: f64, radius: f64) {
-    island::update_pill_rect(island::PillRect {
-        x,
-        y,
-        width,
-        height,
-        radius,
-    });
+fn set_island_pill_rect(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    radius: f64,
+    include_hot_zone: bool,
+    expands_to_open: bool,
+) {
+    island::update_pill_rect(
+        island::PillRect {
+            x,
+            y,
+            width,
+            height,
+            radius,
+        },
+        include_hot_zone,
+        expands_to_open,
+    );
 }
 
 #[tauri::command]
@@ -47,8 +59,8 @@ fn get_media_state() -> media::MediaPayload {
 }
 
 #[tauri::command]
-fn media_control(action: media::MediaAction) {
-    media::send_control(action);
+fn media_control(action: media::MediaAction, expected_source_app_id: Option<String>) {
+    media::send_control(action, expected_source_app_id);
 }
 
 fn main() {

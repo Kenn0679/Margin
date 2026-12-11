@@ -1,6 +1,5 @@
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
 
 use serde::Deserialize;
 use tauri::{AppHandle, Emitter};
@@ -13,8 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT,
 };
 
-use crate::media::PlaybackState;
-use crate::{appbar, focus, logger, media, monitor};
+use crate::{appbar, focus, logger, monitor};
 
 const ISLAND_LOGICAL_WIDTH: f64 = 480.0;
 const ISLAND_LOGICAL_HEIGHT: f64 = 200.0;
@@ -22,61 +20,15 @@ const NEAR_MARGIN_LOGICAL: f64 = 40.0;
 
 pub const HOT_ZONE_LOGICAL_WIDTH: f64 = 220.0;
 pub const HOT_ZONE_LOGICAL_HEIGHT: f64 = 6.0;
-pub const COMPACT_REVEAL_DURATION: Duration = Duration::from_secs(3);
+pub const OPEN_LOGICAL_WIDTH: f64 = 360.0;
+pub const OPEN_LOGICAL_HEIGHT: f64 = 132.0;
+pub const OPEN_LOGICAL_RADIUS: f64 = 22.0;
 
 const POLL_NEAR_MS: u32 = 16; // ~60 Hz when cursor is near the island
 const POLL_FAR_MS: u32 = 250; // 4 Hz when cursor is far away
 
 const ISLAND_SUBCLASS_ID: usize = 3001;
 const ISLAND_TIMER_ID: usize = 3002;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IslandViewState {
-    Hidden,
-    Peek,
-    CompactPlaying,
-    CompactPaused,
-    LinePlaying,
-    LinePaused,
-    OpenPlaying,
-    OpenPaused,
-}
-
-/// Derives the island's visual state from playback status, hover state, and time elapsed
-/// since the last play start or track change.
-pub fn derive_island_view_state(
-    media_status: PlaybackState,
-    hovered: bool,
-    elapsed_since_change: Option<Duration>,
-) -> IslandViewState {
-    match media_status {
-        PlaybackState::Idle => {
-            if hovered {
-                IslandViewState::Peek
-            } else {
-                IslandViewState::Hidden
-            }
-        }
-        PlaybackState::Playing => {
-            if hovered {
-                IslandViewState::OpenPlaying
-            } else if elapsed_since_change.is_some_and(|d| d < COMPACT_REVEAL_DURATION) {
-                IslandViewState::CompactPlaying
-            } else {
-                IslandViewState::LinePlaying
-            }
-        }
-        PlaybackState::Paused => {
-            if hovered {
-                IslandViewState::OpenPaused
-            } else if elapsed_since_change.is_some_and(|d| d < COMPACT_REVEAL_DURATION) {
-                IslandViewState::CompactPaused
-            } else {
-                IslandViewState::LinePaused
-            }
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 pub struct PillRect {
@@ -87,7 +39,7 @@ pub struct PillRect {
     pub radius: f64,
 }
 
-const fn default_hot_zone_rect() -> PillRect {
+pub const fn default_hot_zone_rect() -> PillRect {
     PillRect {
         x: (ISLAND_LOGICAL_WIDTH - HOT_ZONE_LOGICAL_WIDTH) / 2.0,
         y: 0.0,
@@ -97,40 +49,41 @@ const fn default_hot_zone_rect() -> PillRect {
     }
 }
 
-pub const fn default_hit_rect_for_view(view: IslandViewState) -> PillRect {
-    match view {
-        IslandViewState::Hidden | IslandViewState::LinePlaying | IslandViewState::LinePaused => {
-            default_hot_zone_rect()
-        }
-        IslandViewState::Peek => PillRect {
-            x: (ISLAND_LOGICAL_WIDTH - 200.0) / 2.0,
-            y: 0.0,
-            width: 200.0,
-            height: 30.0,
-            radius: 15.0,
-        },
-        IslandViewState::CompactPlaying | IslandViewState::CompactPaused => PillRect {
-            x: (ISLAND_LOGICAL_WIDTH - 190.0) / 2.0,
-            y: 0.0,
-            width: 190.0,
-            height: 30.0,
-            radius: 15.0,
-        },
-        IslandViewState::OpenPlaying | IslandViewState::OpenPaused => PillRect {
-            x: (ISLAND_LOGICAL_WIDTH - 360.0) / 2.0,
-            y: 0.0,
-            width: 360.0,
-            height: 132.0,
-            radius: 22.0,
-        },
+pub const fn open_hit_rect() -> PillRect {
+    PillRect {
+        x: (ISLAND_LOGICAL_WIDTH - OPEN_LOGICAL_WIDTH) / 2.0,
+        y: 0.0,
+        width: OPEN_LOGICAL_WIDTH,
+        height: OPEN_LOGICAL_HEIGHT,
+        radius: OPEN_LOGICAL_RADIUS,
     }
 }
 
-/// Returns true if `pt` is inside either the reported visible notch shape or the top-centre
-/// hot zone (`220x6`), preventing edge flicker during peek/compact/open transitions while
-/// keeping everything outside clickable.
-pub fn point_in_island_hit_region(pt: POINT, wr: RECT, notch: PillRect, scale: f64) -> bool {
-    point_in_notch(pt, wr, notch, scale) || point_in_notch(pt, wr, default_hot_zone_rect(), scale)
+/// Returns true if `pt` is inside the active island hit region:
+/// - While `hover_locked_open` is true, holds the full 360x132 Hover hit region so
+///   the region never shrinks under the pointer during track skips or IPC latency.
+/// - When `include_hot_zone` is true (idle hidden/peek), unions the 220x6 top-centre
+///   hot zone so entering the wings does not flicker when the 200x30 peek opens.
+/// - Otherwise (e.g. 64x18 equaliser pill or 190x30 compact notch), uses only `notch`
+///   to keep a small hover target without intercepting neighbouring window chrome.
+pub fn point_in_island_hit_region(
+    pt: POINT,
+    wr: RECT,
+    notch: PillRect,
+    scale: f64,
+    include_hot_zone: bool,
+    hover_locked_open: bool,
+) -> bool {
+    if hover_locked_open {
+        return point_in_notch(pt, wr, open_hit_rect(), scale)
+            || point_in_notch(pt, wr, notch, scale);
+    }
+    if include_hot_zone {
+        point_in_notch(pt, wr, notch, scale)
+            || point_in_notch(pt, wr, default_hot_zone_rect(), scale)
+    } else {
+        point_in_notch(pt, wr, notch, scale)
+    }
 }
 
 /// Tests whether physical screen point `pt` falls inside the logical notch `rect`
@@ -182,14 +135,87 @@ pub fn point_in_notch(pt: POINT, wr: RECT, rect: PillRect, scale: f64) -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy)]
+struct HoverHitState {
+    pill_rect: PillRect,
+    include_hot_zone: bool,
+    expands_to_open: bool,
+    hovered: bool,
+    hover_locked_open: bool,
+}
+
+impl HoverHitState {
+    const fn new() -> Self {
+        Self {
+            pill_rect: default_hot_zone_rect(),
+            include_hot_zone: true,
+            expands_to_open: false,
+            hovered: false,
+            hover_locked_open: false,
+        }
+    }
+
+    fn update_hit_rect(&mut self, rect: PillRect, include_hot_zone: bool, expands_to_open: bool) {
+        self.pill_rect = rect;
+        self.include_hot_zone = include_hot_zone;
+        self.expands_to_open = expands_to_open;
+        if self.hovered && expands_to_open {
+            self.hover_locked_open = true;
+        }
+    }
+
+    fn step_cursor(
+        &mut self,
+        pt: POINT,
+        wr: RECT,
+        scale: f64,
+        near: bool,
+        lbutton_down: bool,
+    ) -> bool {
+        let in_pill = if near {
+            point_in_island_hit_region(
+                pt,
+                wr,
+                self.pill_rect,
+                scale,
+                self.include_hot_zone,
+                self.hover_locked_open,
+            )
+        } else {
+            false
+        };
+
+        // Do not snap open or intercept a drag if the user started dragging a window outside the notch.
+        let want_hover = if !self.hovered && in_pill && lbutton_down {
+            false
+        } else {
+            in_pill
+        };
+
+        self.hovered = want_hover;
+        if want_hover {
+            if self.expands_to_open {
+                self.hover_locked_open = true;
+            }
+        } else {
+            self.hover_locked_open = false;
+        }
+
+        want_hover
+    }
+
+    fn reset_on_suspend(&mut self) {
+        self.hovered = false;
+        self.hover_locked_open = false;
+    }
+}
+
 struct IslandState {
     window_rect: RECT,
     dpi: u32,
-    pill_rect: PillRect,
-    has_frontend_rect: bool,
+    hit: HoverHitState,
     is_near: bool,
     click_through: bool,
-    hovered: bool,
     suspended: bool,
 }
 
@@ -203,11 +229,9 @@ static STATE: Mutex<IslandState> = Mutex::new(IslandState {
         bottom: 0,
     },
     dpi: 96,
-    pill_rect: default_hot_zone_rect(),
-    has_frontend_rect: false,
+    hit: HoverHitState::new(),
     is_near: false,
     click_through: true,
-    hovered: false,
     suspended: false,
 });
 
@@ -348,7 +372,7 @@ pub fn set_suspended(suspend: bool) {
                 state.suspended = suspend;
                 if suspend {
                     state.is_near = false;
-                    state.hovered = false;
+                    state.hit.reset_on_suspend();
                     state.click_through = true;
                 }
                 true
@@ -380,7 +404,7 @@ pub fn set_suspended(suspend: bool) {
     }
 }
 
-pub fn update_pill_rect(rect: PillRect) {
+pub fn update_pill_rect(rect: PillRect, include_hot_zone: bool, expands_to_open: bool) {
     if !rect.x.is_finite()
         || !rect.y.is_finite()
         || !rect.width.is_finite()
@@ -394,8 +418,9 @@ pub fn update_pill_rect(rect: PillRect) {
     }
 
     if let Ok(mut guard) = STATE.lock() {
-        guard.pill_rect = rect;
-        guard.has_frontend_rect = true;
+        guard
+            .hit
+            .update_hit_rect(rect, include_hot_zone, expands_to_open);
     }
 }
 
@@ -422,19 +447,6 @@ fn on_timer_tick(hwnd: HWND) {
 
     let lbutton_down = (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000) != 0;
 
-    // Read fallback media status outside STATE lock so we never hold a lock across modules.
-    let (has_frontend_rect, prev_hovered) = STATE
-        .lock()
-        .map(|s| (s.has_frontend_rect, s.hovered))
-        .unwrap_or((true, false));
-    let fallback_rect = if has_frontend_rect {
-        None
-    } else {
-        let (status, elapsed) = media::current_status_and_reveal_elapsed();
-        let view = derive_island_view_state(status, prev_hovered, elapsed);
-        Some(default_hit_rect_for_view(view))
-    };
-
     let (timer_change, ct_change, hover_change) = {
         let Ok(mut state) = STATE.lock() else {
             return;
@@ -460,23 +472,8 @@ fn on_timer_tick(hwnd: HWND) {
             None
         };
 
-        let hit_rect = if state.has_frontend_rect {
-            state.pill_rect
-        } else {
-            fallback_rect.unwrap_or(state.pill_rect)
-        };
-        let in_pill = if near {
-            point_in_island_hit_region(pt, wr, hit_rect, scale)
-        } else {
-            false
-        };
-
-        // Do not snap open or intercept a drag if the user started dragging a window outside the notch.
-        let want_hover = if !state.hovered && in_pill && lbutton_down {
-            false
-        } else {
-            in_pill
-        };
+        let prev_hovered = state.hit.hovered;
+        let want_hover = state.hit.step_cursor(pt, wr, scale, near, lbutton_down);
 
         let want_click_through = !want_hover;
         let ct_change = if want_click_through != state.click_through {
@@ -486,8 +483,7 @@ fn on_timer_tick(hwnd: HWND) {
             None
         };
 
-        let hover_change = if want_hover != state.hovered {
-            state.hovered = want_hover;
+        let hover_change = if want_hover != prev_hovered {
             Some(want_hover)
         } else {
             None
@@ -542,6 +538,35 @@ unsafe extern "system" fn island_subclass_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_window_rect() -> RECT {
+        RECT {
+            left: 720,
+            top: 0,
+            right: 1200,
+            bottom: 200,
+        }
+    }
+
+    fn pill_hit_rect() -> PillRect {
+        PillRect {
+            x: (ISLAND_LOGICAL_WIDTH - 64.0) / 2.0,
+            y: 0.0,
+            width: 64.0,
+            height: 18.0,
+            radius: 9.0,
+        }
+    }
+
+    fn peek_hit_rect() -> PillRect {
+        PillRect {
+            x: (ISLAND_LOGICAL_WIDTH - 200.0) / 2.0,
+            y: 0.0,
+            width: 200.0,
+            height: 30.0,
+            radius: 15.0,
+        }
+    }
 
     #[test]
     fn island_sits_flush_at_primary_monitor_top_center() {
@@ -606,99 +631,9 @@ mod tests {
     }
 
     #[test]
-    fn view_state_derives_from_media_hover_and_time_since_track_change() {
-        // Idle
-        assert_eq!(
-            derive_island_view_state(PlaybackState::Idle, false, None),
-            IslandViewState::Hidden
-        );
-        assert_eq!(
-            derive_island_view_state(PlaybackState::Idle, true, None),
-            IslandViewState::Peek
-        );
-
-        // Playing: < 3s -> compact, >= 3s -> shrunk line, hovered -> open
-        assert_eq!(
-            derive_island_view_state(
-                PlaybackState::Playing,
-                false,
-                Some(Duration::from_millis(0))
-            ),
-            IslandViewState::CompactPlaying
-        );
-        assert_eq!(
-            derive_island_view_state(
-                PlaybackState::Playing,
-                false,
-                Some(Duration::from_millis(2999))
-            ),
-            IslandViewState::CompactPlaying
-        );
-        assert_eq!(
-            derive_island_view_state(
-                PlaybackState::Playing,
-                false,
-                Some(Duration::from_millis(3000))
-            ),
-            IslandViewState::LinePlaying
-        );
-        assert_eq!(
-            derive_island_view_state(PlaybackState::Playing, false, None),
-            IslandViewState::LinePlaying
-        );
-        assert_eq!(
-            derive_island_view_state(
-                PlaybackState::Playing,
-                true,
-                Some(Duration::from_millis(500))
-            ),
-            IslandViewState::OpenPlaying
-        );
-        assert_eq!(
-            derive_island_view_state(
-                PlaybackState::Playing,
-                true,
-                Some(Duration::from_secs(10))
-            ),
-            IslandViewState::OpenPlaying
-        );
-
-        // Paused: mirrors playing with paused variants
-        assert_eq!(
-            derive_island_view_state(
-                PlaybackState::Paused,
-                false,
-                Some(Duration::from_millis(1200))
-            ),
-            IslandViewState::CompactPaused
-        );
-        assert_eq!(
-            derive_island_view_state(
-                PlaybackState::Paused,
-                false,
-                Some(Duration::from_millis(3000))
-            ),
-            IslandViewState::LinePaused
-        );
-        assert_eq!(
-            derive_island_view_state(
-                PlaybackState::Paused,
-                true,
-                Some(Duration::from_secs(10))
-            ),
-            IslandViewState::OpenPaused
-        );
-    }
-
-    #[test]
     fn notch_hit_test_respects_square_top_and_rounded_bottom_corners() {
-        let wr = RECT {
-            left: 720,
-            top: 0,
-            right: 1200,
-            bottom: 200,
-        };
-        let open = default_hit_rect_for_view(IslandViewState::OpenPlaying);
+        let wr = test_window_rect();
+        let open = open_hit_rect();
         // open is x=60..420 -> screen x=780..1140, y=0..132, bottom radius 22
 
         // Top-left square corner IS inside the notch
@@ -712,19 +647,144 @@ mod tests {
         // Bottom center is inside
         assert!(point_in_notch(POINT { x: 960, y: 131 }, wr, open, 1.0));
 
+        // 64x18 equaliser pill (x=208..272 -> screen x=928..992, y=0..18, bottom radius 9)
+        let pill = pill_hit_rect();
+        assert!(point_in_island_hit_region(
+            POINT { x: 928, y: 0 },
+            wr,
+            pill,
+            1.0,
+            false,
+            false
+        ));
+        assert!(point_in_island_hit_region(
+            POINT { x: 960, y: 17 },
+            wr,
+            pill,
+            1.0,
+            false,
+            false
+        ));
+        // Outside rounded bottom-left corner of pill
+        assert!(!point_in_island_hit_region(
+            POINT { x: 929, y: 17 },
+            wr,
+            pill,
+            1.0,
+            false,
+            false
+        ));
+        // Old 220x6 hot-zone wings (x=855, y=2) do NOT trigger hover on the 64x18 pill
+        assert!(!point_in_island_hit_region(
+            POINT { x: 855, y: 2 },
+            wr,
+            pill,
+            1.0,
+            false,
+            false
+        ));
+
         // Hot zone (220x6 at top center: x=130..350 -> screen x=850..1070, y=0..6)
-        let hot = default_hit_rect_for_view(IslandViewState::Hidden);
+        let hot = default_hot_zone_rect();
         assert!(point_in_notch(POINT { x: 850, y: 0 }, wr, hot, 1.0));
         assert!(point_in_notch(POINT { x: 1069, y: 5 }, wr, hot, 1.0));
         assert!(!point_in_notch(POINT { x: 960, y: 6 }, wr, hot, 1.0));
         assert!(!point_in_notch(POINT { x: 849, y: 2 }, wr, hot, 1.0));
 
-        // Combined hit region keeps the 220x6 hot-zone wings active during peek (200x30)
-        // so entering at x=855, y=2 does not flicker when peek opens.
-        let peek = default_hit_rect_for_view(IslandViewState::Peek);
-        assert!(point_in_island_hit_region(POINT { x: 855, y: 2 }, wr, peek, 1.0));
-        assert!(point_in_island_hit_region(POINT { x: 960, y: 25 }, wr, peek, 1.0));
-        assert!(!point_in_island_hit_region(POINT { x: 855, y: 12 }, wr, peek, 1.0));
-        assert!(!point_in_island_hit_region(POINT { x: 960, y: 31 }, wr, peek, 1.0));
+        // Peek keeps the 220x6 hot-zone wings active so entering at x=855, y=2 does not flicker.
+        let peek = peek_hit_rect();
+        assert!(point_in_island_hit_region(
+            POINT { x: 855, y: 2 },
+            wr,
+            peek,
+            1.0,
+            true,
+            false
+        ));
+        assert!(point_in_island_hit_region(
+            POINT { x: 960, y: 25 },
+            wr,
+            peek,
+            1.0,
+            true,
+            false
+        ));
+        assert!(!point_in_island_hit_region(
+            POINT { x: 855, y: 12 },
+            wr,
+            peek,
+            1.0,
+            true,
+            false
+        ));
+        assert!(!point_in_island_hit_region(
+            POINT { x: 960, y: 31 },
+            wr,
+            peek,
+            1.0,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn hover_lock_holds_full_open_hit_region_until_pointer_leaves() {
+        let wr = test_window_rect();
+        let mut hit = HoverHitState::new();
+        let pill = pill_hit_rect();
+
+        // Collapsed 64x18 pill (small hover target, expands to Hover on enter).
+        hit.update_hit_rect(pill, false, true);
+
+        // Pointer in old hot-zone wing outside pill does not hover.
+        assert!(!hit.step_cursor(POINT { x: 860, y: 2 }, wr, 1.0, true, false));
+        assert!(!hit.hover_locked_open);
+
+        // Pointer enters the 64x18 pill -> immediately locks Hover (360x132).
+        assert!(hit.step_cursor(POINT { x: 960, y: 12 }, wr, 1.0, true, false));
+        assert!(hit.hover_locked_open);
+
+        // Even before frontend sends set_island_pill_rect(360x132), moving down to the
+        // Next button area (y=105) stays hovered without flicker.
+        assert!(hit.step_cursor(POINT { x: 1010, y: 105 }, wr, 1.0, true, false));
+
+        // Clicking Next (lbutton_down = true) inside Hover stays hovered.
+        assert!(hit.step_cursor(POINT { x: 1010, y: 105 }, wr, 1.0, true, true));
+
+        // Even if an unexpected smaller rect arrived while hovered, hover_locked_open
+        // prevents the hit region from shrinking under the cursor.
+        hit.update_hit_rect(peek_hit_rect(), true, false);
+        assert!(hit.step_cursor(POINT { x: 1010, y: 105 }, wr, 1.0, true, false));
+        assert!(hit.hover_locked_open);
+
+        // Moving pointer outside 360x132 finally releases hover and the open lock.
+        assert!(!hit.step_cursor(POINT { x: 1010, y: 140 }, wr, 1.0, true, false));
+        assert!(!hit.hover_locked_open);
+    }
+
+    #[test]
+    fn idle_peek_does_not_lock_to_open_until_upgraded_and_suspend_clears_lock() {
+        let wr = test_window_rect();
+        let mut hit = HoverHitState::new();
+
+        // Idle hidden -> hot zone enter opens peek, NOT locked to 360x132.
+        hit.update_hit_rect(default_hot_zone_rect(), true, false);
+        assert!(hit.step_cursor(POINT { x: 960, y: 3 }, wr, 1.0, true, false));
+        assert!(!hit.hover_locked_open);
+
+        hit.update_hit_rect(peek_hit_rect(), true, false);
+        // Below peek (y=50) leaves hover because peek is 200x30.
+        assert!(!hit.step_cursor(POINT { x: 960, y: 50 }, wr, 1.0, true, false));
+
+        // Re-enter peek, then media starts -> frontend upgrades to open (expands_to_open = true).
+        assert!(hit.step_cursor(POINT { x: 960, y: 15 }, wr, 1.0, true, false));
+        hit.update_hit_rect(open_hit_rect(), false, true);
+        assert!(hit.hover_locked_open);
+        assert!(hit.step_cursor(POINT { x: 960, y: 105 }, wr, 1.0, true, false));
+
+        // Fullscreen suspend clears hover and open lock.
+        hit.reset_on_suspend();
+        assert!(!hit.hovered);
+        assert!(!hit.hover_locked_open);
     }
 }
