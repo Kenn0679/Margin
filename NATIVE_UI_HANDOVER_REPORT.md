@@ -8,8 +8,8 @@ Branch `native-ui`. Nothing is pushed or merged. No build from this branch has b
 |---|---|---|
 | N1 | Native drawing layer, fonts, tokens, window host | done (`e15f391`) |
 | N2 | Native bar, icon-only app pill, tooltip | done (`fe30756`), 250ms tooltip delay and JetBrains Mono clock still to apply |
-| N3-N4 | Native Island, remove bar and Island web views | in progress |
-| N5 | Native Clock, Weather, System, Batteries cards | waiting |
+| N3-N4 | Native Island, remove bar and Island web views | done |
+| N5 | Native Clock, Weather, System, Batteries cards | in progress |
 | N6 | Native Now Playing and Focus timer cards | waiting |
 | N7 | Notes (native EDIT), Edit Widgets mode, resize, 8px grid, Alt+E, bar context menu | waiting |
 | N8a | Layout modes, Zen Rail chips, Settings window | waiting |
@@ -39,7 +39,10 @@ Branch `native-ui`. Nothing is pushed or merged. No build from this branch has b
 
 ## Part 3: N3-N4 Island
 
-Pending.
+- Native Island with every state (date, playing, paused, hover controls, focus timer), 220ms size ease, equaliser only while visible and playing. Web Island window and code removed.
+- Hover stays open while the pointer is inside; the hit area reaches the screen edge (an almost invisible 1/255 backing: check on pure white and black wallpaper).
+- Checked: 171 Rust tests, off-screen renders at 100% and 125% (`target/ui-gallery/island-states-*.png`). Not checked live: media buttons, hover across the top edge, fullscreen hide and restore, tray Quit now that no web window is declared, idle CPU.
+- Some JavaScript tests for media logic still used by the web Now Playing card were removed; they must be ported with that card in N6.
 
 ## Part 4: N5-N8 widgets, layout modes, Settings, WebView2 removal
 
