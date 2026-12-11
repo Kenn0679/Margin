@@ -41,9 +41,15 @@ Glass note: WebView2 `backdrop-filter` does not blur the desktop behind a transp
 - Module 28px thick, radius 10px, side padding 11px, 1px line border; 5px from the screen edge, 6px between modules.
 - Zones: start, center, end (the existing modules_left / center / right).
 - Left/right edges: zones stack top to bottom; modules are 28px wide; window title and status text rotate (reading bottom-to-top on the left, top-to-bottom on the right) and truncate with an ellipsis; clock stacks HH over MM.
-- Island: always top center. Collapsed 30px pill (red dot, date); under a top bar when the bar is on top, 12px from the top otherwise. Expanded 64px, radius 20px.
+- Island: a notch flush with the top edge of the primary monitor, centred, above all windows, whichever edge the bar is on; hidden while a fullscreen app is on that monitor. Approved preview: `.claude/design/margin-island.html` (the shrink line is described here, not shown there). Square top corners, bottom radius 15px (22px open), 1px line border with no top border, fill follows Material and Mode.
+  - Idle (no media session): hidden. Pointer on the top-centre hot zone shows a 200x30 notch: red dot, date, "nothing playing".
+  - Playing: on play start or track change a 190x30 notch for 3s (20px cover art, title, three accent equaliser bars), then it shrinks to a 120x3px accent line.
+  - Paused: the same, with the line and the still bars in muted.
+  - Open (pointer on the line or notch): 360x132. 46px art (radius 10), title 13px/600, "artist · app" 12px muted, 3px progress line in accent with elapsed and total in JetBrains Mono 11px (display only, no seeking), then previous, play/pause, next (32x28 targets; disabled when the player does not allow it). Closes shortly after the pointer leaves.
+  - Missing cover art: a plain neutral square.
+- Desktop widgets (later milestone, not built): Ink modules on the wallpaper layer; first two are Clock & date and Now playing.
 - Workspaces and system status appear in the preview as future modules; they are not part of the current scope.
 
 ## States and motion
 - Focus ring: 2px accent, 2px offset.
-- No motion decided. Respect prefers-reduced-motion when any is added.
+- Island size changes ease in 220ms; equaliser bars loop while playing. Under prefers-reduced-motion both are off. No other motion.

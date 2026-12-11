@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Margin island preview</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono&display=swap">
+<style>
+  body { margin:0; padding:24px; background:#121212; color:#f1f1ec; font:14px/1.5 Inter, "Segoe UI", sans-serif; }
+  main { max-width:1100px; margin:auto; }
+  h1 { font-size:21px; letter-spacing:-.02em; margin:0 0 4px; }
+  p { margin:0 0 12px; color:#a6a6a0; }
+  .row { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px; align-items:center; }
+  .row b { font:12px "JetBrains Mono", monospace; color:#a6a6a0; width:56px; }
+  .row button { font:500 13px Inter, sans-serif; color:inherit; background:none; border:1px solid #33332f; border-radius:99px; min-height:34px; padding:0 14px; cursor:pointer; }
+  .row button[aria-pressed=true] { background:#f1f1ec; color:#121212; }
+  button:focus-visible { outline:2px solid #e0402f; outline-offset:2px; }
+
+  #screen { position:relative; height:440px; margin-top:12px; overflow:hidden; border-radius:12px; border:1px solid #2a2a28; background:#dfe1e5; }
+  /* a maximised browser, to show what the island covers */
+  .tabs { height:36px; display:flex; gap:2px; padding:6px 8px 0; background:#c9ccd3; color:#333; font-size:12px; }
+  .tabs span { flex:1; max-width:190px; padding:6px 12px; border-radius:8px 8px 0 0; background:#d8dae0; white-space:nowrap; overflow:hidden; }
+  .tabs span:first-child { background:#fff; }
+  .url { margin:0; height:34px; background:#fff; border-bottom:1px solid #ddd; color:#666; font-size:12px; line-height:34px; padding-left:16px; }
+  .page { padding:20px 24px; background:#fff; height:100%; color:#999; }
+
+  #screen { --fill:#121212; --ink:#f1f1ec; --muted:#a6a6a0; --line:rgb(255 255 255 / .13); }
+  #screen[data-mode=light] { --fill:#f4f4ef; --ink:#161615; --muted:#55554f; --line:rgb(0 0 0 / .12); }
+
+  .hot { position:absolute; top:0; left:50%; translate:-50% 0; width:220px; height:4px; }
+  #screen[data-state=idle] .hot { box-shadow:0 0 0 1px #e0402f inset; }
+  .island { position:absolute; top:0; left:50%; translate:-50% 0; width:190px; height:30px; overflow:hidden; box-sizing:border-box; color:var(--ink); background:var(--fill); border:1px solid var(--line); border-top:0; border-radius:0 0 15px 15px; transition:width .22s, height .22s, transform .22s, border-radius .22s; }
+  #screen[data-shape=pill] .island { top:6px; border-top:1px solid var(--line); border-radius:15px; }
+  [data-state=idle] .island { transform:translateY(-110%); visibility:hidden; transition:transform .22s, visibility 0s .22s; }
+  [data-state=peek] .island { width:200px; }
+  [data-state=open] .island { width:360px; height:132px; border-radius:0 0 22px 22px; }
+  #screen[data-shape=pill][data-state=open] .island { border-radius:22px; }
+
+  .compact, .full, .empty { position:absolute; inset:0; display:none; }
+  [data-state=playing] .compact, [data-state=paused] .compact { display:flex; align-items:center; gap:9px; padding:0 10px; font-size:12px; font-weight:600; }
+  [data-state=peek] .empty { display:flex; align-items:center; justify-content:center; gap:8px; font-size:12px; font-weight:600; white-space:nowrap; }
+  [data-state=open] .full { display:block; padding:14px 16px 10px; }
+  .art { width:20px; height:20px; border-radius:5px; background:linear-gradient(135deg,#6d6d68,#2c2c29); flex:none; }
+  .name { flex:1; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+  .eq { display:flex; gap:2px; align-items:flex-end; height:12px; }
+  .eq i { width:3px; background:#e0402f; height:100%; transform-origin:bottom; animation:eq .9s ease-in-out infinite alternate; }
+  .eq i:nth-child(2) { animation-delay:-.5s; } .eq i:nth-child(3) { animation-delay:-.2s; }
+  [data-state=paused] .eq i { animation:none; transform:scaleY(.3); background:var(--muted); }
+  @keyframes eq { from { transform:scaleY(.25) } }
+  .head { display:flex; gap:12px; align-items:center; }
+  .head .art { width:46px; height:46px; border-radius:10px; }
+  .head div:last-child { min-width:0; line-height:1.35; }
+  .head strong { display:block; font-size:13px; white-space:nowrap; }
+  .head small { color:var(--muted); font-size:12px; }
+  .bar { display:flex; gap:8px; align-items:center; margin-top:10px; font:11px "JetBrains Mono", monospace; color:var(--muted); }
+  .track { flex:1; height:3px; border-radius:3px; background:var(--line); } .track span { display:block; width:42%; height:100%; background:#e0402f; border-radius:3px; }
+  .ctl { display:flex; justify-content:center; gap:20px; margin-top:6px; }
+  .ctl button { width:32px; height:28px; border:0; background:none; color:var(--ink); cursor:pointer; border-radius:8px; }
+  .ctl button:hover { background:var(--line); }
+  .dot { width:7px; height:7px; border-radius:9px; background:#e0402f; }
+  @media (prefers-reduced-motion:reduce) { .island, .eq i { transition:none !important; animation:none !important; } }
+</style>
+<main>
+  <h1>Island: hidden when idle, media when something plays</h1>
+  <p>Pick a state, or use the screen: touch the top edge at the centre, or hover the island. The track is sample text.</p>
+  <div class="row" role="group" aria-label="State"><b>state</b>
+    <button data-state="idle">Idle (hidden)</button><button data-state="peek">Idle, mouse at top edge</button><button data-state="playing">Playing</button><button data-state="open">Hovered while playing</button><button data-state="paused">Paused</button></div>
+  <div class="row" role="group" aria-label="Shape"><b>shape</b><button data-shape="notch">Notch on the edge</button><button data-shape="pill">Floating pill</button></div>
+  <div class="row" role="group" aria-label="Mode"><b>mode</b><button data-mode="dark">Dark</button><button data-mode="light">Light</button></div>
+  <div id="screen" data-state="playing" data-shape="notch" data-mode="dark">
+    <div class="tabs" aria-hidden="true"><span>Inbox</span><span>GitHub · Margin</span><span>Docs</span><span>YouTube Music</span><span>Discord</span><span>Figma</span></div>
+    <p class="url" aria-hidden="true">github.com/Kenn0679/Margin</p>
+    <div class="page" aria-hidden="true">Your app, maximised.</div>
+    <div class="hot"></div>
+    <div class="island">
+      <div class="compact"><span class="art"></span><span class="name">Night Drive</span><span class="eq"><i></i><i></i><i></i></span></div>
+      <div class="empty"><span class="dot"></span>Fri 11 Dec · nothing playing</div>
+      <div class="full">
+        <div class="head"><span class="art"></span><div><strong>Night Drive</strong><small>Sample Artist · YouTube Music</small></div></div>
+        <div class="bar"><span>1:42</span><div class="track"><span></span></div><span>4:03</span></div>
+        <div class="ctl">
+          <button aria-label="Previous"><svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path d="M2 3h2v10H2zM14 3v10L5 8z"/></svg></button>
+          <button aria-label="Pause" id="pp"><svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path d="M4 3h3v10H4zM9 3h3v10H9z"/></svg></button>
+          <button aria-label="Next"><svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path d="M12 3h2v10h-2zM2 3v10l9-5z"/></svg></button>
+        </div>
+      </div>
+    </div>
+  </div>
+</main>
+<script>
+  const sc = document.getElementById("screen"), island = sc.querySelector(".island");
+  const mark = () => document.querySelectorAll(".row button").forEach(b => {
+    const k = Object.keys(b.dataset)[0]; b.setAttribute("aria-pressed", sc.dataset[k] === b.dataset[k]);
+  });
+  let rest = "playing";
+  const set = (k, v) => { sc.dataset[k] = v; mark(); };
+  document.querySelectorAll(".row button").forEach(b => b.onclick = () => {
+    const [k, v] = Object.entries(b.dataset)[0];
+    if (k === "state") rest = v === "open" ? "playing" : v === "peek" ? "idle" : v;
+    set(k, v);
+  });
+  sc.querySelector(".hot").onmouseenter = () => set("state", rest === "idle" ? "peek" : "open");
+  island.onmouseenter = () => { if (rest !== "idle") set("state", "open"); };
+  island.onmouseleave = () => set("state", rest);
+  document.getElementById("pp").onclick = () => { rest = rest === "playing" ? "paused" : "playing"; };
+  location.hash.slice(1).split("-").forEach(v => document.querySelector(`.row [data-state="${v}"], .row [data-shape="${v}"], .row [data-mode="${v}"]`)?.click());
+  mark();
+</script>
+</html>
