@@ -16,6 +16,7 @@ mod pomodoro;
 mod system_stats;
 mod tray;
 mod weather;
+mod webview_visibility;
 mod widgets;
 
 use tauri::{Manager, RunEvent};

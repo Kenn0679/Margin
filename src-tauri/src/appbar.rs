@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{BarConfig, BarEdge};
 use crate::monitor::MonitorInfo;
-use crate::{focus, guard, logger, monitor};
+use crate::{focus, guard, logger, monitor, webview_visibility};
 
 const APPBAR_SUBCLASS_ID: usize = 1001;
 const APPBAR_HOST_SUBCLASS_ID: usize = 1002;
@@ -638,6 +638,7 @@ fn reconcile_bars(app: &AppHandle, reason: ReconcileReason) {
                 logger::warn(format!("failed to destroy bar window '{label}': {e}"));
             }
         }
+        webview_visibility::forget(&label);
     }
 
     // 2. Add bars for newly connected monitors. Window creation happens here on the reconciler
@@ -724,6 +725,7 @@ fn reconcile_bars(app: &AppHandle, reason: ReconcileReason) {
 
         if !ok {
             let _ = win.destroy();
+            webview_visibility::forget(&label);
         }
     }
 
@@ -1146,12 +1148,13 @@ fn skip_if_rect_unchanged(
 
 fn reposition_bar_inner(hwnd: HWND, force: bool) -> Result<(), String> {
     let key = hwnd.0 as isize;
-    let (monitor_name, prev_registered, prev_edge, prev_rect) = {
+    let (label, monitor_name, prev_registered, prev_edge, prev_rect) = {
         let map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
         let Some(entry) = map.get(&key) else {
             return Ok(());
         };
         (
+            entry.label.clone(),
             entry.monitor_name.clone(),
             entry.registered,
             entry.registered_edge,
@@ -1226,7 +1229,7 @@ fn reposition_bar_inner(hwnd: HWND, force: bool) -> Result<(), String> {
             unsafe { GetWindowRect(hwnd, &mut cur) }.ok().map(|()| cur)
         },
         || {
-            {
+            let fullscreen = {
                 let mut map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(entry) = map.get_mut(&key) {
                     entry.bounds = mon.bounds;
@@ -1234,6 +1237,16 @@ fn reposition_bar_inner(hwnd: HWND, force: bool) -> Result<(), String> {
                     entry.dpi = mon.dpi;
                     entry.is_primary = is_primary;
                     entry.logical_height = monitor::bar_logical_height() as u32;
+                    entry.fullscreen
+                } else {
+                    false
+                }
+            };
+            if let Some(app) = APP_HANDLE.get() {
+                if fullscreen {
+                    webview_visibility::hide_window(app, &label, hwnd);
+                } else {
+                    webview_visibility::sync_visible(app, &label, hwnd, true, false);
                 }
             }
             if is_primary {
@@ -1262,6 +1275,7 @@ fn reposition_bar_inner(hwnd: HWND, force: bool) -> Result<(), String> {
 
     let width = (abd.rc.right - abd.rc.left).max(1);
     let height = (abd.rc.bottom - abd.rc.top).max(1);
+    let was_visible = unsafe { IsWindowVisible(hwnd).as_bool() };
 
     if let Err(e) = unsafe {
         SetWindowPos(
@@ -1275,6 +1289,14 @@ fn reposition_bar_inner(hwnd: HWND, force: bool) -> Result<(), String> {
         )
     } {
         return Err(format!("SetWindowPos failed for {}: {e}", mon.name));
+    }
+
+    if let Some(app) = APP_HANDLE.get() {
+        if fullscreen {
+            webview_visibility::hide_window(app, &label, hwnd);
+        } else {
+            webview_visibility::sync_visible(app, &label, hwnd, true, force || !was_visible);
+        }
     }
 
     {
@@ -1317,11 +1339,12 @@ fn reposition_bar_inner(hwnd: HWND, force: bool) -> Result<(), String> {
 
 fn set_bar_fullscreen(hwnd: HWND, entering: bool, via: &'static str, subject: HWND) {
     let key = hwnd.0 as isize;
-    let Some((monitor_name, is_primary, mon_rc, work_rc)) = ({
+    let Some((label, monitor_name, is_primary, mon_rc, work_rc)) = ({
         let mut map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
         map.get_mut(&key).map(|entry| {
             entry.fullscreen = entering;
             (
+                entry.label.clone(),
                 entry.monitor_name.clone(),
                 entry.is_primary,
                 entry.bounds,
@@ -1368,11 +1391,19 @@ fn set_bar_fullscreen(hwnd: HWND, entering: bool, via: &'static str, subject: HW
         crate::island::set_suspended(entering);
     }
     if entering {
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_HIDE);
+        if let Some(app) = APP_HANDLE.get() {
+            webview_visibility::hide_window(app, &label, hwnd);
+        } else {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
         }
     } else {
         reposition_bar(hwnd, true);
+        if is_primary {
+            // Backstop: ensure the island is restored even if bar reposition returned early.
+            crate::island::reposition_if_moved();
+        }
     }
 }
 
@@ -1404,6 +1435,7 @@ fn unregister_bar(hwnd: HWND) {
     }
 
     let _ = unsafe { RemoveWindowSubclass(hwnd, Some(bar_subclass_proc), APPBAR_SUBCLASS_ID) };
+    webview_visibility::forget(&entry.label);
 }
 
 pub fn unregister_all() {
@@ -1411,12 +1443,13 @@ pub fn unregister_all() {
     request_reconcile(ReconcileReason::Shutdown);
     uninstall_foreground_hook();
 
-    let entries: Vec<(isize, String, bool, BarEdge)> = {
+    let entries: Vec<(isize, String, String, bool, BarEdge)> = {
         let mut map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
         map.drain()
             .map(|(hwnd, e)| {
                 (
                     hwnd,
+                    e.label,
                     e.monitor_name,
                     e.registered,
                     e.registered_edge.unwrap_or(BarEdge::Top),
@@ -1425,7 +1458,8 @@ pub fn unregister_all() {
             .collect()
     };
 
-    for (raw_hwnd, mon_name, registered, edge) in entries {
+    for (raw_hwnd, label, mon_name, registered, edge) in entries {
+        webview_visibility::forget(&label);
         if raw_hwnd == 0 || !registered {
             continue;
         }

@@ -782,3 +782,38 @@ export function nextProgressTickDelayMs(
   const wallMs = Math.ceil(remainingMediaMs / rate) + 16;
   return Math.max(100, Math.min(1000, wallMs));
 }
+
+/**
+ * Returns true only when the Island's per-frame progress bar RAF loop should run:
+ * the progress bar is visible (`open`), media is actively playing, and the document is visible.
+ */
+export function shouldRunIslandProgressLoop(
+  viewKind: IslandViewKind,
+  viewStatus: PlaybackState,
+  mediaStatus: PlaybackState,
+  documentVisible: boolean,
+): boolean {
+  return (
+    documentVisible &&
+    viewKind === "open" &&
+    viewStatus !== "idle" &&
+    mediaStatus === "playing"
+  );
+}
+
+/**
+ * Returns true only when the Island's CSS equaliser animation should run:
+ * the document is visible, playback is active, and a view displaying the equaliser
+ * (`compact` or `pill`) is active.
+ */
+export function shouldAnimateIslandEqualiser(
+  viewKind: IslandViewKind,
+  viewStatus: PlaybackState,
+  documentVisible: boolean,
+): boolean {
+  return (
+    documentVisible &&
+    viewStatus === "playing" &&
+    (viewKind === "compact" || viewKind === "pill")
+  );
+}

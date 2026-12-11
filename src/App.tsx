@@ -16,6 +16,8 @@ import {
   interpolatePositionMs,
   nextProgressTickDelayMs,
   selectIslandView,
+  shouldAnimateIslandEqualiser,
+  shouldRunIslandProgressLoop,
 } from "./modules/media";
 import { useMediaSession } from "./modules/useMediaSession";
 import {
@@ -155,9 +157,24 @@ function usePomodoro(): {
   return { pomodoro, sendAction };
 }
 
+function useDocumentVisible(): boolean {
+  const [visible, setVisible] = useState(() => !document.hidden);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      setVisible(!document.hidden);
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, []);
+
+  return visible;
+}
+
 function IslandView() {
   const { config, effectiveEdge, revision } = useMarginConfig("island", null);
   const shortDate = useIslandDate();
+  const documentVisible = useDocumentVisible();
   const { pomodoro } = usePomodoro();
   const {
     effectiveState: effectiveIsland,
@@ -247,8 +264,19 @@ function IslandView() {
   }, [reportHitRect, revision]);
 
   const syncedAtMs = effectiveIsland.positionSyncedAtMs;
+  const runProgressLoop = shouldRunIslandProgressLoop(
+    view.kind,
+    view.status,
+    media.status,
+    documentVisible,
+  );
+  const animateEqualiser = shouldAnimateIslandEqualiser(
+    view.kind,
+    view.status,
+    documentVisible,
+  );
 
-  // Smooth progress interpolation only while Hover is open and playing.
+  // Smooth progress interpolation only while Hover ("open") is visible and playing.
   useEffect(() => {
     if (view.kind !== "open") {
       return;
@@ -259,6 +287,10 @@ function IslandView() {
       if (trackFillRef.current) {
         trackFillRef.current.style.width = "0%";
       }
+      return;
+    }
+
+    if (!documentVisible) {
       return;
     }
 
@@ -277,7 +309,11 @@ function IslandView() {
       trackFillRef.current.style.width = `${computeProgressPercent(initial, media.duration_ms)}%`;
     }
 
-    if (media.status !== "playing") {
+    if (!runProgressLoop) {
+      return;
+    }
+
+    if (media.duration_ms > 0 && initial >= media.duration_ms) {
       return;
     }
 
@@ -304,7 +340,7 @@ function IslandView() {
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
     };
-  }, [view.kind, view.status, media, syncedAtMs]);
+  }, [view.kind, view.status, media, syncedAtMs, documentVisible, runProgressLoop]);
 
   const preventFocusSteal = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
@@ -329,6 +365,7 @@ function IslandView() {
         className="island-notch"
         data-view={view.kind}
         data-status={view.status}
+        data-eq-animating={animateEqualiser ? "true" : "false"}
         role="region"
         aria-label={
           view.kind === "timer"
@@ -640,6 +677,7 @@ function NowPlayingWidgetView({ windowLabel }: { windowLabel: string }) {
 
   const [displayPositionMs, setDisplayPositionMs] = useState(0);
   const cardRef = useRef<HTMLElement | null>(null);
+  const documentVisible = useDocumentVisible();
 
   const showMedia = media.status !== "idle";
   const syncedAtMs = effectiveState.positionSyncedAtMs;
@@ -651,10 +689,14 @@ function NowPlayingWidgetView({ windowLabel }: { windowLabel: string }) {
     visible: showMedia,
   });
 
-  // Update progress on whole-second boundaries only while playing (no 60fps animation loop).
+  // Update progress on whole-second boundaries only while visible and playing (no 60fps loop).
   useEffect(() => {
     if (!showMedia) {
       setDisplayPositionMs(0);
+      return;
+    }
+
+    if (!documentVisible) {
       return;
     }
 
@@ -697,7 +739,7 @@ function NowPlayingWidgetView({ windowLabel }: { windowLabel: string }) {
         window.clearTimeout(timeoutId);
       }
     };
-  }, [showMedia, media, syncedAtMs]);
+  }, [showMedia, media, syncedAtMs, documentVisible]);
 
   const displayTitle = formatMediaTitle(media);
   const subtitle = showMedia ? formatMediaSubtitle(media.artist, media.app_name) : "";

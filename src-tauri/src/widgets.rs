@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{WidgetPosition, WidgetsConfig};
-use crate::{config, focus, logger, monitor};
+use crate::{config, focus, logger, monitor, webview_visibility};
 
 pub const WIDGET_LOGICAL_WIDTH: f64 = 320.0;
 pub const WIDGET_TOP_OFFSET_LOGICAL: f64 = 120.0;
@@ -2064,6 +2064,7 @@ fn reposition_widget_on_main_thread(id: WidgetId, force: bool) {
             return;
         };
         (
+            inst.label.clone(),
             inst.hwnd,
             inst.window_rect,
             inst.dpi,
@@ -2076,6 +2077,7 @@ fn reposition_widget_on_main_thread(id: WidgetId, force: bool) {
     };
 
     let (
+        label,
         raw_hwnd,
         prev_rect,
         prev_dpi,
@@ -2108,8 +2110,12 @@ fn reposition_widget_on_main_thread(id: WidgetId, force: bool) {
     let currently_visible = unsafe { IsWindowVisible(hwnd).as_bool() };
 
     if !content_visible {
-        if currently_visible {
+        if let (Some(app), Some(ref lbl)) = (APP_HANDLE.get(), &label) {
+            webview_visibility::hide_window(app, lbl, hwnd);
+        } else if currently_visible {
             let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+        }
+        if currently_visible {
             apply_widget_ex_style_for(hwnd, true, false, false);
         }
         if force || resolved.rect != prev_rect || resolved.dpi != prev_dpi {
@@ -2131,12 +2137,19 @@ fn reposition_widget_on_main_thread(id: WidgetId, force: bool) {
     }
 
     if !force && currently_visible && resolved.rect == prev_rect && resolved.dpi == prev_dpi {
+        if let (Some(app), Some(ref lbl)) = (APP_HANDLE.get(), &label) {
+            webview_visibility::sync_visible(app, lbl, hwnd, true, false);
+        }
         sync_cursor_click_through(hwnd, id);
         return;
     }
 
     if !apply_window_rect(hwnd, resolved.rect, !currently_visible) {
         return;
+    }
+
+    if let (Some(app), Some(ref lbl)) = (APP_HANDLE.get(), &label) {
+        webview_visibility::sync_visible(app, lbl, hwnd, true, force || !currently_visible);
     }
 
     {
@@ -2577,7 +2590,7 @@ unsafe extern "system" fn widget_subclass_proc(
             let _ = RemoveWindowSubclass(hwnd, Some(widget_subclass_proc), uidsubclass);
             let raw = hwnd.0 as isize;
             let destroyed_id = WidgetId::from_ref_data(dwrefdata);
-            let was_active = {
+            let (was_active, destroyed_label) = {
                 if let Ok(mut guard) = state_lock().lock() {
                     let id = destroyed_id.or_else(|| guard.hwnd_to_id.get(&raw).copied());
                     if let Some(id) = id {
@@ -2591,21 +2604,25 @@ unsafe extern "system" fn widget_subclass_proc(
                         }
                         if let Some(inst) = guard.instances.get_mut(&id) {
                             if inst.hwnd == raw {
+                                let lbl = inst.label.clone();
                                 inst.reset_window_runtime(false);
-                                Some(id)
+                                (Some(id), lbl)
                             } else {
-                                None
+                                (None, None)
                             }
                         } else {
-                            None
+                            (None, None)
                         }
                     } else {
-                        None
+                        (None, None)
                     }
                 } else {
-                    None
+                    (None, None)
                 }
             };
+            if let Some(ref lbl) = destroyed_label {
+                webview_visibility::forget(lbl);
+            }
             if let Some(id) = was_active {
                 sync_sampler_activity();
                 if !SHUTTING_DOWN.load(Ordering::SeqCst) && is_widget_active(id) {
@@ -2670,10 +2687,17 @@ fn destroy_widget_window(app: &AppHandle, id: WidgetId, reason: &str, reset_visi
     sync_sampler_activity();
 
     if old_hwnd != 0 {
+        let app_for_hide = app.clone();
+        let label_for_hide = old_label.clone();
         let _ = run_on_main_thread_sync(app, move || {
             let hwnd = HWND(old_hwnd as *mut c_void);
             if unsafe { IsWindow(hwnd).as_bool() } {
                 let _ = unsafe { KillTimer(hwnd, WIDGET_TIMER_ID) };
+                if let Some(ref lbl) = label_for_hide {
+                    webview_visibility::hide_window(&app_for_hide, lbl, hwnd);
+                } else {
+                    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                }
             }
         });
     }
@@ -2689,6 +2713,7 @@ fn destroy_widget_window(app: &AppHandle, id: WidgetId, reason: &str, reset_visi
                 logger::warn(format!("widgets: failed to destroy '{label}': {e}"));
             }
         }
+        webview_visibility::forget(&label);
     }
 }
 
@@ -2879,6 +2904,7 @@ fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -
     match setup_res {
         Some((_, _, true)) => {
             let _ = win.destroy();
+            webview_visibility::forget(&label);
             sync_sampler_activity();
             true
         }
@@ -2903,6 +2929,7 @@ fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -
         }
         None => {
             let _ = win.destroy();
+            webview_visibility::forget(&label);
             sync_sampler_activity();
             false
         }

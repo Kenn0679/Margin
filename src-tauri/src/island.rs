@@ -8,13 +8,14 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetWindowLongPtrW, GetWindowRect, KillTimer, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, GWL_EXSTYLE, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, WINDOWPOS, WM_DPICHANGED, WM_NCDESTROY, WM_TIMER,
-    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+    GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, KillTimer, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, SET_WINDOW_POS_FLAGS,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, WINDOWPOS, WM_DPICHANGED,
+    WM_NCDESTROY, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
 };
 
-use crate::{appbar, focus, logger, monitor};
+use crate::{appbar, focus, logger, monitor, webview_visibility};
 
 const ISLAND_LOGICAL_WIDTH: f64 = 480.0;
 const ISLAND_LOGICAL_HEIGHT: f64 = 200.0;
@@ -307,6 +308,7 @@ struct IslandState {
     is_near: bool,
     click_through: bool,
     suspended: bool,
+    content_visible: bool,
 }
 
 static ISLAND_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -323,6 +325,7 @@ static STATE: Mutex<IslandState> = Mutex::new(IslandState {
     is_near: false,
     click_through: true,
     suspended: false,
+    content_visible: true,
 });
 
 thread_local! {
@@ -376,6 +379,28 @@ struct IslandPosClamp {
 
 fn is_valid_rect(rc: RECT) -> bool {
     rc.right > rc.left && rc.bottom > rc.top
+}
+
+fn pill_rect_is_visible(rect: PillRect) -> bool {
+    rect.width > 0.0 && rect.height > 0.0
+}
+
+fn should_island_be_visible(
+    suspended: bool,
+    primary_fullscreen: bool,
+    content_visible: bool,
+) -> bool {
+    !suspended && !primary_fullscreen && content_visible
+}
+
+fn hide_island_window(hwnd: HWND) {
+    if let Some(app) = APP_HANDLE.get() {
+        webview_visibility::hide_window(app, "island", hwnd);
+    } else {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
 }
 
 /// Returns whether `reposition_inner` must call `SetWindowPos`.
@@ -523,14 +548,27 @@ fn reposition_inner(force: bool) {
         return;
     };
 
-    let (prev_rect, prev_dpi) = STATE
+    let (prev_rect, prev_dpi, suspended, content_visible) = STATE
         .lock()
-        .map(|g| (g.window_rect, g.dpi))
-        .unwrap_or((RECT::default(), 0));
+        .map(|g| (g.window_rect, g.dpi, g.suspended, g.content_visible))
+        .unwrap_or((RECT::default(), 0, false, true));
     let new_rect = compute_island_rect(&mon);
     let actual_rect = get_window_rect(hwnd);
-    if !should_reposition_island(force, prev_rect, prev_dpi, new_rect, mon.dpi, actual_rect) {
-        if !appbar::primary_is_fullscreen() {
+    let fullscreen = appbar::primary_is_fullscreen();
+    let want_visible = should_island_be_visible(suspended, fullscreen, content_visible);
+    let currently_visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+    let needs_reposition =
+        should_reposition_island(force, prev_rect, prev_dpi, new_rect, mon.dpi, actual_rect);
+
+    if !needs_reposition && currently_visible == want_visible {
+        if let Some(app) = APP_HANDLE.get() {
+            if want_visible {
+                webview_visibility::sync_visible(app, "island", hwnd, true, false);
+            } else {
+                webview_visibility::hide_window(app, "island", hwnd);
+            }
+        }
+        if want_visible {
             appbar::ensure_bars_below_island();
         }
         return;
@@ -545,8 +583,7 @@ fn reposition_inner(force: bool) {
 
     let width_px = new_rect.right - new_rect.left;
     let height_px = new_rect.bottom - new_rect.top;
-    let fullscreen = appbar::primary_is_fullscreen();
-    let (insert_after, flags) = appbar::island_window_pos_params(hwnd, fullscreen);
+    let (insert_after, flags) = appbar::island_window_pos_params(hwnd, !want_visible);
 
     if let Err(e) = unsafe {
         SetWindowPos(
@@ -567,8 +604,13 @@ fn reposition_inner(force: bool) {
         return;
     }
 
-    if !fullscreen {
+    if want_visible {
+        if let Some(app) = APP_HANDLE.get() {
+            webview_visibility::sync_visible(app, "island", hwnd, true, force || !currently_visible);
+        }
         appbar::ensure_bars_below_island();
+    } else {
+        hide_island_window(hwnd);
     }
 
     logger::info(format!(
@@ -593,10 +635,10 @@ pub fn set_suspended(suspend: bool) {
     }
     let hwnd = HWND(raw as *mut std::ffi::c_void);
 
-    let changed = {
+    let (changed, content_visible) = {
         if let Ok(mut state) = STATE.lock() {
             if state.suspended == suspend {
-                false
+                (false, state.content_visible)
             } else {
                 state.suspended = suspend;
                 if suspend {
@@ -604,10 +646,10 @@ pub fn set_suspended(suspend: bool) {
                     state.hit.reset_on_suspend();
                     state.click_through = true;
                 }
-                true
+                (true, state.content_visible)
             }
         } else {
-            true
+            (true, true)
         }
     };
     if !changed {
@@ -615,7 +657,9 @@ pub fn set_suspended(suspend: bool) {
     }
 
     if !suspend {
-        if unsafe { SetTimer(hwnd, ISLAND_TIMER_ID, POLL_FAR_MS, None) } == 0 {
+        if content_visible
+            && unsafe { SetTimer(hwnd, ISLAND_TIMER_ID, POLL_FAR_MS, None) } == 0
+        {
             logger::warn("island::set_suspended: SetTimer failed");
         }
         return;
@@ -623,14 +667,42 @@ pub fn set_suspended(suspend: bool) {
 
     unsafe {
         let _ = KillTimer(hwnd, ISLAND_TIMER_ID);
-        let _ = ShowWindow(hwnd, SW_HIDE);
     }
+    hide_island_window(hwnd);
     set_click_through(hwnd, true);
     if let Some(app) = APP_HANDLE.get() {
         if let Err(e) = app.emit_to("island", "island-hover", false) {
             logger::warn(format!("island: emit_to('island-hover') failed: {e}"));
         }
     }
+}
+
+fn sync_island_visibility_on_main_thread() {
+    let raw = ISLAND_HWND.load(Ordering::SeqCst);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut std::ffi::c_void);
+    let (suspended, content_visible) = STATE
+        .lock()
+        .map(|g| (g.suspended, g.content_visible))
+        .unwrap_or((false, true));
+    let want_visible =
+        should_island_be_visible(suspended, appbar::primary_is_fullscreen(), content_visible);
+
+    if !want_visible {
+        unsafe {
+            let _ = KillTimer(hwnd, ISLAND_TIMER_ID);
+        }
+        hide_island_window(hwnd);
+        set_click_through(hwnd, true);
+        return;
+    }
+
+    if unsafe { SetTimer(hwnd, ISLAND_TIMER_ID, POLL_FAR_MS, None) } == 0 {
+        logger::warn("island: SetTimer failed while showing island");
+    }
+    reposition();
 }
 
 pub fn update_pill_rect(rect: PillRect, expands_to_open: bool, is_open: bool) {
@@ -646,8 +718,28 @@ pub fn update_pill_rect(rect: PillRect, expands_to_open: bool, is_open: bool) {
         return;
     }
 
-    if let Ok(mut guard) = STATE.lock() {
+    let next_content_visible = pill_rect_is_visible(rect);
+    let visibility_changed = if let Ok(mut guard) = STATE.lock() {
         guard.hit.update_hit_rect(rect, expands_to_open, is_open);
+        if guard.content_visible != next_content_visible {
+            guard.content_visible = next_content_visible;
+            if !next_content_visible {
+                guard.is_near = false;
+                guard.hit.reset_on_suspend();
+                guard.click_through = true;
+            }
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if visibility_changed {
+        if let Some(app) = APP_HANDLE.get() {
+            let _ = app.run_on_main_thread(sync_island_visibility_on_main_thread);
+        }
     }
 }
 
@@ -842,6 +934,7 @@ unsafe extern "system" fn island_subclass_proc(
         WM_NCDESTROY => {
             let _ = KillTimer(hwnd, ISLAND_TIMER_ID);
             let _ = RemoveWindowSubclass(hwnd, Some(island_subclass_proc), uidsubclass);
+            webview_visibility::forget("island");
         }
         _ => {}
     }
@@ -1330,5 +1423,26 @@ mod tests {
         assert!(!should_restore_island_rect_after_change(target, false, true, Some(nudged)));
         assert!(!should_restore_island_rect_after_change(RECT::default(), false, false, Some(nudged)));
         assert!(!should_restore_island_rect_after_change(target, false, false, None));
+    }
+
+    #[test]
+    fn island_visibility_requires_unsuspended_non_fullscreen_and_visible_content() {
+        assert!(should_island_be_visible(false, false, true));
+        assert!(!should_island_be_visible(true, false, true));
+        assert!(!should_island_be_visible(false, true, true));
+        assert!(!should_island_be_visible(false, false, false));
+        assert!(!should_island_be_visible(true, true, false));
+
+        assert!(!pill_rect_is_visible(PillRect::EMPTY));
+        assert!(!pill_rect_is_visible(PillRect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 28.0,
+            radius: 0.0,
+        }));
+        assert!(pill_rect_is_visible(compact_hit_rect(38.0)));
+        assert!(pill_rect_is_visible(date_hit_rect(38.0)));
+        assert!(pill_rect_is_visible(eq_pill_hit_rect()));
     }
 }

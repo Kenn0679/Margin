@@ -36,6 +36,8 @@ import {
   reduceMediaPayload,
   sameMediaApp,
   selectIslandView,
+  shouldAnimateIslandEqualiser,
+  shouldRunIslandProgressLoop,
 } from "../src/modules/media.ts";
 import {
   formatClock,
@@ -1166,4 +1168,56 @@ test("Island view priority: media > timer > date (top bar) / hidden (other edges
     expandsToOpen: false,
     isOpen: false,
   });
+});
+
+test("Island progress RAF loop and equaliser animation only run when visibly rendered", () => {
+  const allViews = ["hidden", "date", "compact", "pill", "open", "timer"];
+
+  // Progress RAF runs ONLY in open view while playing and document is visible.
+  for (const kind of allViews) {
+    assert.equal(
+      shouldRunIslandProgressLoop(kind, "playing", "playing", true),
+      kind === "open",
+      `visible playing in ${kind}`,
+    );
+    assert.equal(
+      shouldRunIslandProgressLoop(kind, "playing", "playing", false),
+      false,
+      `hidden document in ${kind}`,
+    );
+    assert.equal(
+      shouldRunIslandProgressLoop(kind, "paused", "paused", true),
+      false,
+      `paused in ${kind}`,
+    );
+    assert.equal(
+      shouldRunIslandProgressLoop(kind, "idle", "playing", true),
+      false,
+      `idle view status in ${kind}`,
+    );
+  }
+
+  // Equaliser animation runs ONLY in compact or pill views while playing and document is visible.
+  for (const kind of allViews) {
+    assert.equal(
+      shouldAnimateIslandEqualiser(kind, "playing", true),
+      kind === "compact" || kind === "pill",
+      `visible playing equaliser in ${kind}`,
+    );
+    assert.equal(
+      shouldAnimateIslandEqualiser(kind, "playing", false),
+      false,
+      `hidden document equaliser in ${kind}`,
+    );
+    assert.equal(
+      shouldAnimateIslandEqualiser(kind, "paused", true),
+      false,
+      `paused equaliser in ${kind}`,
+    );
+    assert.equal(
+      shouldAnimateIslandEqualiser(kind, "idle", true),
+      false,
+      `idle equaliser in ${kind}`,
+    );
+  }
 });
