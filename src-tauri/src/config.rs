@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -22,11 +23,16 @@ material = "glass"        # glass | solid
 mode = "dark"             # dark | light
 
 [bar]
-edge = "top"              # top | bottom | left | right
+edge = "top"              # top | bottom | left | right (default for all monitors)
 height = 38               # logical px, 24..64 (bar thickness; width when edge is left/right)
 modules_left = ["active_window"]
 modules_center = []
 modules_right = ["clock"]
+
+# Per-monitor edge override. The name is the Windows GDI device name without "\\.\".
+# Connected monitor names, bounds and DPI are logged at startup and on display changes.
+# [bar.monitor."DISPLAY2"]
+# edge = "left"
 
 [modules.clock]
 format = "%H:%M"          # tokens: %H %M %S %d %m %Y %a %b %%
@@ -118,6 +124,12 @@ impl BarEdge {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MonitorBarOverride {
+    pub edge: Option<BarEdge>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BarConfig {
@@ -126,6 +138,18 @@ pub struct BarConfig {
     pub modules_left: Vec<String>,
     pub modules_center: Vec<String>,
     pub modules_right: Vec<String>,
+    pub monitor: BTreeMap<String, MonitorBarOverride>,
+}
+
+impl BarConfig {
+    /// Returns the effective edge for `monitor_name` (GDI name without `\\.\`),
+    /// falling back to the default `bar.edge` when no override is set.
+    pub fn effective_edge(&self, monitor_name: &str) -> BarEdge {
+        self.monitor
+            .get(monitor_name)
+            .and_then(|ov| ov.edge)
+            .unwrap_or(self.edge)
+    }
 }
 
 impl Default for BarConfig {
@@ -136,6 +160,7 @@ impl Default for BarConfig {
             modules_left: vec!["active_window".to_string()],
             modules_center: Vec::new(),
             modules_right: vec!["clock".to_string()],
+            monitor: BTreeMap::new(),
         }
     }
 }
@@ -168,6 +193,7 @@ pub struct ConfigPayload {
     pub config: MarginConfig,
     pub user_css: String,
     pub error: Option<String>,
+    pub primary_edge: BarEdge,
 }
 
 struct PendingAck {
@@ -177,7 +203,9 @@ struct PendingAck {
     parse_ms: u128,
     emit_started_at: Instant,
     emit_ms: Option<u128>,
-    bar_ack_ms: Option<u128>,
+    expected_windows: HashSet<String>,
+    acked_windows: HashSet<String>,
+    max_bar_ack_ms: Option<u128>,
     island_ack_ms: Option<u128>,
 }
 
@@ -186,6 +214,7 @@ pub struct ConfigState {
     pub user_css: String,
     pub error: Option<String>,
     pub revision: u64,
+    pub primary_monitor: Option<String>,
     last_warned_removed: Vec<&'static str>,
     pending_ack: Option<PendingAck>,
 }
@@ -197,8 +226,16 @@ impl ConfigState {
             user_css: String::new(),
             error: None,
             revision: 1,
+            primary_monitor: None,
             last_warned_removed: Vec::new(),
             pending_ack: None,
+        }
+    }
+
+    pub fn primary_edge(&self) -> BarEdge {
+        match self.primary_monitor.as_deref() {
+            Some(name) => self.current.bar.effective_edge(name),
+            None => self.current.bar.edge,
         }
     }
 
@@ -218,12 +255,13 @@ impl ConfigState {
             config: self.current.clone(),
             user_css: self.user_css.clone(),
             error: self.error.clone(),
+            primary_edge: self.primary_edge(),
         }
     }
 
     /// Parses and validates `raw`, updating `current` on success or keeping the last good
     /// config and recording `error` on failure. Returns `Ok(bar_changed)` on success, where
-    /// `bar_changed` is true when `bar.height` or `bar.edge` changed.
+    /// `bar_changed` is true when `bar.height`, `bar.edge`, or `bar.monitor` changed.
     pub fn apply_toml(&mut self, raw: &str) -> Result<bool, String> {
         match parse_and_validate_with_warnings(raw) {
             Ok((next, removed)) => {
@@ -239,8 +277,9 @@ impl ConfigState {
                     self.last_warned_removed.clear();
                 }
 
-                let bar_changed =
-                    next.bar.height != self.current.bar.height || next.bar.edge != self.current.bar.edge;
+                let bar_changed = next.bar.height != self.current.bar.height
+                    || next.bar.edge != self.current.bar.edge
+                    || next.bar.monitor != self.current.bar.monitor;
                 self.current = next;
                 self.error = None;
                 Ok(bar_changed)
@@ -420,6 +459,32 @@ pub fn current_payload() -> ConfigPayload {
     guard.payload()
 }
 
+pub fn current_bar_config() -> BarConfig {
+    let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+    guard.current.bar.clone()
+}
+
+pub fn effective_edge(monitor_name: &str) -> BarEdge {
+    let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+    guard.current.bar.effective_edge(monitor_name)
+}
+
+/// Updates the active primary monitor name. If the primary monitor's effective edge changed
+/// (e.g. after a primary swap), bumps the config revision and returns the updated payload so
+/// the island can update its UI offset immediately.
+pub fn set_primary_monitor(name: Option<&str>) -> Option<ConfigPayload> {
+    let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+    let prev_edge = guard.primary_edge();
+    guard.primary_monitor = name.map(ToOwned::to_owned);
+    let next_edge = guard.primary_edge();
+    if next_edge != prev_edge {
+        guard.revision += 1;
+        Some(guard.payload())
+    } else {
+        None
+    }
+}
+
 pub fn reload_now(app: &AppHandle) {
     let dir = config_dir();
     reload_from_disk(app, &dir, Instant::now());
@@ -498,23 +563,26 @@ pub fn ack_applied(window: &str, revision: u64) {
     let Some(pending) = guard.pending_ack.as_mut() else {
         return;
     };
-    if pending.revision != revision {
+    if pending.revision != revision || !pending.expected_windows.contains(window) {
         return;
     }
 
     let ack_ms = pending.started_at.elapsed().as_millis();
-    match window {
-        "bar" => pending.bar_ack_ms = Some(ack_ms),
-        "island" => pending.island_ack_ms = Some(ack_ms),
-        _ => return,
+    pending.acked_windows.insert(window.to_string());
+    if window == "island" {
+        pending.island_ack_ms = Some(ack_ms);
+    } else {
+        pending.max_bar_ack_ms = Some(pending.max_bar_ack_ms.map_or(ack_ms, |m| m.max(ack_ms)));
     }
 
-    if let (Some(bar_ms), Some(island_ms)) = (pending.bar_ack_ms, pending.island_ack_ms) {
+    if pending.acked_windows.len() >= pending.expected_windows.len() {
         let elapsed_ms = pending.started_at.elapsed().as_millis();
         if elapsed_ms > 300 {
             let emit_ms = pending
                 .emit_ms
                 .unwrap_or_else(|| pending.emit_started_at.elapsed().as_millis());
+            let bar_ms = pending.max_bar_ack_ms.unwrap_or(0);
+            let island_ms = pending.island_ack_ms.unwrap_or(0);
             logger::info(format!(
                 "config applied in {elapsed_ms} ms (rev={revision}; read={} ms, parse={} ms, emit={emit_ms} ms, bar ack={bar_ms} ms, island ack={island_ms} ms)",
                 pending.read_ms, pending.parse_ms
@@ -556,6 +624,10 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
     let user_css = read_file_with_retry(&dir.join("user.css"));
     let read_ms = read_start.elapsed().as_millis();
 
+    let bar_labels = appbar::bar_labels();
+    let mut expected_windows: HashSet<String> = bar_labels.iter().cloned().collect();
+    expected_windows.insert("island".to_string());
+
     let parse_start = Instant::now();
     let (payload, bar_changed, reload_ok, rev) = {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
@@ -586,7 +658,9 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
             parse_ms,
             emit_started_at: Instant::now(),
             emit_ms: None,
-            bar_ack_ms: None,
+            expected_windows,
+            acked_windows: HashSet::new(),
+            max_bar_ack_ms: None,
             island_ack_ms: None,
         });
 
@@ -601,15 +675,19 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
     let cfg_for_main = payload.config.clone();
     if let Err(e) = app.run_on_main_thread(move || {
         tray::sync_with_config(&cfg_for_main);
-        if bar_changed {
-            appbar::update_bar_layout(cfg_for_main.bar.edge, cfg_for_main.bar.height);
-        }
     }) {
         logger::warn(format!("config reload: run_on_main_thread failed: {e}"));
     }
 
-    if let Err(e) = app.emit_to("bar", "config-updated", &payload) {
-        logger::warn(format!("config reload: emit_to('bar') failed: {e}"));
+    if bar_changed {
+        crate::monitor::set_bar_logical_height(payload.config.bar.height);
+        appbar::request_reconcile(appbar::ReconcileReason::ConfigChanged);
+    }
+
+    for label in &bar_labels {
+        if let Err(e) = app.emit_to(label, "config-updated", &payload) {
+            logger::warn(format!("config reload: emit_to('{label}') failed: {e}"));
+        }
     }
     if let Err(e) = app.emit_to("island", "config-updated", &payload) {
         logger::warn(format!("config reload: emit_to('island') failed: {e}"));
@@ -1063,5 +1141,100 @@ mod tests {
         // Height-only change
         assert_eq!(state.apply_toml("[bar]\nedge = \"right\"\nheight = 44\n"), Ok(true));
         assert_eq!(state.current.bar.height, 44);
+        // Monitor override change triggers bar_changed
+        assert_eq!(
+            state.apply_toml(
+                "[bar]\nedge = \"right\"\nheight = 44\n[bar.monitor.\"DISPLAY2\"]\nedge = \"left\"\n"
+            ),
+            Ok(true)
+        );
+        // Repeating the same override is a no-op
+        assert_eq!(
+            state.apply_toml(
+                "[bar]\nedge = \"right\"\nheight = 44\n[bar.monitor.\"DISPLAY2\"]\nedge = \"left\"\n"
+            ),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn monitor_overrides_parse_effective_edge_and_reject_invalid_or_unknown() {
+        let cfg = parse_and_validate(
+            r#"
+            [bar]
+            edge = "top"
+
+            [bar.monitor."DISPLAY2"]
+            edge = "left"
+
+            [bar.monitor."DISPLAY3"]
+            edge = "bottom"
+
+            [bar.monitor."DISPLAY4"]
+            "#,
+        )
+        .expect("valid per-monitor overrides should parse");
+
+        assert_eq!(cfg.bar.effective_edge("DISPLAY1"), BarEdge::Top);
+        assert_eq!(cfg.bar.effective_edge("DISPLAY2"), BarEdge::Left);
+        assert_eq!(cfg.bar.effective_edge("DISPLAY3"), BarEdge::Bottom);
+        // Empty monitor table falls back to default bar.edge
+        assert_eq!(cfg.bar.effective_edge("DISPLAY4"), BarEdge::Top);
+        // Unplugged / unmentioned monitor falls back to default bar.edge
+        assert_eq!(cfg.bar.effective_edge("DISPLAY9"), BarEdge::Top);
+
+        // Invalid edge values in override are rejected
+        for bad in [
+            "[bar.monitor.\"DISPLAY2\"]\nedge = \"center\"\n",
+            "[bar.monitor.\"DISPLAY2\"]\nedge = \"LEFT\"\n",
+            "[bar.monitor.\"DISPLAY2\"]\nedge = \"\"\n",
+            "[bar.monitor.\"DISPLAY2\"]\nedge = 123\n",
+        ] {
+            assert!(
+                parse_and_validate(bad).is_err(),
+                "expected invalid monitor edge to be rejected: {bad}"
+            );
+        }
+
+        // Only `edge` is overridable; height, modules, and unknown keys must be rejected
+        for bad_key in [
+            "[bar.monitor.\"DISPLAY2\"]\nedge = \"left\"\nheight = 48\n",
+            "[bar.monitor.\"DISPLAY2\"]\nmodules_left = [\"clock\"]\n",
+            "[bar.monitor.\"DISPLAY2\"]\nunknown_field = true\n",
+        ] {
+            let err = parse_and_validate(bad_key).unwrap_err();
+            assert!(
+                err.contains("unknown field"),
+                "expected unknown field error for {bad_key}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn primary_edge_follows_primary_monitor_effective_edge() {
+        let mut state = ConfigState::new();
+        state
+            .apply_toml(
+                r#"
+                [bar]
+                edge = "top"
+
+                [bar.monitor."DISPLAY2"]
+                edge = "left"
+                "#,
+            )
+            .expect("valid config");
+
+        // Before primary is known, falls back to bar.edge
+        assert_eq!(state.primary_edge(), BarEdge::Top);
+
+        state.primary_monitor = Some("DISPLAY1".to_string());
+        assert_eq!(state.primary_edge(), BarEdge::Top);
+        assert_eq!(state.payload().primary_edge, BarEdge::Top);
+
+        // Primary swap to DISPLAY2 switches primary_edge to left
+        state.primary_monitor = Some("DISPLAY2".to_string());
+        assert_eq!(state.primary_edge(), BarEdge::Left);
+        assert_eq!(state.payload().primary_edge, BarEdge::Left);
     }
 }

@@ -7,6 +7,10 @@ export type ColorMode = "dark" | "light";
 export type BarEdge = "top" | "bottom" | "left" | "right";
 export type ClockDigits = "inter" | "dot";
 
+export interface MonitorBarOverride {
+  edge?: BarEdge;
+}
+
 export interface MarginConfig {
   general: {
     autostart: boolean;
@@ -21,6 +25,7 @@ export interface MarginConfig {
     modules_left: string[];
     modules_center: string[];
     modules_right: string[];
+    monitor?: Record<string, MonitorBarOverride>;
   };
   modules: {
     clock: {
@@ -35,6 +40,7 @@ export interface ConfigPayload {
   config: MarginConfig;
   user_css: string;
   error: string | null;
+  primary_edge: BarEdge;
 }
 
 const THEME_CSS_ELEMENT_ID = "margin-theme-css";
@@ -53,21 +59,32 @@ function runtimeThemeCss(config: MarginConfig): string {
   return `@layer theme { :root { --bar-h: ${config.bar.height}px; } }`;
 }
 
-export function applyConfigPayload(payload: ConfigPayload) {
+export function resolveEffectiveEdge(
+  payload: ConfigPayload,
+  monitorName: string | null,
+): BarEdge {
+  if (monitorName !== null) {
+    return payload.config.bar.monitor?.[monitorName]?.edge ?? payload.config.bar.edge;
+  }
+  return payload.primary_edge ?? payload.config.bar.edge;
+}
+
+export function applyConfigPayload(payload: ConfigPayload, effectiveEdge: BarEdge) {
   const root = document.documentElement;
   const { config } = payload;
 
   root.dataset.material = config.appearance.material;
   root.dataset.mode = config.appearance.mode;
-  root.dataset.edge = config.bar.edge;
+  root.dataset.edge = effectiveEdge;
   root.dataset.digits = config.modules.clock.digits;
 
   setStyle(THEME_CSS_ELEMENT_ID, runtimeThemeCss(config));
   setStyle(USER_CSS_ELEMENT_ID, payload.user_css);
 }
 
-export function useMarginConfig(windowLabel: "bar" | "island") {
+export function useMarginConfig(windowLabel: string, monitorName: string | null) {
   const [config, setConfig] = useState<MarginConfig | null>(null);
+  const [effectiveEdge, setEffectiveEdge] = useState<BarEdge>("top");
   const [configError, setConfigError] = useState<string | null>(null);
   const [revision, setRevision] = useState<number>(0);
 
@@ -77,8 +94,10 @@ export function useMarginConfig(windowLabel: "bar" | "island") {
 
     const handlePayload = (payload: ConfigPayload, ack: boolean) => {
       if (disposed) return;
-      applyConfigPayload(payload);
+      const edge = resolveEffectiveEdge(payload, monitorName);
+      applyConfigPayload(payload, edge);
       setConfig(payload.config);
+      setEffectiveEdge(edge);
       setConfigError(payload.error);
       setRevision(payload.revision);
       if (ack) {
@@ -113,7 +132,7 @@ export function useMarginConfig(windowLabel: "bar" | "island") {
       disposed = true;
       if (unlisten) unlisten();
     };
-  }, [windowLabel]);
+  }, [windowLabel, monitorName]);
 
-  return { config, configError, revision };
+  return { config, effectiveEdge, configError, revision };
 }

@@ -99,8 +99,10 @@ fn update_from_hwnd(hwnd: HWND) {
     }
 
     if let Some(app) = APP_HANDLE.get() {
-        if let Err(e) = app.emit_to("bar", "active-window", &next) {
-            logger::warn(format!("active_window: emit_to('bar') failed: {e}"));
+        for label in crate::appbar::bar_labels() {
+            if let Err(e) = app.emit_to(&label, "active-window", &next) {
+                logger::warn(format!("active_window: emit_to('{label}') failed: {e}"));
+            }
         }
     }
 }

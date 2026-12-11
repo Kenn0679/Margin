@@ -5,18 +5,22 @@ import { BarEdge, ClockDigits, useMarginConfig } from "./theme";
 import { splitStackedClock, useClock, useIslandDateTime } from "./modules/clock";
 import { DotMatrixText, isDotMatrixCompatible } from "./modules/dotDigits";
 
-function isIslandView(): boolean {
-  return new URLSearchParams(window.location.search).get("view") === "island";
+function getViewParams(): { isIsland: boolean; monitorName: string | null; windowLabel: string } {
+  const params = new URLSearchParams(window.location.search);
+  const isIsland = params.get("view") === "island";
+  const monitorName = params.get("monitor");
+  const windowLabel = params.get("label") || (isIsland ? "island" : "bar");
+  return { isIsland, monitorName, windowLabel };
 }
 
 function IslandView() {
-  const { config, revision } = useMarginConfig("island");
+  const { effectiveEdge, revision } = useMarginConfig("island", null);
   const pillRef = useRef<HTMLDivElement | null>(null);
   const rafRef = useRef<number | null>(null);
 
   const [expanded, setExpanded] = useState(false);
   const { shortDate, fullDate, time } = useIslandDateTime();
-  const barEdge: BarEdge = config?.bar.edge ?? "top";
+  const barEdge: BarEdge = effectiveEdge;
 
   const reportPillRect = useCallback(() => {
     const el = pillRef.current;
@@ -160,11 +164,12 @@ function IslandView() {
 }
 
 export default function App() {
-  if (isIslandView()) {
+  const { isIsland, monitorName, windowLabel } = getViewParams();
+  if (isIsland) {
     return <IslandView />;
   }
 
-  return <BarView />;
+  return <BarView windowLabel={windowLabel} monitorName={monitorName} />;
 }
 
 interface ActiveWindowPayload {
@@ -267,11 +272,17 @@ function ClockModule({
   );
 }
 
-function BarView() {
-  const { config, configError } = useMarginConfig("bar");
+function BarView({
+  windowLabel,
+  monitorName,
+}: {
+  windowLabel: string;
+  monitorName: string | null;
+}) {
+  const { config, effectiveEdge, configError } = useMarginConfig(windowLabel, monitorName);
   const activeWindow = useActiveWindow();
 
-  const edge: BarEdge = config?.bar.edge ?? "top";
+  const edge: BarEdge = effectiveEdge;
   const isSide = edge === "left" || edge === "right";
   const modulesLeft = config?.bar.modules_left ?? DEFAULT_MODULES_LEFT;
   const modulesCenter = config?.bar.modules_center ?? DEFAULT_MODULES_CENTER;

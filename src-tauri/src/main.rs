@@ -44,13 +44,15 @@ fn main() {
     logger::init("core.log");
     std::panic::set_hook(Box::new(|info| {
         logger::error(format!("PANIC: {info}"));
-        appbar::unregister();
+        appbar::unregister_all();
     }));
     logger::info(format!("margin-core starting (pid={})", std::process::id()));
 
     let (initial_cfg, config_loaded) = config::init_and_load();
     monitor::set_bar_logical_height(initial_cfg.bar.height);
-    monitor::set_bar_edge(initial_cfg.bar.edge);
+    if let Some(primary) = monitor::resolve_primary_monitor(HWND::default()) {
+        let _ = config::set_primary_monitor(Some(&primary.name));
+    }
 
     let app = match tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|_app, argv, _cwd| {
@@ -63,38 +65,27 @@ fn main() {
             get_active_window
         ])
         .setup(move |app| {
-            let Some(bar_window) = app.get_webview_window("bar") else {
-                logger::error("Failed to get 'bar' webview window");
-                return Ok(());
-            };
-
             active_window::init(app.handle().clone());
 
-            match bar_window.hwnd() {
-                Ok(raw_hwnd) => {
-                    let hwnd = HWND(raw_hwnd.0 as *mut std::ffi::c_void);
-                    focus::apply_no_activate(hwnd);
-                    appbar::register_and_install(hwnd);
-                    guard::spawn(hwnd);
-                }
-                Err(e) => {
-                    logger::error(format!("Failed to get HWND for 'bar': {e}"));
-                }
-            }
-
-            if let Some(island_window) = app.get_webview_window("island") {
+            let island_hwnd = if let Some(island_window) = app.get_webview_window("island") {
                 match island_window.hwnd() {
                     Ok(raw_hwnd) => {
-                        let hwnd = HWND(raw_hwnd.0 as *mut std::ffi::c_void);
+                        let hwnd = HWND(raw_hwnd.0);
                         island::init(app.handle().clone(), hwnd);
+                        hwnd
                     }
                     Err(e) => {
                         logger::error(format!("Failed to get HWND for 'island': {e}"));
+                        HWND::default()
                     }
                 }
             } else {
                 logger::error("Failed to get 'island' webview window");
-            }
+                HWND::default()
+            };
+
+            guard::spawn();
+            appbar::init(app.handle().clone(), island_hwnd);
 
             tray::init(app.handle(), &initial_cfg);
             // A broken config must not remove the user's autostart entry.
@@ -102,7 +93,6 @@ fn main() {
                 autostart::apply(initial_cfg.general.autostart);
             }
             config::start_watcher(app.handle().clone());
-            appbar::check_foreground();
 
             Ok(())
         })
@@ -116,9 +106,12 @@ fn main() {
     };
 
     app.run(|_app_handle, event| match event {
+        RunEvent::Ready => {
+            appbar::trigger_initial_reconcile();
+        }
         RunEvent::ExitRequested { .. } | RunEvent::Exit => {
-            logger::info("App exiting; removing AppBar");
-            appbar::unregister();
+            logger::info("App exiting; removing AppBars");
+            appbar::unregister_all();
         }
         _ => {}
     });

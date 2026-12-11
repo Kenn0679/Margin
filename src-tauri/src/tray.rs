@@ -315,7 +315,7 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
         }
         "quit" => {
             logger::info("quit requested from tray");
-            appbar::unregister();
+            appbar::unregister_all();
             app.exit(0);
         }
         _ => {}

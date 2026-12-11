@@ -41,6 +41,7 @@ struct IslandState {
     is_near: bool,
     click_through: bool,
     hovered: bool,
+    suspended: bool,
 }
 
 static ISLAND_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -63,6 +64,7 @@ static STATE: Mutex<IslandState> = Mutex::new(IslandState {
     is_near: false,
     click_through: true,
     hovered: false,
+    suspended: false,
 });
 
 /// Anchor strip that the island sits directly below.
@@ -71,7 +73,7 @@ static STATE: Mutex<IslandState> = Mutex::new(IslandState {
 /// full monitor bounds at the top of the work area (so a top-docked taskbar is not covered).
 /// Note: vertical offset (4px under a top bar, 12px otherwise) is applied inside the island UI
 /// via `.island-stage`, so `top = anchor.bottom` directly with no double gap.
-fn island_anchor(mon: monitor::PrimaryMonitorInfo, edge: BarEdge, last_bar: Option<RECT>) -> RECT {
+fn island_anchor(mon: &monitor::MonitorInfo, edge: BarEdge, last_bar: Option<RECT>) -> RECT {
     match edge {
         BarEdge::Top => last_bar.unwrap_or(RECT {
             left: mon.bounds.left,
@@ -89,7 +91,7 @@ fn island_anchor(mon: monitor::PrimaryMonitorInfo, edge: BarEdge, last_bar: Opti
 }
 
 /// Physical rect of the transparent click-through island window for a given anchor strip.
-fn island_rect(anchor: RECT, mon: monitor::PrimaryMonitorInfo) -> RECT {
+fn island_rect(anchor: RECT, mon: &monitor::MonitorInfo) -> RECT {
     let width_px = mon.scale_logical(ISLAND_LOGICAL_WIDTH);
     let height_px = mon.scale_logical(ISLAND_LOGICAL_HEIGHT);
     let center_x = anchor.left + (anchor.right - anchor.left) / 2;
@@ -104,7 +106,7 @@ fn island_rect(anchor: RECT, mon: monitor::PrimaryMonitorInfo) -> RECT {
 }
 
 fn compute_island_rect(
-    mon: monitor::PrimaryMonitorInfo,
+    mon: &monitor::MonitorInfo,
     edge: BarEdge,
     last_bar: Option<RECT>,
 ) -> RECT {
@@ -167,7 +169,8 @@ fn reposition_inner(force: bool) {
         .lock()
         .map(|g| (g.window_rect, g.dpi))
         .unwrap_or((RECT::default(), 0));
-    let new_rect = compute_island_rect(mon, monitor::bar_edge(), appbar::last_bar_rect());
+    let primary_edge = crate::config::effective_edge(&mon.name);
+    let new_rect = compute_island_rect(&mon, primary_edge, appbar::primary_bar_rect());
     if !force && new_rect == prev_rect && mon.dpi == prev_dpi {
         return;
     }
@@ -183,7 +186,7 @@ fn reposition_inner(force: bool) {
             new_rect.top,
             width_px,
             height_px,
-            appbar::show_flags(),
+            appbar::primary_show_flags(),
         )
     } {
         logger::error(format!("island::reposition: SetWindowPos failed: {e}"));
@@ -196,12 +199,20 @@ fn reposition_inner(force: bool) {
     }
 
     logger::info(format!(
-        "Island positioned: rect=({}, {}, {}, {}) size={}x{} dpi={}",
-        new_rect.left, new_rect.top, new_rect.right, new_rect.bottom, width_px, height_px, mon.dpi
+        "Island positioned: primary={} edge={} rect=({}, {}, {}, {}) size={}x{} dpi={}",
+        mon.name,
+        primary_edge.as_str(),
+        new_rect.left,
+        new_rect.top,
+        new_rect.right,
+        new_rect.bottom,
+        width_px,
+        height_px,
+        mon.dpi
     ));
 }
 
-/// Hides the island and stops cursor polling while a fullscreen app is up.
+/// Hides the island and stops cursor polling while a fullscreen app is up on the primary monitor.
 /// Showing it again is done by `reposition`; this only restarts the timer.
 pub fn set_suspended(suspend: bool) {
     let raw = ISLAND_HWND.load(Ordering::SeqCst);
@@ -209,6 +220,27 @@ pub fn set_suspended(suspend: bool) {
         return;
     }
     let hwnd = HWND(raw as *mut std::ffi::c_void);
+
+    let changed = {
+        if let Ok(mut state) = STATE.lock() {
+            if state.suspended == suspend {
+                false
+            } else {
+                state.suspended = suspend;
+                if suspend {
+                    state.is_near = false;
+                    state.hovered = false;
+                    state.click_through = true;
+                }
+                true
+            }
+        } else {
+            true
+        }
+    };
+    if !changed {
+        return;
+    }
 
     if !suspend {
         if unsafe { SetTimer(hwnd, ISLAND_TIMER_ID, POLL_FAR_MS, None) } == 0 {
@@ -220,11 +252,6 @@ pub fn set_suspended(suspend: bool) {
     unsafe {
         let _ = KillTimer(hwnd, ISLAND_TIMER_ID);
         let _ = ShowWindow(hwnd, SW_HIDE);
-    }
-    if let Ok(mut state) = STATE.lock() {
-        state.is_near = false;
-        state.hovered = false;
-        state.click_through = true;
     }
     set_click_through(hwnd, true);
     if let Some(app) = APP_HANDLE.get() {
@@ -386,7 +413,8 @@ mod tests {
     #[test]
     fn island_top_edge_matches_bar_and_fallback() {
         monitor::set_bar_logical_height(38);
-        let mon = monitor::PrimaryMonitorInfo {
+        let mon = monitor::MonitorInfo {
+            name: "DISPLAY1".to_string(),
             bounds: RECT {
                 left: 0,
                 top: 0,
@@ -400,6 +428,7 @@ mod tests {
                 bottom: 1032,
             },
             dpi: 96,
+            is_primary: true,
         };
         let bar = RECT {
             left: 48,
@@ -410,7 +439,7 @@ mod tests {
 
         // With explicit bar rect (e.g. left taskbar pushes bar.left to 48)
         assert_eq!(
-            compute_island_rect(mon, BarEdge::Top, Some(bar)),
+            compute_island_rect(&mon, BarEdge::Top, Some(bar)),
             RECT {
                 left: 744,
                 top: 38,
@@ -421,7 +450,7 @@ mod tests {
 
         // Fallback when last_bar is None
         assert_eq!(
-            compute_island_rect(mon, BarEdge::Top, None),
+            compute_island_rect(&mon, BarEdge::Top, None),
             RECT {
                 left: 720,
                 top: 38,
@@ -434,7 +463,8 @@ mod tests {
     #[test]
     fn island_non_top_edges_center_on_monitor_at_work_top() {
         // Primary monitor with a 48px top-docked taskbar and a left bar shrinking work.left.
-        let mon = monitor::PrimaryMonitorInfo {
+        let mon = monitor::MonitorInfo {
+            name: "DISPLAY1".to_string(),
             bounds: RECT {
                 left: 0,
                 top: 0,
@@ -448,6 +478,7 @@ mod tests {
                 bottom: 1080,
             },
             dpi: 96,
+            is_primary: true,
         };
         let bar_left = RECT {
             left: 0,
@@ -476,7 +507,7 @@ mod tests {
         ] {
             // Centered on mon.bounds (center_x = 960), top at work.top (48)
             assert_eq!(
-                compute_island_rect(mon, edge, bar),
+                compute_island_rect(&mon, edge, bar),
                 RECT {
                     left: 720,
                     top: 48,
@@ -490,7 +521,8 @@ mod tests {
 
     #[test]
     fn island_non_top_edge_with_negative_monitor_origin() {
-        let mon = monitor::PrimaryMonitorInfo {
+        let mon = monitor::MonitorInfo {
+            name: "DISPLAY2".to_string(),
             bounds: RECT {
                 left: -1920,
                 top: -1080,
@@ -504,9 +536,10 @@ mod tests {
                 bottom: -48,
             },
             dpi: 96,
+            is_primary: true,
         };
         assert_eq!(
-            compute_island_rect(mon, BarEdge::Right, None),
+            compute_island_rect(&mon, BarEdge::Right, None),
             RECT {
                 left: -1200,
                 top: -1080,
