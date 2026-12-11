@@ -42,6 +42,9 @@ digits = "inter"          # inter | dot
 enabled = true            # show desktop widgets on the primary monitor
 locked = false            # prevent dragging desktop widgets
 
+# When city is empty and the Weather widget is enabled, Margin detects your city once via
+# Windows location (rounded to 2 decimals, reverse-geocoded via BigDataCloud) and writes it here.
+# Set a city explicitly to override and prevent auto-detection.
 # [widgets.weather]
 # city = "Ho Chi Minh City"
 # units = "celsius"         # celsius | fahrenheit
@@ -1131,6 +1134,105 @@ pub fn save_widget_position(widget_key: &str, pos: &WidgetPosition) -> Result<()
     }
 
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WeatherCityPatchOutcome {
+    Patched(String),
+    AlreadyConfigured,
+    WidgetInactive,
+}
+
+/// Patches `[widgets.weather] city` in `raw` only when `raw` is valid, the Weather widget is
+/// active (both `[widgets] enabled` and `[widgets.weather] enabled` are true), and
+/// `[widgets.weather] city` is currently missing or blank. Preserves comments and formatting.
+pub fn patch_weather_city_if_unset_toml(
+    raw: &str,
+    city: &str,
+) -> Result<WeatherCityPatchOutcome, String> {
+    let parsed = parse_and_validate(raw)?;
+    if !parsed.widgets.is_widget_active("weather") {
+        return Ok(WeatherCityPatchOutcome::WidgetInactive);
+    }
+    if parsed.widgets.weather.configured_city().is_some() {
+        return Ok(WeatherCityPatchOutcome::AlreadyConfigured);
+    }
+    let updated = patch_toml_value(raw, "widgets.weather", "city", city)?;
+    Ok(WeatherCityPatchOutcome::Patched(updated))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveWeatherCityOutcome {
+    Written,
+    AlreadyConfigured,
+    WidgetInactive,
+    ConfigBroken,
+}
+
+/// Persists an auto-detected `[widgets.weather] city` to `config.toml` only when the config is
+/// valid, the Weather widget is active, and no city is already configured on disk. Preserves
+/// comments and formatting, suppresses the resulting file-watcher self-reload loop, and never
+/// includes the city name in returned errors.
+pub fn save_weather_city_if_unset(city: &str) -> Result<SaveWeatherCityOutcome, String> {
+    let _io_guard = config_io_lock().lock().unwrap_or_else(|p| p.into_inner());
+
+    {
+        let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+        if guard.error.is_some() {
+            return Ok(SaveWeatherCityOutcome::ConfigBroken);
+        }
+        if !guard.current.widgets.is_widget_active("weather") {
+            return Ok(SaveWeatherCityOutcome::WidgetInactive);
+        }
+        if guard.current.widgets.weather.configured_city().is_some() {
+            return Ok(SaveWeatherCityOutcome::AlreadyConfigured);
+        }
+    }
+
+    let path = config_dir().join("config.toml");
+    let raw = read_file_with_retry(&path)
+        .map_err(|e| format!("failed to read config.toml: {e}"))?;
+
+    let updated = match patch_weather_city_if_unset_toml(&raw, city) {
+        Ok(WeatherCityPatchOutcome::Patched(updated)) => updated,
+        Ok(WeatherCityPatchOutcome::AlreadyConfigured) => {
+            return Ok(SaveWeatherCityOutcome::AlreadyConfigured);
+        }
+        Ok(WeatherCityPatchOutcome::WidgetInactive) => {
+            return Ok(SaveWeatherCityOutcome::WidgetInactive);
+        }
+        Err(_) => {
+            return Ok(SaveWeatherCityOutcome::ConfigBroken);
+        }
+    };
+
+    // Record self-write BEFORE touching disk so the watcher recognizes it even if notified immediately.
+    {
+        let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+        if guard.error.is_some() {
+            return Ok(SaveWeatherCityOutcome::ConfigBroken);
+        }
+        if !guard.current.widgets.is_widget_active("weather") {
+            return Ok(SaveWeatherCityOutcome::WidgetInactive);
+        }
+        if guard.current.widgets.weather.configured_city().is_some() {
+            return Ok(SaveWeatherCityOutcome::AlreadyConfigured);
+        }
+        guard.record_self_write(updated.clone(), Instant::now());
+    }
+
+    if let Err(e) = fs::write(&path, &updated) {
+        let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+        guard.clear_self_write();
+        return Err(format!("failed to write config.toml: {e}"));
+    }
+
+    {
+        let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+        guard.current.widgets.weather.city = Some(city.to_string());
+    }
+
+    Ok(SaveWeatherCityOutcome::Written)
 }
 
 pub fn ack_applied(window: &str, revision: u64) {
@@ -2519,5 +2621,87 @@ mod tests {
             Some("Ho Chi Minh City")
         );
         assert_eq!(parsed2.widgets.weather.position(), Some(pos));
+    }
+
+    #[test]
+    fn patch_weather_city_if_unset_preserves_comments_and_never_overwrites_typed_or_broken_config() {
+        // Default config documents one-time auto-detection and patches cleanly while keeping comments.
+        assert!(DEFAULT_CONFIG_TOML.contains("Windows location"));
+        assert!(DEFAULT_CONFIG_TOML.contains("BigDataCloud"));
+        let patched_default = match patch_weather_city_if_unset_toml(
+            DEFAULT_CONFIG_TOML,
+            "Ho Chi Minh City",
+        )
+        .expect("default config should patch cleanly")
+        {
+            WeatherCityPatchOutcome::Patched(s) => s,
+            other => panic!("expected Patched, got {other:?}"),
+        };
+        assert!(patched_default.contains("# Margin configuration"));
+        assert!(patched_default.contains("Windows location"));
+        let parsed_default = parse_and_validate(&patched_default).expect("patched default valid");
+        assert_eq!(
+            parsed_default.widgets.weather.configured_city(),
+            Some("Ho Chi Minh City")
+        );
+
+        // Existing [widgets.weather] with blank city preserves inline comments and units.
+        let with_blank =
+            "# Header\n[widgets.weather]\ncity = \"   \" # auto\nunits = \"fahrenheit\" # F\n";
+        let patched_blank = match patch_weather_city_if_unset_toml(with_blank, "Hồ Chí Minh")
+            .expect("blank city should patch")
+        {
+            WeatherCityPatchOutcome::Patched(s) => s,
+            other => panic!("expected Patched, got {other:?}"),
+        };
+        assert!(patched_blank.contains("# Header"));
+        assert!(patched_blank.contains("# auto"));
+        assert!(patched_blank.contains("# F"));
+        let parsed_blank = parse_and_validate(&patched_blank).expect("patched blank valid");
+        assert_eq!(
+            parsed_blank.widgets.weather.configured_city(),
+            Some("Hồ Chí Minh")
+        );
+        assert_eq!(parsed_blank.widgets.weather.units, WeatherUnits::Fahrenheit);
+
+        // Existing [widgets.weather] without city key (and inline table) patches cleanly.
+        let inline = "[widgets]\nweather = { units = \"fahrenheit\" }\n";
+        let patched_inline = match patch_weather_city_if_unset_toml(inline, "Tokyo")
+            .expect("inline table should patch")
+        {
+            WeatherCityPatchOutcome::Patched(s) => s,
+            other => panic!("expected Patched, got {other:?}"),
+        };
+        let parsed_inline = parse_and_validate(&patched_inline).expect("patched inline valid");
+        assert_eq!(parsed_inline.widgets.weather.configured_city(), Some("Tokyo"));
+        assert_eq!(parsed_inline.widgets.weather.units, WeatherUnits::Fahrenheit);
+
+        // User-typed city is NEVER overwritten.
+        let typed = "[widgets.weather]\ncity = \"Paris\"\n";
+        assert_eq!(
+            patch_weather_city_if_unset_toml(typed, "Tokyo").expect("typed check"),
+            WeatherCityPatchOutcome::AlreadyConfigured
+        );
+
+        // Disabled master switch or disabled Weather widget skips writing.
+        assert_eq!(
+            patch_weather_city_if_unset_toml("[widgets]\nenabled = false\n", "Tokyo")
+                .expect("master off"),
+            WeatherCityPatchOutcome::WidgetInactive
+        );
+        assert_eq!(
+            patch_weather_city_if_unset_toml("[widgets.weather]\nenabled = false\n", "Tokyo")
+                .expect("weather off"),
+            WeatherCityPatchOutcome::WidgetInactive
+        );
+
+        // Broken config is NEVER overwritten.
+        assert!(patch_weather_city_if_unset_toml("[widgets\nenabled = true", "Tokyo").is_err());
+        assert!(patch_weather_city_if_unset_toml("[bar]\nheight = 999\n", "Tokyo").is_err());
+        assert!(patch_weather_city_if_unset_toml("[widgets.weather]\nunknown = 1\n", "Tokyo").is_err());
+
+        // Control chars in candidate city are rejected without leaking city text.
+        let err = patch_weather_city_if_unset_toml("", "Bad\nCity").unwrap_err();
+        assert!(!err.contains("Bad") && !err.contains("City"));
     }
 }

@@ -188,7 +188,7 @@ fn main() {
             batteries::init(app.handle().clone());
             pomodoro::init(app.handle().clone(), &initial_cfg.widgets);
             notes::init(app.handle().clone());
-            weather::init(app.handle().clone(), &initial_cfg.widgets);
+            weather::init(app.handle().clone(), &initial_cfg.widgets, config_loaded);
 
             let island_hwnd = if let Some(island_window) = app.get_webview_window("island") {
                 match island_window.hwnd() {

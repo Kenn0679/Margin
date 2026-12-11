@@ -1,11 +1,16 @@
-//! Desktop Weather widget backend (Open-Meteo over WinHTTP HTTPS).
+//! Desktop Weather widget backend (Open-Meteo over WinHTTP HTTPS, with optional one-time city
+//! detection via Windows Location + BigDataCloud reverse geocoding).
 //!
 //! Privacy & safety invariants:
-//! - Margin's ONLY network access: strictly HTTPS to `geocoding-api.open-meteo.com` and
-//!   `api.open-meteo.com`, with HTTP redirects disabled (`WINHTTP_OPTION_REDIRECT_POLICY_NEVER`).
-//! - Nothing is sent except the configured city name (to geocode) and the resulting coordinates
-//!   (to fetch current weather and today's high/low). No location detection, no telemetry.
-//! - No city configured, widget disabled, or master widgets switch off -> zero network requests.
+//! - Margin's ONLY network access: strictly HTTPS to `geocoding-api.open-meteo.com`,
+//!   `api.open-meteo.com`, and (once, when city is unset) `api.bigdatacloud.net`, with HTTP
+//!   redirects disabled (`WINHTTP_OPTION_REDIRECT_POLICY_NEVER`).
+//! - Auto-detection runs at most once per app start, only when the Weather widget is active
+//!   (master switch on and Weather enabled), config.toml is valid, and `[widgets.weather] city`
+//!   is missing or blank. Only coordinates rounded to 2 decimal places are sent to BigDataCloud;
+//!   the resolved city is verified against Open-Meteo geocoding before being written to
+//!   `config.toml`. Once a city is configured, detection never runs again.
+//! - Widget disabled or master widgets switch off -> zero location or network requests.
 //! - City names, coordinates, query URLs, and raw response text are NEVER written to logs.
 //! - Last good reading is kept in memory only (never written to disk).
 //! - Bounded WinHTTP timeouts, 64 KiB response cap, and strict sanitization of all response text.
@@ -13,13 +18,15 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 use windows::core::{w, PCWSTR};
+use windows::Devices::Geolocation::{GeolocationAccessStatus, Geolocator, PositionAccuracy};
+use windows::Foundation::{AsyncOperationCompletedHandler, AsyncStatus, IAsyncOperation, TimeSpan};
 use windows::Win32::Foundation::{GetLastError, WIN32_ERROR};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
@@ -32,13 +39,15 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
+use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 
-use crate::config::{WeatherUnits, WidgetsConfig};
+use crate::config::{self, SaveWeatherCityOutcome, WeatherUnits, WidgetsConfig};
 use crate::logger;
 use crate::widgets::WidgetId;
 
 pub const GEOCODING_HOST: &str = "geocoding-api.open-meteo.com";
 pub const FORECAST_HOST: &str = "api.open-meteo.com";
+pub const REVERSE_GEOCODE_HOST: &str = "api.bigdatacloud.net";
 
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 pub const MAX_DISPLAY_CITY_CHARS: usize = 64;
@@ -46,6 +55,12 @@ pub const MAX_DISPLAY_CITY_CHARS: usize = 64;
 pub const REFRESH_INTERVAL_MS: u64 = 30 * 60 * 1000;
 pub const RESUME_SETTLE_MS: u64 = 10 * 1000;
 const SLEEP_JUMP_THRESHOLD_MS: u64 = 60 * 1000;
+
+// Bounded timeouts for one-shot Windows Location lookup (100-ns WinRT ticks & wall-clock guards).
+const LOCATION_MAX_AGE_TICKS: i64 = 15 * 60 * 10_000_000; // 15 min cached fix is plenty for city
+const LOCATION_FIX_TIMEOUT_TICKS: i64 = 15 * 10_000_000; // 15 s WinRT position timeout
+const LOCATION_ACCESS_WAIT: Duration = Duration::from_secs(30);
+const LOCATION_FIX_WAIT: Duration = Duration::from_secs(20);
 
 // Bounded timeouts tolerant of slow links and single-address TCP SYN fallback (~21 s on Windows
 // when WINHTTP_OPTION_IPV6_FAST_FALLBACK is unavailable).
@@ -304,6 +319,42 @@ pub fn percent_encode_query_value(input: &str) -> String {
     out
 }
 
+pub fn is_allowed_host(host: &str) -> bool {
+    matches!(host, GEOCODING_HOST | FORECAST_HOST | REVERSE_GEOCODE_HOST)
+}
+
+/// Rounds a coordinate to 2 decimal places (~1.1 km precision) and normalizes `-0.0` to `0.0`.
+pub fn round_coord_2dp(value: f64) -> Option<f64> {
+    if !value.is_finite() {
+        return None;
+    }
+    let rounded = (value * 100.0).round() / 100.0;
+    Some(if rounded == 0.0 { 0.0 } else { rounded })
+}
+
+/// Validates and rounds `(latitude, longitude)` to 2 decimal places.
+pub fn round_position_2dp(latitude: f64, longitude: f64) -> Option<(f64, f64)> {
+    if !latitude.is_finite()
+        || !longitude.is_finite()
+        || !(-90.0..=90.0).contains(&latitude)
+        || !(-180.0..=180.0).contains(&longitude)
+    {
+        return None;
+    }
+    let lat = round_coord_2dp(latitude)?.clamp(-90.0, 90.0);
+    let lon = round_coord_2dp(longitude)?.clamp(-180.0, 180.0);
+    Some((lat, lon))
+}
+
+/// Builds the BigDataCloud reverse-geocode query path containing only rounded 2-decimal
+/// coordinates and `localityLanguage=en`.
+pub fn build_reverse_geocode_path(latitude: f64, longitude: f64) -> Option<String> {
+    let (lat, lon) = round_position_2dp(latitude, longitude)?;
+    Some(format!(
+        "/data/reverse-geocode-client?latitude={lat:.2}&longitude={lon:.2}&localityLanguage=en"
+    ))
+}
+
 pub fn build_geocoding_path(city: &str) -> String {
     format!(
         "/v1/search?name={}&count=1&language=en&format=json",
@@ -335,6 +386,75 @@ fn is_plausible_temperature(value: f64, units: WeatherUnits) -> bool {
         WeatherUnits::Celsius => (-120.0..=100.0).contains(&value),
         WeatherUnits::Fahrenheit => (-184.0..=212.0).contains(&value),
     }
+}
+
+#[derive(Deserialize)]
+struct ReverseGeocodeResponseDto {
+    city: Option<String>,
+    #[serde(rename = "principalSubdivision")]
+    principal_subdivision: Option<String>,
+    locality: Option<String>,
+}
+
+/// Parses an untrusted BigDataCloud reverse-geocode JSON response and returns sanitized,
+/// length-capped, deduplicated candidate names in priority order:
+/// `city`, then `principalSubdivision`, then `locality`.
+pub fn parse_reverse_geocode_candidates(bytes: &[u8]) -> Result<Vec<String>, FetchError> {
+    if bytes.is_empty() || bytes.len() > MAX_RESPONSE_BYTES {
+        return Err(if bytes.len() > MAX_RESPONSE_BYTES {
+            FetchError::ResponseTooLarge
+        } else {
+            FetchError::InvalidResponse
+        });
+    }
+
+    let text = std::str::from_utf8(bytes).map_err(|_| FetchError::InvalidResponse)?;
+    let parsed: ReverseGeocodeResponseDto =
+        serde_json::from_str(text).map_err(|_| FetchError::InvalidResponse)?;
+
+    let mut candidates: Vec<String> = Vec::with_capacity(3);
+    let mut seen_lower: Vec<String> = Vec::with_capacity(3);
+
+    for raw in [parsed.city, parsed.principal_subdivision, parsed.locality]
+        .into_iter()
+        .flatten()
+    {
+        let cleaned = sanitize_weather_text(&raw, MAX_DISPLAY_CITY_CHARS);
+        if cleaned.is_empty() {
+            continue;
+        }
+        let key = cleaned.to_lowercase();
+        if !seen_lower.contains(&key) {
+            seen_lower.push(key);
+            candidates.push(cleaned);
+        }
+    }
+
+    Ok(candidates)
+}
+
+/// Verifies reverse-geocoded candidate names against the geocoder in priority order, returning
+/// the first candidate (and its resolved coordinates) that Open-Meteo recognizes.
+/// Falls through only on `FetchError::CityNotFound`; transport/server errors abort immediately.
+pub fn resolve_first_geocodable_candidate<F>(
+    candidates: &[String],
+    mut geocode: F,
+) -> Result<(String, GeocodedCity), FetchError>
+where
+    F: FnMut(&str) -> Result<GeocodedCity, FetchError>,
+{
+    for candidate in candidates {
+        let cleaned = sanitize_weather_text(candidate, MAX_DISPLAY_CITY_CHARS);
+        if cleaned.is_empty() {
+            continue;
+        }
+        match geocode(&cleaned) {
+            Ok(location) => return Ok((cleaned, location)),
+            Err(FetchError::CityNotFound) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(FetchError::CityNotFound)
 }
 
 #[derive(Deserialize)]
@@ -693,10 +813,11 @@ struct WeatherConfigSnapshot {
     city: Option<String>,
     units: WeatherUnits,
     config_active: bool,
+    config_valid: bool,
 }
 
 impl WeatherConfigSnapshot {
-    fn from_widgets_config(cfg: &WidgetsConfig) -> Self {
+    fn from_widgets_config(cfg: &WidgetsConfig, config_valid: bool) -> Self {
         let city = cfg
             .weather
             .configured_city()
@@ -706,6 +827,7 @@ impl WeatherConfigSnapshot {
             city,
             units: cfg.weather.units,
             config_active: cfg.is_widget_active("weather"),
+            config_valid,
         }
     }
 }
@@ -715,6 +837,8 @@ impl WeatherConfigSnapshot {
 #[derive(Debug, Clone)]
 struct WeatherEngine {
     active: bool,
+    config_active: bool,
+    config_valid: bool,
     configured_city: Option<String>,
     units: WeatherUnits,
     resolved_location: Option<(String, GeocodedCity)>,
@@ -722,12 +846,17 @@ struct WeatherEngine {
     offline: bool,
     scheduler: WeatherScheduler,
     generation: u64,
+    auto_detect_attempted: bool,
+    auto_detect_in_flight: bool,
 }
 
 impl WeatherEngine {
     fn new(initial: WeatherConfigSnapshot) -> Self {
+        let already_configured = initial.config_valid && initial.city.is_some();
         Self {
             active: false,
+            config_active: initial.config_active,
+            config_valid: initial.config_valid,
             configured_city: initial.city,
             units: initial.units,
             resolved_location: None,
@@ -735,7 +864,63 @@ impl WeatherEngine {
             offline: false,
             scheduler: WeatherScheduler::new(),
             generation: 0,
+            auto_detect_attempted: already_configured,
+            auto_detect_in_flight: false,
         }
+    }
+
+    fn should_start_auto_detect(&self) -> bool {
+        self.active
+            && self.config_active
+            && self.config_valid
+            && self.configured_city.is_none()
+            && !self.auto_detect_attempted
+    }
+
+    fn begin_auto_detect(&mut self) -> bool {
+        if !self.should_start_auto_detect() {
+            return false;
+        }
+        self.auto_detect_attempted = true;
+        self.auto_detect_in_flight = true;
+        true
+    }
+
+    fn can_commit_auto_detect(&self) -> bool {
+        self.auto_detect_in_flight
+            && self.active
+            && self.config_active
+            && self.config_valid
+            && self.configured_city.is_none()
+    }
+
+    fn on_auto_detect_committed(
+        &mut self,
+        city: String,
+        location: GeocodedCity,
+        now_ms: u64,
+    ) -> bool {
+        if !self.can_commit_auto_detect() {
+            self.auto_detect_in_flight = false;
+            return false;
+        }
+        let cleaned = sanitize_weather_text(&city, MAX_DISPLAY_CITY_CHARS);
+        if cleaned.is_empty() {
+            self.auto_detect_in_flight = false;
+            return false;
+        }
+        self.auto_detect_in_flight = false;
+        self.generation = self.generation.wrapping_add(1);
+        self.configured_city = Some(cleaned.clone());
+        self.resolved_location = Some((cleaned, location));
+        self.last_good = None;
+        self.offline = false;
+        self.scheduler.on_config_changed(now_ms, self.active, true);
+        true
+    }
+
+    fn on_auto_detect_failed(&mut self) {
+        self.auto_detect_in_flight = false;
     }
 
     fn payload(&self) -> WeatherPayload {
@@ -782,6 +967,7 @@ impl WeatherEngine {
             self.scheduler
                 .on_become_active(now_ms, self.configured_city.is_some(), self.last_good.is_some());
         } else {
+            self.auto_detect_in_flight = false;
             self.scheduler.on_become_inactive();
         }
         false
@@ -790,6 +976,15 @@ impl WeatherEngine {
     fn apply_config(&mut self, next: WeatherConfigSnapshot, now_ms: u64) -> bool {
         let city_changed = self.configured_city != next.city;
         let units_changed = self.units != next.units;
+
+        self.config_active = next.config_active;
+        self.config_valid = next.config_valid;
+        if next.config_valid && next.city.is_some() {
+            self.auto_detect_attempted = true;
+        }
+        if !next.config_active || !next.config_valid || next.city.is_some() {
+            self.auto_detect_in_flight = false;
+        }
 
         // If config disabled the widget (or master switch turned off), stop fetching immediately
         // without waiting for window teardown.
@@ -921,7 +1116,7 @@ fn win32_code_from_error(err: &windows::core::Error) -> u32 {
 }
 
 fn winhttp_https_get(host: &str, path_and_query: &str) -> Result<Vec<u8>, FetchError> {
-    if host != GEOCODING_HOST && host != FORECAST_HOST {
+    if !is_allowed_host(host) {
         return Err(FetchError::DisallowedHost);
     }
 
@@ -1136,6 +1331,189 @@ fn fetch_open_meteo(
     Ok((location, forecast))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoDetectError {
+    PermissionDenied,
+    PermissionUnspecified,
+    LocationTimedOut,
+    LocationCancelled,
+    LocationApi(u32),
+    InvalidCoordinates,
+    ReverseGeocode(FetchError),
+    GeocodeVerify(FetchError),
+}
+
+impl AutoDetectError {
+    /// Safe log tag that never includes coordinates, city names, URLs, or response content.
+    fn log_label(self) -> String {
+        match self {
+            Self::PermissionDenied => "location permission denied".to_string(),
+            Self::PermissionUnspecified => "location permission unspecified".to_string(),
+            Self::LocationTimedOut => "location lookup timed out".to_string(),
+            Self::LocationCancelled => "location lookup cancelled".to_string(),
+            Self::LocationApi(code) => format!("windows location API error (0x{code:08x})"),
+            Self::InvalidCoordinates => "invalid coordinates from location API".to_string(),
+            Self::ReverseGeocode(err) => format!("reverse geocode: {}", err.log_label()),
+            Self::GeocodeVerify(err) => format!("open-meteo verify: {}", err.log_label()),
+        }
+    }
+}
+
+struct RoMtaGuard {
+    initialized: bool,
+}
+
+impl RoMtaGuard {
+    fn init() -> Self {
+        match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
+            Ok(()) => Self { initialized: true },
+            Err(_) => Self { initialized: false },
+        }
+    }
+}
+
+impl Drop for RoMtaGuard {
+    fn drop(&mut self) {
+        if self.initialized {
+            unsafe {
+                RoUninitialize();
+            }
+        }
+    }
+}
+
+fn is_detect_cancelled(cancel: &AtomicBool) -> bool {
+    SHUTTING_DOWN.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst)
+}
+
+fn await_winrt_op<T>(
+    op: &IAsyncOperation<T>,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<T, AutoDetectError>
+where
+    T: windows::core::RuntimeType + 'static,
+{
+    let (tx, rx) = mpsc::channel::<AsyncStatus>();
+    let handler = AsyncOperationCompletedHandler::new(move |_op, status| {
+        let _ = tx.send(status);
+        Ok(())
+    });
+    op.SetCompleted(&handler)
+        .map_err(|e| AutoDetectError::LocationApi(e.code().0 as u32))?;
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if is_detect_cancelled(cancel) {
+            let _ = op.Cancel();
+            return Err(AutoDetectError::LocationCancelled);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let _ = op.Cancel();
+            return Err(AutoDetectError::LocationTimedOut);
+        }
+        let slice = remaining.min(Duration::from_millis(200));
+        match rx.recv_timeout(slice) {
+            Ok(AsyncStatus::Completed) => {
+                return op
+                    .GetResults()
+                    .map_err(|e| AutoDetectError::LocationApi(e.code().0 as u32));
+            }
+            Ok(AsyncStatus::Canceled) => return Err(AutoDetectError::LocationCancelled),
+            Ok(AsyncStatus::Error) => {
+                let code = op.ErrorCode().map(|hr| hr.0 as u32).unwrap_or(0);
+                return Err(AutoDetectError::LocationApi(code));
+            }
+            Ok(_) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(AutoDetectError::LocationCancelled);
+            }
+        }
+    }
+}
+
+/// Queries Windows Location once via WinRT `Windows.Devices.Geolocation`, respecting the
+/// permission result and returning coordinates already rounded to 2 decimal places.
+fn detect_windows_position(cancel: &AtomicBool) -> Result<(f64, f64), AutoDetectError> {
+    let _ro = RoMtaGuard::init();
+
+    let access_op = Geolocator::RequestAccessAsync()
+        .map_err(|e| AutoDetectError::LocationApi(e.code().0 as u32))?;
+    let status = await_winrt_op(&access_op, LOCATION_ACCESS_WAIT, cancel)?;
+
+    match status {
+        GeolocationAccessStatus::Allowed => {}
+        GeolocationAccessStatus::Denied => return Err(AutoDetectError::PermissionDenied),
+        _ => return Err(AutoDetectError::PermissionUnspecified),
+    }
+
+    if is_detect_cancelled(cancel) {
+        return Err(AutoDetectError::LocationCancelled);
+    }
+
+    let locator = Geolocator::new().map_err(|e| AutoDetectError::LocationApi(e.code().0 as u32))?;
+    let _ = locator.SetDesiredAccuracy(PositionAccuracy::Default);
+
+    let pos_op = locator
+        .GetGeopositionAsyncWithAgeAndTimeout(
+            TimeSpan {
+                Duration: LOCATION_MAX_AGE_TICKS,
+            },
+            TimeSpan {
+                Duration: LOCATION_FIX_TIMEOUT_TICKS,
+            },
+        )
+        .map_err(|e| AutoDetectError::LocationApi(e.code().0 as u32))?;
+    let geoposition = await_winrt_op(&pos_op, LOCATION_FIX_WAIT, cancel)?;
+
+    let point = geoposition
+        .Coordinate()
+        .and_then(|c| c.Point())
+        .and_then(|p| p.Position())
+        .map_err(|e| AutoDetectError::LocationApi(e.code().0 as u32))?;
+
+    round_position_2dp(point.Latitude, point.Longitude).ok_or(AutoDetectError::InvalidCoordinates)
+}
+
+fn run_auto_detect_once(cancel: &AtomicBool) -> Result<(String, GeocodedCity), AutoDetectError> {
+    if is_detect_cancelled(cancel) {
+        return Err(AutoDetectError::LocationCancelled);
+    }
+
+    let (lat, lon) = detect_windows_position(cancel)?;
+    if is_detect_cancelled(cancel) {
+        return Err(AutoDetectError::LocationCancelled);
+    }
+
+    let path = build_reverse_geocode_path(lat, lon).ok_or(AutoDetectError::InvalidCoordinates)?;
+    let body = winhttp_https_get(REVERSE_GEOCODE_HOST, &path)
+        .map_err(AutoDetectError::ReverseGeocode)?;
+    if is_detect_cancelled(cancel) {
+        return Err(AutoDetectError::LocationCancelled);
+    }
+
+    let candidates =
+        parse_reverse_geocode_candidates(&body).map_err(AutoDetectError::ReverseGeocode)?;
+
+    resolve_first_geocodable_candidate(&candidates, |candidate| {
+        if is_detect_cancelled(cancel) {
+            return Err(FetchError::DisallowedHost);
+        }
+        let geocode_path = build_geocoding_path(candidate);
+        let geocode_body = winhttp_https_get(GEOCODING_HOST, &geocode_path)?;
+        parse_geocoding_response(&geocode_body, candidate)
+    })
+    .map_err(|err| {
+        if is_detect_cancelled(cancel) {
+            AutoDetectError::LocationCancelled
+        } else {
+            AutoDetectError::GeocodeVerify(err)
+        }
+    })
+}
+
 fn now_tick_ms() -> u64 {
     unsafe { GetTickCount64() }
 }
@@ -1148,6 +1526,7 @@ fn local_hhmm() -> String {
 enum WeatherCmd {
     SetActive(bool),
     ApplyConfig(WeatherConfigSnapshot),
+    AutoDetectFinished(Result<(String, GeocodedCity), AutoDetectError>),
     SystemResumed,
     Shutdown,
 }
@@ -1160,8 +1539,8 @@ fn latest_lock() -> &'static Mutex<WeatherPayload> {
     LATEST.get_or_init(|| Mutex::new(WeatherPayload::default()))
 }
 
-pub fn init(app: AppHandle, initial_cfg: &WidgetsConfig) {
-    let snapshot = WeatherConfigSnapshot::from_widgets_config(initial_cfg);
+pub fn init(app: AppHandle, initial_cfg: &WidgetsConfig, config_valid: bool) {
+    let snapshot = WeatherConfigSnapshot::from_widgets_config(initial_cfg, config_valid);
     let initial_engine = WeatherEngine::new(snapshot);
     {
         let mut guard = latest_lock().lock().unwrap_or_else(|p| p.into_inner());
@@ -1169,13 +1548,14 @@ pub fn init(app: AppHandle, initial_cfg: &WidgetsConfig) {
     }
 
     let (tx, rx) = mpsc::channel::<WeatherCmd>();
+    let worker_tx = tx.clone();
     if CMD_TX.set(tx).is_err() {
         return;
     }
 
     if let Err(e) = thread::Builder::new()
         .name("margin-weather".to_string())
-        .spawn(move || run_worker(app, rx, initial_engine))
+        .spawn(move || run_worker(app, worker_tx, rx, initial_engine))
     {
         logger::error(format!("weather: failed to spawn worker thread: {e}"));
     }
@@ -1196,7 +1576,7 @@ pub fn apply_config(cfg: &WidgetsConfig) {
     }
     if let Some(tx) = CMD_TX.get() {
         let _ = tx.send(WeatherCmd::ApplyConfig(
-            WeatherConfigSnapshot::from_widgets_config(cfg),
+            WeatherConfigSnapshot::from_widgets_config(cfg, true),
         ));
     }
 }
@@ -1243,10 +1623,19 @@ fn publish_and_emit(app: &AppHandle, payload: WeatherPayload) {
     }
 }
 
-fn apply_cmd(engine: &mut WeatherEngine, cmd: WeatherCmd, now_ms: u64) -> (bool, bool) {
+fn apply_cmd(
+    engine: &mut WeatherEngine,
+    cmd: WeatherCmd,
+    now_ms: u64,
+    pending_detect: &mut Option<Result<(String, GeocodedCity), AutoDetectError>>,
+) -> (bool, bool) {
     match cmd {
         WeatherCmd::SetActive(active) => (engine.set_active(active, now_ms), false),
         WeatherCmd::ApplyConfig(snapshot) => (engine.apply_config(snapshot, now_ms), false),
+        WeatherCmd::AutoDetectFinished(res) => {
+            *pending_detect = Some(res);
+            (false, false)
+        }
         WeatherCmd::SystemResumed => {
             engine.on_resume(now_ms);
             (false, false)
@@ -1255,30 +1644,139 @@ fn apply_cmd(engine: &mut WeatherEngine, cmd: WeatherCmd, now_ms: u64) -> (bool,
     }
 }
 
-fn run_worker(app: AppHandle, rx: mpsc::Receiver<WeatherCmd>, mut engine: WeatherEngine) {
+fn sync_auto_detect_cancel(engine: &WeatherEngine, cancel_slot: &mut Option<Arc<AtomicBool>>) {
+    if !engine.auto_detect_in_flight {
+        if let Some(flag) = cancel_slot.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+fn handle_auto_detect_result(
+    engine: &mut WeatherEngine,
+    result: Result<(String, GeocodedCity), AutoDetectError>,
+    now_ms: u64,
+) -> bool {
+    if !engine.can_commit_auto_detect() {
+        engine.on_auto_detect_failed();
+        return false;
+    }
+
+    match result {
+        Ok((city, location)) => match config::save_weather_city_if_unset(&city) {
+            Ok(SaveWeatherCityOutcome::Written) => {
+                logger::info("weather: auto-detected city saved to config.toml");
+                engine.on_auto_detect_committed(city, location, now_ms)
+            }
+            Ok(SaveWeatherCityOutcome::AlreadyConfigured) => {
+                logger::info("weather: skipped auto-detected city (city already configured)");
+                engine.on_auto_detect_failed();
+                false
+            }
+            Ok(SaveWeatherCityOutcome::WidgetInactive) => {
+                engine.on_auto_detect_failed();
+                false
+            }
+            Ok(SaveWeatherCityOutcome::ConfigBroken) => {
+                logger::warn("weather: skipped saving auto-detected city (config.toml is invalid)");
+                engine.on_auto_detect_failed();
+                false
+            }
+            Err(err) => {
+                logger::warn(format!(
+                    "weather: failed to save auto-detected city ({err})"
+                ));
+                engine.on_auto_detect_failed();
+                false
+            }
+        },
+        Err(AutoDetectError::LocationCancelled) => {
+            engine.on_auto_detect_failed();
+            false
+        }
+        Err(err @ (AutoDetectError::PermissionDenied | AutoDetectError::PermissionUnspecified)) => {
+            logger::info(format!(
+                "weather: city auto-detection skipped ({})",
+                err.log_label()
+            ));
+            engine.on_auto_detect_failed();
+            false
+        }
+        Err(err) => {
+            logger::warn(format!(
+                "weather: city auto-detection failed ({})",
+                err.log_label()
+            ));
+            engine.on_auto_detect_failed();
+            false
+        }
+    }
+}
+
+fn run_worker(
+    app: AppHandle,
+    worker_tx: mpsc::Sender<WeatherCmd>,
+    rx: mpsc::Receiver<WeatherCmd>,
+    mut engine: WeatherEngine,
+) {
     logger::info("weather: worker started");
+
+    let mut auto_detect_cancel: Option<Arc<AtomicBool>> = None;
+    let mut pending_detect: Option<Result<(String, GeocodedCity), AutoDetectError>> = None;
 
     loop {
         if SHUTTING_DOWN.load(Ordering::SeqCst) {
             break;
         }
 
-        // Drain any already-queued commands before deciding whether to fetch or sleep.
+        // Drain any already-queued commands before deciding whether to detect, fetch, or sleep.
         let mut payload_dirty = false;
         let mut stop = false;
         while let Ok(cmd) = rx.try_recv() {
-            let (dirty, should_stop) = apply_cmd(&mut engine, cmd, now_tick_ms());
+            let (dirty, should_stop) =
+                apply_cmd(&mut engine, cmd, now_tick_ms(), &mut pending_detect);
             payload_dirty |= dirty;
             if should_stop {
                 stop = true;
                 break;
             }
         }
+        sync_auto_detect_cancel(&engine, &mut auto_detect_cancel);
+        if stop || SHUTTING_DOWN.load(Ordering::SeqCst) {
+            break;
+        }
+
+        // Process any completed auto-detection AFTER applying all queued config/active updates
+        // so user edits or widget disables always supersede an in-flight detection.
+        if let Some(detect_res) = pending_detect.take() {
+            auto_detect_cancel = None;
+            if handle_auto_detect_result(&mut engine, detect_res, now_tick_ms()) {
+                payload_dirty = true;
+            }
+        }
+
         if payload_dirty {
             publish_and_emit(&app, engine.payload());
         }
-        if stop || SHUTTING_DOWN.load(Ordering::SeqCst) {
-            break;
+
+        if engine.begin_auto_detect() {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_for_thread = Arc::clone(&cancel);
+            let tx_for_thread = worker_tx.clone();
+            match thread::Builder::new()
+                .name("margin-weather-locate".to_string())
+                .spawn(move || {
+                    let result = run_auto_detect_once(&cancel_for_thread);
+                    let _ = tx_for_thread.send(WeatherCmd::AutoDetectFinished(result));
+                }) {
+                Ok(_) => {
+                    auto_detect_cancel = Some(cancel);
+                }
+                Err(e) => {
+                    engine.on_auto_detect_failed();
+                    logger::warn(format!("weather: failed to spawn city detection thread: {e}"));
+                }
+            }
         }
 
         let now = now_tick_ms();
@@ -1297,13 +1795,15 @@ fn run_worker(app: AppHandle, rx: mpsc::Receiver<WeatherCmd>, mut engine: Weathe
             // so a disable or city/units change supersedes the in-flight response cleanly.
             let mut post_dirty = false;
             while let Ok(cmd) = rx.try_recv() {
-                let (dirty, should_stop) = apply_cmd(&mut engine, cmd, now_tick_ms());
+                let (dirty, should_stop) =
+                    apply_cmd(&mut engine, cmd, now_tick_ms(), &mut pending_detect);
                 post_dirty |= dirty;
                 if should_stop {
                     stop = true;
                     break;
                 }
             }
+            sync_auto_detect_cancel(&engine, &mut auto_detect_cancel);
             if stop || SHUTTING_DOWN.load(Ordering::SeqCst) {
                 break;
             }
@@ -1356,7 +1856,9 @@ fn run_worker(app: AppHandle, rx: mpsc::Receiver<WeatherCmd>, mut engine: Weathe
         match wait_opt {
             None => match rx.recv() {
                 Ok(cmd) => {
-                    let (dirty, should_stop) = apply_cmd(&mut engine, cmd, now_tick_ms());
+                    let (dirty, should_stop) =
+                        apply_cmd(&mut engine, cmd, now_tick_ms(), &mut pending_detect);
+                    sync_auto_detect_cancel(&engine, &mut auto_detect_cancel);
                     if dirty {
                         publish_and_emit(&app, engine.payload());
                     }
@@ -1371,7 +1873,9 @@ fn run_worker(app: AppHandle, rx: mpsc::Receiver<WeatherCmd>, mut engine: Weathe
                 let before_inst = Instant::now();
                 match rx.recv_timeout(wait) {
                     Ok(cmd) => {
-                        let (dirty, should_stop) = apply_cmd(&mut engine, cmd, now_tick_ms());
+                        let (dirty, should_stop) =
+                            apply_cmd(&mut engine, cmd, now_tick_ms(), &mut pending_detect);
+                        sync_auto_detect_cancel(&engine, &mut auto_detect_cancel);
                         if dirty {
                             publish_and_emit(&app, engine.payload());
                         }
@@ -1397,6 +1901,9 @@ fn run_worker(app: AppHandle, rx: mpsc::Receiver<WeatherCmd>, mut engine: Weathe
         }
     }
 
+    if let Some(flag) = auto_detect_cancel.take() {
+        flag.store(true, Ordering::SeqCst);
+    }
     logger::info("weather: worker stopped");
 }
 
@@ -1705,6 +2212,7 @@ mod tests {
             city: None,
             units: WeatherUnits::Celsius,
             config_active: true,
+            config_valid: true,
         });
         assert_eq!(engine.payload().status, WeatherStatus::NoCity);
 
@@ -1718,6 +2226,7 @@ mod tests {
                 city: Some("Ho Chi Minh City".to_string()),
                 units: WeatherUnits::Celsius,
                 config_active: true,
+                config_valid: true,
             },
             2_000
         ));
@@ -1792,6 +2301,7 @@ mod tests {
                 city: Some("Ho Chi Minh City".to_string()),
                 units: WeatherUnits::Fahrenheit,
                 config_active: true,
+                config_valid: true,
             },
             40_000 + REFRESH_INTERVAL_MS
         ));
@@ -1825,6 +2335,7 @@ mod tests {
                 city: Some("Tokyo".to_string()),
                 units: WeatherUnits::Fahrenheit,
                 config_active: true,
+                config_valid: true,
             },
             50_000 + REFRESH_INTERVAL_MS
         ));
@@ -1838,6 +2349,7 @@ mod tests {
                 city: Some("Tokyo".to_string()),
                 units: WeatherUnits::Fahrenheit,
                 config_active: false,
+                config_valid: true,
             },
             51_000 + REFRESH_INTERVAL_MS,
         );
@@ -1851,11 +2363,406 @@ mod tests {
                 city: None,
                 units: WeatherUnits::Fahrenheit,
                 config_active: true,
+                config_valid: true,
             },
             53_000 + REFRESH_INTERVAL_MS
         ));
         assert_eq!(engine.payload().status, WeatherStatus::NoCity);
         assert_eq!(engine.scheduler.next_due_ms(), None);
+    }
+
+    #[test]
+    fn host_allowlist_coordinate_rounding_and_reverse_geocode_url_are_strict() {
+        assert!(is_allowed_host(GEOCODING_HOST));
+        assert!(is_allowed_host(FORECAST_HOST));
+        assert!(is_allowed_host(REVERSE_GEOCODE_HOST));
+        for disallowed in [
+            "example.com",
+            "bigdatacloud.net",
+            "https://api.bigdatacloud.net",
+            "api.bigdatacloud.net:443",
+            "",
+        ] {
+            assert!(
+                !is_allowed_host(disallowed),
+                "disallowed host must be rejected: {disallowed}"
+            );
+        }
+
+        assert_eq!(round_position_2dp(10.82302, 106.62965), Some((10.82, 106.63)));
+        assert_eq!(round_position_2dp(37.7749, -122.4194), Some((37.77, -122.42)));
+        assert_eq!(round_position_2dp(-90.0, 180.0), Some((-90.0, 180.0)));
+        // Negative tiny values round to +0.0 so query strings never emit "-0.00".
+        let (zero_lat, zero_lon) = round_position_2dp(-0.001, -0.004).expect("near-zero valid");
+        assert!(zero_lat == 0.0 && !zero_lat.is_sign_negative());
+        assert!(zero_lon == 0.0 && !zero_lon.is_sign_negative());
+        assert_eq!(
+            build_reverse_geocode_path(-0.001, -0.004).as_deref(),
+            Some("/data/reverse-geocode-client?latitude=0.00&longitude=0.00&localityLanguage=en")
+        );
+        assert_eq!(
+            build_reverse_geocode_path(10.82302, 106.62965).as_deref(),
+            Some("/data/reverse-geocode-client?latitude=10.82&longitude=106.63&localityLanguage=en")
+        );
+
+        for (lat, lon) in [
+            (f64::NAN, 0.0),
+            (0.0, f64::INFINITY),
+            (90.01, 0.0),
+            (-90.01, 0.0),
+            (0.0, 180.01),
+            (0.0, -180.01),
+        ] {
+            assert_eq!(round_position_2dp(lat, lon), None);
+            assert_eq!(build_reverse_geocode_path(lat, lon), None);
+        }
+    }
+
+    #[test]
+    fn reverse_geocode_parser_orders_sanitizes_deduplicates_and_bounds_untrusted_text() {
+        let full = br#"{
+            "latitude": 37.42,
+            "longitude": -122.08,
+            "countryName": "United States",
+            "principalSubdivision": "California",
+            "city": "Mountain View",
+            "locality": "Googleplex"
+        }"#;
+        assert_eq!(
+            parse_reverse_geocode_candidates(full).expect("valid full response"),
+            vec!["Mountain View", "California", "Googleplex"]
+        );
+
+        // Missing/blank city falls back to principalSubdivision then locality.
+        let no_city = br#"{
+            "city": "   ",
+            "principalSubdivision": "Hanoi",
+            "locality": "Ba Dinh"
+        }"#;
+        assert_eq!(
+            parse_reverse_geocode_candidates(no_city).expect("blank city fallback"),
+            vec!["Hanoi", "Ba Dinh"]
+        );
+
+        // Only locality present.
+        let only_locality = br#"{
+            "city": "",
+            "principalSubdivision": null,
+            "locality": "Da Nang"
+        }"#;
+        assert_eq!(
+            parse_reverse_geocode_candidates(only_locality).expect("locality fallback"),
+            vec!["Da Nang"]
+        );
+
+        // Case-insensitive deduplication preserves priority order and first casing.
+        let dupes = br#"{
+            "city": "Ho Chi Minh City",
+            "principalSubdivision": "ho chi minh city",
+            "locality": "HO CHI MINH CITY"
+        }"#;
+        assert_eq!(
+            parse_reverse_geocode_candidates(dupes).expect("dedup"),
+            vec!["Ho Chi Minh City"]
+        );
+
+        // Untrusted response text: control chars, bidi overrides, zero-width chars, excessive length.
+        let hostile = format!(
+            r#"{{"city":" \u202EBad\n\t\u200BCity {} ","principalSubdivision":"\u0007\u200F","locality":"Safe\r\nTown"}}"#,
+            "Z".repeat(120)
+        );
+        let cleaned =
+            parse_reverse_geocode_candidates(hostile.as_bytes()).expect("hostile sanitized");
+        assert_eq!(cleaned.len(), 2);
+        assert!(cleaned[0].starts_with("Bad City "));
+        assert!(!cleaned[0].contains('\u{202E}'));
+        assert!(!cleaned[0].contains('\u{200B}'));
+        assert!(!cleaned[0].contains('\n'));
+        assert!(cleaned[0].chars().count() <= MAX_DISPLAY_CITY_CHARS);
+        assert_eq!(cleaned[1], "Safe Town");
+
+        // All empty fields -> empty list.
+        assert_eq!(
+            parse_reverse_geocode_candidates(br#"{"city":"","locality":""}"#)
+                .expect("empty fields"),
+            Vec::<String>::new()
+        );
+
+        // Invalid UTF-8, empty body, malformed JSON, wrong field type, oversized body.
+        assert_eq!(
+            parse_reverse_geocode_candidates(b""),
+            Err(FetchError::InvalidResponse)
+        );
+        assert_eq!(
+            parse_reverse_geocode_candidates(&[0xFF, 0xFE]),
+            Err(FetchError::InvalidResponse)
+        );
+        assert_eq!(
+            parse_reverse_geocode_candidates(b"{not json"),
+            Err(FetchError::InvalidResponse)
+        );
+        assert_eq!(
+            parse_reverse_geocode_candidates(br#"{"city":12345}"#),
+            Err(FetchError::InvalidResponse)
+        );
+        let huge = vec![b' '; MAX_RESPONSE_BYTES + 1];
+        assert_eq!(
+            parse_reverse_geocode_candidates(&huge),
+            Err(FetchError::ResponseTooLarge)
+        );
+    }
+
+    #[test]
+    fn resolve_first_geocodable_candidate_falls_back_on_not_found_and_stops_on_network_error() {
+        let candidates = vec![
+            "Obscure Ward".to_string(),
+            "Ho Chi Minh City".to_string(),
+            "District 1".to_string(),
+        ];
+
+        // First choice fails with CityNotFound -> falls back to second choice and stops before third.
+        let mut queried = Vec::new();
+        let (chosen, loc) = resolve_first_geocodable_candidate(&candidates, |name| {
+            queried.push(name.to_string());
+            if name == "Ho Chi Minh City" {
+                Ok(GeocodedCity {
+                    name: "Ho Chi Minh City".to_string(),
+                    latitude: 10.823,
+                    longitude: 106.630,
+                })
+            } else {
+                Err(FetchError::CityNotFound)
+            }
+        })
+        .expect("second candidate should resolve");
+        assert_eq!(chosen, "Ho Chi Minh City");
+        assert_eq!(loc.name, "Ho Chi Minh City");
+        assert_eq!(queried, vec!["Obscure Ward", "Ho Chi Minh City"]);
+
+        // First and second fail -> third resolves.
+        let mut queried_all = Vec::new();
+        let (chosen3, _) = resolve_first_geocodable_candidate(&candidates, |name| {
+            queried_all.push(name.to_string());
+            if name == "District 1" {
+                Ok(GeocodedCity {
+                    name: "District 1".to_string(),
+                    latitude: 10.77,
+                    longitude: 106.70,
+                })
+            } else {
+                Err(FetchError::CityNotFound)
+            }
+        })
+        .expect("third candidate should resolve");
+        assert_eq!(chosen3, "District 1");
+        assert_eq!(
+            queried_all,
+            vec!["Obscure Ward", "Ho Chi Minh City", "District 1"]
+        );
+
+        // None resolve -> CityNotFound.
+        assert_eq!(
+            resolve_first_geocodable_candidate(&candidates, |_| Err(FetchError::CityNotFound)),
+            Err(FetchError::CityNotFound)
+        );
+        assert_eq!(
+            resolve_first_geocodable_candidate(&[], |_| unreachable!()),
+            Err(FetchError::CityNotFound)
+        );
+
+        // Transport/HTTP failure aborts immediately instead of retrying remaining candidates.
+        let mut attempts = 0usize;
+        let net_err = FetchError::Network {
+            step: WinHttpStep::SendRequest,
+            code: 12002,
+        };
+        assert_eq!(
+            resolve_first_geocodable_candidate(&candidates, |_| {
+                attempts += 1;
+                Err(net_err)
+            }),
+            Err(net_err)
+        );
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn auto_detect_state_machine_enforces_once_per_start_typed_city_priority_and_gates() {
+        let sample_loc = GeocodedCity {
+            name: "Ho Chi Minh City".to_string(),
+            latitude: 10.823,
+            longitude: 106.630,
+        };
+
+        // 1. City already configured at startup -> never detects, even if cleared later in same run.
+        let mut preconfigured = WeatherEngine::new(WeatherConfigSnapshot {
+            city: Some("Tokyo".to_string()),
+            units: WeatherUnits::Celsius,
+            config_active: true,
+            config_valid: true,
+        });
+        preconfigured.set_active(true, 1_000);
+        assert!(!preconfigured.should_start_auto_detect());
+        assert!(!preconfigured.begin_auto_detect());
+        preconfigured.apply_config(
+            WeatherConfigSnapshot {
+                city: None,
+                units: WeatherUnits::Celsius,
+                config_active: true,
+                config_valid: true,
+            },
+            2_000,
+        );
+        assert!(!preconfigured.should_start_auto_detect());
+
+        // 2. Broken config at startup -> never detects until a valid config without city loads.
+        let mut broken = WeatherEngine::new(WeatherConfigSnapshot {
+            city: None,
+            units: WeatherUnits::Celsius,
+            config_active: true,
+            config_valid: false,
+        });
+        broken.set_active(true, 1_000);
+        assert!(!broken.should_start_auto_detect());
+        // Fixing config with a city disables detection permanently.
+        broken.apply_config(
+            WeatherConfigSnapshot {
+                city: Some("Paris".to_string()),
+                units: WeatherUnits::Celsius,
+                config_active: true,
+                config_valid: true,
+            },
+            2_000,
+        );
+        assert!(!broken.should_start_auto_detect());
+
+        // Fixing broken startup config without city allows one-time detection.
+        let mut broken_then_empty = WeatherEngine::new(WeatherConfigSnapshot {
+            city: None,
+            units: WeatherUnits::Celsius,
+            config_active: true,
+            config_valid: false,
+        });
+        broken_then_empty.set_active(true, 1_000);
+        assert!(!broken_then_empty.should_start_auto_detect());
+        broken_then_empty.apply_config(
+            WeatherConfigSnapshot {
+                city: None,
+                units: WeatherUnits::Celsius,
+                config_active: true,
+                config_valid: true,
+            },
+            2_000,
+        );
+        assert!(broken_then_empty.should_start_auto_detect());
+
+        // 3. Disabled at startup -> no detection until enabled; failure does not retry on toggle.
+        let mut deferred = WeatherEngine::new(WeatherConfigSnapshot {
+            city: None,
+            units: WeatherUnits::Celsius,
+            config_active: false,
+            config_valid: true,
+        });
+        assert!(!deferred.should_start_auto_detect());
+        deferred.apply_config(
+            WeatherConfigSnapshot {
+                city: None,
+                units: WeatherUnits::Celsius,
+                config_active: true,
+                config_valid: true,
+            },
+            1_000,
+        );
+        assert!(!deferred.should_start_auto_detect()); // window not active yet
+        deferred.set_active(true, 1_500);
+        assert!(deferred.should_start_auto_detect());
+        assert!(deferred.begin_auto_detect());
+        assert!(!deferred.begin_auto_detect()); // already in flight / attempted
+        deferred.on_auto_detect_failed();
+        assert_eq!(deferred.payload().status, WeatherStatus::NoCity);
+        assert_eq!(deferred.scheduler.next_due_ms(), None);
+        // Toggling off and back on must NOT retry detection until next app start.
+        deferred.set_active(false, 2_000);
+        deferred.set_active(true, 3_000);
+        assert!(!deferred.should_start_auto_detect());
+        assert!(!deferred.begin_auto_detect());
+
+        // 4. Successful auto-detect transitions NoCity -> Loading, caches geocoded coords, schedules fetch.
+        let mut success = WeatherEngine::new(WeatherConfigSnapshot {
+            city: None,
+            units: WeatherUnits::Celsius,
+            config_active: true,
+            config_valid: true,
+        });
+        success.set_active(true, 1_000);
+        assert!(success.begin_auto_detect());
+        // Units change while detection is in flight does not cancel detection.
+        success.apply_config(
+            WeatherConfigSnapshot {
+                city: None,
+                units: WeatherUnits::Fahrenheit,
+                config_active: true,
+                config_valid: true,
+            },
+            1_500,
+        );
+        assert!(success.can_commit_auto_detect());
+        assert!(success.on_auto_detect_committed(
+            "Ho Chi Minh City".to_string(),
+            sample_loc.clone(),
+            2_000
+        ));
+        let p = success.payload();
+        assert_eq!(p.status, WeatherStatus::Loading);
+        assert_eq!(p.configured_city.as_deref(), Some("Ho Chi Minh City"));
+        assert_eq!(p.units, WeatherUnits::Fahrenheit);
+        assert_eq!(success.cached_location_for_current_city(), Some(sample_loc.clone()));
+        assert!(success.scheduler.is_due(2_000));
+
+        // 5. User types a city while detection is in flight -> typed city always wins.
+        let mut race = WeatherEngine::new(WeatherConfigSnapshot {
+            city: None,
+            units: WeatherUnits::Celsius,
+            config_active: true,
+            config_valid: true,
+        });
+        race.set_active(true, 1_000);
+        assert!(race.begin_auto_detect());
+        race.apply_config(
+            WeatherConfigSnapshot {
+                city: Some("London".to_string()),
+                units: WeatherUnits::Celsius,
+                config_active: true,
+                config_valid: true,
+            },
+            1_500,
+        );
+        assert!(!race.can_commit_auto_detect());
+        assert!(!race.on_auto_detect_committed(
+            "Ho Chi Minh City".to_string(),
+            sample_loc,
+            2_000
+        ));
+        assert_eq!(race.payload().configured_city.as_deref(), Some("London"));
+    }
+
+    #[test]
+    fn auto_detect_error_log_labels_omit_sensitive_data() {
+        for err in [
+            AutoDetectError::PermissionDenied,
+            AutoDetectError::PermissionUnspecified,
+            AutoDetectError::LocationTimedOut,
+            AutoDetectError::LocationCancelled,
+            AutoDetectError::LocationApi(0x8007_0490),
+            AutoDetectError::InvalidCoordinates,
+            AutoDetectError::ReverseGeocode(FetchError::HttpStatus(402)),
+            AutoDetectError::GeocodeVerify(FetchError::CityNotFound),
+        ] {
+            let label = err.log_label();
+            assert!(!label.is_empty());
+            assert!(!label.contains("http://") && !label.contains("https://"));
+            assert!(!label.contains("bigdatacloud"));
+        }
     }
 
     #[test]
