@@ -55,6 +55,7 @@ Glass note: WebView2 `backdrop-filter` does not blur the desktop behind a transp
   - Focus timer: label "Focus", "Break" or "Long break" 13px muted with the round ("2 of 4") at the right; time MM:SS in Inter 48px/600 tabular; start/pause (accent play icon), reset and skip buttons centred (44x36). 25 / 5 minutes, 15 after every fourth focus round. A finished phase waits for Start and plays the Windows notification sound.
   - Focus timer in the Island: only while no media is playing or paused and the timer is running or just finished, the 190x30 notch shows the accent dot, the phase and the remaining time. Media always takes priority.
   - Notes: label "Notes" 13px muted with the open count at the right; a checklist, rows 28px: 16px checkbox (accent when done), text 13px (done: muted, struck through), a remove button shown on hover or keyboard focus; up to 6 rows visible, then scroll. Below, a text field "Add a task" (13px, radius 10, 1px line, 2px accent focus ring); Enter adds.
+  - Weather: city name 13px muted; temperature in Inter 48px/600 with a 40px line icon beside it; condition 15px/500; below, high and low in JetBrains Mono 11.5px. Without a city: "Set a city in config.toml" 13px muted. Offline: the last reading with its time in muted mono; none yet: "Weather unavailable".
   - Each widget can be switched on or off by itself; "Desktop widgets" stays the master switch.
   - No motion on widgets.
 - Workspaces and system status appear in the preview as future modules; they are not part of the current scope.
