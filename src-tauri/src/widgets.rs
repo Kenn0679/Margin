@@ -89,20 +89,19 @@ impl WidgetId {
         WidgetId::Weather,
     ];
 
-    pub const NATIVE_ALL: [WidgetId; 4] = [
+    pub const NATIVE_ALL: [WidgetId; 6] = [
         WidgetId::Clock,
+        WidgetId::NowPlaying,
         WidgetId::System,
         WidgetId::Batteries,
+        WidgetId::Pomodoro,
         WidgetId::Weather,
     ];
 
     /// Returns `true` for widgets hosted in native Direct2D layered windows (`src-tauri/src/ui/`).
-    /// Now Playing, Focus timer (Pomodoro), and Notes remain WebView2 until later milestones.
+    /// Only Notes remains WebView2 until N7.
     pub const fn is_native(self) -> bool {
-        matches!(
-            self,
-            Self::Clock | Self::System | Self::Batteries | Self::Weather
-        )
+        !matches!(self, Self::Notes)
     }
 
     pub const fn key(self) -> &'static str {
@@ -1634,10 +1633,6 @@ pub fn window_labels_for(id: WidgetId) -> Vec<String> {
         .and_then(|inst| inst.label.clone())
         .into_iter()
         .collect()
-}
-
-pub fn media_window_labels() -> Vec<String> {
-    window_labels_for(WidgetId::NowPlaying)
 }
 
 pub fn all_hwnds() -> Vec<isize> {
@@ -3243,7 +3238,7 @@ fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -
             let paused = !resolved.monitor_name.is_empty()
                 && crate::appbar::is_monitor_fullscreen(&resolved.monitor_name);
             let cfg = config::current_payload().config;
-            let (hwnd, effective_owner, actual_w, actual_h) =
+            let (hwnd, effective_owner, actual_w, actual_h, actual_visible) =
                 crate::ui::widgets::create_native_widget_on_main_thread(
                     id,
                     HWND(host_raw as *mut c_void),
@@ -3268,7 +3263,7 @@ fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -
                     inst.logical_w = actual_w;
                     inst.logical_h = actual_h;
                     inst.radius = WIDGET_CARD_RADIUS_LOGICAL;
-                    inst.content_visible = true;
+                    inst.content_visible = actual_visible;
                     inst.is_near = false;
                     inst.in_card = false;
                     inst.click_through = true;
@@ -4721,11 +4716,11 @@ mod tests {
     #[test]
     fn native_and_webview_widget_partition_coexists_for_snapping_and_fullscreen_exclusion() {
         assert!(WidgetId::Clock.is_native());
-        assert!(WidgetId::Weather.is_native());
+        assert!(WidgetId::NowPlaying.is_native());
         assert!(WidgetId::System.is_native());
         assert!(WidgetId::Batteries.is_native());
-        assert!(!WidgetId::NowPlaying.is_native());
-        assert!(!WidgetId::Pomodoro.is_native());
+        assert!(WidgetId::Pomodoro.is_native());
+        assert!(WidgetId::Weather.is_native());
         assert!(!WidgetId::Notes.is_native());
 
         let mut mgr = WidgetsManagerState::new(&WidgetsConfig::default());

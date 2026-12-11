@@ -1,11 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  formatPomodoroPhase,
-  formatPomodoroRound,
-  formatPomodoroTime,
-} from "../src/modules/pomodoro.ts";
-import {
   INITIAL_NOTES_PAYLOAD,
   MAX_NOTES_ITEMS,
   MAX_NOTE_TEXT_CHARS,
@@ -18,29 +13,6 @@ import {
   shouldCancelNoteFocusKeyDown,
   shouldSubmitNoteKeyDown,
 } from "../src/modules/notes.ts";
-
-test("pomodoro formats phase labels, rounds, and MM:SS time", () => {
-  assert.equal(formatPomodoroPhase("focus"), "Focus");
-  assert.equal(formatPomodoroPhase("break"), "Break");
-  assert.equal(formatPomodoroPhase("long_break"), "Long break");
-
-  assert.equal(formatPomodoroRound(1, 4), "1 of 4");
-  assert.equal(formatPomodoroRound(2, 4), "2 of 4");
-  assert.equal(formatPomodoroRound(4, 4), "4 of 4");
-  assert.equal(formatPomodoroRound(0, 4), "1 of 4");
-  assert.equal(formatPomodoroRound(9, 4), "4 of 4");
-
-  assert.equal(formatPomodoroTime(25 * 60 * 1000), "25:00");
-  assert.equal(formatPomodoroTime(5 * 60 * 1000), "05:00");
-  assert.equal(formatPomodoroTime(15 * 60 * 1000), "15:00");
-  assert.equal(formatPomodoroTime(180 * 60 * 1000), "180:00");
-  assert.equal(formatPomodoroTime(1001), "00:02");
-  assert.equal(formatPomodoroTime(1000), "00:01");
-  assert.equal(formatPomodoroTime(1), "00:01");
-  assert.equal(formatPomodoroTime(0), "00:00");
-  assert.equal(formatPomodoroTime(-5000), "00:00");
-  assert.equal(formatPomodoroTime(Number.NaN), "00:00");
-});
 
 test("notes helpers enforce caps, open count, untrusted text, and IME-safe Enter/Escape", () => {
   assert.equal(MAX_NOTES_ITEMS, 200);

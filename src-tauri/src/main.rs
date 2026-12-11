@@ -37,16 +37,6 @@ fn ack_config_applied(window: String, revision: u64) {
 }
 
 #[tauri::command]
-fn get_media_state() -> media::MediaPayload {
-    media::current_payload()
-}
-
-#[tauri::command]
-fn media_control(action: media::MediaAction, expected_source_app_id: Option<String>) {
-    media::send_control(action, expected_source_app_id);
-}
-
-#[tauri::command]
 fn set_widget_layout(
     widget: widgets::WidgetId,
     width: f64,
@@ -60,16 +50,6 @@ fn set_widget_layout(
 #[tauri::command]
 fn start_widget_drag(widget: widgets::WidgetId, offset_x: f64, offset_y: f64) {
     widgets::start_drag(widget, offset_x, offset_y);
-}
-
-#[tauri::command]
-fn get_pomodoro_state() -> pomodoro::PomodoroPayload {
-    pomodoro::current_payload()
-}
-
-#[tauri::command]
-fn pomodoro_action(action: pomodoro::PomodoroAction) {
-    pomodoro::handle_action(action);
 }
 
 #[tauri::command]
@@ -128,12 +108,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_config_state,
             ack_config_applied,
-            get_media_state,
-            media_control,
             set_widget_layout,
             start_widget_drag,
-            get_pomodoro_state,
-            pomodoro_action,
             get_notes_state,
             notes_add,
             notes_toggle,

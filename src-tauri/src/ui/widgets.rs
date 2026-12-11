@@ -1,4 +1,5 @@
-//! Native Direct2D + DirectWrite desktop widget cards (Clock, Weather, System, Batteries).
+//! Native Direct2D + DirectWrite desktop widget cards (Clock, Now Playing, System, Batteries,
+//! Focus timer, Weather).
 //!
 //! All live `LayeredWindow` instances live strictly on the main UI thread (`thread_local!`),
 //! so no cross-thread mutex is ever held across Win32 calls or main-thread dispatches.
@@ -12,6 +13,7 @@ use std::rc::Rc;
 use tauri::AppHandle;
 use windows::core::Result;
 use windows::Win32::Foundation::{HWND, POINT, RECT, SYSTEMTIME};
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, SetTimer, SetWindowPos, ShowWindow, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE,
@@ -21,12 +23,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::bar::{current_local_time, ms_until_next_clock_tick};
 use crate::batteries::{BatteriesPayload, BatteryDeviceKind, BatteryEntry};
 use crate::config::{ConfigPayload, MarginConfig, WeatherUnits};
+use crate::island::{
+    advance_island_timers, can_send_media_control, compute_progress_fraction,
+    create_initial_island_state, format_media_subtitle, format_media_title,
+    format_pomodoro_phase, format_pomodoro_time, interpolate_position_ms, next_island_deadline_ms,
+    next_progress_tick_delay_ms, reduce_hover_control, reduce_media_payload, IslandControllerState,
+};
 use crate::logger;
+use crate::media::{MediaAction, MediaControls, MediaPayload, NativeMediaSnapshot, PlaybackState};
+use crate::pomodoro::{PomodoroAction, PomodoroPayload, PomodoroStatus};
 use crate::system_stats::SystemStatsPayload;
 use crate::ui::draw::{Icon, Painter};
 use crate::ui::fonts::{TextAlign, TextOptions, VertAlign};
-use crate::ui::surface::shared_graphics;
-use crate::ui::tokens::{radii, spacing, Theme, TypeStyle};
+use crate::ui::surface::{shared_graphics, ImageData};
+use crate::ui::tokens::{radii, spacing, FontWeight, Theme, TypeStyle};
 use crate::ui::window::{
     CursorKind, HitMap, LayeredWindow, PointerEvent, WindowConfig, WindowCtx, WindowHandler,
     WindowMode,
@@ -59,9 +69,26 @@ pub const BATTERY_CELL_HEIGHT: f32 = 92.0; // 56 ring + 6 gap + 14 name + 2 gap 
 
 pub const WEATHER_ICON_SIZE: f32 = spacing::WEATHER_ICON_SIZE; // 40px
 
+pub const MEDIA_ART_SIZE: f32 = spacing::WIDGET_COVER_SIZE; // 64px
+pub const MEDIA_ART_RADIUS: f32 = radii::COVER_LG; // 10px
+pub const WIDGET_CTL_BTN_W: f32 = 44.0;
+pub const WIDGET_CTL_BTN_H: f32 = 36.0;
+pub const WIDGET_CTL_BTN_GAP: f32 = 16.0;
+pub const WIDGET_CTL_ICON_SIZE: f32 = 16.0;
+
 const CLOCK_MINUTE_TIMER_ID: usize = 6301;
 const NATIVE_DRAG_TIMER_ID: usize = 6302;
+const NOW_PLAYING_GRACE_TIMER_ID: usize = 6303;
+const NOW_PLAYING_PROGRESS_TIMER_ID: usize = 6304;
+
 const HIT_WIDGET_CARD: u32 = 1;
+const HIT_BTN_DISABLED: u32 = 2;
+const HIT_MEDIA_PREV: u32 = 10;
+const HIT_MEDIA_PLAY_PAUSE: u32 = 11;
+const HIT_MEDIA_NEXT: u32 = 12;
+const HIT_POMODORO_TOGGLE: u32 = 20;
+const HIT_POMODORO_RESET: u32 = 21;
+const HIT_POMODORO_SKIP: u32 = 22;
 
 const FULL_DAYS: [&str; 7] = [
     "Sunday",
@@ -316,6 +343,51 @@ pub fn format_weather_aria_label(payload: &WeatherPayload) -> String {
         Some(city) => format!("{city}: Loading weather"),
         None => "Loading weather".to_string(),
     }
+}
+
+/// Formats the Focus timer round caption (e.g. `"2 of 4"`), clamping out-of-range inputs safely.
+pub fn format_pomodoro_round(round: u8, total_rounds: u8) -> String {
+    let safe_total = if total_rounds >= 1 { total_rounds } else { 4 };
+    let safe_round = round.clamp(1, safe_total);
+    format!("{safe_round} of {safe_total}")
+}
+
+/// Formats a floating-point remaining duration in milliseconds as `MM:SS` (clamping negative/NaN to `00:00`).
+pub fn format_pomodoro_time_f64(remaining_ms: f64) -> String {
+    let clamped_ms = if remaining_ms.is_finite() && remaining_ms > 0.0 {
+        remaining_ms.ceil() as u64
+    } else {
+        0
+    };
+    format_pomodoro_time(clamped_ms)
+}
+
+/// Returns `true` when the desktop Now Playing widget card should be visible at `now_ms`
+/// (playing or paused, including inside the 2s track-skip / fallback grace window).
+pub fn is_widget_media_visible(state: &IslandControllerState, now_ms: u64) -> bool {
+    advance_island_timers(state.clone(), now_ms)
+        .display_media
+        .status
+        != PlaybackState::Idle
+}
+
+/// Returns `true` strictly when the 1-second progress tick timer should run on the Now Playing
+/// desktop widget: playing, visible, not covered by fullscreen, and before track end.
+pub fn should_run_now_playing_progress_timer(
+    status: PlaybackState,
+    visible: bool,
+    paused_for_fullscreen: bool,
+    position_ms: u64,
+    duration_ms: u64,
+) -> bool {
+    visible
+        && !paused_for_fullscreen
+        && status == PlaybackState::Playing
+        && (duration_ms == 0 || position_ms < duration_ms)
+}
+
+fn monotonic_now_ms() -> u64 {
+    unsafe { GetTickCount64() }
 }
 
 // ---------------------------------------------------------------------------
@@ -578,6 +650,163 @@ pub fn layout_weather_card(origin: Point, payload: &WeatherPayload) -> WeatherCa
             temp_rect,
         },
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NowPlayingCardLayout {
+    pub card: Rect,
+    pub art_rect: Rect,
+    pub title_only_rect: Rect,
+    pub title_with_sub_rect: Rect,
+    pub sub_rect: Rect,
+    pub bar_rect: Rect,
+    pub prev_btn: Rect,
+    pub play_pause_btn: Rect,
+    pub next_btn: Rect,
+}
+
+pub const fn now_playing_card_height() -> f32 {
+    // 19 top + 64 head + 14 gap + 18 progress bar + 10 gap + 36 controls + 19 bottom = 180
+    180.0
+}
+
+pub fn layout_now_playing_card(origin: Point) -> NowPlayingCardLayout {
+    let x = origin.x + CONTENT_LEFT;
+    let y = origin.y + CONTENT_TOP;
+    let art_rect = Rect::new(x, y, MEDIA_ART_SIZE, MEDIA_ART_SIZE);
+
+    let meta_x = art_rect.right() + 14.0;
+    let meta_w = (CONTENT_WIDTH - MEDIA_ART_SIZE - 14.0).max(0.0);
+    let title_h = 20.0;
+    let sub_h = 17.0;
+    let meta_gap = 4.0;
+    let stacked_h = title_h + meta_gap + sub_h;
+    let stacked_y = y + (MEDIA_ART_SIZE - stacked_h) * 0.5;
+
+    let title_only_rect = Rect::new(meta_x, y + (MEDIA_ART_SIZE - title_h) * 0.5, meta_w, title_h);
+    let title_with_sub_rect = Rect::new(meta_x, stacked_y, meta_w, title_h);
+    let sub_rect = Rect::new(meta_x, stacked_y + title_h + meta_gap, meta_w, sub_h);
+
+    let bar_rect = Rect::new(x, art_rect.bottom() + 14.0, CONTENT_WIDTH, 18.0);
+    let ctl_y = bar_rect.bottom() + 10.0;
+    let total_ctl_w = WIDGET_CTL_BTN_W * 3.0 + WIDGET_CTL_BTN_GAP * 2.0;
+    let ctl_x = origin.x + (CARD_WIDTH - total_ctl_w) * 0.5;
+    let step = WIDGET_CTL_BTN_W + WIDGET_CTL_BTN_GAP;
+
+    NowPlayingCardLayout {
+        card: Rect::new(origin.x, origin.y, CARD_WIDTH, now_playing_card_height()),
+        art_rect,
+        title_only_rect,
+        title_with_sub_rect,
+        sub_rect,
+        bar_rect,
+        prev_btn: Rect::new(ctl_x, ctl_y, WIDGET_CTL_BTN_W, WIDGET_CTL_BTN_H),
+        play_pause_btn: Rect::new(ctl_x + step, ctl_y, WIDGET_CTL_BTN_W, WIDGET_CTL_BTN_H),
+        next_btn: Rect::new(ctl_x + step * 2.0, ctl_y, WIDGET_CTL_BTN_W, WIDGET_CTL_BTN_H),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PomodoroCardLayout {
+    pub card: Rect,
+    pub phase_rect: Rect,
+    pub round_rect: Rect,
+    pub time_rect: Rect,
+    pub toggle_btn: Rect,
+    pub reset_btn: Rect,
+    pub skip_btn: Rect,
+}
+
+pub const fn pomodoro_card_height() -> f32 {
+    // 19 top + 16 header + 12 gap + 48 time + 12 gap + 36 controls + 19 bottom = 162
+    162.0
+}
+
+pub fn layout_pomodoro_card(origin: Point) -> PomodoroCardLayout {
+    let x = origin.x + CONTENT_LEFT;
+    let y = origin.y + CONTENT_TOP;
+    let phase_rect = Rect::new(x, y, 170.0, 16.0);
+    let round_rect = Rect::new(x + 178.0, y, CONTENT_WIDTH - 178.0, 16.0);
+    let time_rect = Rect::new(x, phase_rect.bottom() + 12.0, CONTENT_WIDTH, 48.0);
+    let ctl_y = time_rect.bottom() + 12.0;
+    let total_ctl_w = WIDGET_CTL_BTN_W * 3.0 + WIDGET_CTL_BTN_GAP * 2.0;
+    let ctl_x = origin.x + (CARD_WIDTH - total_ctl_w) * 0.5;
+    let step = WIDGET_CTL_BTN_W + WIDGET_CTL_BTN_GAP;
+
+    PomodoroCardLayout {
+        card: Rect::new(origin.x, origin.y, CARD_WIDTH, pomodoro_card_height()),
+        phase_rect,
+        round_rect,
+        time_rect,
+        toggle_btn: Rect::new(ctl_x, ctl_y, WIDGET_CTL_BTN_W, WIDGET_CTL_BTN_H),
+        reset_btn: Rect::new(ctl_x + step, ctl_y, WIDGET_CTL_BTN_W, WIDGET_CTL_BTN_H),
+        skip_btn: Rect::new(ctl_x + step * 2.0, ctl_y, WIDGET_CTL_BTN_W, WIDGET_CTL_BTN_H),
+    }
+}
+
+/// Populates interactive hit regions for the Now Playing widget card:
+/// - Unlocked: full rounded card (`CursorKind::Move`), disabled buttons absorb clicks (`CursorKind::Arrow`)
+///   so they never trigger a drag, enabled buttons sit on top (`CursorKind::Hand`).
+/// - Locked: only enabled buttons accept clicks (`CursorKind::Hand`); the rest passes through.
+pub fn populate_now_playing_hits(
+    hits: &mut HitMap,
+    origin: Point,
+    locked: bool,
+    status: PlaybackState,
+    controls: &MediaControls,
+) {
+    if status == PlaybackState::Idle {
+        return;
+    }
+    let layout = layout_now_playing_card(origin);
+    if !locked {
+        hits.push_rounded(HIT_WIDGET_CARD, layout.card, CARD_RADIUS, CursorKind::Move);
+    }
+
+    let btns = [
+        (HIT_MEDIA_PREV, layout.prev_btn, controls.can_previous),
+        (
+            HIT_MEDIA_PLAY_PAUSE,
+            layout.play_pause_btn,
+            controls.can_play_pause,
+        ),
+        (HIT_MEDIA_NEXT, layout.next_btn, controls.can_next),
+    ];
+    for (hit_id, rect, enabled) in btns {
+        if enabled {
+            hits.push_rounded(hit_id, rect, radii::WIDGET_BTN, CursorKind::Hand);
+        } else if !locked {
+            hits.push_rounded(HIT_BTN_DISABLED, rect, radii::WIDGET_BTN, CursorKind::Arrow);
+        }
+    }
+}
+
+/// Populates interactive hit regions for the Focus timer (Pomodoro) widget card:
+/// - Unlocked: full rounded card (`CursorKind::Move`) with Start/Pause, Reset, Skip on top (`CursorKind::Hand`).
+/// - Locked: only Start/Pause, Reset, Skip accept clicks (`CursorKind::Hand`); the rest passes through.
+pub fn populate_pomodoro_hits(hits: &mut HitMap, origin: Point, locked: bool) {
+    let layout = layout_pomodoro_card(origin);
+    if !locked {
+        hits.push_rounded(HIT_WIDGET_CARD, layout.card, CARD_RADIUS, CursorKind::Move);
+    }
+    hits.push_rounded(
+        HIT_POMODORO_TOGGLE,
+        layout.toggle_btn,
+        radii::WIDGET_BTN,
+        CursorKind::Hand,
+    );
+    hits.push_rounded(
+        HIT_POMODORO_RESET,
+        layout.reset_btn,
+        radii::WIDGET_BTN,
+        CursorKind::Hand,
+    );
+    hits.push_rounded(
+        HIT_POMODORO_SKIP,
+        layout.skip_btn,
+        radii::WIDGET_BTN,
+        CursorKind::Hand,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1016,14 +1245,281 @@ pub fn paint_weather_card(
     Ok(Size::new(layout.card.width, layout.card.height))
 }
 
+pub struct NowPlayingPaintInput<'a> {
+    pub media: &'a MediaPayload,
+    pub cover_art: Option<&'a ImageData>,
+    pub display_position_ms: u64,
+    pub hovered_button: Option<MediaAction>,
+}
+
+pub fn paint_now_playing_card(
+    painter: &Painter<'_>,
+    theme: &Theme,
+    origin: Point,
+    input: &NowPlayingPaintInput<'_>,
+) -> Result<Size> {
+    let pal = &theme.palette;
+    let layout = layout_now_playing_card(origin);
+    let is_idle = input.media.status == PlaybackState::Idle;
+    let is_playing = input.media.status == PlaybackState::Playing;
+
+    painter.fill_and_stroke_rounded_rect(layout.card, CARD_RADIUS, pal.surface, pal.line)?;
+
+    // 1. Cover art (64x64, radius 10; neutral line square when missing)
+    painter.fill_rounded_rect(layout.art_rect, MEDIA_ART_RADIUS, pal.line)?;
+    if !is_idle {
+        if let Some(img) = input.cover_art {
+            painter.draw_image(img, layout.art_rect, MEDIA_ART_RADIUS)?;
+        }
+    }
+
+    // 2. Title & "artist · app" subtitle (both truncated single-line with ellipsis)
+    let title = format_media_title(input.media);
+    let subtitle = if is_idle {
+        String::new()
+    } else {
+        format_media_subtitle(&input.media.artist, &input.media.app_name)
+    };
+    if subtitle.is_empty() {
+        painter.draw_text(
+            &title,
+            layout.title_only_rect,
+            theme.text.widget_media_title,
+            pal.ink,
+            TextOptions::single_line(),
+        )?;
+    } else {
+        painter.draw_text(
+            &title,
+            layout.title_with_sub_rect,
+            theme.text.widget_media_title,
+            pal.ink,
+            TextOptions::single_line(),
+        )?;
+        painter.draw_text(
+            &subtitle,
+            layout.sub_rect,
+            theme.text.widget_media_sub,
+            pal.text_muted,
+            TextOptions::single_line(),
+        )?;
+    }
+
+    // 3. Progress row: elapsed mono + 3px accent line + total mono (display only)
+    let elapsed_text = if is_idle {
+        "--:--".to_string()
+    } else {
+        crate::media::format_media_time(input.display_position_ms)
+    };
+    let total_text = if !is_idle && input.media.duration_ms > 0 {
+        crate::media::format_media_time(input.media.duration_ms)
+    } else {
+        "--:--".to_string()
+    };
+
+    let mono_style = theme.text.widget_mono_detail;
+    let (el_w, _) = painter
+        .measure_text(
+            &elapsed_text,
+            mono_style,
+            TextOptions::single_line(),
+            80.0,
+            layout.bar_rect.height,
+        )
+        .unwrap_or((34.0, 14.0));
+    let (tot_w, _) = painter
+        .measure_text(
+            &total_text,
+            mono_style,
+            TextOptions::single_line(),
+            80.0,
+            layout.bar_rect.height,
+        )
+        .unwrap_or((34.0, 14.0));
+    let left_w = el_w.ceil().max(28.0);
+    let right_w = tot_w.ceil().max(28.0);
+
+    painter.draw_text(
+        &elapsed_text,
+        Rect::new(layout.bar_rect.x, layout.bar_rect.y, left_w, layout.bar_rect.height),
+        mono_style,
+        pal.text_muted,
+        TextOptions::single_line(),
+    )?;
+    painter.draw_text(
+        &total_text,
+        Rect::new(
+            layout.bar_rect.right() - right_w,
+            layout.bar_rect.y,
+            right_w,
+            layout.bar_rect.height,
+        ),
+        mono_style,
+        pal.text_muted,
+        TextOptions {
+            align: TextAlign::End,
+            valign: VertAlign::Center,
+            ..TextOptions::single_line()
+        },
+    )?;
+
+    let track_x = layout.bar_rect.x + left_w + 8.0;
+    let track_w = (layout.bar_rect.width - left_w - right_w - 16.0).max(8.0);
+    let track_y = layout.bar_rect.y + (layout.bar_rect.height - spacing::PROGRESS_HEIGHT) * 0.5;
+    let progress_frac = if is_idle {
+        0.0
+    } else {
+        compute_progress_fraction(input.display_position_ms, input.media.duration_ms)
+    };
+    painter.draw_progress_line(
+        Rect::new(track_x, track_y, track_w, spacing::PROGRESS_HEIGHT),
+        progress_frac,
+        pal.line,
+        pal.accent,
+    )?;
+
+    // 4. Controls row: Previous, Play/Pause, Next (44x36 targets, 16px icons, radius 10)
+    let specs = [
+        (
+            MediaAction::Previous,
+            Icon::Prev,
+            layout.prev_btn,
+            !is_idle && input.media.controls.can_previous,
+        ),
+        (
+            MediaAction::PlayPause,
+            if is_playing { Icon::Pause } else { Icon::Play },
+            layout.play_pause_btn,
+            !is_idle && input.media.controls.can_play_pause,
+        ),
+        (
+            MediaAction::Next,
+            Icon::Next,
+            layout.next_btn,
+            !is_idle && input.media.controls.can_next,
+        ),
+    ];
+
+    for (action, icon, rect, enabled) in specs {
+        if enabled && input.hovered_button == Some(action) {
+            painter.fill_rounded_rect(rect, radii::WIDGET_BTN, pal.line)?;
+        }
+        let icon_color = if enabled { pal.ink } else { pal.disabled_ink() };
+        let icon_rect = Rect::new(
+            rect.x + (rect.width - WIDGET_CTL_ICON_SIZE) * 0.5,
+            rect.y + (rect.height - WIDGET_CTL_ICON_SIZE) * 0.5,
+            WIDGET_CTL_ICON_SIZE,
+            WIDGET_CTL_ICON_SIZE,
+        );
+        painter.draw_icon(icon, icon_rect, icon_color)?;
+    }
+
+    Ok(Size::new(layout.card.width, layout.card.height))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PomodoroButton {
+    Toggle,
+    Reset,
+    Skip,
+}
+
+pub fn paint_pomodoro_card(
+    painter: &Painter<'_>,
+    theme: &Theme,
+    origin: Point,
+    payload: &PomodoroPayload,
+    hovered_button: Option<PomodoroButton>,
+) -> Result<Size> {
+    let pal = &theme.palette;
+    let layout = layout_pomodoro_card(origin);
+
+    painter.fill_and_stroke_rounded_rect(layout.card, CARD_RADIUS, pal.surface, pal.line)?;
+
+    // 1. Header: phase label left ("Focus", "Break", "Long break") + round right ("2 of 4")
+    let phase_label = format_pomodoro_phase(payload.phase);
+    let round_label = format_pomodoro_round(payload.round, payload.total_rounds);
+    let round_style = TypeStyle::inter_tabular(FontWeight::Medium, 13.0, 1.2);
+
+    painter.draw_text(
+        phase_label,
+        layout.phase_rect,
+        theme.text.widget_label,
+        pal.text_muted,
+        TextOptions::single_line(),
+    )?;
+    painter.draw_text(
+        &round_label,
+        layout.round_rect,
+        round_style,
+        pal.text_muted,
+        TextOptions {
+            align: TextAlign::End,
+            valign: VertAlign::Center,
+            ..TextOptions::single_line()
+        },
+    )?;
+
+    // 2. Time MM:SS in Inter 48px/600 tabular, centred
+    let time_text = format_pomodoro_time(payload.remaining_ms);
+    painter.draw_text(
+        &time_text,
+        layout.time_rect,
+        theme.text.widget_display_num,
+        pal.ink,
+        TextOptions {
+            align: TextAlign::Center,
+            valign: VertAlign::Center,
+            exact_line_height: true,
+            ..TextOptions::default()
+        },
+    )?;
+
+    // 3. Controls: Start/Pause (accent play icon), Reset, Skip (44x36 targets, 16px icons)
+    let is_running = payload.status == PomodoroStatus::Running;
+    let specs = [
+        (
+            PomodoroButton::Toggle,
+            if is_running { Icon::Pause } else { Icon::Play },
+            if is_running { pal.ink } else { pal.accent },
+            layout.toggle_btn,
+        ),
+        (PomodoroButton::Reset, Icon::Reset, pal.ink, layout.reset_btn),
+        (PomodoroButton::Skip, Icon::Next, pal.ink, layout.skip_btn),
+    ];
+
+    for (btn, icon, icon_color, rect) in specs {
+        if hovered_button == Some(btn) {
+            painter.fill_rounded_rect(rect, radii::WIDGET_BTN, pal.line)?;
+        }
+        let icon_rect = Rect::new(
+            rect.x + (rect.width - WIDGET_CTL_ICON_SIZE) * 0.5,
+            rect.y + (rect.height - WIDGET_CTL_ICON_SIZE) * 0.5,
+            WIDGET_CTL_ICON_SIZE,
+            WIDGET_CTL_ICON_SIZE,
+        );
+        painter.draw_icon(icon, icon_rect, icon_color)?;
+    }
+
+    Ok(Size::new(layout.card.width, layout.card.height))
+}
+
 // ---------------------------------------------------------------------------
 // Live native widget window host (main thread only; zero idle CPU)
 // ---------------------------------------------------------------------------
 
 enum NativeWidgetContent {
-    Clock { time: String, date: String },
+    Clock {
+        time: String,
+        date: String,
+    },
+    NowPlaying {
+        controller: Box<IslandControllerState>,
+        visible: bool,
+    },
     System(SystemStatsPayload),
     Batteries(BatteriesPayload),
+    Pomodoro(PomodoroPayload),
     Weather(WeatherPayload),
 }
 
@@ -1031,11 +1527,20 @@ impl NativeWidgetContent {
     fn logical_size(&self) -> Size {
         let h = match self {
             Self::Clock { .. } => clock_card_height(),
+            Self::NowPlaying { .. } => now_playing_card_height(),
             Self::System(_) => system_card_height(),
             Self::Batteries(p) => batteries_card_height(p.devices.len()),
+            Self::Pomodoro(_) => pomodoro_card_height(),
             Self::Weather(p) => weather_card_height(p),
         };
         Size::new(CARD_WIDTH, h)
+    }
+
+    fn is_visible(&self) -> bool {
+        match self {
+            Self::NowPlaying { visible, .. } => *visible,
+            _ => true,
+        }
     }
 }
 
@@ -1045,12 +1550,141 @@ struct NativeWidgetState {
     locked: bool,
     paused_for_fullscreen: bool,
     dirty_while_paused: bool,
+    hovered_hit: Option<u32>,
     clock_timer_armed: bool,
     drag_timer_armed: bool,
+    grace_timer_armed: bool,
+    progress_timer_armed: bool,
     content: NativeWidgetContent,
 }
 
+fn is_button_hit(hit_id: u32) -> bool {
+    matches!(
+        hit_id,
+        HIT_MEDIA_PREV
+            | HIT_MEDIA_PLAY_PAUSE
+            | HIT_MEDIA_NEXT
+            | HIT_POMODORO_TOGGLE
+            | HIT_POMODORO_RESET
+            | HIT_POMODORO_SKIP
+    )
+}
+
 impl NativeWidgetState {
+    fn hovered_media_button(&self) -> Option<MediaAction> {
+        match self.hovered_hit {
+            Some(HIT_MEDIA_PREV) => Some(MediaAction::Previous),
+            Some(HIT_MEDIA_PLAY_PAUSE) => Some(MediaAction::PlayPause),
+            Some(HIT_MEDIA_NEXT) => Some(MediaAction::Next),
+            _ => None,
+        }
+    }
+
+    fn hovered_pomodoro_button(&self) -> Option<PomodoroButton> {
+        match self.hovered_hit {
+            Some(HIT_POMODORO_TOGGLE) => Some(PomodoroButton::Toggle),
+            Some(HIT_POMODORO_RESET) => Some(PomodoroButton::Reset),
+            Some(HIT_POMODORO_SKIP) => Some(PomodoroButton::Skip),
+            _ => None,
+        }
+    }
+
+    fn clear_stale_media_hover(&mut self) {
+        let NativeWidgetContent::NowPlaying {
+            ref controller,
+            visible,
+        } = self.content
+        else {
+            return;
+        };
+        if !visible || controller.display_media.status == PlaybackState::Idle {
+            self.hovered_hit = None;
+            return;
+        }
+        let controls = &controller.display_media.controls;
+        let still_enabled = match self.hovered_hit {
+            Some(HIT_MEDIA_PREV) => controls.can_previous,
+            Some(HIT_MEDIA_PLAY_PAUSE) => controls.can_play_pause,
+            Some(HIT_MEDIA_NEXT) => controls.can_next,
+            _ => true,
+        };
+        if !still_enabled {
+            self.hovered_hit = None;
+        }
+    }
+
+    fn current_now_playing_position_ms(&self, now_ms: u64) -> u64 {
+        let NativeWidgetContent::NowPlaying { ref controller, .. } = self.content else {
+            return 0;
+        };
+        let media = &controller.display_media;
+        if media.status == PlaybackState::Idle {
+            return 0;
+        }
+        let elapsed = now_ms.saturating_sub(controller.position_synced_at_ms);
+        interpolate_position_ms(
+            media.position_ms,
+            media.duration_ms,
+            elapsed,
+            media.status,
+            media.playback_rate,
+        )
+    }
+
+    fn sync_now_playing_timers(&mut self, hwnd: HWND, now_ms: u64) {
+        if self.id != WidgetId::NowPlaying {
+            return;
+        }
+        let (grace_delay, progress_delay) = {
+            let NativeWidgetContent::NowPlaying {
+                ref controller,
+                visible,
+            } = self.content
+            else {
+                return;
+            };
+            let grace = next_island_deadline_ms(controller, now_ms)
+                .map(|dl| dl.saturating_sub(now_ms).saturating_add(16).clamp(16, 60_000) as u32);
+            let cur_pos = self.current_now_playing_position_ms(now_ms);
+            let dur = controller.display_media.duration_ms;
+            let prog = if should_run_now_playing_progress_timer(
+                controller.display_media.status,
+                visible,
+                self.paused_for_fullscreen,
+                cur_pos,
+                dur,
+            ) {
+                next_progress_tick_delay_ms(cur_pos, dur, controller.display_media.playback_rate)
+                    .map(|ms| ms as u32)
+            } else {
+                None
+            };
+            (grace, prog)
+        };
+
+        if let Some(delay) = grace_delay {
+            if unsafe { SetTimer(hwnd, NOW_PLAYING_GRACE_TIMER_ID, delay, None) } != 0 {
+                self.grace_timer_armed = true;
+            }
+        } else if self.grace_timer_armed {
+            unsafe {
+                let _ = KillTimer(hwnd, NOW_PLAYING_GRACE_TIMER_ID);
+            }
+            self.grace_timer_armed = false;
+        }
+
+        if let Some(delay) = progress_delay {
+            if unsafe { SetTimer(hwnd, NOW_PLAYING_PROGRESS_TIMER_ID, delay, None) } != 0 {
+                self.progress_timer_armed = true;
+            }
+        } else if self.progress_timer_armed {
+            unsafe {
+                let _ = KillTimer(hwnd, NOW_PLAYING_PROGRESS_TIMER_ID);
+            }
+            self.progress_timer_armed = false;
+        }
+    }
+
     fn sync_clock_timer(&mut self, hwnd: HWND) {
         if self.id != WidgetId::Clock {
             return;
@@ -1104,57 +1738,207 @@ impl WindowHandler for NativeWidgetHandler {
         _ctx: &mut WindowCtx<'_>,
     ) -> Result<()> {
         let st = self.state.borrow();
-        let size = match &st.content {
+        let now_ms = monotonic_now_ms();
+        match &st.content {
             NativeWidgetContent::Clock { time, date } => {
-                paint_clock_card(painter, &st.theme, Point::default(), time, date)?
+                let size = paint_clock_card(painter, &st.theme, Point::default(), time, date)?;
+                if !st.locked {
+                    hits.push_rounded(
+                        HIT_WIDGET_CARD,
+                        Rect::from_size(size.width, size.height),
+                        CARD_RADIUS,
+                        CursorKind::Move,
+                    );
+                }
+            }
+            NativeWidgetContent::NowPlaying {
+                controller,
+                visible,
+            } => {
+                if !*visible || controller.display_media.status == PlaybackState::Idle {
+                    return Ok(());
+                }
+                let display_pos = st.current_now_playing_position_ms(now_ms);
+                let input = NowPlayingPaintInput {
+                    media: &controller.display_media,
+                    cover_art: controller.display_cover_art.as_deref(),
+                    display_position_ms: display_pos,
+                    hovered_button: st.hovered_media_button(),
+                };
+                paint_now_playing_card(painter, &st.theme, Point::default(), &input)?;
+                populate_now_playing_hits(
+                    hits,
+                    Point::default(),
+                    st.locked,
+                    controller.display_media.status,
+                    &controller.display_media.controls,
+                );
             }
             NativeWidgetContent::System(stats) => {
-                paint_system_card(painter, &st.theme, Point::default(), stats)?
+                let size = paint_system_card(painter, &st.theme, Point::default(), stats)?;
+                if !st.locked {
+                    hits.push_rounded(
+                        HIT_WIDGET_CARD,
+                        Rect::from_size(size.width, size.height),
+                        CARD_RADIUS,
+                        CursorKind::Move,
+                    );
+                }
             }
             NativeWidgetContent::Batteries(payload) => {
-                paint_batteries_card(painter, &st.theme, Point::default(), payload)?
+                let size = paint_batteries_card(painter, &st.theme, Point::default(), payload)?;
+                if !st.locked {
+                    hits.push_rounded(
+                        HIT_WIDGET_CARD,
+                        Rect::from_size(size.width, size.height),
+                        CARD_RADIUS,
+                        CursorKind::Move,
+                    );
+                }
+            }
+            NativeWidgetContent::Pomodoro(payload) => {
+                paint_pomodoro_card(
+                    painter,
+                    &st.theme,
+                    Point::default(),
+                    payload,
+                    st.hovered_pomodoro_button(),
+                )?;
+                populate_pomodoro_hits(hits, Point::default(), st.locked);
             }
             NativeWidgetContent::Weather(payload) => {
-                paint_weather_card(painter, &st.theme, Point::default(), payload)?
+                let size = paint_weather_card(painter, &st.theme, Point::default(), payload)?;
+                if !st.locked {
+                    hits.push_rounded(
+                        HIT_WIDGET_CARD,
+                        Rect::from_size(size.width, size.height),
+                        CARD_RADIUS,
+                        CursorKind::Move,
+                    );
+                }
             }
-        };
-
-        // Unlocked read-only cards accept drag strictly inside the rounded card shape
-        // (transparent corners pass through). Locked cards leave `hits` empty so all clicks
-        // pass straight through to the desktop.
-        if !st.locked {
-            hits.push_rounded(
-                HIT_WIDGET_CARD,
-                Rect::from_size(size.width, size.height),
-                CARD_RADIUS,
-                CursorKind::Move,
-            );
         }
         Ok(())
     }
 
     fn on_pointer(&mut self, event: PointerEvent, ctx: &mut WindowCtx<'_>) {
-        let (id, locked) = {
-            let st = self.state.borrow();
-            (st.id, st.locked)
-        };
+        let mut media_control_to_send: Option<(MediaAction, Option<String>)> = None;
+        let mut pomodoro_action_to_send: Option<PomodoroAction> = None;
+        let mut start_drag: Option<(WidgetId, f64, f64)> = None;
+        let mut step_drag_widget: Option<WidgetId> = None;
+
         match event {
+            PointerEvent::HoverEnter { id: hit_id, .. } => {
+                if is_button_hit(hit_id) {
+                    let mut st = self.state.borrow_mut();
+                    if st.hovered_hit != Some(hit_id) {
+                        st.hovered_hit = Some(hit_id);
+                        ctx.request_redraw();
+                    }
+                }
+            }
+            PointerEvent::HoverLeave { id: hit_id } => {
+                let mut st = self.state.borrow_mut();
+                if st.hovered_hit == Some(hit_id) {
+                    st.hovered_hit = None;
+                    ctx.request_redraw();
+                }
+            }
             PointerEvent::MouseDown {
                 id: HIT_WIDGET_CARD,
                 pos,
-            } if !locked => {
-                widgets::start_native_drag_on_main_thread(id, pos.x as f64, pos.y as f64);
+            } => {
+                let st = self.state.borrow();
+                if !st.locked {
+                    start_drag = Some((st.id, pos.x as f64, pos.y as f64));
+                }
             }
             PointerEvent::MouseUp { .. } => {
-                widgets::step_native_drag_on_main_thread(ctx.hwnd, id);
+                let st = self.state.borrow();
+                if st.drag_timer_armed {
+                    step_drag_widget = Some(st.id);
+                }
             }
-            _ => {}
+            PointerEvent::Click { id: hit_id, .. } => {
+                let media_action = match hit_id {
+                    HIT_MEDIA_PREV => Some(MediaAction::Previous),
+                    HIT_MEDIA_PLAY_PAUSE => Some(MediaAction::PlayPause),
+                    HIT_MEDIA_NEXT => Some(MediaAction::Next),
+                    _ => None,
+                };
+                if let Some(action) = media_action {
+                    let now_ms = monotonic_now_ms();
+                    let mut st = self.state.borrow_mut();
+                    if let NativeWidgetContent::NowPlaying {
+                        ref mut controller,
+                        visible,
+                    } = st.content
+                    {
+                        let control_allowed = match action {
+                            MediaAction::Previous => controller.display_media.controls.can_previous,
+                            MediaAction::PlayPause => {
+                                controller.display_media.controls.can_play_pause
+                            }
+                            MediaAction::Next => controller.display_media.controls.can_next,
+                        };
+                        if visible
+                            && control_allowed
+                            && can_send_media_control(controller, now_ms)
+                        {
+                            let expected_app = {
+                                let s = controller.display_media.source_app_id.trim();
+                                if s.is_empty() {
+                                    None
+                                } else {
+                                    Some(s.to_string())
+                                }
+                            };
+                            **controller = reduce_hover_control(
+                                (**controller).clone(),
+                                now_ms,
+                            );
+                            media_control_to_send = Some((action, expected_app));
+                        }
+                    }
+                } else {
+                    pomodoro_action_to_send = match hit_id {
+                        HIT_POMODORO_TOGGLE => Some(PomodoroAction::Toggle),
+                        HIT_POMODORO_RESET => Some(PomodoroAction::Reset),
+                        HIT_POMODORO_SKIP => Some(PomodoroAction::Skip),
+                        _ => None,
+                    };
+                }
+            }
+            PointerEvent::HoverMove { .. } | PointerEvent::MouseDown { .. } => {}
+        }
+
+        // Dispatch all side effects strictly after dropping RefCell borrows.
+        if let Some((id, x, y)) = start_drag {
+            widgets::start_native_drag_on_main_thread(id, x, y);
+        }
+        if let Some(id) = step_drag_widget {
+            widgets::step_native_drag_on_main_thread(ctx.hwnd, id);
+        }
+        if let Some((action, expected_app)) = media_control_to_send {
+            crate::media::send_control(action, expected_app);
+        }
+        if let Some(action) = pomodoro_action_to_send {
+            crate::pomodoro::handle_action(action);
         }
     }
 
     fn on_capture_changed(&mut self, ctx: &mut WindowCtx<'_>) {
-        let id = self.state.borrow().id;
-        widgets::step_native_drag_on_main_thread(ctx.hwnd, id);
+        let drag_id = {
+            let st = self.state.borrow();
+            if st.drag_timer_armed {
+                Some(st.id)
+            } else {
+                None
+            }
+        };
+        if let Some(id) = drag_id {
+            widgets::step_native_drag_on_main_thread(ctx.hwnd, id);
+        }
     }
 
     fn on_dpi_changed(&mut self, _dpi: DpiScale, _ctx: &mut WindowCtx<'_>) {
@@ -1179,6 +1963,47 @@ impl WindowHandler for NativeWidgetHandler {
         if timer_id == NATIVE_DRAG_TIMER_ID {
             let id = self.state.borrow().id;
             widgets::step_native_drag_on_main_thread(ctx.hwnd, id);
+            return;
+        }
+        if timer_id == NOW_PLAYING_GRACE_TIMER_ID {
+            let now_ms = monotonic_now_ms();
+            let (visibility_change, needs_redraw) = {
+                let mut st = self.state.borrow_mut();
+                unsafe {
+                    let _ = KillTimer(ctx.hwnd, NOW_PLAYING_GRACE_TIMER_ID);
+                }
+                st.grace_timer_armed = false;
+                apply_now_playing_update(&mut st, None, ctx.hwnd, now_ms)
+            };
+            if visibility_change == Some(false) {
+                unsafe {
+                    let _ = ShowWindow(ctx.hwnd, SW_HIDE);
+                }
+            }
+            if let Some(vis) = visibility_change {
+                widgets::update_widget_layout(
+                    WidgetId::NowPlaying,
+                    CARD_WIDTH as f64,
+                    now_playing_card_height() as f64,
+                    CARD_RADIUS as f64,
+                    vis,
+                );
+            } else if needs_redraw {
+                ctx.request_redraw();
+            }
+            return;
+        }
+        if timer_id == NOW_PLAYING_PROGRESS_TIMER_ID {
+            let now_ms = monotonic_now_ms();
+            let mut st = self.state.borrow_mut();
+            unsafe {
+                let _ = KillTimer(ctx.hwnd, NOW_PLAYING_PROGRESS_TIMER_ID);
+            }
+            st.progress_timer_armed = false;
+            st.sync_now_playing_timers(ctx.hwnd, now_ms);
+            if st.content.is_visible() && !st.paused_for_fullscreen {
+                ctx.request_redraw();
+            }
         }
     }
 
@@ -1204,6 +2029,23 @@ impl WindowHandler for NativeWidgetHandler {
             crate::weather::on_system_resume();
             return;
         }
+        if id == WidgetId::Pomodoro {
+            let _ = crate::pomodoro::current_payload();
+            return;
+        }
+        if id == WidgetId::NowPlaying {
+            let now_ms = monotonic_now_ms();
+            let mut st = self.state.borrow_mut();
+            st.sync_now_playing_timers(ctx.hwnd, now_ms);
+            if st.content.is_visible() {
+                if st.paused_for_fullscreen {
+                    st.dirty_while_paused = true;
+                } else {
+                    ctx.request_redraw();
+                }
+            }
+            return;
+        }
         if id == WidgetId::Clock {
             let mut st = self.state.borrow_mut();
             let changed = st.refresh_clock_now();
@@ -1222,11 +2064,16 @@ impl WindowHandler for NativeWidgetHandler {
         unsafe {
             let _ = KillTimer(hwnd, CLOCK_MINUTE_TIMER_ID);
             let _ = KillTimer(hwnd, NATIVE_DRAG_TIMER_ID);
+            let _ = KillTimer(hwnd, NOW_PLAYING_GRACE_TIMER_ID);
+            let _ = KillTimer(hwnd, NOW_PLAYING_PROGRESS_TIMER_ID);
         }
         let id = {
             let mut st = self.state.borrow_mut();
             st.clock_timer_armed = false;
             st.drag_timer_armed = false;
+            st.grace_timer_armed = false;
+            st.progress_timer_armed = false;
+            st.hovered_hit = None;
             st.id
         };
         let raw = hwnd.0 as isize;
@@ -1243,6 +2090,75 @@ impl WindowHandler for NativeWidgetHandler {
         });
         widgets::on_native_window_destroyed(id, raw);
     }
+}
+
+/// Applies a media snapshot (or grace timer advance when `snapshot` is `None`) to a Now Playing
+/// `NativeWidgetState`, syncing its grace & 1-second progress timers and returning
+/// `(visibility_change, needs_redraw)`.
+fn apply_now_playing_update(
+    st: &mut NativeWidgetState,
+    snapshot: Option<NativeMediaSnapshot>,
+    hwnd: HWND,
+    now_ms: u64,
+) -> (Option<bool>, bool) {
+    let NativeWidgetContent::NowPlaying {
+        ref mut controller,
+        ref mut visible,
+    } = st.content
+    else {
+        return (None, false);
+    };
+
+    let prev_visible = *visible;
+    let next_ctrl = match snapshot {
+        Some(snap) => reduce_media_payload(
+            (**controller).clone(),
+            snap.payload,
+            snap.cover_art_image,
+            snap.art_included,
+            now_ms,
+            true,
+        ),
+        None => advance_island_timers((**controller).clone(), now_ms),
+    };
+
+    let mut resolved = next_ctrl;
+    if resolved.pending_resync_revision.is_some() {
+        let full = crate::media::current_native_snapshot();
+        resolved = reduce_media_payload(
+            resolved,
+            full.payload,
+            full.cover_art_image,
+            true,
+            now_ms,
+            false,
+        );
+    }
+
+    let next_visible = resolved.display_media.status != PlaybackState::Idle;
+    **controller = resolved;
+    *visible = next_visible;
+
+    st.clear_stale_media_hover();
+    st.sync_now_playing_timers(hwnd, now_ms);
+
+    let visibility_change = if next_visible != prev_visible {
+        Some(next_visible)
+    } else {
+        None
+    };
+
+    let needs_redraw = if !next_visible {
+        st.dirty_while_paused = false;
+        false
+    } else if st.paused_for_fullscreen {
+        st.dirty_while_paused = true;
+        false
+    } else {
+        visibility_change.is_none()
+    };
+
+    (visibility_change, needs_redraw)
 }
 
 struct NativeWidgetHandle {
@@ -1264,10 +2180,28 @@ fn initial_content_for(id: WidgetId) -> NativeWidgetContent {
                 date: format_widget_date(&st),
             }
         }
+        WidgetId::NowPlaying => {
+            let now_ms = monotonic_now_ms();
+            let snap = crate::media::current_native_snapshot();
+            let controller = reduce_media_payload(
+                create_initial_island_state(now_ms),
+                snap.payload,
+                snap.cover_art_image,
+                true,
+                now_ms,
+                false,
+            );
+            let visible = controller.display_media.status != PlaybackState::Idle;
+            NativeWidgetContent::NowPlaying {
+                controller: Box::new(controller),
+                visible,
+            }
+        }
         WidgetId::System => NativeWidgetContent::System(crate::system_stats::current_payload()),
         WidgetId::Batteries => NativeWidgetContent::Batteries(crate::batteries::current_payload()),
+        WidgetId::Pomodoro => NativeWidgetContent::Pomodoro(crate::pomodoro::current_payload()),
         WidgetId::Weather => NativeWidgetContent::Weather(crate::weather::current_payload()),
-        _ => unreachable!("non-native widget id passed to native widget host"),
+        WidgetId::Notes => unreachable!("non-native widget id passed to native widget host"),
     }
 }
 
@@ -1278,7 +2212,7 @@ pub fn current_logical_size_for(id: WidgetId) -> (f64, f64) {
 }
 
 /// Creates and pins a native layered desktop widget window on the main UI thread.
-/// Returns `(hwnd, effective_owner, logical_w, logical_h)` on success.
+/// Returns `(hwnd, effective_owner, logical_w, logical_h, initial_visible)` on success.
 pub fn create_native_widget_on_main_thread(
     id: WidgetId,
     host_hwnd: HWND,
@@ -1286,7 +2220,7 @@ pub fn create_native_widget_on_main_thread(
     dpi: u32,
     cfg: &MarginConfig,
     paused_for_fullscreen: bool,
-) -> Option<(HWND, isize, f64, f64)> {
+) -> Option<(HWND, isize, f64, f64, bool)> {
     debug_assert!(id.is_native());
     let gfx = shared_graphics()?;
 
@@ -1295,6 +2229,7 @@ pub fn create_native_widget_on_main_thread(
 
     let content = initial_content_for(id);
     let logical_size = content.logical_size();
+    let initial_visible = content.is_visible();
     let theme = Theme::from_config(cfg);
 
     let state = Rc::new(RefCell::new(NativeWidgetState {
@@ -1303,8 +2238,11 @@ pub fn create_native_widget_on_main_thread(
         locked: cfg.widgets.locked,
         paused_for_fullscreen,
         dirty_while_paused: false,
+        hovered_hit: None,
         clock_timer_armed: false,
         drag_timer_armed: false,
+        grace_timer_armed: false,
+        progress_timer_armed: false,
         content,
     }));
 
@@ -1317,7 +2255,7 @@ pub fn create_native_widget_on_main_thread(
         },
         logical_size,
         dpi,
-        visible: true,
+        visible: initial_visible,
     };
 
     let window = match LayeredWindow::create(
@@ -1341,8 +2279,13 @@ pub fn create_native_widget_on_main_thread(
     widgets::bind_owner_on_main_thread(hwnd, host_hwnd);
     let effective_owner = widgets::current_owner_raw(hwnd);
 
-    if id == WidgetId::Clock {
-        state.borrow_mut().sync_clock_timer(hwnd);
+    match id {
+        WidgetId::Clock => state.borrow_mut().sync_clock_timer(hwnd),
+        WidgetId::NowPlaying => {
+            let now_ms = monotonic_now_ms();
+            state.borrow_mut().sync_now_playing_timers(hwnd, now_ms);
+        }
+        _ => {}
     }
 
     NATIVE_WIDGETS.with(|slot| {
@@ -1355,6 +2298,7 @@ pub fn create_native_widget_on_main_thread(
         effective_owner,
         logical_size.width as f64,
         logical_size.height as f64,
+        initial_visible,
     ))
 }
 
@@ -1366,6 +2310,8 @@ pub fn destroy_native_widget_on_main_thread(id: WidgetId) {
         unsafe {
             let _ = KillTimer(hwnd, CLOCK_MINUTE_TIMER_ID);
             let _ = KillTimer(hwnd, NATIVE_DRAG_TIMER_ID);
+            let _ = KillTimer(hwnd, NOW_PLAYING_GRACE_TIMER_ID);
+            let _ = KillTimer(hwnd, NOW_PLAYING_PROGRESS_TIMER_ID);
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
         drop(handle);
@@ -1381,6 +2327,8 @@ pub fn destroy_all_native_widgets() {
         unsafe {
             let _ = KillTimer(hwnd, CLOCK_MINUTE_TIMER_ID);
             let _ = KillTimer(hwnd, NATIVE_DRAG_TIMER_ID);
+            let _ = KillTimer(hwnd, NOW_PLAYING_GRACE_TIMER_ID);
+            let _ = KillTimer(hwnd, NOW_PLAYING_PROGRESS_TIMER_ID);
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
         drop(handle);
@@ -1469,7 +2417,9 @@ pub fn apply_config(payload: &ConfigPayload) {
                 if changed {
                     st.theme = theme;
                     st.locked = locked;
-                    if st.paused_for_fullscreen {
+                    if !st.content.is_visible() {
+                        false
+                    } else if st.paused_for_fullscreen {
                         st.dirty_while_paused = true;
                         false
                     } else {
@@ -1486,9 +2436,10 @@ pub fn apply_config(payload: &ConfigPayload) {
     });
 }
 
-/// Pauses Clock minute ticks and defers redraws on native widgets whose monitor is covered by a
-/// fullscreen app, flushing any pending update immediately when fullscreen ends.
+/// Pauses Clock minute ticks and Now Playing progress ticks, and defers redraws on native widgets
+/// whose monitor is covered by a fullscreen app, flushing any pending update when fullscreen ends.
 pub fn sync_fullscreen_paused_on_main_thread(paused_states: &[(WidgetId, bool)]) {
+    let now_ms = monotonic_now_ms();
     NATIVE_WIDGETS.with(|slot| {
         let map = slot.borrow();
         for &(id, paused) in paused_states {
@@ -1515,7 +2466,21 @@ pub fn sync_fullscreen_paused_on_main_thread(paused_states: &[(WidgetId, bool)])
                         } else {
                             false
                         }
-                    } else if !paused && st.dirty_while_paused {
+                    } else if id == WidgetId::NowPlaying {
+                        st.sync_now_playing_timers(hwnd, now_ms);
+                        let is_playing = matches!(
+                            &st.content,
+                            NativeWidgetContent::NowPlaying { controller, visible: true }
+                                if controller.display_media.status == PlaybackState::Playing
+                        );
+                        if !paused && st.content.is_visible() && (is_playing || st.dirty_while_paused)
+                        {
+                            st.dirty_while_paused = false;
+                            true
+                        } else {
+                            false
+                        }
+                    } else if !paused && st.content.is_visible() && st.dirty_while_paused {
                         st.dirty_while_paused = false;
                         true
                     } else {
@@ -1527,6 +2492,72 @@ pub fn sync_fullscreen_paused_on_main_thread(paused_states: &[(WidgetId, bool)])
                 handle.window.request_redraw();
             }
         }
+    });
+}
+
+/// Pushes an updated media snapshot to the live native Now Playing widget on the main UI thread.
+pub fn notify_media_updated(app: &AppHandle, snapshot: NativeMediaSnapshot) {
+    let _ = app.run_on_main_thread(move || {
+        let now_ms = monotonic_now_ms();
+        let visibility_change = NATIVE_WIDGETS.with(|slot| {
+            let map = slot.borrow();
+            let handle = map.get(&WidgetId::NowPlaying)?;
+            let hwnd = handle.window.hwnd();
+            let (vis_change, needs_redraw) = {
+                let mut st = handle.state.borrow_mut();
+                apply_now_playing_update(&mut st, Some(snapshot), hwnd, now_ms)
+            };
+            if vis_change == Some(false) {
+                handle.window.cancel_hover();
+                handle.window.set_visible(false);
+            } else if needs_redraw {
+                handle.window.request_redraw();
+            }
+            vis_change
+        });
+
+        if let Some(visible) = visibility_change {
+            widgets::update_widget_layout(
+                WidgetId::NowPlaying,
+                CARD_WIDTH as f64,
+                now_playing_card_height() as f64,
+                CARD_RADIUS as f64,
+                visible,
+            );
+        }
+    });
+}
+
+/// Pushes updated Focus timer (Pomodoro) state to the live native Pomodoro widget on the main UI thread.
+pub fn notify_pomodoro_updated(app: &AppHandle, payload: PomodoroPayload) {
+    let _ = app.run_on_main_thread(move || {
+        NATIVE_WIDGETS.with(|slot| {
+            let map = slot.borrow();
+            let Some(handle) = map.get(&WidgetId::Pomodoro) else {
+                return;
+            };
+            let needs_redraw = {
+                let mut st = handle.state.borrow_mut();
+                let changed = match &st.content {
+                    NativeWidgetContent::Pomodoro(prev) => *prev != payload,
+                    _ => true,
+                };
+                if !changed {
+                    false
+                } else {
+                    st.content = NativeWidgetContent::Pomodoro(payload);
+                    if st.paused_for_fullscreen {
+                        st.dirty_while_paused = true;
+                        false
+                    } else {
+                        true
+                    }
+                }
+            };
+            if needs_redraw {
+                handle.window.request_redraw();
+            }
+        });
     });
 }
 
@@ -1928,5 +2959,483 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn make_media_payload(
+        status: PlaybackState,
+        title: &str,
+        artist: &str,
+        app_name: &str,
+        source_app_id: &str,
+        art_revision: u64,
+    ) -> MediaPayload {
+        MediaPayload {
+            status,
+            title: title.to_string(),
+            artist: artist.to_string(),
+            app_name: app_name.to_string(),
+            source_app_id: source_app_id.to_string(),
+            position_ms: 15_000,
+            duration_ms: 210_000,
+            playback_rate: 1.0,
+            controls: MediaControls {
+                can_previous: true,
+                can_play_pause: true,
+                can_next: true,
+            },
+            art_revision,
+            cover_art: None,
+        }
+    }
+
+    fn make_test_art(seed: u8) -> std::sync::Arc<ImageData> {
+        std::sync::Arc::new(ImageData {
+            width: 2,
+            height: 2,
+            pbgra: vec![seed; 16],
+        })
+    }
+
+    #[test]
+    fn now_playing_track_skip_grace_and_second_player_fallback_preserve_track_across_brief_gaps() {
+        // Ported from tests/media.test.mjs
+        use crate::island::{idle_media_payload, IDLE_GRACE_MS};
+
+        let art_a = make_test_art(1);
+        let art_b = make_test_art(2);
+        let track_a = make_media_payload(
+            PlaybackState::Playing,
+            "Song A",
+            "Artist A",
+            "YouTube Music",
+            "MSEdge",
+            1,
+        );
+        let paused_b = make_media_payload(
+            PlaybackState::Paused,
+            "Song B",
+            "Artist B",
+            "Spotify",
+            "SpotifyAB.SpotifyMusic!Spotify",
+            3,
+        );
+
+        let mut s = create_initial_island_state(0);
+        assert!(!is_widget_media_visible(&s, 0));
+
+        s = reduce_media_payload(s, track_a, Some(art_a.clone()), true, 100, true);
+        assert!(is_widget_media_visible(&s, 100));
+        assert_eq!(format_media_title(&s.display_media), "Song A");
+
+        // Brief idle gap during track skip -> stays visible with Song A inside 2s grace.
+        let mut idle_gap = idle_media_payload();
+        idle_gap.art_revision = 2;
+        s = reduce_media_payload(s, idle_gap, None, true, 1000, true);
+        assert!(is_widget_media_visible(&s, 1000 + IDLE_GRACE_MS - 1));
+        assert_eq!(s.display_media.title, "Song A");
+        assert!(std::sync::Arc::ptr_eq(
+            s.display_cover_art.as_ref().unwrap(),
+            &art_a
+        ));
+        assert_eq!(next_island_deadline_ms(&s, 1500), Some(1000 + IDLE_GRACE_MS));
+        assert!(!can_send_media_control(&s, 1500));
+
+        // Fallback to paused B during grace -> stays on Song A until grace expires.
+        s = reduce_media_payload(s, paused_b, Some(art_b.clone()), true, 1050, true);
+        assert!(is_widget_media_visible(&s, 2000));
+        assert_eq!(s.display_media.title, "Song A");
+
+        // Grace expires -> switches to paused B with its cover art and re-enables controls.
+        let after_grace = 1000 + IDLE_GRACE_MS;
+        assert!(is_widget_media_visible(&s, after_grace));
+        s = advance_island_timers(s, after_grace);
+        assert_eq!(s.display_media.title, "Song B");
+        assert!(std::sync::Arc::ptr_eq(
+            s.display_cover_art.as_ref().unwrap(),
+            &art_b
+        ));
+        assert!(can_send_media_control(&s, after_grace));
+
+        // Real stop -> hidden after grace expires.
+        s = reduce_media_payload(s, idle_media_payload(), None, true, 5000, true);
+        assert!(is_widget_media_visible(&s, 5000 + IDLE_GRACE_MS - 1));
+        assert!(!is_widget_media_visible(&s, 5000 + IDLE_GRACE_MS));
+    }
+
+    #[test]
+    fn now_playing_recently_controlled_paused_session_is_shielded_and_uncontrolled_switch_is_immediate()
+    {
+        // Ported from tests/media.test.mjs
+        use crate::island::{CONTROL_GRACE_MS, IDLE_GRACE_MS};
+
+        let art_a = make_test_art(1);
+        let art_b = make_test_art(2);
+        let paused_a = make_media_payload(
+            PlaybackState::Paused,
+            "A Song",
+            "Artist A",
+            "YouTube Music",
+            "MSEdge",
+            1,
+        );
+        let paused_b = make_media_payload(
+            PlaybackState::Paused,
+            "B Song",
+            "Artist B",
+            "Spotify",
+            "SpotifyAB.SpotifyMusic!Spotify",
+            3,
+        );
+
+        let mut s = create_initial_island_state(0);
+        s = reduce_media_payload(s, paused_a.clone(), Some(art_a.clone()), true, 0, true);
+        s = reduce_hover_control(s, 1000);
+        s = reduce_media_payload(s, paused_b.clone(), Some(art_b.clone()), true, 1500, true);
+        assert_eq!(s.display_media.title, "A Song");
+        assert!(!can_send_media_control(&s, 1600));
+
+        s = advance_island_timers(s, 1500 + IDLE_GRACE_MS);
+        assert_eq!(s.display_media.title, "B Song");
+
+        // Uncontrolled paused switch after CONTROL_GRACE_MS is immediate.
+        let mut direct = create_initial_island_state(0);
+        direct = reduce_media_payload(direct, paused_a, Some(art_a), true, 0, true);
+        direct = reduce_media_payload(
+            direct,
+            paused_b,
+            Some(art_b),
+            true,
+            CONTROL_GRACE_MS + 100,
+            true,
+        );
+        assert_eq!(direct.display_media.title, "B Song");
+        assert_eq!(direct.idle_since_ms, None);
+    }
+
+    #[test]
+    fn now_playing_merge_cover_art_formatting_interpolation_and_same_app_match_spec() {
+        // Ported from tests/media.test.mjs
+        use crate::island::{
+            compute_progress_percent, idle_media_payload, merge_cover_art, same_media_app,
+        };
+        use crate::media::format_media_time;
+
+        let art = make_test_art(7);
+        let (kept, rev_same, resync_same) = merge_cover_art(Some(art.clone()), 2, 2, None, false);
+        assert!(std::sync::Arc::ptr_eq(kept.as_ref().unwrap(), &art));
+        assert_eq!(rev_same, 2);
+        assert!(!resync_same);
+
+        let (stale, rev_new, resync_new) = merge_cover_art(Some(art.clone()), 2, 3, None, false);
+        assert!(std::sync::Arc::ptr_eq(stale.as_ref().unwrap(), &art));
+        assert_eq!(rev_new, 2);
+        assert!(resync_new);
+
+        assert_eq!(format_media_time(0), "0:00");
+        assert_eq!(format_media_time(102_000), "1:42");
+        assert_eq!(format_media_time(3_725_000), "1:02:05");
+
+        assert_eq!(
+            interpolate_position_ms(30_000, 120_000, 5_000, PlaybackState::Playing, 1.5),
+            37_500
+        );
+        assert_eq!(
+            interpolate_position_ms(30_000, 120_000, 5_000, PlaybackState::Paused, 1.0),
+            30_000
+        );
+        assert_eq!(compute_progress_percent(60_000, 120_000), 50.0);
+        assert_eq!(compute_progress_percent(10_000, 0), 0.0);
+
+        assert_eq!(
+            format_media_subtitle("Sample Artist", "YouTube Music"),
+            "Sample Artist · YouTube Music"
+        );
+        assert_eq!(format_media_subtitle("Sample Artist", ""), "Sample Artist");
+        assert_eq!(format_media_subtitle("", "Spotify"), "Spotify");
+        assert_eq!(format_media_title(&idle_media_payload()), "nothing playing");
+        let app_only = make_media_payload(
+            PlaybackState::Playing,
+            "",
+            "",
+            "Spotify",
+            "Spotify",
+            1,
+        );
+        assert_eq!(format_media_title(&app_only), "Spotify");
+
+        let edge_a = make_media_payload(PlaybackState::Playing, "T", "A", "Edge", "MSEdge", 1);
+        let chrome_b = make_media_payload(PlaybackState::Playing, "T", "A", "Chrome", "Chrome", 1);
+        let edge_pad = make_media_payload(PlaybackState::Playing, "T", "A", "Edge", " MSEdge ", 1);
+        assert!(!same_media_app(&edge_a, &chrome_b));
+        assert!(same_media_app(&edge_a, &edge_pad));
+
+        assert_eq!(next_progress_tick_delay_ms(1000, 60_000, 1.0), Some(1000));
+        assert_eq!(next_progress_tick_delay_ms(1400, 60_000, 1.0), Some(616));
+        assert_eq!(next_progress_tick_delay_ms(60_000, 60_000, 1.0), None);
+    }
+
+    #[test]
+    fn now_playing_layout_progress_timer_gating_and_hit_testing_match_spec() {
+        // Progress timer runs ONLY while playing, visible, not fullscreen-paused, and before duration.
+        assert!(should_run_now_playing_progress_timer(
+            PlaybackState::Playing,
+            true,
+            false,
+            10_000,
+            60_000
+        ));
+        assert!(should_run_now_playing_progress_timer(
+            PlaybackState::Playing,
+            true,
+            false,
+            10_000,
+            0
+        ));
+        assert!(!should_run_now_playing_progress_timer(
+            PlaybackState::Paused,
+            true,
+            false,
+            10_000,
+            60_000
+        ));
+        assert!(!should_run_now_playing_progress_timer(
+            PlaybackState::Idle,
+            true,
+            false,
+            0,
+            0
+        ));
+        assert!(!should_run_now_playing_progress_timer(
+            PlaybackState::Playing,
+            false,
+            false,
+            10_000,
+            60_000
+        ));
+        assert!(!should_run_now_playing_progress_timer(
+            PlaybackState::Playing,
+            true,
+            true,
+            10_000,
+            60_000
+        ));
+        assert!(!should_run_now_playing_progress_timer(
+            PlaybackState::Playing,
+            true,
+            false,
+            60_000,
+            60_000
+        ));
+
+        // Layout dimensions match DESIGN_FROZEN (320px wide, 64px art, 44x36 controls).
+        let layout = layout_now_playing_card(Point::default());
+        assert_eq!(layout.card, Rect::new(0.0, 0.0, 320.0, 180.0));
+        assert_eq!(layout.art_rect.width, 64.0);
+        assert_eq!(layout.art_rect.height, 64.0);
+        assert_eq!(layout.prev_btn.width, 44.0);
+        assert_eq!(layout.prev_btn.height, 36.0);
+        assert_eq!(layout.play_pause_btn.width, 44.0);
+        assert_eq!(layout.next_btn.width, 44.0);
+        assert_eq!(layout.play_pause_btn.x - layout.prev_btn.right(), 16.0);
+        assert_eq!(layout.next_btn.x - layout.play_pause_btn.right(), 16.0);
+
+        let partial = MediaControls {
+            can_previous: false,
+            can_play_pause: true,
+            can_next: true,
+        };
+        let prev_center = Point::new(
+            layout.prev_btn.x + layout.prev_btn.width * 0.5,
+            layout.prev_btn.y + layout.prev_btn.height * 0.5,
+        );
+        let pp_center = Point::new(
+            layout.play_pause_btn.x + layout.play_pause_btn.width * 0.5,
+            layout.play_pause_btn.y + layout.play_pause_btn.height * 0.5,
+        );
+        let next_center = Point::new(
+            layout.next_btn.x + layout.next_btn.width * 0.5,
+            layout.next_btn.y + layout.next_btn.height * 0.5,
+        );
+        let bg_point = Point::new(30.0, 30.0);
+        let corner_point = Point::new(2.0, 2.0);
+
+        // Unlocked: card background drags, disabled prev does NOT drag (Arrow), enabled buttons get Hand.
+        let mut unlocked_hits = HitMap::default();
+        populate_now_playing_hits(
+            &mut unlocked_hits,
+            Point::default(),
+            false,
+            PlaybackState::Playing,
+            &partial,
+        );
+        assert_eq!(
+            unlocked_hits
+                .hit_test_dip(bg_point, DpiScale::STANDARD)
+                .map(|r| (r.id, r.cursor)),
+            Some((HIT_WIDGET_CARD, CursorKind::Move))
+        );
+        assert_eq!(
+            unlocked_hits
+                .hit_test_dip(prev_center, DpiScale::STANDARD)
+                .map(|r| (r.id, r.cursor)),
+            Some((HIT_BTN_DISABLED, CursorKind::Arrow))
+        );
+        assert_eq!(
+            unlocked_hits
+                .hit_test_dip(pp_center, DpiScale::STANDARD)
+                .map(|r| (r.id, r.cursor)),
+            Some((HIT_MEDIA_PLAY_PAUSE, CursorKind::Hand))
+        );
+        assert_eq!(
+            unlocked_hits
+                .hit_test_dip(next_center, DpiScale::STANDARD)
+                .map(|r| (r.id, r.cursor)),
+            Some((HIT_MEDIA_NEXT, CursorKind::Hand))
+        );
+        assert!(unlocked_hits
+            .hit_test_dip(corner_point, DpiScale::STANDARD)
+            .is_none());
+
+        // Locked: enabled buttons still work (Hand), disabled button & card background pass through.
+        let mut locked_hits = HitMap::default();
+        populate_now_playing_hits(
+            &mut locked_hits,
+            Point::default(),
+            true,
+            PlaybackState::Playing,
+            &partial,
+        );
+        assert!(locked_hits.hit_test_dip(bg_point, DpiScale::STANDARD).is_none());
+        assert!(locked_hits
+            .hit_test_dip(prev_center, DpiScale::STANDARD)
+            .is_none());
+        assert_eq!(
+            locked_hits
+                .hit_test_dip(pp_center, DpiScale::STANDARD)
+                .map(|r| (r.id, r.cursor)),
+            Some((HIT_MEDIA_PLAY_PAUSE, CursorKind::Hand))
+        );
+        assert_eq!(
+            locked_hits
+                .hit_test_dip(next_center, DpiScale::STANDARD)
+                .map(|r| (r.id, r.cursor)),
+            Some((HIT_MEDIA_NEXT, CursorKind::Hand))
+        );
+
+        // Idle: completely click-through even when unlocked.
+        let mut idle_hits = HitMap::default();
+        populate_now_playing_hits(
+            &mut idle_hits,
+            Point::default(),
+            false,
+            PlaybackState::Idle,
+            &partial,
+        );
+        assert!(idle_hits.is_empty());
+    }
+
+    #[test]
+    fn pomodoro_formatting_layout_and_hit_testing_match_spec() {
+        // Ported from tests/widgets.test.mjs
+        use crate::pomodoro::PomodoroPhase;
+
+        assert_eq!(format_pomodoro_phase(PomodoroPhase::Focus), "Focus");
+        assert_eq!(format_pomodoro_phase(PomodoroPhase::Break), "Break");
+        assert_eq!(format_pomodoro_phase(PomodoroPhase::LongBreak), "Long break");
+
+        assert_eq!(format_pomodoro_round(1, 4), "1 of 4");
+        assert_eq!(format_pomodoro_round(2, 4), "2 of 4");
+        assert_eq!(format_pomodoro_round(4, 4), "4 of 4");
+        assert_eq!(format_pomodoro_round(0, 4), "1 of 4");
+        assert_eq!(format_pomodoro_round(9, 4), "4 of 4");
+        assert_eq!(format_pomodoro_round(2, 0), "2 of 4");
+
+        assert_eq!(format_pomodoro_time(25 * 60 * 1000), "25:00");
+        assert_eq!(format_pomodoro_time(5 * 60 * 1000), "05:00");
+        assert_eq!(format_pomodoro_time(15 * 60 * 1000), "15:00");
+        assert_eq!(format_pomodoro_time(180 * 60 * 1000), "180:00");
+        assert_eq!(format_pomodoro_time(1001), "00:02");
+        assert_eq!(format_pomodoro_time(1000), "00:01");
+        assert_eq!(format_pomodoro_time(1), "00:01");
+        assert_eq!(format_pomodoro_time(0), "00:00");
+        assert_eq!(format_pomodoro_time_f64(-5000.0), "00:00");
+        assert_eq!(format_pomodoro_time_f64(f64::NAN), "00:00");
+
+        let layout = layout_pomodoro_card(Point::default());
+        assert_eq!(layout.card, Rect::new(0.0, 0.0, 320.0, 162.0));
+        assert_eq!(layout.time_rect.height, 48.0);
+        assert_eq!(layout.toggle_btn.width, 44.0);
+        assert_eq!(layout.toggle_btn.height, 36.0);
+        assert_eq!(layout.reset_btn.x - layout.toggle_btn.right(), 16.0);
+        assert_eq!(layout.skip_btn.x - layout.reset_btn.right(), 16.0);
+
+        let toggle_center = Point::new(
+            layout.toggle_btn.x + layout.toggle_btn.width * 0.5,
+            layout.toggle_btn.y + layout.toggle_btn.height * 0.5,
+        );
+        let reset_center = Point::new(
+            layout.reset_btn.x + layout.reset_btn.width * 0.5,
+            layout.reset_btn.y + layout.reset_btn.height * 0.5,
+        );
+        let skip_center = Point::new(
+            layout.skip_btn.x + layout.skip_btn.width * 0.5,
+            layout.skip_btn.y + layout.skip_btn.height * 0.5,
+        );
+        let bg_point = Point::new(40.0, 60.0);
+        let corner_point = Point::new(2.0, 2.0);
+
+        // Unlocked: card background drags (Move), buttons take Hand, corners pass through.
+        let mut unlocked_hits = HitMap::default();
+        populate_pomodoro_hits(&mut unlocked_hits, Point::default(), false);
+        assert_eq!(
+            unlocked_hits
+                .hit_test_dip(bg_point, DpiScale::STANDARD)
+                .map(|r| (r.id, r.cursor)),
+            Some((HIT_WIDGET_CARD, CursorKind::Move))
+        );
+        assert_eq!(
+            unlocked_hits
+                .hit_test_dip(toggle_center, DpiScale::STANDARD)
+                .map(|r| (r.id, r.cursor)),
+            Some((HIT_POMODORO_TOGGLE, CursorKind::Hand))
+        );
+        assert_eq!(
+            unlocked_hits
+                .hit_test_dip(reset_center, DpiScale::STANDARD)
+                .map(|r| (r.id, r.cursor)),
+            Some((HIT_POMODORO_RESET, CursorKind::Hand))
+        );
+        assert_eq!(
+            unlocked_hits
+                .hit_test_dip(skip_center, DpiScale::STANDARD)
+                .map(|r| (r.id, r.cursor)),
+            Some((HIT_POMODORO_SKIP, CursorKind::Hand))
+        );
+        assert!(unlocked_hits
+            .hit_test_dip(corner_point, DpiScale::STANDARD)
+            .is_none());
+
+        // Locked: buttons still take Hand, card background passes through.
+        let mut locked_hits = HitMap::default();
+        populate_pomodoro_hits(&mut locked_hits, Point::default(), true);
+        assert!(locked_hits.hit_test_dip(bg_point, DpiScale::STANDARD).is_none());
+        assert_eq!(
+            locked_hits
+                .hit_test_dip(toggle_center, DpiScale::STANDARD)
+                .map(|r| (r.id, r.cursor)),
+            Some((HIT_POMODORO_TOGGLE, CursorKind::Hand))
+        );
+        assert_eq!(
+            locked_hits
+                .hit_test_dip(reset_center, DpiScale::STANDARD)
+                .map(|r| (r.id, r.cursor)),
+            Some((HIT_POMODORO_RESET, CursorKind::Hand))
+        );
+        assert_eq!(
+            locked_hits
+                .hit_test_dip(skip_center, DpiScale::STANDARD)
+                .map(|r| (r.id, r.cursor)),
+            Some((HIT_POMODORO_SKIP, CursorKind::Hand))
+        );
     }
 }

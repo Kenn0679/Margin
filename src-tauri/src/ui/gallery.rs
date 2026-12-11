@@ -26,8 +26,9 @@ use crate::ui::fonts::{inspect_resolved_runs, TextAlign, TextOptions, VertAlign}
 use crate::ui::surface::{DibSurface, Graphics, ImageData};
 use crate::ui::tokens::{radii, rgb, spacing, Theme};
 use crate::ui::widgets::{
-    paint_batteries_card, paint_clock_card, paint_system_card, paint_weather_card,
-    weather_icon_glyph,
+    paint_batteries_card, paint_clock_card, paint_now_playing_card, paint_pomodoro_card,
+    paint_system_card, paint_weather_card, weather_icon_glyph, NowPlayingPaintInput,
+    PomodoroButton,
 };
 use crate::ui::{Point, Rect, Size};
 use crate::weather::{WeatherIcon, WeatherPayload, WeatherReading, WeatherStatus};
@@ -1482,6 +1483,249 @@ fn draw_widgets_states_gallery(
     Ok(out_path)
 }
 
+fn draw_widgets2_states_gallery(
+    gfx: &std::rc::Rc<Graphics>,
+    dpi: u32,
+    filename: &str,
+) -> Result<PathBuf> {
+    let sheet_w = 736.0;
+    let sheet_h = 872.0;
+    let out_path = gallery_dir().join(filename);
+    let cover = sample_cover_art();
+
+    let dark_glass = Theme::new(ColorMode::Dark, Material::Glass, 38);
+    let light_glass = Theme::new(ColorMode::Light, Material::Glass, 38);
+    let dark_solid = Theme::new(ColorMode::Dark, Material::Solid, 38);
+    let light_solid = Theme::new(ColorMode::Light, Material::Solid, 38);
+
+    // Now Playing states
+    let np_playing = MediaPayload {
+        status: PlaybackState::Playing,
+        title: "Chiều Hôm Ấy — Acoustic Live".into(),
+        artist: "JayKii".into(),
+        app_name: "YouTube Music".into(),
+        source_app_id: "MSEdge".into(),
+        position_ms: 84_000,
+        duration_ms: 225_000,
+        playback_rate: 1.0,
+        controls: MediaControls {
+            can_previous: true,
+            can_play_pause: true,
+            can_next: true,
+        },
+        art_revision: 1,
+        cover_art: None,
+    };
+    let np_paused_no_art = MediaPayload {
+        status: PlaybackState::Paused,
+        title: "Midnight Rain — Extended Acoustic Live Version".into(),
+        artist: "Very Long Artist Name".into(),
+        app_name: "Spotify".into(),
+        source_app_id: "Spotify".into(),
+        position_ms: 112_000,
+        duration_ms: 198_000,
+        playback_rate: 1.0,
+        controls: MediaControls {
+            can_previous: false,
+            can_play_pause: true,
+            can_next: true,
+        },
+        art_revision: 2,
+        cover_art: None,
+    };
+    let np_hours = MediaPayload {
+        status: PlaybackState::Playing,
+        title: "Late Night Mixtape Vol. 4".into(),
+        artist: String::new(),
+        app_name: "Spotify".into(),
+        source_app_id: "Spotify".into(),
+        position_ms: 3_725_000, // 1:02:05
+        duration_ms: 6_300_000, // 1:45:00
+        playback_rate: 1.0,
+        controls: MediaControls {
+            can_previous: true,
+            can_play_pause: true,
+            can_next: false,
+        },
+        art_revision: 3,
+        cover_art: None,
+    };
+    let np_unknown_dur_disabled = MediaPayload {
+        status: PlaybackState::Paused,
+        title: "Podcasts".into(),
+        artist: String::new(),
+        app_name: String::new(),
+        source_app_id: "Podcasts".into(),
+        position_ms: 42_000,
+        duration_ms: 0,
+        playback_rate: 1.0,
+        controls: MediaControls {
+            can_previous: false,
+            can_play_pause: false,
+            can_next: false,
+        },
+        art_revision: 4,
+        cover_art: None,
+    };
+
+    // Focus timer states
+    let pom_focus_idle = PomodoroPayload {
+        phase: PomodoroPhase::Focus,
+        round: 1,
+        total_rounds: 4,
+        status: PomodoroStatus::Idle,
+        remaining_ms: 25 * 60 * 1000,
+        phase_duration_ms: 25 * 60 * 1000,
+        show_in_island: true,
+        island_visible: false,
+    };
+    let pom_focus_running = PomodoroPayload {
+        phase: PomodoroPhase::Focus,
+        round: 2,
+        total_rounds: 4,
+        status: PomodoroStatus::Running,
+        remaining_ms: (18 * 60 + 42) * 1000,
+        phase_duration_ms: 25 * 60 * 1000,
+        show_in_island: true,
+        island_visible: true,
+    };
+    let pom_break_paused = PomodoroPayload {
+        phase: PomodoroPhase::Break,
+        round: 2,
+        total_rounds: 4,
+        status: PomodoroStatus::Paused,
+        remaining_ms: (3 * 60 + 15) * 1000,
+        phase_duration_ms: 5 * 60 * 1000,
+        show_in_island: true,
+        island_visible: false,
+    };
+    let pom_long_break_finished = PomodoroPayload {
+        phase: PomodoroPhase::LongBreak,
+        round: 4,
+        total_rounds: 4,
+        status: PomodoroStatus::Finished,
+        remaining_ms: 15 * 60 * 1000,
+        phase_duration_ms: 15 * 60 * 1000,
+        show_in_island: true,
+        island_visible: true,
+    };
+
+    DibSurface::render_to_png(
+        gfx.clone(),
+        sheet_w,
+        sheet_h,
+        dpi,
+        rgb(0x1E, 0x20, 0x24),
+        &out_path,
+        |p| {
+            let label_style = dark_glass.text.widget_mono_detail;
+            let dark_label = rgb(0xD4, 0xD4, 0xCE);
+            let light_label = rgb(0x2B, 0x2B, 0x29);
+            let dark_bg = rgb(0x2A, 0x2C, 0x30);
+            let light_bg = rgb(0xCE, 0xD1, 0xD6);
+
+            p.draw_text(
+                &format!(
+                    "NATIVE DESKTOP WIDGETS 2 GALLERY (NOW PLAYING · FOCUS TIMER) · {}% ({dpi} DPI)",
+                    dpi * 100 / 96
+                ),
+                Rect::new(16.0, 12.0, 704.0, 18.0),
+                label_style,
+                dark_label,
+                TextOptions::default(),
+            )?;
+
+            let quadrants = [
+                (
+                    16.0f32,
+                    38.0f32,
+                    &dark_glass,
+                    dark_bg,
+                    dark_label,
+                    "DARK · GLASS — PLAYING / FOCUS IDLE",
+                    NowPlayingPaintInput {
+                        media: &np_playing,
+                        cover_art: Some(&cover),
+                        display_position_ms: np_playing.position_ms,
+                        hovered_button: Some(MediaAction::PlayPause),
+                    },
+                    &pom_focus_idle,
+                    None,
+                ),
+                (
+                    376.0f32,
+                    38.0f32,
+                    &light_glass,
+                    light_bg,
+                    light_label,
+                    "LIGHT · GLASS — PAUSED NO ART / RUNNING",
+                    NowPlayingPaintInput {
+                        media: &np_paused_no_art,
+                        cover_art: None,
+                        display_position_ms: np_paused_no_art.position_ms,
+                        hovered_button: Some(MediaAction::Next),
+                    },
+                    &pom_focus_running,
+                    Some(PomodoroButton::Toggle),
+                ),
+                (
+                    16.0f32,
+                    454.0f32,
+                    &dark_solid,
+                    dark_bg,
+                    dark_label,
+                    "DARK · SOLID — HOURS NEXT-OFF / BREAK PAUSED",
+                    NowPlayingPaintInput {
+                        media: &np_hours,
+                        cover_art: Some(&cover),
+                        display_position_ms: np_hours.position_ms,
+                        hovered_button: Some(MediaAction::Previous),
+                    },
+                    &pom_break_paused,
+                    Some(PomodoroButton::Reset),
+                ),
+                (
+                    376.0f32,
+                    454.0f32,
+                    &light_solid,
+                    light_bg,
+                    light_label,
+                    "LIGHT · SOLID — ALL DISABLED / LONG BREAK",
+                    NowPlayingPaintInput {
+                        media: &np_unknown_dur_disabled,
+                        cover_art: None,
+                        display_position_ms: np_unknown_dur_disabled.position_ms,
+                        hovered_button: None,
+                    },
+                    &pom_long_break_finished,
+                    Some(PomodoroButton::Skip),
+                ),
+            ];
+
+            for (px, py, theme, bg, lbl_col, heading, np_input, pom_payload, pom_hover) in
+                quadrants
+            {
+                p.fill_rounded_rect(Rect::new(px, py, 344.0, 400.0), 12.0, bg)?;
+                p.draw_text(
+                    heading,
+                    Rect::new(px + 12.0, py + 8.0, 320.0, 16.0),
+                    label_style,
+                    lbl_col,
+                    TextOptions::default(),
+                )?;
+                let mut cy = py + 32.0;
+                cy += paint_now_playing_card(p, theme, Point::new(px + 12.0, cy), &np_input)?.height
+                    + 14.0;
+                paint_pomodoro_card(p, theme, Point::new(px + 12.0, cy), pom_payload, pom_hover)?;
+            }
+
+            Ok(())
+        },
+    )?;
+
+    Ok(out_path)
+}
+
 #[test]
 fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
     let gfx = Graphics::new().expect("Graphics::new failed");
@@ -1501,6 +1745,10 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         .expect("100% widgets PNG failed");
     let widgets_125 = draw_widgets_states_gallery(&gfx, 120, "widgets-states-125.png")
         .expect("125% widgets PNG failed");
+    let widgets2_100 = draw_widgets2_states_gallery(&gfx, 96, "widgets2-states-100.png")
+        .expect("100% widgets2 PNG failed");
+    let widgets2_125 = draw_widgets2_states_gallery(&gfx, 120, "widgets2-states-125.png")
+        .expect("125% widgets2 PNG failed");
 
     for (path, expected_w, expected_h) in [
         (&png_100, 800u32, 1096u32),
@@ -1511,6 +1759,8 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         (&island_125, 1100u32, 1025u32),
         (&widgets_100, 1068u32, 1074u32),
         (&widgets_125, 1335u32, 1343u32),
+        (&widgets2_100, 736u32, 872u32),
+        (&widgets2_125, 920u32, 1090u32),
     ] {
         let bytes = std::fs::read(path).expect("sample sheet PNG must exist");
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "valid PNG signature");

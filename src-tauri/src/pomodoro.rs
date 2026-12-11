@@ -17,13 +17,12 @@ use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 use windows::core::w;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 
 use crate::config::{PomodoroWidgetConfig, WidgetsConfig};
 use crate::logger;
-use crate::widgets::WidgetId;
 
 pub const ROUNDS_PER_CYCLE: u8 = 4;
 const MS_PER_MINUTE: u64 = 60_000;
@@ -469,11 +468,7 @@ fn play_notification_sound() {
 }
 
 fn emit_payload(app: &AppHandle, payload: &PomodoroPayload, notify_island: bool) {
-    for label in crate::widgets::window_labels_for(WidgetId::Pomodoro) {
-        if let Err(e) = app.emit_to(&label, "pomodoro-updated", payload) {
-            logger::warn(format!("pomodoro: emit_to('{label}') failed: {e}"));
-        }
-    }
+    crate::ui::widgets::notify_pomodoro_updated(app, payload.clone());
     if notify_island {
         crate::island::notify_pomodoro_updated(payload.clone());
     }

@@ -6,9 +6,10 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 use windows::core::{HSTRING, PCWSTR};
 use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
 use windows::Media::Control::{
@@ -167,6 +168,7 @@ pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
 }
 
 /// Validates size & raster magic bytes and encodes cover art into a `data:` URI allowed by CSP.
+#[cfg(test)]
 pub fn encode_cover_art_data_uri(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() || bytes.len() > MAX_COVER_ART_BYTES {
         return None;
@@ -174,6 +176,41 @@ pub fn encode_cover_art_data_uri(bytes: &[u8]) -> Option<String> {
     let mime = sniff_image_mime(bytes)?;
     let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
     Some(format!("data:{mime};base64,{encoded}"))
+}
+
+/// Validates that a cover art URI is a safe inline raster `data:` URI
+/// (`png`, `jpeg`, `gif`, `webp`, or `bmp` base64 — never SVG, HTML, or network URLs).
+#[cfg(test)]
+pub fn is_safe_cover_art_uri(uri: Option<&str>) -> bool {
+    let Some(raw) = uri else {
+        return false;
+    };
+    let Some((prefix, body)) = raw.split_once(',') else {
+        return false;
+    };
+    let prefix_lower = prefix.to_ascii_lowercase();
+    let allowed_prefix = matches!(
+        prefix_lower.as_str(),
+        "data:image/png;base64"
+            | "data:image/jpeg;base64"
+            | "data:image/gif;base64"
+            | "data:image/webp;base64"
+            | "data:image/bmp;base64"
+    );
+    if !allowed_prefix || body.is_empty() {
+        return false;
+    }
+    let trimmed_pad = if let Some(s) = body.strip_suffix("==") {
+        s
+    } else if let Some(s) = body.strip_suffix('=') {
+        s
+    } else {
+        body
+    };
+    !trimmed_pad.is_empty()
+        && trimmed_pad
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
 }
 
 /// Computes bounded decoded dimensions for untrusted cover art, preserving aspect ratio while
@@ -386,7 +423,6 @@ struct StoredMediaState {
     playback_rate: f64,
     controls: MediaControls,
     art_revision: u64,
-    cover_art: Option<String>,
     decoded_cover_art: Option<Arc<ImageData>>,
 }
 
@@ -402,7 +438,6 @@ impl Default for StoredMediaState {
             playback_rate: 1.0,
             controls: MediaControls::default(),
             art_revision: 0,
-            cover_art: None,
             decoded_cover_art: None,
         }
     }
@@ -433,7 +468,7 @@ impl StoredMediaState {
         }
     }
 
-    fn to_payload(&self, now: Instant, include_cover_art: bool) -> MediaPayload {
+    fn to_payload(&self, now: Instant) -> MediaPayload {
         let (source_app_id, title, artist) = match &self.track {
             Some(t) => (t.source_app_id.clone(), t.title.clone(), t.artist.clone()),
             None => (String::new(), String::new(), String::new()),
@@ -449,11 +484,7 @@ impl StoredMediaState {
             playback_rate: self.playback_rate,
             controls: self.controls.clone(),
             art_revision: self.art_revision,
-            cover_art: if include_cover_art {
-                Some(self.cover_art.clone())
-            } else {
-                None
-            },
+            cover_art: None,
         }
     }
 }
@@ -499,19 +530,13 @@ pub fn shutdown() {
     }
 }
 
-/// Non-blocking snapshot for the desktop Now Playing widget (always includes current cover art URI).
-pub fn current_payload() -> MediaPayload {
-    let now = Instant::now();
-    let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-    guard.to_payload(now, true)
-}
-
-/// Non-blocking snapshot for the native Island (always includes pre-decoded bounded cover art).
+/// Non-blocking snapshot for the native Island and Now Playing widget (always includes pre-decoded
+/// bounded cover art).
 pub fn current_native_snapshot() -> NativeMediaSnapshot {
     let now = Instant::now();
     let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
     NativeMediaSnapshot {
-        payload: guard.to_payload(now, false),
+        payload: guard.to_payload(now),
         cover_art_image: guard.decoded_cover_art.clone(),
         art_included: true,
     }
@@ -653,7 +678,6 @@ struct WorkerModel {
     controls: MediaControls,
     last_timeline_updated_ticks: i64,
     last_art_bytes: Option<Vec<u8>>,
-    cover_art_uri: Option<String>,
     decoded_cover_art: Option<Arc<ImageData>>,
     art_revision: u64,
     app_name_cache: HashMap<String, String>,
@@ -671,7 +695,6 @@ impl Default for WorkerModel {
             controls: MediaControls::default(),
             last_timeline_updated_ticks: 0,
             last_art_bytes: None,
-            cover_art_uri: None,
             decoded_cover_art: None,
             art_revision: 0,
             app_name_cache: HashMap::new(),
@@ -683,9 +706,8 @@ impl WorkerModel {
     fn reset_to_idle(&mut self) -> bool {
         let was_active = self.status != PlaybackState::Idle
             || self.track.is_some()
-            || self.cover_art_uri.is_some()
             || self.decoded_cover_art.is_some();
-        let art_changed = self.cover_art_uri.is_some() || self.decoded_cover_art.is_some();
+        let art_changed = self.decoded_cover_art.is_some();
 
         self.status = PlaybackState::Idle;
         self.track = None;
@@ -696,7 +718,6 @@ impl WorkerModel {
         self.controls = MediaControls::default();
         self.last_timeline_updated_ticks = 0;
         self.last_art_bytes = None;
-        self.cover_art_uri = None;
         self.decoded_cover_art = None;
         if art_changed {
             self.art_revision = self.art_revision.wrapping_add(1);
@@ -955,7 +976,7 @@ fn execute_control(session: &GlobalSystemMediaTransportControlsSession, action: 
 
 fn publish_state(app: &AppHandle, model: &WorkerModel, art_changed: bool) {
     let now = Instant::now();
-    let (payload, native_snapshot, log_line) = {
+    let (native_snapshot, log_line) = {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         let prev_status = guard.status;
         let prev_track = guard.track.clone();
@@ -970,7 +991,6 @@ fn publish_state(app: &AppHandle, model: &WorkerModel, art_changed: bool) {
         guard.playback_rate = model.playback_rate;
         guard.controls = model.controls.clone();
         guard.art_revision = model.art_revision;
-        guard.cover_art = model.cover_art_uri.clone();
         guard.decoded_cover_art = model.decoded_cover_art.clone();
 
         // Untrusted track titles and artists MUST NEVER be written to any log.
@@ -991,9 +1011,8 @@ fn publish_state(app: &AppHandle, model: &WorkerModel, art_changed: bool) {
             None
         };
 
-        let web_payload = guard.to_payload(now, art_changed);
         let native_snapshot = NativeMediaSnapshot {
-            payload: guard.to_payload(now, false),
+            payload: guard.to_payload(now),
             cover_art_image: if art_changed {
                 guard.decoded_cover_art.clone()
             } else {
@@ -1001,23 +1020,16 @@ fn publish_state(app: &AppHandle, model: &WorkerModel, art_changed: bool) {
             },
             art_included: art_changed,
         };
-        (web_payload, native_snapshot, log_line)
+        (native_snapshot, log_line)
     };
 
-    // Lock is released before logging, dispatching to the native Island, or emitting to widgets.
+    // Lock is released before logging or dispatching to the native Island and Now Playing widget.
     if let Some(msg) = log_line {
         logger::info(msg);
     }
 
-    crate::island::notify_media_updated(native_snapshot);
-
-    for label in crate::widgets::media_window_labels() {
-        if let Err(e) = app.emit_to(&label, "media-updated", &payload) {
-            logger::warn(format!(
-                "media: emit_to('{label}', 'media-updated') failed: {e}"
-            ));
-        }
-    }
+    crate::island::notify_media_updated(native_snapshot.clone());
+    crate::ui::widgets::notify_media_updated(app, native_snapshot);
 }
 
 fn refresh_session_state(
@@ -1035,7 +1047,7 @@ fn refresh_session_state(
     if read_playback {
         let (status, rate, controls) = read_playback_info(&hooked.session, prev_status);
         if status == PlaybackState::Idle {
-            let had_art = model.cover_art_uri.is_some() || model.decoded_cover_art.is_some();
+            let had_art = model.decoded_cover_art.is_some();
             if model.reset_to_idle() {
                 publish_state(app, model, had_art);
             }
@@ -1081,30 +1093,29 @@ fn refresh_session_state(
 
                 let new_art_bytes = read_thumbnail_bytes(&props);
                 if new_art_bytes != model.last_art_bytes {
-                    let new_uri = new_art_bytes
-                        .as_deref()
-                        .and_then(encode_cover_art_data_uri);
                     let new_decoded = match (new_art_bytes.as_deref(), wic) {
                         (Some(raw), Some(factory)) => {
                             decode_cover_art_bounded(raw, factory).map(Arc::new)
                         }
                         _ => None,
                     };
+                    let decoded_changed = match (&new_decoded, &model.decoded_cover_art) {
+                        (None, None) => false,
+                        (Some(a), Some(b)) => {
+                            a.width != b.width || a.height != b.height || a.pbgra != b.pbgra
+                        }
+                        _ => true,
+                    };
                     model.last_art_bytes = new_art_bytes;
-                    let uri_changed = new_uri != model.cover_art_uri;
-                    let decoded_changed =
-                        new_decoded.is_some() != model.decoded_cover_art.is_some() || uri_changed;
-                    if uri_changed || decoded_changed {
-                        model.cover_art_uri = new_uri;
+                    if decoded_changed {
                         model.decoded_cover_art = new_decoded;
                         model.art_revision = model.art_revision.wrapping_add(1);
                         art_changed = true;
                     }
                 } else if track_changed
-                    && (model.cover_art_uri.is_some() || model.decoded_cover_art.is_some())
+                    && model.decoded_cover_art.is_some()
                     && new_art_bytes.is_none()
                 {
-                    model.cover_art_uri = None;
                     model.decoded_cover_art = None;
                     model.art_revision = model.art_revision.wrapping_add(1);
                     art_changed = true;
@@ -1120,9 +1131,7 @@ fn refresh_session_state(
                 if different_session {
                     model.track = Some(TrackIdentity::new(&hooked.aumid, "", ""));
                     model.last_art_bytes = None;
-                    let had_uri = model.cover_art_uri.take().is_some();
-                    let had_dec = model.decoded_cover_art.take().is_some();
-                    if had_uri || had_dec {
+                    if model.decoded_cover_art.take().is_some() {
                         model.art_revision = model.art_revision.wrapping_add(1);
                         art_changed = true;
                     }
@@ -1166,7 +1175,7 @@ fn attach_current_session(
             if let Some(old) = current.take() {
                 old.detach();
             }
-            let had_art = model.cover_art_uri.is_some() || model.decoded_cover_art.is_some();
+            let had_art = model.decoded_cover_art.is_some();
             if model.reset_to_idle() {
                 publish_state(app, model, had_art);
             }
@@ -1419,6 +1428,32 @@ mod tests {
         let mut oversized = vec![0u8; MAX_COVER_ART_BYTES + 1];
         oversized[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
         assert_eq!(encode_cover_art_data_uri(&oversized), None);
+    }
+
+    #[test]
+    fn is_safe_cover_art_uri_accepts_only_safe_raster_base64_data_uris() {
+        // Ported from tests/media.test.mjs
+        assert!(is_safe_cover_art_uri(Some("data:image/png;base64,iVBORw0KGgo=")));
+        assert!(is_safe_cover_art_uri(Some("data:image/jpeg;base64,/9j/4AAQ")));
+        assert!(is_safe_cover_art_uri(Some("data:image/webp;base64,UklGRg==")));
+        assert!(is_safe_cover_art_uri(Some("data:image/gif;base64,R0lGODlh")));
+        assert!(is_safe_cover_art_uri(Some("data:image/bmp;base64,Qk0=")));
+        assert!(is_safe_cover_art_uri(Some("DATA:IMAGE/PNG;BASE64,AAAA")));
+
+        assert!(!is_safe_cover_art_uri(Some(
+            "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="
+        )));
+        assert!(!is_safe_cover_art_uri(Some(
+            "https://example.com/cover.png"
+        )));
+        assert!(!is_safe_cover_art_uri(None));
+        assert!(!is_safe_cover_art_uri(Some("")));
+        assert!(!is_safe_cover_art_uri(Some("data:image/png;base64,")));
+        assert!(!is_safe_cover_art_uri(Some("data:image/png;base64,===")));
+        assert!(!is_safe_cover_art_uri(Some(
+            "data:image/png;base64,AAA<script>"
+        )));
+        assert!(!is_safe_cover_art_uri(Some("javascript:alert(1)")));
     }
 
     #[test]

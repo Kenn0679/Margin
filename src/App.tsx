@@ -3,23 +3,6 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useMarginConfig } from "./theme";
 import {
-  computeProgressPercent,
-  formatMediaSubtitle,
-  formatMediaTime,
-  formatMediaTitle,
-  interpolatePositionMs,
-  nextProgressTickDelayMs,
-} from "./modules/media";
-import { useMediaSession } from "./modules/useMediaSession";
-import {
-  DEFAULT_POMODORO_PAYLOAD,
-  PomodoroAction,
-  PomodoroPayload,
-  formatPomodoroPhase,
-  formatPomodoroRound,
-  formatPomodoroTime,
-} from "./modules/pomodoro";
-import {
   INITIAL_NOTES_PAYLOAD,
   NotesPayload,
   formatNotesOpenCount,
@@ -29,142 +12,23 @@ import {
   shouldSubmitNoteKeyDown,
 } from "./modules/notes";
 
-type WidgetKind = "now_playing" | "pomodoro" | "notes";
-
-function parseWidgetKind(raw: string | null): WidgetKind {
-  switch (raw) {
-    case "pomodoro":
-      return "pomodoro";
-    case "notes":
-      return "notes";
-    case "now_playing":
-    default:
-      return "now_playing";
-  }
-}
-
-function getWidgetParams(): {
-  windowLabel: string;
-  widgetKind: WidgetKind;
-} {
+function getNotesWindowLabel(): string {
   const params = new URLSearchParams(window.location.search);
-  const widgetKind = parseWidgetKind(params.get("widget"));
-  const windowLabel = params.get("label") || `widgets-${widgetKind}`;
-  return { windowLabel, widgetKind };
+  return params.get("label") || "widgets-notes";
 }
 
-function usePomodoro(): {
-  pomodoro: PomodoroPayload;
-  sendAction: (action: PomodoroAction) => void;
-} {
-  const [pomodoro, setPomodoro] = useState<PomodoroPayload>(DEFAULT_POMODORO_PAYLOAD);
-
-  useEffect(() => {
-    let disposed = false;
-    let receivedEvent = false;
-    let unlisten: (() => void) | undefined;
-
-    void listen<PomodoroPayload>("pomodoro-updated", (event) => {
-      if (!disposed) {
-        receivedEvent = true;
-        setPomodoro(event.payload);
-      }
-    }).then((fn) => {
-      if (disposed) {
-        fn();
-      } else {
-        unlisten = fn;
-      }
-    });
-
-    void invoke<PomodoroPayload>("get_pomodoro_state")
-      .then((payload) => {
-        if (!disposed && !receivedEvent) {
-          setPomodoro(payload);
-        }
-      })
-      .catch((err) => {
-        console.error("get_pomodoro_state failed:", err);
-      });
-
-    return () => {
-      disposed = true;
-      if (unlisten) unlisten();
-    };
-  }, []);
-
-  const sendAction = useCallback((action: PomodoroAction) => {
-    void invoke("pomodoro_action", { action }).catch((err) => {
-      console.error("pomodoro_action failed:", err);
-    });
-  }, []);
-
-  return { pomodoro, sendAction };
-}
-
-function useDocumentVisible(): boolean {
-  const [visible, setVisible] = useState(() => !document.hidden);
-
-  useEffect(() => {
-    const onVisibilityChange = () => {
-      setVisible(!document.hidden);
-    };
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
-  }, []);
-
-  return visible;
-}
-
-function isEventInsideButton(e: React.MouseEvent<HTMLElement>): boolean {
-  const target = e.target as Element | null;
-  if (target?.closest("button")) {
-    return true;
-  }
-  const buttons = e.currentTarget.querySelectorAll("button");
-  for (const btn of buttons) {
-    const r = btn.getBoundingClientRect();
-    if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function useWidgetWindow({
+function useNotesWidgetWindow({
   windowLabel,
-  widgetId,
   cardRef,
-  visible,
 }: {
   windowLabel: string;
-  widgetId: WidgetKind;
   cardRef: React.RefObject<HTMLElement | null>;
-  visible: boolean;
 }) {
   const { config, revision } = useMarginConfig(windowLabel);
   const locked = config?.widgets.locked ?? false;
   const lastLayoutKeyRef = useRef<string>("");
 
   const reportLayout = useCallback(() => {
-    if (!visible) {
-      const key = "hidden";
-      if (lastLayoutKeyRef.current === key) {
-        return;
-      }
-      lastLayoutKeyRef.current = key;
-      void invoke("set_widget_layout", {
-        widget: widgetId,
-        width: 320,
-        height: 180,
-        radius: 20,
-        visible: false,
-      }).catch((err) => {
-        console.error("set_widget_layout failed:", err);
-      });
-      return;
-    }
-
     const cardEl = cardRef.current;
     if (!cardEl) {
       return;
@@ -183,7 +47,7 @@ function useWidgetWindow({
     lastLayoutKeyRef.current = key;
 
     void invoke("set_widget_layout", {
-      widget: widgetId,
+      widget: "notes",
       width,
       height,
       radius: 20,
@@ -191,16 +55,13 @@ function useWidgetWindow({
     }).catch((err) => {
       console.error("set_widget_layout failed:", err);
     });
-  }, [cardRef, visible, widgetId]);
+  }, [cardRef]);
 
   useLayoutEffect(() => {
     reportLayout();
   }, [reportLayout, revision]);
 
   useEffect(() => {
-    if (!visible) {
-      return;
-    }
     const cardEl = cardRef.current;
     if (!cardEl) {
       return;
@@ -224,301 +85,13 @@ function useWidgetWindow({
       disposed = true;
       observer.disconnect();
     };
-  }, [cardRef, reportLayout, visible]);
+  }, [cardRef, reportLayout]);
 
   const preventFocusSteal = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
   }, []);
 
-  const handleCardMouseDown = useCallback(
-    (e: React.MouseEvent<HTMLElement>) => {
-      e.preventDefault();
-      if (locked || e.button !== 0 || isEventInsideButton(e)) {
-        return;
-      }
-      const rect = e.currentTarget.getBoundingClientRect();
-      void invoke("start_widget_drag", {
-        widget: widgetId,
-        offsetX: e.clientX - rect.left,
-        offsetY: e.clientY - rect.top,
-      }).catch((err) => {
-        console.error("start_widget_drag failed:", err);
-      });
-    },
-    [locked, widgetId],
-  );
-
-  return { locked, preventFocusSteal, handleCardMouseDown };
-}
-
-function NowPlayingWidgetView({ windowLabel }: { windowLabel: string }) {
-  const {
-    effectiveState,
-    media,
-    safeCoverArt,
-    sendControl,
-    markArtBroken,
-  } = useMediaSession();
-
-  const [displayPositionMs, setDisplayPositionMs] = useState(0);
-  const cardRef = useRef<HTMLElement | null>(null);
-  const documentVisible = useDocumentVisible();
-
-  const showMedia = media.status !== "idle";
-  const syncedAtMs = effectiveState.positionSyncedAtMs;
-
-  const { locked, preventFocusSteal, handleCardMouseDown } = useWidgetWindow({
-    windowLabel,
-    widgetId: "now_playing",
-    cardRef,
-    visible: showMedia,
-  });
-
-  // Update progress on whole-second boundaries only while visible and playing (no 60fps loop).
-  useEffect(() => {
-    if (!showMedia) {
-      setDisplayPositionMs(0);
-      return;
-    }
-
-    if (!documentVisible) {
-      return;
-    }
-
-    const computeNow = () =>
-      interpolatePositionMs(
-        media.position_ms,
-        media.duration_ms,
-        performance.now() - syncedAtMs,
-        media.status,
-        media.playback_rate,
-      );
-
-    const initial = computeNow();
-    setDisplayPositionMs(initial);
-
-    if (media.status !== "playing") {
-      return;
-    }
-
-    let timeoutId: number | undefined;
-    const scheduleNext = (currentPos: number) => {
-      const delay = nextProgressTickDelayMs(
-        currentPos,
-        media.duration_ms,
-        media.playback_rate,
-      );
-      if (delay === null) {
-        return;
-      }
-      timeoutId = window.setTimeout(() => {
-        const nextPos = computeNow();
-        setDisplayPositionMs(nextPos);
-        scheduleNext(nextPos);
-      }, delay);
-    };
-
-    scheduleNext(initial);
-    return () => {
-      if (timeoutId !== undefined) {
-        window.clearTimeout(timeoutId);
-      }
-    };
-  }, [showMedia, media, syncedAtMs, documentVisible]);
-
-  const displayTitle = formatMediaTitle(media);
-  const subtitle = showMedia ? formatMediaSubtitle(media.artist, media.app_name) : "";
-  const isPlaying = media.status === "playing";
-  const progressPct = showMedia
-    ? computeProgressPercent(displayPositionMs, media.duration_ms)
-    : 0;
-  const elapsedText = showMedia ? formatMediaTime(displayPositionMs) : "--:--";
-  const totalText =
-    showMedia && media.duration_ms > 0 ? formatMediaTime(media.duration_ms) : "--:--";
-
-  return (
-    <main className="widgets-stage" onMouseDown={preventFocusSteal}>
-      {showMedia && (
-        <section
-          className="widget-card widget-media"
-          ref={cardRef}
-          data-draggable={!locked ? "true" : undefined}
-          aria-label={`${displayTitle}${subtitle ? ` — ${subtitle}` : ""}`}
-          onMouseDown={handleCardMouseDown}
-        >
-          <div className="widget-media-head">
-            <span className="widget-media-art" aria-hidden="true">
-              {safeCoverArt && (
-                <img
-                  className="widget-media-art-img"
-                  src={safeCoverArt}
-                  alt=""
-                  draggable={false}
-                  onError={() => markArtBroken(safeCoverArt)}
-                />
-              )}
-            </span>
-            <div className="widget-media-meta">
-              <strong className="widget-media-title" title={displayTitle}>
-                {displayTitle}
-              </strong>
-              {subtitle && (
-                <small className="widget-media-sub" title={subtitle}>
-                  {subtitle}
-                </small>
-              )}
-            </div>
-          </div>
-
-          <div className="widget-media-bar">
-            <span>{elapsedText}</span>
-            <div className="widget-media-track" aria-hidden="true">
-              <span style={{ width: `${progressPct}%` }} />
-            </div>
-            <span>{totalText}</span>
-          </div>
-
-          <div className="widget-media-ctl">
-            <button
-              type="button"
-              aria-label="Previous"
-              disabled={!media.controls.can_previous}
-              onMouseDown={preventFocusSteal}
-              onClick={() => sendControl("previous")}
-            >
-              <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-                <path d="M2 3h2v10H2zM14 3v10L5 8z" />
-              </svg>
-            </button>
-
-            <button
-              type="button"
-              aria-label={isPlaying ? "Pause" : "Play"}
-              disabled={!media.controls.can_play_pause}
-              onMouseDown={preventFocusSteal}
-              onClick={() => sendControl("play_pause")}
-            >
-              {isPlaying ? (
-                <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-                  <path d="M4 3h3v10H4zM9 3h3v10H9z" />
-                </svg>
-              ) : (
-                <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-                  <path d="M4 3v10l9-5z" />
-                </svg>
-              )}
-            </button>
-
-            <button
-              type="button"
-              aria-label="Next"
-              disabled={!media.controls.can_next}
-              onMouseDown={preventFocusSteal}
-              onClick={() => sendControl("next")}
-            >
-              <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-                <path d="M12 3h2v10h-2zM2 3v10l9-5z" />
-              </svg>
-            </button>
-          </div>
-        </section>
-      )}
-    </main>
-  );
-}
-
-function PomodoroWidgetView({ windowLabel }: { windowLabel: string }) {
-  const { pomodoro, sendAction } = usePomodoro();
-  const cardRef = useRef<HTMLElement | null>(null);
-  const { locked, preventFocusSteal, handleCardMouseDown } = useWidgetWindow({
-    windowLabel,
-    widgetId: "pomodoro",
-    cardRef,
-    visible: true,
-  });
-
-  const phaseLabel = formatPomodoroPhase(pomodoro.phase);
-  const roundLabel = formatPomodoroRound(pomodoro.round, pomodoro.total_rounds);
-  const timeText = formatPomodoroTime(pomodoro.remaining_ms);
-  const isRunning = pomodoro.status === "running";
-
-  return (
-    <main className="widgets-stage" onMouseDown={preventFocusSteal}>
-      <section
-        className="widget-card widget-pomodoro"
-        ref={cardRef}
-        data-draggable={!locked ? "true" : undefined}
-        aria-label={`${phaseLabel}, ${roundLabel}, ${timeText}`}
-        onMouseDown={handleCardMouseDown}
-      >
-        <div className="widget-pomodoro-head">
-          <span className="widget-label">{phaseLabel}</span>
-          <span className="widget-pomodoro-round">{roundLabel}</span>
-        </div>
-
-        <div className="widget-pomodoro-time">{timeText}</div>
-
-        <div className="widget-pomodoro-ctl">
-          <button
-            type="button"
-            aria-label={isRunning ? "Pause" : "Start"}
-            onMouseDown={preventFocusSteal}
-            onClick={() => sendAction("toggle")}
-          >
-            {isRunning ? (
-              <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-                <path d="M4 3h3v10H4zM9 3h3v10H9z" />
-              </svg>
-            ) : (
-              <svg
-                className="widget-pomodoro-play"
-                width="16"
-                height="16"
-                viewBox="0 0 16 16"
-                fill="currentColor"
-                aria-hidden="true"
-              >
-                <path d="M4 3v10l9-5z" />
-              </svg>
-            )}
-          </button>
-
-          <button
-            type="button"
-            aria-label="Reset"
-            onMouseDown={preventFocusSteal}
-            onClick={() => sendAction("reset")}
-          >
-            <svg
-              width="16"
-              height="16"
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.6"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M3.5 8a4.5 4.5 0 1 0 1.2-3.05" />
-              <path d="M3.5 3v2.5H6" />
-            </svg>
-          </button>
-
-          <button
-            type="button"
-            aria-label="Skip"
-            onMouseDown={preventFocusSteal}
-            onClick={() => sendAction("skip")}
-          >
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-              <path d="M12 3h2v10h-2zM2 3v10l9-5z" />
-            </svg>
-          </button>
-        </div>
-      </section>
-    </main>
-  );
+  return { locked, preventFocusSteal };
 }
 
 function useNotes(): {
@@ -604,11 +177,9 @@ function NotesWidgetView({ windowLabel }: { windowLabel: string }) {
   const isComposingRef = useRef(false);
   const submittingRef = useRef(false);
 
-  const { locked, preventFocusSteal } = useWidgetWindow({
+  const { locked, preventFocusSteal } = useNotesWidgetWindow({
     windowLabel,
-    widgetId: "notes",
     cardRef,
-    visible: true,
   });
 
   useEffect(() => {
@@ -931,25 +502,7 @@ function NotesWidgetView({ windowLabel }: { windowLabel: string }) {
   );
 }
 
-function WidgetsView({
-  windowLabel,
-  widgetKind,
-}: {
-  windowLabel: string;
-  widgetKind: WidgetKind;
-}) {
-  switch (widgetKind) {
-    case "pomodoro":
-      return <PomodoroWidgetView windowLabel={windowLabel} />;
-    case "notes":
-      return <NotesWidgetView windowLabel={windowLabel} />;
-    case "now_playing":
-    default:
-      return <NowPlayingWidgetView windowLabel={windowLabel} />;
-  }
-}
-
 export default function App() {
-  const { windowLabel, widgetKind } = getWidgetParams();
-  return <WidgetsView windowLabel={windowLabel} widgetKind={widgetKind} />;
+  const windowLabel = getNotesWindowLabel();
+  return <NotesWidgetView windowLabel={windowLabel} />;
 }
