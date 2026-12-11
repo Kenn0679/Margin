@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,8 +30,11 @@ pub const WIDGET_LOGICAL_WIDTH: f64 = 320.0;
 pub const WIDGET_TOP_OFFSET_LOGICAL: f64 = 120.0;
 pub const WIDGET_STACK_GAP_LOGICAL: f64 = 16.0;
 pub const WIDGET_CARD_RADIUS_LOGICAL: f64 = 20.0;
+pub const WIDGETS_PER_DEFAULT_COLUMN: usize = 2;
 pub const DEFAULT_CLOCK_LOGICAL_HEIGHT: f64 = 136.0;
 pub const DEFAULT_NOW_PLAYING_LOGICAL_HEIGHT: f64 = 180.0;
+pub const DEFAULT_SYSTEM_LOGICAL_HEIGHT: f64 = 128.0;
+pub const DEFAULT_BATTERIES_LOGICAL_HEIGHT: f64 = 158.0;
 
 pub const SNAP_THRESHOLD_LOGICAL: f64 = 12.0;
 pub const SNAP_MARGIN_LOGICAL: f64 = 16.0;
@@ -64,15 +67,24 @@ const WIDGET_TIMER_ID: usize = 5002;
 pub enum WidgetId {
     Clock,
     NowPlaying,
+    System,
+    Batteries,
 }
 
 impl WidgetId {
-    pub const ALL: [WidgetId; 2] = [WidgetId::Clock, WidgetId::NowPlaying];
+    pub const ALL: [WidgetId; 4] = [
+        WidgetId::Clock,
+        WidgetId::NowPlaying,
+        WidgetId::System,
+        WidgetId::Batteries,
+    ];
 
     pub const fn key(self) -> &'static str {
         match self {
             Self::Clock => "clock",
             Self::NowPlaying => "now_playing",
+            Self::System => "system",
+            Self::Batteries => "batteries",
         }
     }
 
@@ -80,6 +92,8 @@ impl WidgetId {
         match self {
             Self::Clock => "Margin Clock",
             Self::NowPlaying => "Margin Now Playing",
+            Self::System => "Margin System",
+            Self::Batteries => "Margin Batteries",
         }
     }
 
@@ -87,24 +101,68 @@ impl WidgetId {
         match self {
             Self::Clock => (WIDGET_LOGICAL_WIDTH, DEFAULT_CLOCK_LOGICAL_HEIGHT),
             Self::NowPlaying => (WIDGET_LOGICAL_WIDTH, DEFAULT_NOW_PLAYING_LOGICAL_HEIGHT),
+            Self::System => (WIDGET_LOGICAL_WIDTH, DEFAULT_SYSTEM_LOGICAL_HEIGHT),
+            Self::Batteries => (WIDGET_LOGICAL_WIDTH, DEFAULT_BATTERIES_LOGICAL_HEIGHT),
         }
     }
 
     pub const fn default_visible(self) -> bool {
         match self {
-            Self::Clock => true,
+            Self::Clock | Self::System | Self::Batteries => true,
             Self::NowPlaying => false,
         }
     }
 
-    pub const fn receives_media(self) -> bool {
-        matches!(self, Self::NowPlaying)
+    pub const fn bit(self) -> u8 {
+        match self {
+            Self::Clock => 1 << 0,
+            Self::NowPlaying => 1 << 1,
+            Self::System => 1 << 2,
+            Self::Batteries => 1 << 3,
+        }
+    }
+
+    pub const fn default_slot_index(self) -> usize {
+        match self {
+            Self::Clock => 0,
+            Self::NowPlaying => 1,
+            Self::System => 2,
+            Self::Batteries => 3,
+        }
+    }
+
+    pub const fn default_column(self) -> usize {
+        self.default_slot_index() / WIDGETS_PER_DEFAULT_COLUMN
+    }
+
+    pub const fn default_row(self) -> usize {
+        self.default_slot_index() % WIDGETS_PER_DEFAULT_COLUMN
+    }
+
+    pub fn default_column_predecessors(self) -> Vec<WidgetId> {
+        let col = self.default_column();
+        let row = self.default_row();
+        WidgetId::ALL
+            .iter()
+            .copied()
+            .filter(|w| w.default_column() == col && w.default_row() < row)
+            .collect()
+    }
+
+    pub fn has_default_column_dependents(self) -> bool {
+        let col = self.default_column();
+        let row = self.default_row();
+        WidgetId::ALL
+            .iter()
+            .any(|w| w.default_column() == col && w.default_row() > row)
     }
 
     const fn to_ref_data(self) -> usize {
         match self {
             Self::Clock => 1,
             Self::NowPlaying => 2,
+            Self::System => 3,
+            Self::Batteries => 4,
         }
     }
 
@@ -112,9 +170,24 @@ impl WidgetId {
         match data {
             1 => Some(Self::Clock),
             2 => Some(Self::NowPlaying),
+            3 => Some(Self::System),
+            4 => Some(Self::Batteries),
             _ => None,
         }
     }
+}
+
+pub fn active_mask_for_config(cfg: &WidgetsConfig) -> u8 {
+    if !cfg.enabled {
+        return 0;
+    }
+    let mut mask = 0u8;
+    for id in WidgetId::ALL {
+        if cfg.is_widget_enabled(id.key()) {
+            mask |= id.bit();
+        }
+    }
+    mask
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -222,29 +295,47 @@ fn scale_offset(logical: f64, dpi: u32) -> i32 {
     ((logical * dpi.max(1) as f64) / 96.0).round() as i32
 }
 
-/// Computes the default physical screen rectangle for `id` on `mon`:
-/// horizontally centered within the work area, with Clock 120 logical px below work area top
-/// and Now playing 16 logical px below the default Clock position.
-pub fn compute_default_widget_rect(
-    id: WidgetId,
+/// Maps a 0-based default column index to its signed horizontal column offset from the centre:
+/// 0 -> 0 (centre), 1 -> +1 (16px to the right), 2 -> -1 (16px to the left), 3 -> +2, 4 -> -2, ...
+pub const fn default_column_offset(column_index: usize) -> i32 {
+    if column_index == 0 {
+        0
+    } else if column_index % 2 == 1 {
+        column_index.div_ceil(2) as i32
+    } else {
+        -((column_index / 2) as i32)
+    }
+}
+
+/// Computes the default physical screen rectangle for any column index and preceding row heights
+/// on `mon`. Column 0 sits horizontally centred; column 1 sits 16 logical px to its right;
+/// column 2 sits 16 logical px to its left; further columns alternate outward. Row 0 in every
+/// column starts 120 logical px below the work area top, and subsequent rows stack 16 logical px
+/// below the preceding cards in that column.
+pub fn compute_default_slot_rect(
+    column_index: usize,
+    preceding_logical_heights: &[f64],
     mon: &monitor::MonitorInfo,
     logical_w: f64,
     logical_h: f64,
-    clock_logical_h: f64,
 ) -> RECT {
     let area = effective_work_area(mon);
     let width_px = mon.scale_logical(logical_w);
     let height_px = mon.scale_logical(logical_h);
+    let col_width_px = mon.scale_logical(WIDGET_LOGICAL_WIDTH);
+    let gap_px = scale_offset(WIDGET_STACK_GAP_LOGICAL, mon.dpi);
 
-    let top_offset_logical = match id {
-        WidgetId::Clock => WIDGET_TOP_OFFSET_LOGICAL,
-        WidgetId::NowPlaying => {
-            WIDGET_TOP_OFFSET_LOGICAL + clock_logical_h.max(MIN_LOGICAL_HEIGHT) + WIDGET_STACK_GAP_LOGICAL
-        }
-    };
+    let top_offset_logical = WIDGET_TOP_OFFSET_LOGICAL
+        + preceding_logical_heights
+            .iter()
+            .map(|h| h.max(MIN_LOGICAL_HEIGHT) + WIDGET_STACK_GAP_LOGICAL)
+            .sum::<f64>();
     let top_offset_px = scale_offset(top_offset_logical, mon.dpi);
+
     let center_x = area.left + (area.right - area.left) / 2;
-    let raw_left = center_x - width_px / 2;
+    let center_col_left = center_x - col_width_px / 2;
+    let col_offset = default_column_offset(column_index);
+    let raw_left = center_col_left + col_offset * (col_width_px + gap_px);
     let raw_top = area.top + top_offset_px;
 
     let max_left = (area.right - width_px).max(area.left);
@@ -258,6 +349,23 @@ pub fn compute_default_widget_rect(
         right: left + width_px,
         bottom: top + height_px,
     }
+}
+
+/// Computes the default physical screen rectangle for `id` on `mon`.
+pub fn compute_default_widget_rect(
+    id: WidgetId,
+    mon: &monitor::MonitorInfo,
+    logical_w: f64,
+    logical_h: f64,
+    preceding_logical_heights: &[f64],
+) -> RECT {
+    compute_default_slot_rect(
+        id.default_column(),
+        preceding_logical_heights,
+        mon,
+        logical_w,
+        logical_h,
+    )
 }
 
 /// Clamps logical `(x, y)` (relative to `mon`'s work area origin) to integer logical px so that
@@ -338,7 +446,7 @@ pub fn resolve_widget_placement(
     saved: Option<&WidgetPosition>,
     logical_w: f64,
     logical_h: f64,
-    clock_logical_h: f64,
+    preceding_logical_heights: &[f64],
     monitors: &[monitor::MonitorInfo],
 ) -> Option<ResolvedPlacement> {
     let primary = monitors
@@ -364,7 +472,13 @@ pub fn resolve_widget_placement(
             });
         }
 
-        let rect = compute_default_widget_rect(id, primary, logical_w, logical_h, clock_logical_h);
+        let rect = compute_default_widget_rect(
+            id,
+            primary,
+            logical_w,
+            logical_h,
+            preceding_logical_heights,
+        );
         return Some(ResolvedPlacement {
             monitor_name: primary.name.clone(),
             rect,
@@ -373,7 +487,13 @@ pub fn resolve_widget_placement(
         });
     }
 
-    let rect = compute_default_widget_rect(id, primary, logical_w, logical_h, clock_logical_h);
+    let rect = compute_default_widget_rect(
+        id,
+        primary,
+        logical_w,
+        logical_h,
+        preceding_logical_heights,
+    );
     Some(ResolvedPlacement {
         monitor_name: primary.name.clone(),
         rect,
@@ -787,7 +907,7 @@ fn is_alt_down() -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WidgetCmd {
     Startup,
-    SetEnabled(bool),
+    SetActiveMask(u8),
     Reposition { target: Option<WidgetId>, force: bool },
     SavePosition { id: WidgetId, pos: WidgetPosition },
     ShellRestarted,
@@ -799,36 +919,36 @@ enum WidgetCmd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkerAction {
     Idle,
-    DestroyAll,
-    Recover,
-    Reposition { target: Option<WidgetId>, force: bool },
+    Reconcile {
+        destroy_mask: u8,
+        recover: bool,
+    },
+    Reposition {
+        target: Option<WidgetId>,
+        force: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WorkerState {
     started: bool,
-    enabled: bool,
+    active_mask: u8,
     needs_recovery: bool,
 }
 
 impl WorkerState {
-    fn new(initial_enabled: bool) -> Self {
+    fn new(initial_active_mask: u8) -> Self {
         Self {
             started: false,
-            enabled: initial_enabled,
+            active_mask: initial_active_mask,
             needs_recovery: false,
         }
     }
 
     /// Processes a batch of queued commands and decides the next worker action.
     /// Returns `None` when shutdown was requested.
-    fn apply_batch(
-        &mut self,
-        cmds: &[WidgetCmd],
-        any_window_exists: bool,
-        all_windows_exist: bool,
-    ) -> Option<WorkerAction> {
-        let was_enabled = self.enabled;
+    fn apply_batch(&mut self, cmds: &[WidgetCmd], existing_mask: u8) -> Option<WorkerAction> {
+        let prev_mask = self.active_mask;
         let mut run_recovery = self.needs_recovery;
         let mut reposition_requested = false;
         let mut reposition_target: Option<WidgetId> = None;
@@ -841,17 +961,13 @@ impl WorkerState {
                 WidgetCmd::SavePosition { .. } => {}
                 WidgetCmd::Startup => {
                     self.started = true;
-                    if self.enabled {
+                    if self.active_mask != 0 {
                         run_recovery = true;
                     }
                 }
-                WidgetCmd::SetEnabled(next) => {
-                    self.enabled = *next;
-                    if *next {
-                        if self.started {
-                            run_recovery = true;
-                        }
-                    } else {
+                WidgetCmd::SetActiveMask(next) => {
+                    self.active_mask = *next;
+                    if *next == 0 {
                         self.needs_recovery = false;
                         run_recovery = false;
                         reposition_requested = false;
@@ -863,12 +979,12 @@ impl WorkerState {
                 WidgetCmd::ShellRestarted
                 | WidgetCmd::WindowDestroyed(_)
                 | WidgetCmd::CheckOwnership => {
-                    if self.enabled && self.started {
+                    if self.active_mask != 0 && self.started {
                         run_recovery = true;
                     }
                 }
                 WidgetCmd::Reposition { target, force } => {
-                    if self.enabled && self.started {
+                    if self.active_mask != 0 && self.started {
                         if !reposition_requested {
                             reposition_requested = true;
                             reposition_target = *target;
@@ -883,21 +999,40 @@ impl WorkerState {
             }
         }
 
-        if !self.enabled {
+        let destroy_mask = existing_mask & !self.active_mask;
+
+        if self.active_mask == 0 {
             self.needs_recovery = false;
-            return Some(if any_window_exists {
-                WorkerAction::DestroyAll
+            return Some(if destroy_mask != 0 {
+                WorkerAction::Reconcile {
+                    destroy_mask,
+                    recover: false,
+                }
             } else {
                 WorkerAction::Idle
             });
         }
 
         if !self.started {
-            return Some(WorkerAction::Idle);
+            return Some(if destroy_mask != 0 {
+                WorkerAction::Reconcile {
+                    destroy_mask,
+                    recover: false,
+                }
+            } else {
+                WorkerAction::Idle
+            });
         }
 
-        if run_recovery || !was_enabled || !all_windows_exist {
-            Some(WorkerAction::Recover)
+        let missing_active = (self.active_mask & !existing_mask) != 0;
+        let newly_enabled = (self.active_mask & !prev_mask) != 0;
+        let recover = run_recovery || newly_enabled || missing_active;
+
+        if destroy_mask != 0 || recover {
+            Some(WorkerAction::Reconcile {
+                destroy_mask,
+                recover,
+            })
         } else if reposition_requested {
             Some(WorkerAction::Reposition {
                 target: if reposition_all {
@@ -1012,10 +1147,7 @@ impl WidgetsManagerState {
     fn new(cfg: &WidgetsConfig) -> Self {
         let mut instances = BTreeMap::new();
         for id in WidgetId::ALL {
-            instances.insert(
-                id,
-                WidgetInstance::new(id, cfg.position(id.key()).cloned()),
-            );
+            instances.insert(id, WidgetInstance::new(id, cfg.position(id.key())));
         }
         Self {
             instances,
@@ -1024,11 +1156,16 @@ impl WidgetsManagerState {
         }
     }
 
-    fn clock_logical_height(&self) -> f64 {
-        self.instances
-            .get(&WidgetId::Clock)
-            .map(|c| c.logical_h)
-            .unwrap_or(DEFAULT_CLOCK_LOGICAL_HEIGHT)
+    fn preceding_logical_heights(&self, id: WidgetId) -> Vec<f64> {
+        id.default_column_predecessors()
+            .into_iter()
+            .map(|pred| {
+                self.instances
+                    .get(&pred)
+                    .map(|c| c.logical_h)
+                    .unwrap_or_else(|| pred.default_logical_size().1)
+            })
+            .collect()
     }
 
     fn other_visible_cards(&self, exclude: WidgetId) -> Vec<(String, RECT)> {
@@ -1045,11 +1182,41 @@ impl WidgetsManagerState {
 static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 static CMD_TX: OnceLock<mpsc::Sender<WidgetCmd>> = OnceLock::new();
 static STATE: OnceLock<Mutex<WidgetsManagerState>> = OnceLock::new();
-static ENABLED: AtomicBool = AtomicBool::new(true);
+static ACTIVE_MASK: AtomicU8 = AtomicU8::new(0);
 static LOCKED: AtomicBool = AtomicBool::new(false);
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static INITIAL_TRIGGERED: AtomicBool = AtomicBool::new(false);
 static LABEL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub fn is_widget_active(id: WidgetId) -> bool {
+    (ACTIVE_MASK.load(Ordering::SeqCst) & id.bit()) != 0
+}
+
+fn any_widget_active() -> bool {
+    ACTIVE_MASK.load(Ordering::SeqCst) != 0
+}
+
+fn sync_sampler_activity() {
+    let (system_exists, batteries_exists) = if SHUTTING_DOWN.load(Ordering::SeqCst) {
+        (false, false)
+    } else {
+        let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+        let sys = is_widget_active(WidgetId::System)
+            && guard
+                .instances
+                .get(&WidgetId::System)
+                .is_some_and(|i| i.hwnd != 0);
+        let bat = is_widget_active(WidgetId::Batteries)
+            && guard
+                .instances
+                .get(&WidgetId::Batteries)
+                .is_some_and(|i| i.hwnd != 0);
+        (sys, bat)
+    };
+
+    crate::system_stats::set_active(system_exists);
+    crate::batteries::set_active(batteries_exists);
+}
 
 fn state_lock() -> &'static Mutex<WidgetsManagerState> {
     STATE.get_or_init(|| Mutex::new(WidgetsManagerState::new(&WidgetsConfig::default())))
@@ -1066,7 +1233,8 @@ fn send_cmd(cmd: WidgetCmd) {
 
 pub fn init(app: AppHandle, initial_cfg: WidgetsConfig) {
     let _ = APP_HANDLE.set(app.clone());
-    ENABLED.store(initial_cfg.enabled, Ordering::SeqCst);
+    let initial_mask = active_mask_for_config(&initial_cfg);
+    ACTIVE_MASK.store(initial_mask, Ordering::SeqCst);
     LOCKED.store(initial_cfg.locked, Ordering::SeqCst);
 
     let _ = STATE.set(Mutex::new(WidgetsManagerState::new(&initial_cfg)));
@@ -1079,7 +1247,7 @@ pub fn init(app: AppHandle, initial_cfg: WidgetsConfig) {
     if let Err(e) = thread::Builder::new()
         .name("margin-widgets".to_string())
         .spawn(move || {
-            run_widgets_worker(app, rx, initial_cfg.enabled);
+            run_widgets_worker(app, rx, initial_mask);
         })
     {
         logger::error(format!("widgets: failed to spawn worker thread: {e}"));
@@ -1122,7 +1290,8 @@ fn cancel_active_drag(reason: &str) -> Option<(WidgetId, isize, bool)> {
 
 /// Applies updated `[widgets]` config from hot reload or tray edits.
 pub fn apply_config(cfg: &WidgetsConfig) {
-    let prev_enabled = ENABLED.swap(cfg.enabled, Ordering::SeqCst);
+    let next_mask = active_mask_for_config(cfg);
+    let prev_mask = ACTIVE_MASK.swap(next_mask, Ordering::SeqCst);
     let prev_locked = LOCKED.swap(cfg.locked, Ordering::SeqCst);
 
     let (positions_changed, drag_conflict_reason) = {
@@ -1131,7 +1300,7 @@ pub fn apply_config(cfg: &WidgetsConfig) {
         let mut drag_conflict: Option<&'static str> = None;
 
         if let Some(ref drag) = guard.active_drag {
-            if !cfg.enabled {
+            if (next_mask & drag.widget.bit()) == 0 {
                 drag_conflict = Some("disabled");
             } else if cfg.locked {
                 drag_conflict = Some("locked");
@@ -1140,7 +1309,7 @@ pub fn apply_config(cfg: &WidgetsConfig) {
                 let prev_saved = guard
                     .instances
                     .get(&dragged_id)
-                    .and_then(|i| i.saved_pos.as_ref());
+                    .and_then(|i| i.saved_pos.clone());
                 let next_saved = cfg.position(dragged_id.key());
                 if prev_saved != next_saved {
                     drag_conflict = Some("config reloaded");
@@ -1149,7 +1318,7 @@ pub fn apply_config(cfg: &WidgetsConfig) {
         }
 
         for id in WidgetId::ALL {
-            let next_pos = cfg.position(id.key()).cloned();
+            let next_pos = cfg.position(id.key());
             if let Some(inst) = guard.instances.get_mut(&id) {
                 if inst.saved_pos != next_pos {
                     inst.saved_pos = next_pos;
@@ -1165,13 +1334,27 @@ pub fn apply_config(cfg: &WidgetsConfig) {
         let _ = cancel_active_drag(reason);
     }
 
-    if prev_enabled != cfg.enabled {
+    if prev_mask != next_mask {
         logger::info(format!(
-            "widgets: {}",
-            if cfg.enabled { "enabled" } else { "disabled" }
+            "widgets: active mask changed {prev_mask:#06b} -> {next_mask:#06b}"
         ));
-        send_cmd(WidgetCmd::SetEnabled(cfg.enabled));
-    } else if cfg.enabled && (positions_changed || drag_conflict_reason.is_some() || prev_locked != cfg.locked) {
+        // Stop samplers immediately when their widget is disabled, without waiting for window destroy.
+        if (next_mask & WidgetId::System.bit()) == 0 {
+            crate::system_stats::set_active(false);
+        }
+        if (next_mask & WidgetId::Batteries.bit()) == 0 {
+            crate::batteries::set_active(false);
+        }
+        send_cmd(WidgetCmd::SetActiveMask(next_mask));
+        if next_mask != 0 && (positions_changed || drag_conflict_reason.is_some()) {
+            send_cmd(WidgetCmd::Reposition {
+                target: None,
+                force: true,
+            });
+        }
+    } else if next_mask != 0
+        && (positions_changed || drag_conflict_reason.is_some() || prev_locked != cfg.locked)
+    {
         send_cmd(WidgetCmd::Reposition {
             target: None,
             force: positions_changed || drag_conflict_reason.is_some(),
@@ -1194,33 +1377,41 @@ pub fn shutdown() {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         guard.active_drag = None;
     }
+    crate::system_stats::set_active(false);
+    crate::batteries::set_active(false);
     send_cmd(WidgetCmd::Shutdown);
 }
 
-pub fn window_labels() -> Vec<String> {
-    if !ENABLED.load(Ordering::SeqCst) {
-        return Vec::new();
-    }
-    let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-    guard
-        .instances
-        .values()
-        .filter(|inst| inst.hwnd != 0)
-        .filter_map(|inst| inst.label.clone())
-        .collect()
-}
-
-pub fn media_window_labels() -> Vec<String> {
-    if !ENABLED.load(Ordering::SeqCst) {
+pub fn window_labels_with_keys() -> Vec<(&'static str, String)> {
+    let mask = ACTIVE_MASK.load(Ordering::SeqCst);
+    if mask == 0 {
         return Vec::new();
     }
     let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
     guard
         .instances
         .iter()
-        .filter(|(&id, inst)| id.receives_media() && inst.hwnd != 0)
-        .filter_map(|(_, inst)| inst.label.clone())
+        .filter(|(&id, inst)| (mask & id.bit()) != 0 && inst.hwnd != 0)
+        .filter_map(|(&id, inst)| inst.label.clone().map(|label| (id.key(), label)))
         .collect()
+}
+
+pub fn window_labels_for(id: WidgetId) -> Vec<String> {
+    if !is_widget_active(id) {
+        return Vec::new();
+    }
+    let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+    guard
+        .instances
+        .get(&id)
+        .filter(|inst| inst.hwnd != 0)
+        .and_then(|inst| inst.label.clone())
+        .into_iter()
+        .collect()
+}
+
+pub fn media_window_labels() -> Vec<String> {
+    window_labels_for(WidgetId::NowPlaying)
 }
 
 pub fn all_hwnds() -> Vec<isize> {
@@ -1234,7 +1425,7 @@ pub fn all_hwnds() -> Vec<isize> {
 }
 
 pub fn request_reposition(target: Option<WidgetId>) {
-    if !ENABLED.load(Ordering::SeqCst) {
+    if !any_widget_active() {
         return;
     }
     send_cmd(WidgetCmd::Reposition {
@@ -1244,7 +1435,7 @@ pub fn request_reposition(target: Option<WidgetId>) {
 }
 
 pub fn on_display_or_workarea_changed() {
-    if !ENABLED.load(Ordering::SeqCst) {
+    if !any_widget_active() {
         return;
     }
     let _ = cancel_active_drag("display or work area changed");
@@ -1255,7 +1446,7 @@ pub fn on_display_or_workarea_changed() {
 }
 
 pub fn on_shell_restarted() {
-    if !ENABLED.load(Ordering::SeqCst) {
+    if !any_widget_active() {
         return;
     }
     let _ = cancel_active_drag("shell restarted");
@@ -1263,7 +1454,7 @@ pub fn on_shell_restarted() {
 }
 
 pub fn update_widget_layout(id: WidgetId, width: f64, height: f64, radius: f64, visible: bool) {
-    if !ENABLED.load(Ordering::SeqCst) {
+    if !is_widget_active(id) {
         return;
     }
     let Some(next) = sanitize_card_layout(width, height, radius, visible) else {
@@ -1309,9 +1500,8 @@ pub fn update_widget_layout(id: WidgetId, width: f64, height: f64, radius: f64, 
         if is_dragged && next.visible {
             // Live drag loop picks up the updated size on the next tick.
             (None, false)
-        } else if id == WidgetId::Clock && height_changed {
-            // Unsaved NowPlaying's default Y sits 16px below Clock's default height;
-            // Clock itself never moves when NowPlaying changes.
+        } else if id.has_default_column_dependents() && height_changed {
+            // Unsaved widgets stacked below this card in its default column depend on its height.
             (Some(None), cancel_hidden)
         } else {
             (Some(Some(id)), cancel_hidden)
@@ -1332,7 +1522,7 @@ pub fn update_widget_layout(id: WidgetId, width: f64, height: f64, radius: f64, 
 /// `DRAG_THRESHOLD_LOGICAL` logical px.
 pub fn start_drag(id: WidgetId, offset_x: f64, offset_y: f64) {
     if SHUTTING_DOWN.load(Ordering::SeqCst)
-        || !ENABLED.load(Ordering::SeqCst)
+        || !is_widget_active(id)
         || LOCKED.load(Ordering::SeqCst)
     {
         return;
@@ -1554,7 +1744,7 @@ fn apply_window_rect(hwnd: HWND, rect: RECT, show: bool) -> bool {
 }
 
 fn reposition_widget_on_main_thread(id: WidgetId, force: bool) {
-    if SHUTTING_DOWN.load(Ordering::SeqCst) || !ENABLED.load(Ordering::SeqCst) {
+    if SHUTTING_DOWN.load(Ordering::SeqCst) || !is_widget_active(id) {
         return;
     }
 
@@ -1573,7 +1763,7 @@ fn reposition_widget_on_main_thread(id: WidgetId, force: bool) {
         {
             return;
         }
-        let clock_h = guard.clock_logical_height();
+        let preceding_heights = guard.preceding_logical_heights(id);
         let Some(inst) = guard.instances.get(&id) else {
             return;
         };
@@ -1585,12 +1775,20 @@ fn reposition_widget_on_main_thread(id: WidgetId, force: bool) {
             inst.logical_h,
             inst.content_visible,
             inst.saved_pos.clone(),
-            clock_h,
+            preceding_heights,
         )
     };
 
-    let (raw_hwnd, prev_rect, prev_dpi, logical_w, logical_h, content_visible, saved_pos, clock_h) =
-        snapshot;
+    let (
+        raw_hwnd,
+        prev_rect,
+        prev_dpi,
+        logical_w,
+        logical_h,
+        content_visible,
+        saved_pos,
+        preceding_heights,
+    ) = snapshot;
 
     if raw_hwnd == 0 {
         return;
@@ -1605,7 +1803,7 @@ fn reposition_widget_on_main_thread(id: WidgetId, force: bool) {
         saved_pos.as_ref(),
         logical_w,
         logical_h,
-        clock_h,
+        &preceding_heights,
         &monitors,
     ) else {
         return;
@@ -1685,7 +1883,7 @@ enum DragTickOutcome {
 
 fn step_drag_on_main_thread(hwnd: HWND, id: WidgetId) -> DragTickOutcome {
     if SHUTTING_DOWN.load(Ordering::SeqCst)
-        || !ENABLED.load(Ordering::SeqCst)
+        || !is_widget_active(id)
         || LOCKED.load(Ordering::SeqCst)
     {
         let was_this = {
@@ -1955,7 +2153,7 @@ fn on_timer_tick(hwnd: HWND, id: WidgetId) {
             .is_some_and(|inst| inst.hwnd == hwnd.0 as isize)
     };
 
-    if SHUTTING_DOWN.load(Ordering::SeqCst) || !ENABLED.load(Ordering::SeqCst) || !is_active_hwnd {
+    if SHUTTING_DOWN.load(Ordering::SeqCst) || !is_widget_active(id) || !is_active_hwnd {
         let _ = unsafe { KillTimer(hwnd, WIDGET_TIMER_ID) };
         return;
     }
@@ -2079,7 +2277,8 @@ unsafe extern "system" fn widget_subclass_proc(
                 }
             };
             if let Some(id) = was_active {
-                if !SHUTTING_DOWN.load(Ordering::SeqCst) && ENABLED.load(Ordering::SeqCst) {
+                sync_sampler_activity();
+                if !SHUTTING_DOWN.load(Ordering::SeqCst) && is_widget_active(id) {
                     logger::info(format!(
                         "widgets: '{}' HWND {:#x} destroyed (likely Explorer restart); scheduling recreation",
                         id.key(),
@@ -2095,19 +2294,19 @@ unsafe extern "system" fn widget_subclass_proc(
     DefSubclassProc(hwnd, msg, wparam, lparam)
 }
 
-fn window_counts() -> (bool, bool) {
+fn existing_window_mask() -> u8 {
     let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-    let any = guard
-        .instances
-        .values()
-        .any(|inst| inst.hwnd != 0 || inst.label.is_some());
-    let all = WidgetId::ALL.iter().all(|id| {
-        guard
+    let mut mask = 0u8;
+    for id in WidgetId::ALL {
+        if guard
             .instances
-            .get(id)
-            .is_some_and(|inst| inst.hwnd != 0 && inst.label.is_some())
-    });
-    (any, all)
+            .get(&id)
+            .is_some_and(|inst| inst.hwnd != 0 || inst.label.is_some())
+        {
+            mask |= id.bit();
+        }
+    }
+    mask
 }
 
 fn destroy_widget_window(app: &AppHandle, id: WidgetId, reason: &str, reset_visibility: bool) {
@@ -2134,6 +2333,8 @@ fn destroy_widget_window(app: &AppHandle, id: WidgetId, reason: &str, reset_visi
         (old_hwnd, old_label)
     };
 
+    sync_sampler_activity();
+
     if old_hwnd != 0 {
         let _ = run_on_main_thread_sync(app, move || {
             let hwnd = HWND(old_hwnd as *mut c_void);
@@ -2157,16 +2358,18 @@ fn destroy_widget_window(app: &AppHandle, id: WidgetId, reason: &str, reset_visi
     }
 }
 
-fn destroy_all_windows(app: &AppHandle, reason: &str) {
+fn destroy_masked_windows(app: &AppHandle, mask: u8, reason: &str) {
     for id in WidgetId::ALL {
-        destroy_widget_window(app, id, reason, true);
+        if (mask & id.bit()) != 0 {
+            destroy_widget_window(app, id, reason, true);
+        }
     }
 }
 
 /// Ensures a single widget window exists, is owned by `host`, is pinned at `HWND_BOTTOM`,
 /// and is positioned according to its config/default. Returns `true` when healthy.
 fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -> bool {
-    if SHUTTING_DOWN.load(Ordering::SeqCst) || !ENABLED.load(Ordering::SeqCst) {
+    if SHUTTING_DOWN.load(Ordering::SeqCst) || !is_widget_active(id) {
         return true;
     }
 
@@ -2219,6 +2422,7 @@ fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -
                         inst.last_owner_check = Instant::now();
                     }
                 }
+                sync_sampler_activity();
                 logger::info(format!(
                     "widgets: pinned existing '{}' HWND {:#x} to shell host {:#x} ({})",
                     id.key(),
@@ -2246,7 +2450,7 @@ fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -
         destroy_widget_window(app, id, "stale handle", false);
     }
 
-    if SHUTTING_DOWN.load(Ordering::SeqCst) || !ENABLED.load(Ordering::SeqCst) {
+    if SHUTTING_DOWN.load(Ordering::SeqCst) || !is_widget_active(id) {
         return true;
     }
 
@@ -2263,7 +2467,7 @@ fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -
         }
     };
 
-    if SHUTTING_DOWN.load(Ordering::SeqCst) || !ENABLED.load(Ordering::SeqCst) {
+    if SHUTTING_DOWN.load(Ordering::SeqCst) || !is_widget_active(id) {
         let _ = win.destroy();
         return true;
     }
@@ -2280,7 +2484,7 @@ fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -
     let host_raw = host.hwnd.0 as isize;
     let label_for_main = label.clone();
     let setup_res = run_on_main_thread_sync(app, move || {
-        if SHUTTING_DOWN.load(Ordering::SeqCst) || !ENABLED.load(Ordering::SeqCst) {
+        if SHUTTING_DOWN.load(Ordering::SeqCst) || !is_widget_active(id) {
             return (false, 0, true);
         }
 
@@ -2338,9 +2542,11 @@ fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -
     match setup_res {
         Some((_, _, true)) => {
             let _ = win.destroy();
+            sync_sampler_activity();
             true
         }
         Some((owned, effective_owner, false)) => {
+            sync_sampler_activity();
             if owned {
                 logger::info(format!(
                     "widgets: created '{label}' HWND {:#x}, owned by {:#x} ({})",
@@ -2360,16 +2566,20 @@ fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -
         }
         None => {
             let _ = win.destroy();
+            sync_sampler_activity();
             false
         }
     }
 }
 
-fn ensure_all_widgets_pinned(app: &AppHandle, host: DesktopShellHost) -> bool {
+fn ensure_active_widgets_pinned(app: &AppHandle, host: DesktopShellHost) -> bool {
     let mut all_ok = true;
     for id in WidgetId::ALL {
-        if SHUTTING_DOWN.load(Ordering::SeqCst) || !ENABLED.load(Ordering::SeqCst) {
+        if SHUTTING_DOWN.load(Ordering::SeqCst) {
             return true;
+        }
+        if !is_widget_active(id) {
+            continue;
         }
         if !ensure_widget_pinned(app, id, host) {
             all_ok = false;
@@ -2378,8 +2588,8 @@ fn ensure_all_widgets_pinned(app: &AppHandle, host: DesktopShellHost) -> bool {
     all_ok
 }
 
-fn run_widgets_worker(app: AppHandle, rx: mpsc::Receiver<WidgetCmd>, initial_enabled: bool) {
-    let mut worker_state = WorkerState::new(initial_enabled);
+fn run_widgets_worker(app: AppHandle, rx: mpsc::Receiver<WidgetCmd>, initial_active_mask: u8) {
+    let mut worker_state = WorkerState::new(initial_active_mask);
     let mut recovery_started_at: Option<Instant> = None;
     let mut batch: Vec<WidgetCmd> = Vec::with_capacity(8);
 
@@ -2425,8 +2635,8 @@ fn run_widgets_worker(app: AppHandle, rx: mpsc::Receiver<WidgetCmd>, initial_ena
             }
         }
 
-        let (any_win, all_wins) = window_counts();
-        let Some(action) = worker_state.apply_batch(&batch, any_win, all_wins) else {
+        let existing_mask = existing_window_mask();
+        let Some(action) = worker_state.apply_batch(&batch, existing_mask) else {
             break;
         };
 
@@ -2436,59 +2646,77 @@ fn run_widgets_worker(app: AppHandle, rx: mpsc::Receiver<WidgetCmd>, initial_ena
 
         match action {
             WorkerAction::Idle => {
-                if !worker_state.enabled {
+                if worker_state.active_mask == 0 {
                     recovery_started_at = None;
                 }
             }
-            WorkerAction::DestroyAll => {
-                destroy_all_windows(&app, "disabled");
-                recovery_started_at = None;
-            }
-            WorkerAction::Recover => {
-                let started = *recovery_started_at.get_or_insert_with(Instant::now);
-                let host_opt = unsafe { find_desktop_shell_host() };
-                match host_opt {
-                    Some(host) if host.has_defview || started.elapsed() >= SHELL_DEFVIEW_GRACE => {
-                        if !host.has_defview {
-                            logger::warn(format!(
-                                "widgets: SHELLDLL_DefView not found after {:?}; proceeding with {}",
-                                started.elapsed(),
-                                host.desc
-                            ));
+            WorkerAction::Reconcile {
+                destroy_mask,
+                recover,
+            } => {
+                if destroy_mask != 0 {
+                    destroy_masked_windows(&app, destroy_mask, "disabled");
+                }
+                if worker_state.active_mask == 0 {
+                    recovery_started_at = None;
+                    continue;
+                }
+                if recover {
+                    let started = *recovery_started_at.get_or_insert_with(Instant::now);
+                    let host_opt = unsafe { find_desktop_shell_host() };
+                    match host_opt {
+                        Some(host)
+                            if host.has_defview || started.elapsed() >= SHELL_DEFVIEW_GRACE =>
+                        {
+                            if !host.has_defview {
+                                logger::warn(format!(
+                                    "widgets: SHELLDLL_DefView not found after {:?}; proceeding with {}",
+                                    started.elapsed(),
+                                    host.desc
+                                ));
+                            }
+                            if ensure_active_widgets_pinned(&app, host) {
+                                worker_state.needs_recovery = false;
+                                recovery_started_at = None;
+                            } else {
+                                worker_state.needs_recovery = true;
+                            }
                         }
-                        if ensure_all_widgets_pinned(&app, host) {
-                            worker_state.needs_recovery = false;
-                            recovery_started_at = None;
-                        } else {
+                        Some(host) => {
+                            logger::info(format!(
+                                "widgets: waiting for SHELLDLL_DefView before pinning (saw {:#x}: {})",
+                                host.hwnd.0 as usize, host.desc
+                            ));
                             worker_state.needs_recovery = true;
                         }
-                    }
-                    Some(host) => {
-                        logger::info(format!(
-                            "widgets: waiting for SHELLDLL_DefView before pinning (saw {:#x}: {})",
-                            host.hwnd.0 as usize, host.desc
-                        ));
-                        worker_state.needs_recovery = true;
-                    }
-                    None => {
-                        worker_state.needs_recovery = true;
+                        None => {
+                            worker_state.needs_recovery = true;
+                        }
                     }
                 }
             }
             WorkerAction::Reposition { target, force } => {
                 let ids: Vec<WidgetId> = match target {
-                    Some(id) => vec![id],
-                    None => WidgetId::ALL.to_vec(),
+                    Some(id) if is_widget_active(id) => vec![id],
+                    Some(_) => Vec::new(),
+                    None => WidgetId::ALL
+                        .iter()
+                        .copied()
+                        .filter(|&id| is_widget_active(id))
+                        .collect(),
                 };
-                let _ = run_on_main_thread_sync(&app, move || {
-                    for id in ids {
-                        reposition_widget_on_main_thread(id, force);
-                    }
-                });
+                if !ids.is_empty() {
+                    let _ = run_on_main_thread_sync(&app, move || {
+                        for id in ids {
+                            reposition_widget_on_main_thread(id, force);
+                        }
+                    });
+                }
             }
         }
     }
 
+    sync_sampler_activity();
     logger::info("widgets: worker stopped");
 }
 
@@ -2533,10 +2761,10 @@ mod tests {
     }
 
     #[test]
-    fn default_widget_rects_match_original_centered_120px_and_16px_stack() {
+    fn default_widget_rects_match_multi_column_non_overlapping_layout_and_extend_left() {
         let mon = primary_1080p();
 
-        let clock = compute_default_widget_rect(WidgetId::Clock, &mon, 320.0, 136.0, 136.0);
+        let clock = compute_default_widget_rect(WidgetId::Clock, &mon, 320.0, 136.0, &[]);
         assert_eq!(
             clock,
             RECT {
@@ -2548,7 +2776,7 @@ mod tests {
         );
 
         let now_playing =
-            compute_default_widget_rect(WidgetId::NowPlaying, &mon, 320.0, 180.0, 136.0);
+            compute_default_widget_rect(WidgetId::NowPlaying, &mon, 320.0, 180.0, &[136.0]);
         assert_eq!(
             now_playing,
             RECT {
@@ -2558,6 +2786,72 @@ mod tests {
                 bottom: 490,
             }
         );
+
+        // Second column (System then Batteries): 16px to the right of centre column, same top.
+        let system = compute_default_widget_rect(WidgetId::System, &mon, 320.0, 128.0, &[]);
+        assert_eq!(
+            system,
+            RECT {
+                left: 1136, // 1120 + 16
+                top: 158,   // same top as Clock
+                right: 1456,
+                bottom: 286,
+            }
+        );
+
+        let batteries =
+            compute_default_widget_rect(WidgetId::Batteries, &mon, 320.0, 158.0, &[128.0]);
+        assert_eq!(
+            batteries,
+            RECT {
+                left: 1136,
+                top: 302, // 158 + 128 + 16
+                right: 1456,
+                bottom: 460,
+            }
+        );
+
+        // Third column for future widgets: 16px to the left of centre column, same top.
+        assert_eq!(default_column_offset(0), 0);
+        assert_eq!(default_column_offset(1), 1);
+        assert_eq!(default_column_offset(2), -1);
+        assert_eq!(default_column_offset(3), 2);
+        assert_eq!(default_column_offset(4), -2);
+
+        let future_left_top = compute_default_slot_rect(2, &[], &mon, 320.0, 140.0);
+        assert_eq!(
+            future_left_top,
+            RECT {
+                left: 464, // 800 - 16 - 320
+                top: 158,
+                right: 784, // 800 - 16
+                bottom: 298,
+            }
+        );
+        let future_left_second = compute_default_slot_rect(2, &[140.0], &mon, 320.0, 120.0);
+        assert_eq!(future_left_second.left, 464);
+        assert_eq!(future_left_second.top, 298 + 16);
+
+        // Pairwise non-overlap across all 6 slots.
+        let all_rects = [
+            clock,
+            now_playing,
+            system,
+            batteries,
+            future_left_top,
+            future_left_second,
+        ];
+        for i in 0..all_rects.len() {
+            for j in (i + 1)..all_rects.len() {
+                let a = all_rects[i];
+                let b = all_rects[j];
+                let overlaps = a.left < b.right
+                    && a.right > b.left
+                    && a.top < b.bottom
+                    && a.bottom > b.top;
+                assert!(!overlaps, "rects {i} ({a:?}) and {j} ({b:?}) overlap");
+            }
+        }
     }
 
     #[test]
@@ -2579,8 +2873,9 @@ mod tests {
             144,
             true,
         );
+        let clock_hi = compute_default_widget_rect(WidgetId::Clock, &mon, 320.0, 136.0, &[]);
         assert_eq!(
-            compute_default_widget_rect(WidgetId::Clock, &mon, 320.0, 136.0, 136.0),
+            clock_hi,
             RECT {
                 left: -1172,
                 top: -900,
@@ -2588,6 +2883,10 @@ mod tests {
                 bottom: -696,
             }
         );
+        // At 150% DPI (144), 16 logical px gap = 24 physical px.
+        let sys_hi = compute_default_widget_rect(WidgetId::System, &mon, 320.0, 128.0, &[]);
+        assert_eq!(sys_hi.left - clock_hi.right, 24);
+        assert_eq!(sys_hi.top, clock_hi.top);
 
         let degenerate = make_mon(
             "DISPLAY1",
@@ -2602,7 +2901,7 @@ mod tests {
             true,
         );
         assert_eq!(
-            compute_default_widget_rect(WidgetId::Clock, &degenerate, 320.0, 136.0, 136.0),
+            compute_default_widget_rect(WidgetId::Clock, &degenerate, 320.0, 136.0, &[]),
             RECT {
                 left: 800,
                 top: 120,
@@ -2803,9 +3102,15 @@ mod tests {
         };
 
         // Both monitors connected -> placed on DISPLAY2 at saved logical offset relative to its work area.
-        let connected =
-            resolve_widget_placement(WidgetId::Clock, Some(&saved), 320.0, 136.0, 136.0, &[m1.clone(), m2.clone()])
-                .expect("resolved");
+        let connected = resolve_widget_placement(
+            WidgetId::Clock,
+            Some(&saved),
+            320.0,
+            136.0,
+            &[],
+            &[m1.clone(), m2.clone()],
+        )
+        .expect("resolved");
         assert_eq!(connected.monitor_name, "DISPLAY2");
         assert!(!connected.used_fallback);
         assert_eq!(connected.dpi, 144);
@@ -2825,7 +3130,7 @@ mod tests {
             Some(&saved),
             320.0,
             136.0,
-            136.0,
+            &[],
             std::slice::from_ref(&m1),
         )
         .expect("fallback");
@@ -2833,12 +3138,12 @@ mod tests {
         assert!(unplugged.used_fallback);
         assert_eq!(
             unplugged.rect,
-            compute_default_widget_rect(WidgetId::Clock, &m1, 320.0, 136.0, 136.0)
+            compute_default_widget_rect(WidgetId::Clock, &m1, 320.0, 136.0, &[])
         );
 
         // DISPLAY2 plugged back in -> returns to exact saved position!
         let replugged =
-            resolve_widget_placement(WidgetId::Clock, Some(&saved), 320.0, 136.0, 136.0, &[m1, m2])
+            resolve_widget_placement(WidgetId::Clock, Some(&saved), 320.0, 136.0, &[], &[m1, m2])
                 .expect("replugged");
         assert_eq!(replugged, connected);
     }
@@ -2869,8 +3174,15 @@ mod tests {
             true,
         );
 
-        let clamped = resolve_widget_placement(WidgetId::Clock, Some(&saved), 320.0, 136.0, 136.0, &[shrunk])
-            .expect("clamped");
+        let clamped = resolve_widget_placement(
+            WidgetId::Clock,
+            Some(&saved),
+            320.0,
+            136.0,
+            &[],
+            &[shrunk],
+        )
+        .expect("clamped");
         assert_eq!(clamped.rect.right, 1280);
         assert_eq!(clamped.rect.bottom, 680);
         assert_eq!(clamped.rect.left, 1280 - 320);
@@ -2882,7 +3194,7 @@ mod tests {
             Some(&saved),
             320.0,
             136.0,
-            136.0,
+            &[],
             &[primary_1080p()],
         )
         .expect("restored");
@@ -3094,10 +3406,15 @@ mod tests {
     }
 
     #[test]
-    fn worker_state_handles_multi_window_disable_enable_and_partial_recovery() {
-        let mut st = WorkerState::new(false);
+    fn worker_state_handles_per_widget_enable_disable_and_partial_recovery() {
+        let all_mask = WidgetId::Clock.bit()
+            | WidgetId::NowPlaying.bit()
+            | WidgetId::System.bit()
+            | WidgetId::Batteries.bit();
+
+        let mut st = WorkerState::new(0);
         assert_eq!(
-            st.apply_batch(&[WidgetCmd::Startup], false, false),
+            st.apply_batch(&[WidgetCmd::Startup], 0),
             Some(WorkerAction::Idle)
         );
         assert!(!st.needs_recovery);
@@ -3112,40 +3429,44 @@ mod tests {
                     },
                     WidgetCmd::CheckOwnership,
                 ],
-                false,
-                false
+                0
             ),
             Some(WorkerAction::Idle)
         );
 
-        // Enable -> recovers all windows.
+        // Enable Clock + System only -> recovers active widgets.
+        let clock_sys = WidgetId::Clock.bit() | WidgetId::System.bit();
         assert_eq!(
-            st.apply_batch(&[WidgetCmd::SetEnabled(true)], false, false),
-            Some(WorkerAction::Recover)
+            st.apply_batch(&[WidgetCmd::SetActiveMask(clock_sys)], 0),
+            Some(WorkerAction::Reconcile {
+                destroy_mask: 0,
+                recover: true,
+            })
         );
 
-        // If only 1 of 2 windows exists -> still triggers Recover!
+        // If only Clock exists when Clock + System are active -> still recovers missing System.
         assert_eq!(
             st.apply_batch(
                 &[WidgetCmd::Reposition {
                     target: Some(WidgetId::Clock),
                     force: false
                 }],
-                true,
-                false
+                WidgetId::Clock.bit()
             ),
-            Some(WorkerAction::Recover)
+            Some(WorkerAction::Reconcile {
+                destroy_mask: 0,
+                recover: true,
+            })
         );
 
-        // Once all windows exist, targeted reposition targets only that widget.
+        // Once both active windows exist, targeted reposition targets only that widget.
         assert_eq!(
             st.apply_batch(
                 &[WidgetCmd::Reposition {
                     target: Some(WidgetId::Clock),
                     force: false
                 }],
-                true,
-                true
+                clock_sys
             ),
             Some(WorkerAction::Reposition {
                 target: Some(WidgetId::Clock),
@@ -3153,7 +3474,25 @@ mod tests {
             })
         );
 
-        // Two different targets in one batch coalesce to None (all).
+        // Disabling ONLY System destroys ONLY System without triggering recovery of Clock.
+        assert_eq!(
+            st.apply_batch(&[WidgetCmd::SetActiveMask(WidgetId::Clock.bit())], clock_sys),
+            Some(WorkerAction::Reconcile {
+                destroy_mask: WidgetId::System.bit(),
+                recover: false,
+            })
+        );
+
+        // Enabling all 4 while Clock exists triggers recovery without destroying Clock.
+        assert_eq!(
+            st.apply_batch(&[WidgetCmd::SetActiveMask(all_mask)], WidgetId::Clock.bit()),
+            Some(WorkerAction::Reconcile {
+                destroy_mask: 0,
+                recover: true,
+            })
+        );
+
+        // Two different targets in one batch coalesce to None (all active).
         assert_eq!(
             st.apply_batch(
                 &[
@@ -3166,8 +3505,7 @@ mod tests {
                         force: true
                     },
                 ],
-                true,
-                true
+                all_mask
             ),
             Some(WorkerAction::Reposition {
                 target: None,
@@ -3175,15 +3513,40 @@ mod tests {
             })
         );
 
-        // Disable while any window exists destroys all.
+        // Master disable destroys all existing windows and clears needs_recovery.
         st.needs_recovery = true;
         assert_eq!(
-            st.apply_batch(&[WidgetCmd::SetEnabled(false)], true, false),
-            Some(WorkerAction::DestroyAll)
+            st.apply_batch(&[WidgetCmd::SetActiveMask(0)], all_mask),
+            Some(WorkerAction::Reconcile {
+                destroy_mask: all_mask,
+                recover: false,
+            })
         );
         assert!(!st.needs_recovery);
 
         // Shutdown returns None.
-        assert_eq!(st.apply_batch(&[WidgetCmd::Shutdown], true, true), None);
+        assert_eq!(st.apply_batch(&[WidgetCmd::Shutdown], all_mask), None);
+    }
+
+    #[test]
+    fn active_mask_respects_master_and_per_widget_flags() {
+        let mut cfg = WidgetsConfig::default();
+        assert_eq!(
+            active_mask_for_config(&cfg),
+            WidgetId::Clock.bit()
+                | WidgetId::NowPlaying.bit()
+                | WidgetId::System.bit()
+                | WidgetId::Batteries.bit()
+        );
+
+        cfg.system.enabled = false;
+        cfg.batteries.enabled = false;
+        assert_eq!(
+            active_mask_for_config(&cfg),
+            WidgetId::Clock.bit() | WidgetId::NowPlaying.bit()
+        );
+
+        cfg.enabled = false;
+        assert_eq!(active_mask_for_config(&cfg), 0);
     }
 }

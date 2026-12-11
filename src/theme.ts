@@ -11,10 +11,11 @@ export interface MonitorBarOverride {
   edge?: BarEdge;
 }
 
-export interface WidgetPositionConfig {
-  monitor: string;
-  x: number;
-  y: number;
+export interface WidgetSlotConfig {
+  enabled: boolean;
+  monitor?: string;
+  x?: number;
+  y?: number;
 }
 
 export interface MarginConfig {
@@ -42,8 +43,10 @@ export interface MarginConfig {
   widgets: {
     enabled: boolean;
     locked: boolean;
-    clock?: WidgetPositionConfig | null;
-    now_playing?: WidgetPositionConfig | null;
+    clock: WidgetSlotConfig;
+    now_playing: WidgetSlotConfig;
+    system: WidgetSlotConfig;
+    batteries: WidgetSlotConfig;
   };
 }
 

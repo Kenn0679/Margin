@@ -23,6 +23,10 @@ struct TrayHandles {
     digits_inter: CheckMenuItem<Wry>,
     digits_dot: CheckMenuItem<Wry>,
     widgets_enabled: CheckMenuItem<Wry>,
+    widget_show_clock: CheckMenuItem<Wry>,
+    widget_show_now_playing: CheckMenuItem<Wry>,
+    widget_show_system: CheckMenuItem<Wry>,
+    widget_show_batteries: CheckMenuItem<Wry>,
     widgets_locked: CheckMenuItem<Wry>,
     autostart: CheckMenuItem<Wry>,
 }
@@ -165,6 +169,67 @@ pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
         }
     };
 
+    let widget_show_clock = match CheckMenuItem::with_id(
+        app,
+        "widget_show_clock",
+        "Clock",
+        true,
+        initial_cfg.widgets.clock.enabled,
+        None::<&str>,
+    ) {
+        Ok(i) => i,
+        Err(e) => {
+            logger::error(format!("tray: failed to create widget_show_clock item: {e}"));
+            return;
+        }
+    };
+    let widget_show_now_playing = match CheckMenuItem::with_id(
+        app,
+        "widget_show_now_playing",
+        "Now playing",
+        true,
+        initial_cfg.widgets.now_playing.enabled,
+        None::<&str>,
+    ) {
+        Ok(i) => i,
+        Err(e) => {
+            logger::error(format!(
+                "tray: failed to create widget_show_now_playing item: {e}"
+            ));
+            return;
+        }
+    };
+    let widget_show_system = match CheckMenuItem::with_id(
+        app,
+        "widget_show_system",
+        "System monitor",
+        true,
+        initial_cfg.widgets.system.enabled,
+        None::<&str>,
+    ) {
+        Ok(i) => i,
+        Err(e) => {
+            logger::error(format!("tray: failed to create widget_show_system item: {e}"));
+            return;
+        }
+    };
+    let widget_show_batteries = match CheckMenuItem::with_id(
+        app,
+        "widget_show_batteries",
+        "Batteries",
+        true,
+        initial_cfg.widgets.batteries.enabled,
+        None::<&str>,
+    ) {
+        Ok(i) => i,
+        Err(e) => {
+            logger::error(format!(
+                "tray: failed to create widget_show_batteries item: {e}"
+            ));
+            return;
+        }
+    };
+
     let widgets_locked = match CheckMenuItem::with_id(
         app,
         "widgets_locked",
@@ -201,6 +266,17 @@ pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
         let mode_sub = Submenu::with_items(app, "Mode", true, &[&mode_dark, &mode_light])?;
         let digits_sub =
             Submenu::with_items(app, "Clock digits", true, &[&digits_inter, &digits_dot])?;
+        let widgets_shown_sub = Submenu::with_items(
+            app,
+            "Widgets shown",
+            true,
+            &[
+                &widget_show_clock,
+                &widget_show_now_playing,
+                &widget_show_system,
+                &widget_show_batteries,
+            ],
+        )?;
         let open_config =
             MenuItem::with_id(app, "open_config", "Open config.toml", true, None::<&str>)?;
         let open_user_css =
@@ -219,6 +295,7 @@ pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
                 &mode_sub,
                 &digits_sub,
                 &widgets_enabled,
+                &widgets_shown_sub,
                 &widgets_locked,
                 &autostart,
                 &open_config,
@@ -260,6 +337,10 @@ pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
                 digits_inter,
                 digits_dot,
                 widgets_enabled,
+                widget_show_clock,
+                widget_show_now_playing,
+                widget_show_system,
+                widget_show_batteries,
                 widgets_locked,
                 autostart,
             }));
@@ -300,6 +381,18 @@ pub fn sync_with_config(cfg: &MarginConfig) {
     let _ = handles
         .widgets_enabled
         .set_checked(cfg.widgets.enabled);
+    let _ = handles
+        .widget_show_clock
+        .set_checked(cfg.widgets.clock.enabled);
+    let _ = handles
+        .widget_show_now_playing
+        .set_checked(cfg.widgets.now_playing.enabled);
+    let _ = handles
+        .widget_show_system
+        .set_checked(cfg.widgets.system.enabled);
+    let _ = handles
+        .widget_show_batteries
+        .set_checked(cfg.widgets.batteries.enabled);
     let _ = handles.widgets_locked.set_checked(cfg.widgets.locked);
     let _ = handles.autostart.set_checked(cfg.general.autostart);
 
@@ -330,6 +423,22 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
         "widgets_enabled" => {
             let next = !config::current_payload().config.widgets.enabled;
             apply_config_edit("widgets", "enabled", next);
+        }
+        "widget_show_clock" => {
+            let next = !config::current_payload().config.widgets.clock.enabled;
+            apply_config_edit("widgets.clock", "enabled", next);
+        }
+        "widget_show_now_playing" => {
+            let next = !config::current_payload().config.widgets.now_playing.enabled;
+            apply_config_edit("widgets.now_playing", "enabled", next);
+        }
+        "widget_show_system" => {
+            let next = !config::current_payload().config.widgets.system.enabled;
+            apply_config_edit("widgets.system", "enabled", next);
+        }
+        "widget_show_batteries" => {
+            let next = !config::current_payload().config.widgets.batteries.enabled;
+            apply_config_edit("widgets.batteries", "enabled", next);
         }
         "widgets_locked" => {
             let next = !config::current_payload().config.widgets.locked;

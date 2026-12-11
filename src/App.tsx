@@ -16,9 +16,42 @@ import {
   selectIslandView,
 } from "./modules/media";
 import { useMediaSession } from "./modules/useMediaSession";
+import {
+  INITIAL_SYSTEM_STATS_PAYLOAD,
+  SystemStatsPayload,
+  clampPercent,
+  formatCpuPercent,
+  formatRamSummary,
+} from "./modules/systemStats";
+import {
+  BATTERY_RING_CIRCUMFERENCE,
+  BATTERY_RING_RADIUS,
+  BATTERY_RING_SIZE,
+  BatteriesPayload,
+  BatteryDeviceKind,
+  INITIAL_BATTERIES_PAYLOAD,
+  clampBatteryPercent,
+  computeRingDashOffset,
+  formatBatteryCaption,
+  getBatteryRingTone,
+} from "./modules/batteries";
 
 type AppView = "island" | "widgets" | "bar";
-type WidgetKind = "clock" | "now_playing";
+type WidgetKind = "clock" | "now_playing" | "system" | "batteries";
+
+function parseWidgetKind(raw: string | null): WidgetKind {
+  switch (raw) {
+    case "now_playing":
+      return "now_playing";
+    case "system":
+      return "system";
+    case "batteries":
+      return "batteries";
+    case "clock":
+    default:
+      return "clock";
+  }
+}
 
 function getViewParams(): {
   view: AppView;
@@ -33,7 +66,7 @@ function getViewParams(): {
   const monitorName = params.get("monitor");
   const defaultLabel = view === "island" ? "island" : view === "widgets" ? "widgets" : "bar";
   const windowLabel = params.get("label") || defaultLabel;
-  const widgetKind: WidgetKind = params.get("widget") === "now_playing" ? "now_playing" : "clock";
+  const widgetKind = parseWidgetKind(params.get("widget"));
   return { view, monitorName, windowLabel, widgetKind };
 }
 
@@ -660,6 +693,308 @@ function NowPlayingWidgetView({ windowLabel }: { windowLabel: string }) {
   );
 }
 
+function useSystemStats(): SystemStatsPayload {
+  const [stats, setStats] = useState<SystemStatsPayload>(INITIAL_SYSTEM_STATS_PAYLOAD);
+
+  useEffect(() => {
+    let disposed = false;
+    let receivedEvent = false;
+    let unlisten: (() => void) | undefined;
+
+    void listen<SystemStatsPayload>("system-stats-updated", (event) => {
+      if (!disposed) {
+        receivedEvent = true;
+        setStats(event.payload);
+      }
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+
+    void invoke<SystemStatsPayload>("get_system_stats")
+      .then((payload) => {
+        if (!disposed && !receivedEvent) {
+          setStats(payload);
+        }
+      })
+      .catch((err) => {
+        console.error("get_system_stats failed:", err);
+      });
+
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  return stats;
+}
+
+function SystemWidgetView({ windowLabel }: { windowLabel: string }) {
+  const stats = useSystemStats();
+  const cardRef = useRef<HTMLElement | null>(null);
+  const { locked, preventFocusSteal, handleCardMouseDown } = useWidgetWindow({
+    windowLabel,
+    widgetId: "system",
+    cardRef,
+    visible: true,
+  });
+
+  const cpuPct = clampPercent(stats.cpu_percent);
+  const cpuText = formatCpuPercent(stats.cpu_percent);
+  const ramPct = stats.ram_total_bytes > 0 ? clampPercent(stats.ram_percent) : 0;
+  const ramText = formatRamSummary(
+    stats.ram_used_bytes,
+    stats.ram_total_bytes,
+    stats.ram_percent,
+  );
+
+  return (
+    <main className="widgets-stage" onMouseDown={preventFocusSteal}>
+      <section
+        className="widget-card widget-system"
+        ref={cardRef}
+        data-draggable={!locked ? "true" : undefined}
+        aria-label={`System: CPU ${cpuText}, RAM ${ramText}`}
+        onMouseDown={handleCardMouseDown}
+      >
+        <div className="widget-label">System</div>
+
+        <div className="widget-system-rows">
+          <div className="widget-system-row">
+            <div className="widget-system-head">
+              <span className="widget-system-name">CPU</span>
+              <span className="widget-system-val">{cpuText}</span>
+            </div>
+            <div className="widget-system-track" aria-hidden="true">
+              <span style={{ width: `${cpuPct}%` }} />
+            </div>
+          </div>
+
+          <div className="widget-system-row">
+            <div className="widget-system-head">
+              <span className="widget-system-name">RAM</span>
+              <span className="widget-system-val">{ramText}</span>
+            </div>
+            <div className="widget-system-track" aria-hidden="true">
+              <span style={{ width: `${ramPct}%` }} />
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  );
+}
+
+function useBatteries(): BatteriesPayload {
+  const [data, setData] = useState<BatteriesPayload>(INITIAL_BATTERIES_PAYLOAD);
+
+  useEffect(() => {
+    let disposed = false;
+    let receivedEvent = false;
+    let unlisten: (() => void) | undefined;
+
+    void listen<BatteriesPayload>("batteries-updated", (event) => {
+      if (!disposed) {
+        receivedEvent = true;
+        setData(event.payload);
+      }
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+
+    void invoke<BatteriesPayload>("get_batteries_state")
+      .then((payload) => {
+        if (!disposed && !receivedEvent) {
+          setData(payload);
+        }
+      })
+      .catch((err) => {
+        console.error("get_batteries_state failed:", err);
+      });
+
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  return data;
+}
+
+function BatteryDeviceIcon({ kind }: { kind: BatteryDeviceKind }) {
+  switch (kind) {
+    case "pc":
+      return (
+        <svg className="widget-battery-icon" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <rect x="2.5" y="3.5" width="15" height="10.5" rx="1.75" />
+          <path d="M7.5 16.5h5M10 14v2.5" />
+        </svg>
+      );
+    case "headphones":
+      return (
+        <svg className="widget-battery-icon" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M3.5 12v-1.5a6.5 6.5 0 0 1 13 0V12" />
+          <rect x="2.5" y="11" width="3" height="5.5" rx="1.25" />
+          <rect x="14.5" y="11" width="3" height="5.5" rx="1.25" />
+        </svg>
+      );
+    case "speaker":
+      return (
+        <svg className="widget-battery-icon" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <rect x="5" y="2.5" width="10" height="15" rx="2" />
+          <circle cx="10" cy="6.5" r="1.1" />
+          <circle cx="10" cy="12.5" r="2.5" />
+        </svg>
+      );
+    case "mouse":
+      return (
+        <svg className="widget-battery-icon" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <rect x="5.5" y="2.5" width="9" height="15" rx="4.5" />
+          <path d="M10 6v2.5" />
+        </svg>
+      );
+    case "keyboard":
+      return (
+        <svg className="widget-battery-icon" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <rect x="2.5" y="5" width="15" height="10" rx="1.75" />
+          <path d="M5.5 8.5h1M8.5 8.5h1M11.5 8.5h1M14.5 8.5h0M6.5 12h7" />
+        </svg>
+      );
+    case "gamepad":
+      return (
+        <svg className="widget-battery-icon" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M5.5 6.5h9a3 3 0 0 1 2.9 3.7l-.7 3.1a2.1 2.1 0 0 1-3.5 1l-1.5-1.4H8.3l-1.5 1.4a2.1 2.1 0 0 1-3.5-1l-.7-3.1a3 3 0 0 1 2.9-3.7Z" />
+          <path d="M6.5 9.2v2.2M5.4 10.3h2.2" />
+          <circle cx="13.8" cy="9.6" r="0.6" fill="currentColor" stroke="none" />
+          <circle cx="12.4" cy="11" r="0.6" fill="currentColor" stroke="none" />
+        </svg>
+      );
+    case "phone":
+      return (
+        <svg className="widget-battery-icon" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <rect x="5.5" y="2.5" width="9" height="15" rx="1.75" />
+          <path d="M9 14.75h2" />
+        </svg>
+      );
+    case "bluetooth":
+    default:
+      return (
+        <svg className="widget-battery-icon" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M6.5 6.5 13.5 13l-3.5 3.5V3.5L13.5 7l-7 6.5" />
+        </svg>
+      );
+  }
+}
+
+function BatteriesWidgetView({ windowLabel }: { windowLabel: string }) {
+  const { devices } = useBatteries();
+  const cardRef = useRef<HTMLElement | null>(null);
+  const { locked, preventFocusSteal, handleCardMouseDown } = useWidgetWindow({
+    windowLabel,
+    widgetId: "batteries",
+    cardRef,
+    visible: true,
+  });
+
+  const list = devices.length > 0 ? devices : INITIAL_BATTERIES_PAYLOAD.devices;
+  const ringCenter = BATTERY_RING_SIZE / 2;
+
+  return (
+    <main className="widgets-stage" onMouseDown={preventFocusSteal}>
+      <section
+        className="widget-card widget-batteries"
+        ref={cardRef}
+        data-draggable={!locked ? "true" : undefined}
+        aria-label="Batteries"
+        onMouseDown={handleCardMouseDown}
+      >
+        <div className="widget-label">Batteries</div>
+
+        <div className="widget-batteries-grid">
+          {list.map((device) => {
+            const pct = clampBatteryPercent(device.percent);
+            const tone = getBatteryRingTone(pct, device.charging);
+            const dashOffset = computeRingDashOffset(pct);
+            const caption = formatBatteryCaption(pct);
+
+            return (
+              <div
+                key={device.id}
+                className="widget-battery-item"
+                aria-label={`${device.name}: ${caption.text}${device.charging ? ", charging" : ""}`}
+              >
+                <div className="widget-battery-ring">
+                  <svg
+                    className="widget-battery-svg"
+                    width={BATTERY_RING_SIZE}
+                    height={BATTERY_RING_SIZE}
+                    viewBox={`0 0 ${BATTERY_RING_SIZE} ${BATTERY_RING_SIZE}`}
+                    aria-hidden="true"
+                  >
+                    <circle
+                      className="widget-battery-track"
+                      cx={ringCenter}
+                      cy={ringCenter}
+                      r={BATTERY_RING_RADIUS}
+                    />
+                    {tone !== "none" && pct !== null && pct > 0 && (
+                      <circle
+                        className="widget-battery-arc"
+                        data-tone={tone}
+                        cx={ringCenter}
+                        cy={ringCenter}
+                        r={BATTERY_RING_RADIUS}
+                        strokeDasharray={BATTERY_RING_CIRCUMFERENCE}
+                        strokeDashoffset={dashOffset}
+                        transform={`rotate(-90 ${ringCenter} ${ringCenter})`}
+                      />
+                    )}
+                  </svg>
+                  <BatteryDeviceIcon kind={device.kind} />
+                </div>
+
+                <span className="widget-battery-name" title={device.name}>
+                  {device.name}
+                </span>
+
+                <span
+                  className={
+                    caption.isPluggedIn
+                      ? "widget-battery-caption"
+                      : "widget-battery-pct"
+                  }
+                >
+                  {device.charging && !caption.isPluggedIn && (
+                    <svg
+                      className="widget-battery-bolt"
+                      width="10"
+                      height="10"
+                      viewBox="0 0 12 12"
+                      fill="currentColor"
+                      aria-hidden="true"
+                    >
+                      <path d="M6.8 1 2.5 6.8h3.1L5.2 11l4.3-5.8H6.4L6.8 1Z" />
+                    </svg>
+                  )}
+                  {caption.text}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+    </main>
+  );
+}
+
 function WidgetsView({
   windowLabel,
   widgetKind,
@@ -670,6 +1005,10 @@ function WidgetsView({
   switch (widgetKind) {
     case "now_playing":
       return <NowPlayingWidgetView windowLabel={windowLabel} />;
+    case "system":
+      return <SystemWidgetView windowLabel={windowLabel} />;
+    case "batteries":
+      return <BatteriesWidgetView windowLabel={windowLabel} />;
     case "clock":
     default:
       return <ClockWidgetView windowLabel={windowLabel} />;

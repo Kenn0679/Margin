@@ -3,6 +3,7 @@
 mod active_window;
 mod appbar;
 mod autostart;
+mod batteries;
 mod config;
 mod focus;
 mod guard;
@@ -10,6 +11,7 @@ mod island;
 mod logger;
 mod media;
 mod monitor;
+mod system_stats;
 mod tray;
 mod widgets;
 
@@ -80,6 +82,16 @@ fn start_widget_drag(widget: widgets::WidgetId, offset_x: f64, offset_y: f64) {
     widgets::start_drag(widget, offset_x, offset_y);
 }
 
+#[tauri::command]
+fn get_system_stats() -> system_stats::SystemStatsPayload {
+    system_stats::current_payload()
+}
+
+#[tauri::command]
+fn get_batteries_state() -> batteries::BatteriesPayload {
+    batteries::current_payload()
+}
+
 fn main() {
     logger::init("core.log");
     std::panic::set_hook(Box::new(|info| {
@@ -106,11 +118,15 @@ fn main() {
             get_media_state,
             media_control,
             set_widget_layout,
-            start_widget_drag
+            start_widget_drag,
+            get_system_stats,
+            get_batteries_state
         ])
         .setup(move |app| {
             active_window::init(app.handle().clone());
             media::init(app.handle().clone());
+            system_stats::init(app.handle().clone());
+            batteries::init(app.handle().clone());
 
             let island_hwnd = if let Some(island_window) = app.get_webview_window("island") {
                 match island_window.hwnd() {
@@ -159,6 +175,8 @@ fn main() {
         RunEvent::ExitRequested { .. } | RunEvent::Exit => {
             logger::info("App exiting; removing AppBars");
             widgets::shutdown();
+            system_stats::shutdown();
+            batteries::shutdown();
             media::shutdown();
             appbar::unregister_all();
         }

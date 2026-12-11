@@ -95,6 +95,10 @@ pub struct MarginConfig {
     pub widgets: WidgetsConfig,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WidgetPosition {
@@ -105,11 +109,65 @@ pub struct WidgetPosition {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct WidgetSlotConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+}
+
+impl Default for WidgetSlotConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            monitor: None,
+            x: None,
+            y: None,
+        }
+    }
+}
+
+impl WidgetSlotConfig {
+    pub fn position(&self) -> Option<WidgetPosition> {
+        match (&self.monitor, self.x, self.y) {
+            (Some(monitor), Some(x), Some(y)) => Some(WidgetPosition {
+                monitor: monitor.clone(),
+                x,
+                y,
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn set_position(&mut self, pos: Option<WidgetPosition>) {
+        match pos {
+            Some(p) => {
+                self.monitor = Some(p.monitor);
+                self.x = Some(p.x);
+                self.y = Some(p.y);
+            }
+            None => {
+                self.monitor = None;
+                self.x = None;
+                self.y = None;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct WidgetsConfig {
     pub enabled: bool,
     pub locked: bool,
-    pub clock: Option<WidgetPosition>,
-    pub now_playing: Option<WidgetPosition>,
+    pub clock: WidgetSlotConfig,
+    pub now_playing: WidgetSlotConfig,
+    pub system: WidgetSlotConfig,
+    pub batteries: WidgetSlotConfig,
 }
 
 impl Default for WidgetsConfig {
@@ -117,33 +175,53 @@ impl Default for WidgetsConfig {
         Self {
             enabled: true,
             locked: false,
-            clock: None,
-            now_playing: None,
+            clock: WidgetSlotConfig::default(),
+            now_playing: WidgetSlotConfig::default(),
+            system: WidgetSlotConfig::default(),
+            batteries: WidgetSlotConfig::default(),
         }
     }
 }
 
 impl WidgetsConfig {
-    pub fn position(&self, key: &str) -> Option<&WidgetPosition> {
+    pub fn slot(&self, key: &str) -> Option<&WidgetSlotConfig> {
         match key {
-            "clock" => self.clock.as_ref(),
-            "now_playing" => self.now_playing.as_ref(),
+            "clock" => Some(&self.clock),
+            "now_playing" => Some(&self.now_playing),
+            "system" => Some(&self.system),
+            "batteries" => Some(&self.batteries),
             _ => None,
         }
     }
 
-    pub fn set_position(&mut self, key: &str, pos: Option<WidgetPosition>) -> bool {
+    pub fn slot_mut(&mut self, key: &str) -> Option<&mut WidgetSlotConfig> {
         match key {
-            "clock" => {
-                self.clock = pos;
-                true
-            }
-            "now_playing" => {
-                self.now_playing = pos;
-                true
-            }
-            _ => false,
+            "clock" => Some(&mut self.clock),
+            "now_playing" => Some(&mut self.now_playing),
+            "system" => Some(&mut self.system),
+            "batteries" => Some(&mut self.batteries),
+            _ => None,
         }
+    }
+
+    pub fn is_widget_enabled(&self, key: &str) -> bool {
+        self.slot(key).is_some_and(|slot| slot.enabled)
+    }
+
+    pub fn is_widget_active(&self, key: &str) -> bool {
+        self.enabled && self.is_widget_enabled(key)
+    }
+
+    pub fn position(&self, key: &str) -> Option<WidgetPosition> {
+        self.slot(key).and_then(WidgetSlotConfig::position)
+    }
+
+    pub fn set_position(&mut self, key: &str, pos: Option<WidgetPosition>) -> bool {
+        let Some(slot) = self.slot_mut(key) else {
+            return false;
+        };
+        slot.set_position(pos);
+        true
     }
 }
 
@@ -483,16 +561,33 @@ pub fn parse_and_validate_with_warnings(
         }
     }
 
-    for (name, pos_opt) in [
+    for (name, slot) in [
         ("clock", &cfg.widgets.clock),
         ("now_playing", &cfg.widgets.now_playing),
+        ("system", &cfg.widgets.system),
+        ("batteries", &cfg.widgets.batteries),
     ] {
-        if let Some(pos) = pos_opt {
-            validate_widget_position(name, pos)?;
-        }
+        validate_widget_slot(name, slot)?;
     }
 
     Ok((cfg, removed))
+}
+
+fn validate_widget_slot(name: &str, slot: &WidgetSlotConfig) -> Result<(), String> {
+    match (&slot.monitor, slot.x, slot.y) {
+        (None, None, None) => Ok(()),
+        (Some(monitor), Some(x), Some(y)) => validate_widget_position(
+            name,
+            &WidgetPosition {
+                monitor: monitor.clone(),
+                x,
+                y,
+            },
+        ),
+        _ => Err(format!(
+            "widgets.{name} must specify all of monitor, x, and y together, or none of them"
+        )),
+    }
 }
 
 fn validate_widget_position(name: &str, pos: &WidgetPosition) -> Result<(), String> {
@@ -676,19 +771,25 @@ pub fn patch_toml_value(
             }
             table[*seg] = toml_edit::Item::Table(sub);
         }
+        if is_leaf {
+            if let Some(leaf_tbl) = table[*seg].as_table_mut() {
+                leaf_tbl.set_implicit(false);
+                set_table_value_preserving_decor(leaf_tbl, key, value.into());
+            } else if let Some(leaf_like) = table[*seg].as_table_like_mut() {
+                set_table_value_preserving_decor(leaf_like, key, value.into());
+            } else {
+                return Err(format!("section [{section}] is not a table"));
+            }
+            let updated = doc.to_string();
+            parse_and_validate(&updated)?;
+            return Ok(updated);
+        }
         table = table[*seg]
             .as_table_mut()
             .ok_or_else(|| format!("section [{section}] is not a table"))?;
-        if is_leaf {
-            table.set_implicit(false);
-        }
     }
 
-    set_table_value_preserving_decor(table, key, value.into());
-
-    let updated = doc.to_string();
-    parse_and_validate(&updated)?;
-    Ok(updated)
+    Err(format!("invalid section '{section}'"))
 }
 
 /// Patches `[widgets.<widget_key>]` (`monitor`, `x`, `y`) in one atomic TOML edit while
@@ -885,7 +986,7 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant, allow_supp
     }
 
     let bar_labels = appbar::bar_labels();
-    let widgets_labels_before = crate::widgets::window_labels();
+    let widgets_labels_before = crate::widgets::window_labels_with_keys();
 
     let parse_start = Instant::now();
     let (payload, bar_changed, reload_ok, rev, emit_widgets_labels) = {
@@ -907,11 +1008,11 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant, allow_supp
             }
         };
 
-        let emit_widgets_labels = if guard.current.widgets.enabled {
-            widgets_labels_before
-        } else {
-            Vec::new()
-        };
+        let emit_widgets_labels: Vec<String> = widgets_labels_before
+            .into_iter()
+            .filter(|(key, _)| guard.current.widgets.is_widget_active(key))
+            .map(|(_, label)| label)
+            .collect();
         let mut expected_windows: HashSet<String> = bar_labels.iter().cloned().collect();
         expected_windows.insert("island".to_string());
         for label in &emit_widgets_labels {
@@ -1655,11 +1756,14 @@ mod tests {
     fn widgets_locked_and_positions_parse_validate_and_reject_invalid() {
         assert!(DEFAULT_CONFIG_TOML.contains("locked = false"));
 
-        // Defaults: locked = false, missing positions = None.
+        // Defaults: locked = false, per-widget enabled = true, missing positions = None.
         let empty = parse_and_validate("").expect("empty config");
         assert!(!empty.widgets.locked);
-        assert!(empty.widgets.clock.is_none());
-        assert!(empty.widgets.now_playing.is_none());
+        for key in ["clock", "now_playing", "system", "batteries"] {
+            assert!(empty.widgets.is_widget_enabled(key));
+            assert!(empty.widgets.is_widget_active(key));
+            assert!(empty.widgets.position(key).is_none());
+        }
 
         let valid = parse_and_validate(
             r#"
@@ -1673,27 +1777,51 @@ mod tests {
             y = 120
 
             [widgets.now_playing]
+            enabled = false
             monitor = "DISPLAY2"
             x = 0
             y = 272
+
+            [widgets.system]
+            enabled = false
+
+            [widgets.batteries]
+            enabled = true
+            monitor = "DISPLAY1"
+            x = 1136
+            y = 300
             "#,
         )
         .expect("valid widget positions should parse");
         assert!(valid.widgets.locked);
+        assert!(valid.widgets.clock.enabled);
         assert_eq!(
-            valid.widgets.clock,
+            valid.widgets.clock.position(),
             Some(WidgetPosition {
                 monitor: "DISPLAY1".to_string(),
                 x: 824,
                 y: 120,
             })
         );
+        assert!(!valid.widgets.now_playing.enabled);
+        assert!(!valid.widgets.is_widget_active("now_playing"));
         assert_eq!(
-            valid.widgets.now_playing,
+            valid.widgets.now_playing.position(),
             Some(WidgetPosition {
                 monitor: "DISPLAY2".to_string(),
                 x: 0,
                 y: 272,
+            })
+        );
+        assert!(!valid.widgets.system.enabled);
+        assert!(valid.widgets.system.position().is_none());
+        assert!(valid.widgets.batteries.enabled);
+        assert_eq!(
+            valid.widgets.batteries.position(),
+            Some(WidgetPosition {
+                monitor: "DISPLAY1".to_string(),
+                x: 1136,
+                y: 300,
             })
         );
 
@@ -1701,6 +1829,9 @@ mod tests {
         for bad in [
             "[widgets]\nlocked = \"true\"\n",
             "[widgets]\nlocked = 1\n",
+            "[widgets.clock]\nenabled = \"false\"\n",
+            "[widgets.system]\nenabled = 0\n",
+            "[widgets.batteries]\nenabled = true\nmonitor = \"DISPLAY1\"\nx = 100\n",
             "[widgets.clock]\nmonitor = \"DISPLAY1\"\nx = 100\n",
             "[widgets.clock]\nmonitor = \"\"\nx = 10\ny = 20\n",
             "[widgets.clock]\nmonitor = \" DISPLAY1\"\nx = 10\ny = 20\n",
@@ -1712,6 +1843,7 @@ mod tests {
             "[widgets.clock]\nmonitor = \"DISPLAY1\"\nx = 10\ny = 20\nextra = 1\n",
             "[widgets.now_playing]\nmonitor = \"DISPLAY1\"\nx = \"10\"\ny = 20\n",
             "[widgets.weather]\nmonitor = \"DISPLAY1\"\nx = 10\ny = 20\n",
+            "[widgets.weather]\nenabled = false\n",
         ] {
             assert!(
                 parse_and_validate(bad).is_err(),
@@ -1748,7 +1880,7 @@ mod tests {
             )
             .is_err());
         assert_eq!(
-            state.current.widgets.clock,
+            state.current.widgets.clock.position(),
             Some(WidgetPosition {
                 monitor: "DISPLAY1".to_string(),
                 x: 400,
@@ -1771,8 +1903,9 @@ mod tests {
         assert!(patched.contains("# show desktop widgets on the primary monitor"));
         assert!(patched.contains("[widgets.clock]"));
         let parsed = parse_and_validate(&patched).expect("patched default config valid");
-        assert_eq!(parsed.widgets.clock, Some(pos1.clone()));
-        assert!(parsed.widgets.now_playing.is_none());
+        assert_eq!(parsed.widgets.clock.position(), Some(pos1.clone()));
+        assert!(parsed.widgets.clock.enabled);
+        assert!(parsed.widgets.now_playing.position().is_none());
 
         // Updating an existing [widgets.clock] keeps inline comments on every key.
         let with_comments = "# Header\n[widgets.clock]\nmonitor = \"DISPLAY1\" # main screen\nx = 10 # left\ny = 20 # top\n";
@@ -1788,7 +1921,7 @@ mod tests {
         assert!(updated.contains("# left"));
         assert!(updated.contains("# top"));
         let parsed2 = parse_and_validate(&updated).expect("updated config valid");
-        assert_eq!(parsed2.widgets.clock, Some(pos2));
+        assert_eq!(parsed2.widgets.clock.position(), Some(pos2));
 
         // Patching widgets.locked into a file that only had [widgets.clock] must emit [widgets].
         let locked_added = patch_toml_value(&updated, "widgets", "locked", true)
@@ -1796,7 +1929,7 @@ mod tests {
         let parsed3 = parse_and_validate(&locked_added).expect("locked config valid");
         assert!(parsed3.widgets.locked);
         assert_eq!(
-            parsed3.widgets.clock,
+            parsed3.widgets.clock.position(),
             Some(WidgetPosition {
                 monitor: "DISPLAY2".to_string(),
                 x: 500,
@@ -1816,7 +1949,55 @@ mod tests {
         assert!(with_np.contains("# user file"));
         assert!(with_np.contains("[widgets.now_playing]"));
         let parsed_np = parse_and_validate(&with_np).expect("valid");
-        assert_eq!(parsed_np.widgets.now_playing, Some(np_pos));
+        assert_eq!(parsed_np.widgets.now_playing.position(), Some(np_pos));
+    }
+
+    #[test]
+    fn saving_widget_position_preserves_enabled_and_toggling_enabled_preserves_position() {
+        let initial = "# Header\n[widgets]\nenabled = true\n\n[widgets.system]\nenabled = false # hidden\n";
+        let pos = WidgetPosition {
+            monitor: "DISPLAY1".to_string(),
+            x: 1136,
+            y: 120,
+        };
+        let with_pos = patch_widget_position_toml(initial, "system", &pos)
+            .expect("saving position must preserve enabled");
+        assert!(with_pos.contains("# hidden"));
+        let parsed = parse_and_validate(&with_pos).expect("valid");
+        assert!(!parsed.widgets.system.enabled);
+        assert_eq!(parsed.widgets.system.position(), Some(pos.clone()));
+
+        // Now toggle enabled back to true -> must preserve saved position and comments.
+        let re_enabled = patch_toml_value(&with_pos, "widgets.system", "enabled", true)
+            .expect("toggling enabled must preserve position");
+        assert!(re_enabled.contains("# hidden"));
+        let parsed2 = parse_and_validate(&re_enabled).expect("valid");
+        assert!(parsed2.widgets.system.enabled);
+        assert_eq!(parsed2.widgets.system.position(), Some(pos.clone()));
+
+        // Works for inline table too.
+        let inline = "[widgets]\nbatteries = { monitor = \"DISPLAY1\", x = 1136, y = 264 }\n";
+        let toggled_inline = patch_toml_value(inline, "widgets.batteries", "enabled", false)
+            .expect("toggling enabled on inline table should succeed");
+        let parsed_inline = parse_and_validate(&toggled_inline).expect("valid");
+        assert!(!parsed_inline.widgets.batteries.enabled);
+        assert_eq!(
+            parsed_inline.widgets.batteries.position(),
+            Some(WidgetPosition {
+                monitor: "DISPLAY1".to_string(),
+                x: 1136,
+                y: 264,
+            })
+        );
+
+        // Master switch off disables is_widget_active while keeping per-widget enabled intact.
+        let master_off = patch_toml_value(&re_enabled, "widgets", "enabled", false)
+            .expect("disabling master switch should succeed");
+        let parsed_off = parse_and_validate(&master_off).expect("valid");
+        assert!(!parsed_off.widgets.enabled);
+        assert!(parsed_off.widgets.system.enabled);
+        assert!(!parsed_off.widgets.is_widget_active("system"));
+        assert_eq!(parsed_off.widgets.system.position(), Some(pos));
     }
 
     #[test]
