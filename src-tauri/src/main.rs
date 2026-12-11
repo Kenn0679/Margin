@@ -28,8 +28,8 @@ fn set_island_pill_rect(
     width: f64,
     height: f64,
     radius: f64,
-    include_hot_zone: bool,
     expands_to_open: bool,
+    is_open: bool,
 ) {
     island::update_pill_rect(
         island::PillRect {
@@ -39,8 +39,8 @@ fn set_island_pill_rect(
             height,
             radius,
         },
-        include_hot_zone,
         expands_to_open,
+        is_open,
     );
 }
 

@@ -121,16 +121,23 @@ export function useMarginConfig(windowLabel: string, monitorName: string | null)
 
   useEffect(() => {
     let disposed = false;
+    let latestRevision = 0;
     let unlisten: (() => void) | undefined;
 
     const handlePayload = (payload: ConfigPayload, ack: boolean) => {
       if (disposed) return;
-      const edge = resolveEffectiveEdge(payload, monitorName);
-      applyConfigPayload(payload, edge);
-      setConfig(payload.config);
-      setEffectiveEdge(edge);
-      setConfigError(payload.error);
-      setRevision(payload.revision);
+      if (!ack && payload.revision < latestRevision) {
+        return;
+      }
+      if (payload.revision >= latestRevision) {
+        latestRevision = payload.revision;
+        const edge = resolveEffectiveEdge(payload, monitorName);
+        applyConfigPayload(payload, edge);
+        setConfig(payload.config);
+        setEffectiveEdge(edge);
+        setConfigError(payload.error);
+        setRevision(payload.revision);
+      }
       if (ack) {
         void invoke("ack_config_applied", {
           window: windowLabel,

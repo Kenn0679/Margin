@@ -8,8 +8,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowLongPtrW, KillTimer, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, GWL_EXSTYLE, SW_HIDE, WM_NCDESTROY, WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TRANSPARENT,
+    ShowWindow, GWL_EXSTYLE, SW_HIDE, WM_DPICHANGED, WM_NCDESTROY, WM_TIMER, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
 };
 
 use crate::{appbar, focus, logger, monitor};
@@ -18,8 +18,7 @@ const ISLAND_LOGICAL_WIDTH: f64 = 480.0;
 const ISLAND_LOGICAL_HEIGHT: f64 = 200.0;
 const NEAR_MARGIN_LOGICAL: f64 = 40.0;
 
-pub const HOT_ZONE_LOGICAL_WIDTH: f64 = 220.0;
-pub const HOT_ZONE_LOGICAL_HEIGHT: f64 = 6.0;
+pub const ISLAND_TOP_OFFSET_LOGICAL: f64 = 5.0;
 pub const OPEN_LOGICAL_WIDTH: f64 = 360.0;
 pub const OPEN_LOGICAL_HEIGHT: f64 = 132.0;
 pub const OPEN_LOGICAL_RADIUS: f64 = 22.0;
@@ -39,56 +38,44 @@ pub struct PillRect {
     pub radius: f64,
 }
 
-pub const fn default_hot_zone_rect() -> PillRect {
-    PillRect {
-        x: (ISLAND_LOGICAL_WIDTH - HOT_ZONE_LOGICAL_WIDTH) / 2.0,
+impl PillRect {
+    pub const EMPTY: Self = Self {
+        x: 0.0,
         y: 0.0,
-        width: HOT_ZONE_LOGICAL_WIDTH,
-        height: HOT_ZONE_LOGICAL_HEIGHT,
+        width: 0.0,
+        height: 0.0,
         radius: 0.0,
-    }
+    };
 }
 
-pub const fn open_hit_rect() -> PillRect {
+/// Visible Hover card rect (360x132, radius 22 on all corners, opening downward from y = 5px).
+pub const fn open_visible_rect() -> PillRect {
     PillRect {
         x: (ISLAND_LOGICAL_WIDTH - OPEN_LOGICAL_WIDTH) / 2.0,
-        y: 0.0,
+        y: ISLAND_TOP_OFFSET_LOGICAL,
         width: OPEN_LOGICAL_WIDTH,
         height: OPEN_LOGICAL_HEIGHT,
         radius: OPEN_LOGICAL_RADIUS,
     }
 }
 
-/// Returns true if `pt` is inside the active island hit region:
-/// - While `hover_locked_open` is true, holds the full 360x132 Hover hit region so
-///   the region never shrinks under the pointer during track skips or IPC latency.
-/// - When `include_hot_zone` is true (idle hidden/peek), unions the 220x6 top-centre
-///   hot zone so entering the wings does not flicker when the 200x30 peek opens.
-/// - Otherwise (e.g. 64x18 equaliser pill or 190x30 compact notch), uses only `notch`
-///   to keep a small hover target without intercepting neighbouring window chrome.
-pub fn point_in_island_hit_region(
-    pt: POINT,
-    wr: RECT,
-    notch: PillRect,
-    scale: f64,
-    include_hot_zone: bool,
-    hover_locked_open: bool,
-) -> bool {
-    if hover_locked_open {
-        return point_in_notch(pt, wr, open_hit_rect(), scale)
-            || point_in_notch(pt, wr, notch, scale);
-    }
-    if include_hot_zone {
-        point_in_notch(pt, wr, notch, scale)
-            || point_in_notch(pt, wr, default_hot_zone_rect(), scale)
-    } else {
-        point_in_notch(pt, wr, notch, scale)
+/// Top-edge hover bridge above Hover's flat top span (y = 0..6, overlapping 1 logical px into
+/// Hover so moving straight down from y = 0 into Hover never crosses a gap at any DPI).
+/// Covers x = 82..398, which strictly contains the 190px collapsed pill (x = 145..335) and the
+/// 64px equaliser pill (x = 208..272) without extending over Hover's rounded corner cutouts.
+pub const fn open_top_bridge_rect() -> PillRect {
+    PillRect {
+        x: (ISLAND_LOGICAL_WIDTH - OPEN_LOGICAL_WIDTH) / 2.0 + OPEN_LOGICAL_RADIUS,
+        y: 0.0,
+        width: OPEN_LOGICAL_WIDTH - 2.0 * OPEN_LOGICAL_RADIUS,
+        height: ISLAND_TOP_OFFSET_LOGICAL + 1.0,
+        radius: 0.0,
     }
 }
 
-/// Tests whether physical screen point `pt` falls inside the logical notch `rect`
-/// (square top corners, rounded bottom corners with radius `rect.radius`) inside window `wr`.
-pub fn point_in_notch(pt: POINT, wr: RECT, rect: PillRect, scale: f64) -> bool {
+/// Tests whether physical screen point `pt` falls inside the logical rounded rectangle `rect`
+/// (all four corners rounded with `rect.radius`) inside window `wr`.
+pub fn point_in_rounded_rect(pt: POINT, wr: RECT, rect: PillRect, scale: f64) -> bool {
     if rect.width <= 0.0 || rect.height <= 0.0 || scale <= 0.0 {
         return false;
     }
@@ -108,7 +95,64 @@ pub fn point_in_notch(pt: POINT, wr: RECT, rect: PillRect, scale: f64) -> bool {
 
     let r = (rect.radius * scale)
         .min((right - left) * 0.5)
-        .min(bottom - top)
+        .min((bottom - top) * 0.5)
+        .max(0.0);
+    if r <= 0.0 {
+        return true;
+    }
+
+    let px = pt.x as f64 + 0.5;
+    let py = pt.y as f64 + 0.5;
+
+    let cx = if px < left + r {
+        Some(left + r)
+    } else if px > right - r {
+        Some(right - r)
+    } else {
+        None
+    };
+    let cy = if py < top + r {
+        Some(top + r)
+    } else if py > bottom - r {
+        Some(bottom - r)
+    } else {
+        None
+    };
+
+    if let (Some(cx), Some(cy)) = (cx, cy) {
+        let dx = px - cx;
+        let dy = py - cy;
+        return dx * dx + dy * dy <= r * r;
+    }
+
+    true
+}
+
+/// Tests whether physical screen point `pt` falls inside the hover hit-box of a collapsed Island
+/// pill: spans `pill.x .. pill.x + pill.width` from the very top of the screen (`y = 0`) down to
+/// `pill.y + pill.height`, with square top corners (so flicking to `y = 0` above the pill counts)
+/// and rounded bottom corners matching `pill.radius`.
+pub fn point_in_pill_hover_box(pt: POINT, wr: RECT, pill: PillRect, scale: f64) -> bool {
+    if pill.width <= 0.0 || pill.height <= 0.0 || scale <= 0.0 {
+        return false;
+    }
+
+    let left = wr.left as f64 + pill.x * scale;
+    let top = wr.top as f64;
+    let right = wr.left as f64 + (pill.x + pill.width) * scale;
+    let bottom = wr.top as f64 + (pill.y + pill.height) * scale;
+
+    if pt.x < left.floor() as i32
+        || pt.x >= right.ceil() as i32
+        || pt.y < top.floor() as i32
+        || pt.y >= bottom.ceil() as i32
+    {
+        return false;
+    }
+
+    let r = (pill.radius * scale)
+        .min((right - left) * 0.5)
+        .min((pill.height * scale) * 0.5)
         .max(0.0);
     if r <= 0.0 {
         return true;
@@ -135,11 +179,24 @@ pub fn point_in_notch(pt: POINT, wr: RECT, rect: PillRect, scale: f64) -> bool {
     true
 }
 
+/// Hover-keep region while Hover is open: the 360x132 rounded Hover card (at y = 5..137) plus
+/// the top-edge bridge (y = 0..6) so moving from y = 0 down into Hover never closes it.
+pub fn point_in_open_hover_region(pt: POINT, wr: RECT, scale: f64) -> bool {
+    point_in_rounded_rect(pt, wr, open_visible_rect(), scale)
+        || point_in_rounded_rect(pt, wr, open_top_bridge_rect(), scale)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorStep {
+    pub hovered: bool,
+    pub click_through: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct HoverHitState {
     pill_rect: PillRect,
-    include_hot_zone: bool,
     expands_to_open: bool,
+    is_open: bool,
     hovered: bool,
     hover_locked_open: bool,
 }
@@ -147,18 +204,18 @@ struct HoverHitState {
 impl HoverHitState {
     const fn new() -> Self {
         Self {
-            pill_rect: default_hot_zone_rect(),
-            include_hot_zone: true,
+            pill_rect: PillRect::EMPTY,
             expands_to_open: false,
+            is_open: false,
             hovered: false,
             hover_locked_open: false,
         }
     }
 
-    fn update_hit_rect(&mut self, rect: PillRect, include_hot_zone: bool, expands_to_open: bool) {
+    fn update_hit_rect(&mut self, rect: PillRect, expands_to_open: bool, is_open: bool) {
         self.pill_rect = rect;
-        self.include_hot_zone = include_hot_zone;
         self.expands_to_open = expands_to_open;
+        self.is_open = is_open;
         if self.hovered && expands_to_open {
             self.hover_locked_open = true;
         }
@@ -171,37 +228,68 @@ impl HoverHitState {
         scale: f64,
         near: bool,
         lbutton_down: bool,
-    ) -> bool {
-        let in_pill = if near {
-            point_in_island_hit_region(
-                pt,
-                wr,
-                self.pill_rect,
-                scale,
-                self.include_hot_zone,
-                self.hover_locked_open,
-            )
-        } else {
-            false
-        };
-
-        // Do not snap open or intercept a drag if the user started dragging a window outside the notch.
-        let want_hover = if !self.hovered && in_pill && lbutton_down {
-            false
-        } else {
-            in_pill
-        };
-
-        self.hovered = want_hover;
-        if want_hover {
-            if self.expands_to_open {
-                self.hover_locked_open = true;
-            }
-        } else {
+    ) -> CursorStep {
+        if !near {
+            self.hovered = false;
             self.hover_locked_open = false;
+            return CursorStep {
+                hovered: false,
+                click_through: true,
+            };
         }
 
-        want_hover
+        if self.hover_locked_open {
+            if point_in_open_hover_region(pt, wr, scale) {
+                self.hovered = true;
+                // Keep the 5px gap above Hover click-through; only capture clicks inside the
+                // visible rounded Hover card itself.
+                let in_interactive = point_in_rounded_rect(pt, wr, open_visible_rect(), scale);
+                return CursorStep {
+                    hovered: true,
+                    click_through: !in_interactive,
+                };
+            }
+            self.hovered = false;
+            self.hover_locked_open = false;
+            return CursorStep {
+                hovered: false,
+                click_through: true,
+            };
+        }
+
+        // Idle date pill, hidden state, and timer pill never open Hover and never steal clicks.
+        if !self.expands_to_open {
+            self.hovered = false;
+            return CursorStep {
+                hovered: false,
+                click_through: true,
+            };
+        }
+
+        let in_hover = if self.is_open {
+            point_in_open_hover_region(pt, wr, scale)
+        } else {
+            point_in_pill_hover_box(pt, wr, self.pill_rect, scale)
+        };
+
+        // Do not snap open or intercept a drag if the user started dragging a window outside.
+        let want_hover = in_hover && !lbutton_down;
+
+        if want_hover {
+            self.hovered = true;
+            self.hover_locked_open = true;
+            let in_interactive = point_in_rounded_rect(pt, wr, open_visible_rect(), scale);
+            CursorStep {
+                hovered: true,
+                click_through: !in_interactive,
+            }
+        } else {
+            self.hovered = false;
+            CursorStep {
+                hovered: false,
+                click_through: true,
+            }
+        }
     }
 
     fn reset_on_suspend(&mut self) {
@@ -404,7 +492,7 @@ pub fn set_suspended(suspend: bool) {
     }
 }
 
-pub fn update_pill_rect(rect: PillRect, include_hot_zone: bool, expands_to_open: bool) {
+pub fn update_pill_rect(rect: PillRect, expands_to_open: bool, is_open: bool) {
     if !rect.x.is_finite()
         || !rect.y.is_finite()
         || !rect.width.is_finite()
@@ -418,9 +506,7 @@ pub fn update_pill_rect(rect: PillRect, include_hot_zone: bool, expands_to_open:
     }
 
     if let Ok(mut guard) = STATE.lock() {
-        guard
-            .hit
-            .update_hit_rect(rect, include_hot_zone, expands_to_open);
+        guard.hit.update_hit_rect(rect, expands_to_open, is_open);
     }
 }
 
@@ -473,18 +559,17 @@ fn on_timer_tick(hwnd: HWND) {
         };
 
         let prev_hovered = state.hit.hovered;
-        let want_hover = state.hit.step_cursor(pt, wr, scale, near, lbutton_down);
+        let step = state.hit.step_cursor(pt, wr, scale, near, lbutton_down);
 
-        let want_click_through = !want_hover;
-        let ct_change = if want_click_through != state.click_through {
-            state.click_through = want_click_through;
-            Some(want_click_through)
+        let ct_change = if step.click_through != state.click_through {
+            state.click_through = step.click_through;
+            Some(step.click_through)
         } else {
             None
         };
 
-        let hover_change = if want_hover != prev_hovered {
-            Some(want_hover)
+        let hover_change = if step.hovered != prev_hovered {
+            Some(step.hovered)
         } else {
             None
         };
@@ -525,6 +610,11 @@ unsafe extern "system" fn island_subclass_proc(
             on_timer_tick(hwnd);
             return LRESULT(0);
         }
+        WM_DPICHANGED => {
+            let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+            reposition_if_moved();
+            return res;
+        }
         WM_NCDESTROY => {
             let _ = KillTimer(hwnd, ISLAND_TIMER_ID);
             let _ = RemoveWindowSubclass(hwnd, Some(island_subclass_proc), uidsubclass);
@@ -548,33 +638,35 @@ mod tests {
         }
     }
 
-    fn compact_hit_rect() -> PillRect {
+    fn compact_hit_rect(bar_height: f64) -> PillRect {
+        let h = bar_height - 10.0;
         PillRect {
             x: (ISLAND_LOGICAL_WIDTH - 190.0) / 2.0,
-            y: 0.0,
+            y: ISLAND_TOP_OFFSET_LOGICAL,
             width: 190.0,
-            height: 30.0,
-            radius: 15.0,
+            height: h,
+            radius: 10.0_f64.min(h / 2.0),
         }
     }
 
-    fn pill_hit_rect() -> PillRect {
+    fn date_hit_rect(bar_height: f64) -> PillRect {
+        let h = bar_height - 10.0;
+        PillRect {
+            x: (ISLAND_LOGICAL_WIDTH - 128.0) / 2.0,
+            y: ISLAND_TOP_OFFSET_LOGICAL,
+            width: 128.0,
+            height: h,
+            radius: 10.0_f64.min(h / 2.0),
+        }
+    }
+
+    fn eq_pill_hit_rect() -> PillRect {
         PillRect {
             x: (ISLAND_LOGICAL_WIDTH - 64.0) / 2.0,
-            y: 0.0,
+            y: ISLAND_TOP_OFFSET_LOGICAL,
             width: 64.0,
             height: 18.0,
             radius: 9.0,
-        }
-    }
-
-    fn peek_hit_rect() -> PillRect {
-        PillRect {
-            x: (ISLAND_LOGICAL_WIDTH - 200.0) / 2.0,
-            y: 0.0,
-            width: 200.0,
-            height: 30.0,
-            radius: 15.0,
         }
     }
 
@@ -641,227 +733,245 @@ mod tests {
     }
 
     #[test]
-    fn notch_hit_test_respects_square_top_and_rounded_bottom_corners() {
-        let wr = test_window_rect();
-        let open = open_hit_rect();
-        // open is x=60..420 -> screen x=780..1140, y=0..132, bottom radius 22
+    fn rounded_rect_and_pill_hover_box_respect_5px_offset_all_four_corners_and_top_edge() {
+        let wr = test_window_rect(); // screen x=720..1200, y=0..200
+        let open = open_visible_rect(); // x=60..420 -> screen x=780..1140, y=5..137, r=22
 
-        // Top-left square corner IS inside the notch
-        assert!(point_in_notch(POINT { x: 780, y: 0 }, wr, open, 1.0));
-        // Top-right square corner IS inside the notch
-        assert!(point_in_notch(POINT { x: 1139, y: 0 }, wr, open, 1.0));
-        // Bottom-left outside the 22px rounded corner is click-through (false)
-        assert!(!point_in_notch(POINT { x: 781, y: 131 }, wr, open, 1.0));
-        // Bottom-right outside the 22px rounded corner is click-through (false)
-        assert!(!point_in_notch(POINT { x: 1138, y: 131 }, wr, open, 1.0));
-        // Bottom center is inside
-        assert!(point_in_notch(POINT { x: 960, y: 131 }, wr, open, 1.0));
+        // 5px gap above Hover is OUTSIDE the visible rounded Hover card (remains click-through).
+        assert!(!point_in_rounded_rect(POINT { x: 960, y: 0 }, wr, open, 1.0));
+        assert!(!point_in_rounded_rect(POINT { x: 960, y: 4 }, wr, open, 1.0));
+        // Inside Hover's flat top and bottom edges
+        assert!(point_in_rounded_rect(POINT { x: 960, y: 5 }, wr, open, 1.0));
+        assert!(point_in_rounded_rect(POINT { x: 960, y: 136 }, wr, open, 1.0));
+        assert!(!point_in_rounded_rect(POINT { x: 960, y: 137 }, wr, open, 1.0));
+        // All four 22px rounded corners of Hover are click-through outside the arc.
+        assert!(!point_in_rounded_rect(POINT { x: 781, y: 6 }, wr, open, 1.0));
+        assert!(!point_in_rounded_rect(POINT { x: 1138, y: 6 }, wr, open, 1.0));
+        assert!(!point_in_rounded_rect(POINT { x: 781, y: 135 }, wr, open, 1.0));
+        assert!(!point_in_rounded_rect(POINT { x: 1138, y: 135 }, wr, open, 1.0));
 
-        // 190x30 compact notch (x=145..335 -> screen x=865..1055, y=0..30, bottom radius 15)
-        let compact = compact_hit_rect();
-        assert!(point_in_island_hit_region(
-            POINT { x: 865, y: 0 },
-            wr,
-            compact,
-            1.0,
-            false,
-            false
-        ));
-        assert!(point_in_island_hit_region(
-            POINT { x: 960, y: 29 },
-            wr,
-            compact,
-            1.0,
-            false,
-            false
-        ));
-        // Outside rounded bottom-left corner of 190x30 notch
-        assert!(!point_in_island_hit_region(
-            POINT { x: 866, y: 29 },
-            wr,
-            compact,
-            1.0,
-            false,
-            false
-        ));
-        // Hot-zone wing outside 190x30 notch (x=855, y=2) is click-through
-        assert!(!point_in_island_hit_region(
-            POINT { x: 855, y: 2 },
-            wr,
-            compact,
-            1.0,
-            false,
-            false
-        ));
+        // Open hover region INCLUDES the y=0..5 bridge above Hover's flat top span (x=82..398 -> 802..1118),
+        // while keeping Hover's rounded corner cutouts excluded.
+        assert!(point_in_open_hover_region(POINT { x: 960, y: 0 }, wr, 1.0));
+        assert!(point_in_open_hover_region(POINT { x: 865, y: 0 }, wr, 1.0));
+        assert!(point_in_open_hover_region(POINT { x: 1054, y: 4 }, wr, 1.0));
+        assert!(!point_in_open_hover_region(POINT { x: 781, y: 2 }, wr, 1.0));
+        assert!(!point_in_open_hover_region(POINT { x: 781, y: 6 }, wr, 1.0));
+        assert!(!point_in_open_hover_region(POINT { x: 1138, y: 135 }, wr, 1.0));
 
-        // 64x18 equaliser pill (x=208..272 -> screen x=928..992, y=0..18, bottom radius 9)
-        let pill = pill_hit_rect();
-        assert!(point_in_island_hit_region(
-            POINT { x: 928, y: 0 },
-            wr,
-            pill,
-            1.0,
-            false,
-            false
-        ));
-        assert!(point_in_island_hit_region(
-            POINT { x: 960, y: 17 },
-            wr,
-            pill,
-            1.0,
-            false,
-            false
-        ));
-        // Outside rounded bottom-left corner of pill
-        assert!(!point_in_island_hit_region(
-            POINT { x: 929, y: 17 },
-            wr,
-            pill,
-            1.0,
-            false,
-            false
-        ));
-        // Old 220x6 hot-zone wings (x=855, y=2) do NOT trigger hover on the 64x18 pill
-        assert!(!point_in_island_hit_region(
-            POINT { x: 855, y: 2 },
-            wr,
-            pill,
-            1.0,
-            false,
-            false
-        ));
+        // Collapsed 190x28 pill at bar.height=38 (x=145..335 -> screen x=865..1055, y=5..33, r=10).
+        let compact = compact_hit_rect(38.0);
+        // Hover box reaches y = 0 directly above the collapsed pill.
+        assert!(point_in_pill_hover_box(POINT { x: 865, y: 0 }, wr, compact, 1.0));
+        assert!(point_in_pill_hover_box(POINT { x: 960, y: 0 }, wr, compact, 1.0));
+        assert!(point_in_pill_hover_box(POINT { x: 1054, y: 0 }, wr, compact, 1.0));
+        assert!(point_in_pill_hover_box(POINT { x: 960, y: 4 }, wr, compact, 1.0));
+        assert!(point_in_pill_hover_box(POINT { x: 960, y: 32 }, wr, compact, 1.0));
+        // Outside collapsed pill width at y = 0 does NOT count.
+        assert!(!point_in_pill_hover_box(POINT { x: 864, y: 0 }, wr, compact, 1.0));
+        assert!(!point_in_pill_hover_box(POINT { x: 1055, y: 0 }, wr, compact, 1.0));
+        // Below pill (y = 33) and outside bottom rounded corners are excluded.
+        assert!(!point_in_pill_hover_box(POINT { x: 960, y: 33 }, wr, compact, 1.0));
+        assert!(!point_in_pill_hover_box(POINT { x: 866, y: 32 }, wr, compact, 1.0));
+        assert!(!point_in_pill_hover_box(POINT { x: 1053, y: 32 }, wr, compact, 1.0));
 
-        // Hot zone (220x6 at top center: x=130..350 -> screen x=850..1070, y=0..6)
-        let hot = default_hot_zone_rect();
-        assert!(point_in_notch(POINT { x: 850, y: 0 }, wr, hot, 1.0));
-        assert!(point_in_notch(POINT { x: 1069, y: 5 }, wr, hot, 1.0));
-        assert!(!point_in_notch(POINT { x: 960, y: 6 }, wr, hot, 1.0));
-        assert!(!point_in_notch(POINT { x: 849, y: 2 }, wr, hot, 1.0));
+        // Works across bar.height extremes (24 -> h=14, r=7; 64 -> h=54, r=10).
+        let compact_min = compact_hit_rect(24.0);
+        assert!(point_in_pill_hover_box(POINT { x: 960, y: 0 }, wr, compact_min, 1.0));
+        assert!(point_in_pill_hover_box(POINT { x: 960, y: 18 }, wr, compact_min, 1.0));
+        assert!(!point_in_pill_hover_box(POINT { x: 960, y: 19 }, wr, compact_min, 1.0));
 
-        // Peek keeps the 220x6 hot-zone wings active so entering at x=855, y=2 does not flicker.
-        let peek = peek_hit_rect();
-        assert!(point_in_island_hit_region(
-            POINT { x: 855, y: 2 },
-            wr,
-            peek,
-            1.0,
-            true,
-            false
-        ));
-        assert!(point_in_island_hit_region(
-            POINT { x: 960, y: 25 },
-            wr,
-            peek,
-            1.0,
-            true,
-            false
-        ));
-        assert!(!point_in_island_hit_region(
-            POINT { x: 855, y: 12 },
-            wr,
-            peek,
-            1.0,
-            true,
-            false
-        ));
-        assert!(!point_in_island_hit_region(
-            POINT { x: 960, y: 31 },
-            wr,
-            peek,
-            1.0,
-            true,
-            false
-        ));
+        let compact_max = compact_hit_rect(64.0);
+        assert!(point_in_pill_hover_box(POINT { x: 960, y: 0 }, wr, compact_max, 1.0));
+        assert!(point_in_pill_hover_box(POINT { x: 960, y: 58 }, wr, compact_max, 1.0));
+        assert!(!point_in_pill_hover_box(POINT { x: 960, y: 59 }, wr, compact_max, 1.0));
     }
 
     #[test]
-    fn hover_lock_holds_full_open_hit_region_until_pointer_leaves() {
+    fn flicking_to_y0_opens_hover_keeps_gap_click_through_and_moving_down_never_closes() {
+        for scale in [1.0_f64, 1.25, 1.5, 1.75, 2.0] {
+            let wr = RECT {
+                left: (720.0 * scale).round() as i32,
+                top: 0,
+                right: ((720.0 + ISLAND_LOGICAL_WIDTH) * scale).round() as i32,
+                bottom: (ISLAND_LOGICAL_HEIGHT * scale).round() as i32,
+            };
+            let center_x = (wr.left + wr.right) / 2;
+            let mut hit = HoverHitState::new();
+            hit.update_hit_rect(compact_hit_rect(38.0), true, false);
+
+            // Flicking straight to y = 0 above the collapsed pill opens & locks Hover, while
+            // keeping click_through = true in the 5px gap so clicks there are never stolen.
+            let at_top = hit.step_cursor(POINT { x: center_x, y: 0 }, wr, scale, true, false);
+            assert_eq!(
+                at_top,
+                CursorStep {
+                    hovered: true,
+                    click_through: true
+                },
+                "scale={scale}: y=0 must open Hover without stealing clicks"
+            );
+            assert!(hit.hover_locked_open);
+
+            // Moving pixel-by-pixel from y = 0 straight down into Hover (y = 0..100 logical px)
+            // must NEVER drop hover; once inside the visible Hover card, click_through becomes false.
+            let max_y = (100.0 * scale).round() as i32;
+            let mut saw_interactive = false;
+            for py in 0..=max_y {
+                let step = hit.step_cursor(POINT { x: center_x, y: py }, wr, scale, true, false);
+                assert!(
+                    step.hovered,
+                    "scale={scale}: moving down at py={py} must not close Hover"
+                );
+                if !step.click_through {
+                    saw_interactive = true;
+                }
+            }
+            assert!(saw_interactive, "scale={scale}: Hover interior must accept clicks");
+        }
+    }
+
+    #[test]
+    fn hover_lock_holds_open_across_track_skips_and_drag_guard_never_steals_window_drags() {
         let wr = test_window_rect();
         let mut hit = HoverHitState::new();
-        let pill = pill_hit_rect();
+        let eq_pill = eq_pill_hit_rect();
 
-        // Collapsed 64x18 pill (small hover target, expands to Hover on enter).
-        hit.update_hit_rect(pill, false, true);
+        hit.update_hit_rect(eq_pill, true, false);
 
-        // Pointer in old hot-zone wing outside pill does not hover.
-        assert!(!hit.step_cursor(POINT { x: 860, y: 2 }, wr, 1.0, true, false));
+        // Dragging a window across the top edge (lbutton_down = true) must not open Hover.
+        assert_eq!(
+            hit.step_cursor(POINT { x: 960, y: 0 }, wr, 1.0, true, true),
+            CursorStep {
+                hovered: false,
+                click_through: true
+            }
+        );
         assert!(!hit.hover_locked_open);
 
-        // Pointer enters the 64x18 pill -> immediately locks Hover (360x132).
-        assert!(hit.step_cursor(POINT { x: 960, y: 12 }, wr, 1.0, true, false));
+        // Outside the 64px equaliser pill at y = 0 does not trigger hover.
+        assert_eq!(
+            hit.step_cursor(POINT { x: 880, y: 0 }, wr, 1.0, true, false),
+            CursorStep {
+                hovered: false,
+                click_through: true
+            }
+        );
+
+        // Entering the 64x18 equaliser pill immediately locks Hover open and enables clicks inside Hover.
+        assert_eq!(
+            hit.step_cursor(POINT { x: 960, y: 12 }, wr, 1.0, true, false),
+            CursorStep {
+                hovered: true,
+                click_through: false
+            }
+        );
         assert!(hit.hover_locked_open);
 
-        // Even before frontend sends set_island_pill_rect(360x132), moving down to the
-        // Next button area (y=105) stays hovered without flicker.
-        assert!(hit.step_cursor(POINT { x: 1010, y: 105 }, wr, 1.0, true, false));
+        // Moving down to the Next button area (y = 110) stays hovered & interactive even before
+        // frontend sends set_island_pill_rect(open).
+        assert_eq!(
+            hit.step_cursor(POINT { x: 1010, y: 110 }, wr, 1.0, true, false),
+            CursorStep {
+                hovered: true,
+                click_through: false
+            }
+        );
+        // Clicking Next (lbutton_down = true) inside Hover stays hovered & interactive.
+        assert_eq!(
+            hit.step_cursor(POINT { x: 1010, y: 110 }, wr, 1.0, true, true),
+            CursorStep {
+                hovered: true,
+                click_through: false
+            }
+        );
 
-        // Clicking Next (lbutton_down = true) inside Hover stays hovered.
-        assert!(hit.step_cursor(POINT { x: 1010, y: 105 }, wr, 1.0, true, true));
+        // Even if a non-expanding rect arrives unexpectedly while locked open, Hover does not
+        // shrink under the cursor until the pointer leaves.
+        hit.update_hit_rect(date_hit_rect(38.0), false, false);
+        assert_eq!(
+            hit.step_cursor(POINT { x: 1010, y: 110 }, wr, 1.0, true, false),
+            CursorStep {
+                hovered: true,
+                click_through: false
+            }
+        );
 
-        // Even if an unexpected smaller rect arrived while hovered, hover_locked_open
-        // prevents the hit region from shrinking under the cursor.
-        hit.update_hit_rect(peek_hit_rect(), true, false);
-        assert!(hit.step_cursor(POINT { x: 1010, y: 105 }, wr, 1.0, true, false));
-        assert!(hit.hover_locked_open);
-
-        // Moving pointer outside 360x132 finally releases hover and the open lock.
-        assert!(!hit.step_cursor(POINT { x: 1010, y: 140 }, wr, 1.0, true, false));
+        // Leaving Hover (y = 140) releases hover, releases open lock, and restores click-through.
+        assert_eq!(
+            hit.step_cursor(POINT { x: 1010, y: 140 }, wr, 1.0, true, false),
+            CursorStep {
+                hovered: false,
+                click_through: true
+            }
+        );
         assert!(!hit.hover_locked_open);
     }
 
     #[test]
-    fn idle_peek_does_not_lock_to_open_until_upgraded_and_suspend_clears_lock() {
+    fn idle_date_hidden_and_timer_pills_never_open_hover_and_stay_click_through() {
         let wr = test_window_rect();
         let mut hit = HoverHitState::new();
 
-        // Idle hidden -> hot zone enter opens peek, NOT locked to 360x132.
-        hit.update_hit_rect(default_hot_zone_rect(), true, false);
-        assert!(hit.step_cursor(POINT { x: 960, y: 3 }, wr, 1.0, true, false));
-        assert!(!hit.hover_locked_open);
+        // Default initial state before frontend loads: fully click-through, no hover.
+        assert_eq!(
+            hit.step_cursor(POINT { x: 960, y: 0 }, wr, 1.0, true, false),
+            CursorStep {
+                hovered: false,
+                click_through: true
+            }
+        );
 
-        hit.update_hit_rect(peek_hit_rect(), true, false);
-        // Below peek (y=50) leaves hover because peek is 200x30.
-        assert!(!hit.step_cursor(POINT { x: 960, y: 50 }, wr, 1.0, true, false));
+        // Idle date pill (128x28 at y=5): pointing anywhere (y=0, inside pill, around pill)
+        // neither opens Hover nor steals clicks.
+        hit.update_hit_rect(date_hit_rect(38.0), false, false);
+        for pt in [
+            POINT { x: 960, y: 0 },
+            POINT { x: 960, y: 4 },
+            POINT { x: 960, y: 18 },
+            POINT { x: 890, y: 18 },
+        ] {
+            assert_eq!(
+                hit.step_cursor(pt, wr, 1.0, true, false),
+                CursorStep {
+                    hovered: false,
+                    click_through: true
+                }
+            );
+            assert!(!hit.hover_locked_open);
+        }
 
-        // Re-enter peek, then media starts -> frontend upgrades to open (expands_to_open = true).
-        assert!(hit.step_cursor(POINT { x: 960, y: 15 }, wr, 1.0, true, false));
-        hit.update_hit_rect(open_hit_rect(), false, true);
+        // Focus timer pill (190x28 at y=5): also never opens Hover or steals clicks.
+        hit.update_hit_rect(compact_hit_rect(38.0), false, false);
+        for pt in [
+            POINT { x: 960, y: 0 },
+            POINT { x: 960, y: 18 },
+            POINT { x: 865, y: 18 },
+        ] {
+            assert_eq!(
+                hit.step_cursor(pt, wr, 1.0, true, false),
+                CursorStep {
+                    hovered: false,
+                    click_through: true
+                }
+            );
+            assert!(!hit.hover_locked_open);
+        }
+
+        // When media takes over while cursor is already resting on the pill, upgrading to
+        // expands_to_open = true opens Hover on the next tick and suspend clears the lock.
+        hit.update_hit_rect(compact_hit_rect(38.0), true, false);
+        assert_eq!(
+            hit.step_cursor(POINT { x: 960, y: 18 }, wr, 1.0, true, false),
+            CursorStep {
+                hovered: true,
+                click_through: false
+            }
+        );
         assert!(hit.hover_locked_open);
-        assert!(hit.step_cursor(POINT { x: 960, y: 105 }, wr, 1.0, true, false));
 
-        // Fullscreen suspend clears hover and open lock.
         hit.reset_on_suspend();
         assert!(!hit.hovered);
         assert!(!hit.hover_locked_open);
-    }
-
-    #[test]
-    fn timer_notch_is_click_through_outside_visible_190x30_and_never_locks_open() {
-        let wr = test_window_rect();
-        let mut hit = HoverHitState::new();
-        let timer_notch = compact_hit_rect(); // 190x30, bottom radius 15 (screen x=865..1055, y=0..30)
-
-        // Timer notch: include_hot_zone = false, expands_to_open = false.
-        hit.update_hit_rect(timer_notch, false, false);
-
-        // Hot-zone wing outside 190x30 (x=855, y=2) stays click-through.
-        assert!(!hit.step_cursor(POINT { x: 855, y: 2 }, wr, 1.0, true, false));
-        assert!(!hit.hover_locked_open);
-
-        // Rounded bottom-left corner outside 190x30 radius 15 stays click-through.
-        assert!(!hit.step_cursor(POINT { x: 866, y: 29 }, wr, 1.0, true, false));
-
-        // Inside the visible 190x30 notch is interactive (not click-through) and does NOT lock open.
-        assert!(hit.step_cursor(POINT { x: 960, y: 15 }, wr, 1.0, true, false));
-        assert!(!hit.hover_locked_open);
-
-        // Moving below the 30px notch (y=35) immediately returns to click-through.
-        assert!(!hit.step_cursor(POINT { x: 960, y: 35 }, wr, 1.0, true, false));
-
-        // If media takes over while cursor is inside the timer notch, upgrading to open locks cleanly.
-        assert!(hit.step_cursor(POINT { x: 960, y: 15 }, wr, 1.0, true, false));
-        hit.update_hit_rect(open_hit_rect(), false, true);
-        assert!(hit.hover_locked_open);
-        assert!(hit.step_cursor(POINT { x: 960, y: 105 }, wr, 1.0, true, false));
     }
 }

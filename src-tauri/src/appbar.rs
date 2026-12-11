@@ -176,6 +176,29 @@ fn percent_encode(input: &str) -> String {
     out
 }
 
+/// Which connected monitors receive a Margin AppBar.
+/// Kept internal for now; exposing a `"primary" | "secondary" | "both"` config option later
+/// only requires threading that setting into `plan_bar_reconcile_for_mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarMonitorsMode {
+    Primary,
+    #[allow(dead_code)]
+    Secondary,
+    #[allow(dead_code)]
+    Both,
+}
+
+pub const DEFAULT_BAR_MONITORS_MODE: BarMonitorsMode = BarMonitorsMode::Primary;
+
+/// Pure monitor filter: selects the subset of connected monitors that should host a bar.
+pub fn filter_bar_monitors(monitors: &[MonitorInfo], mode: BarMonitorsMode) -> Vec<MonitorInfo> {
+    match mode {
+        BarMonitorsMode::Primary => monitors.iter().filter(|m| m.is_primary).cloned().collect(),
+        BarMonitorsMode::Secondary => monitors.iter().filter(|m| !m.is_primary).cloned().collect(),
+        BarMonitorsMode::Both => monitors.to_vec(),
+    }
+}
+
 /// Pure reconciliation planner: given the currently managed bars, the connected monitors,
 /// and the bar config, computes which bars to remove, add, move/reconfigure, or leave unchanged,
 /// plus any per-monitor config overrides that match no connected monitor.
@@ -184,15 +207,26 @@ pub fn plan_bar_reconcile(
     monitors: &[MonitorInfo],
     bar_cfg: &BarConfig,
 ) -> ReconcilePlan {
+    plan_bar_reconcile_for_mode(existing, monitors, bar_cfg, DEFAULT_BAR_MONITORS_MODE)
+}
+
+pub fn plan_bar_reconcile_for_mode(
+    existing: &[ExistingBar],
+    monitors: &[MonitorInfo],
+    bar_cfg: &BarConfig,
+    mode: BarMonitorsMode,
+) -> ReconcilePlan {
     let existing_by_name: HashMap<&str, &ExistingBar> = existing
         .iter()
         .map(|b| (b.monitor_name.as_str(), b))
         .collect();
     let connected_names: HashSet<&str> = monitors.iter().map(|m| m.name.as_str()).collect();
+    let target_monitors = filter_bar_monitors(monitors, mode);
+    let target_names: HashSet<&str> = target_monitors.iter().map(|m| m.name.as_str()).collect();
 
     let mut to_remove: Vec<String> = existing
         .iter()
-        .filter(|b| !connected_names.contains(b.monitor_name.as_str()))
+        .filter(|b| !target_names.contains(b.monitor_name.as_str()))
         .map(|b| b.monitor_name.clone())
         .collect();
     to_remove.sort();
@@ -201,7 +235,7 @@ pub fn plan_bar_reconcile(
     let mut to_move = Vec::new();
     let mut unchanged = Vec::new();
 
-    for mon in monitors {
+    for mon in &target_monitors {
         let edge = bar_cfg.effective_edge(&mon.name);
         match existing_by_name.get(mon.name.as_str()) {
             None => {
@@ -553,7 +587,8 @@ fn reconcile_bars(app: &AppHandle, reason: ReconcileReason) {
         .map(|m| m.name.as_str());
     let primary_payload_update = crate::config::set_primary_monitor(primary_name);
 
-    // 1. Remove bars for disconnected monitors (ABM_REMOVE on main thread before destroying window).
+    // 1. Remove bars for monitors that no longer host a bar (disconnected or demoted from primary;
+    // ABM_REMOVE on main thread before destroying window).
     for mon_name in &plan.to_remove {
         let removed_target = {
             let guard = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
@@ -567,7 +602,7 @@ fn reconcile_bars(app: &AppHandle, reason: ReconcileReason) {
         };
 
         logger::info(format!(
-            "removing bar for disconnected monitor {mon_name} (label={label}, hwnd={:#x})",
+            "removing bar for monitor {mon_name} (label={label}, hwnd={:#x})",
             raw_hwnd as usize
         ));
 
@@ -726,11 +761,12 @@ fn reconcile_bars(app: &AppHandle, reason: ReconcileReason) {
         }
     }
 
-    // 6. Sync island position/fullscreen suspension and re-check foreground across all monitors.
+    // 6. Re-check foreground first so a primary swap onto a fullscreen monitor does not briefly
+    // flash the island, then sync island suspension and position.
     let _ = run_on_main_thread_sync(app, move || {
+        check_foreground();
         crate::island::set_suspended(primary_is_fullscreen());
         crate::island::reposition();
-        check_foreground();
     });
 
     crate::widgets::on_display_or_workarea_changed();
@@ -1676,6 +1712,7 @@ fn log_near_fullscreen_once(target: HWND, work: RECT, own_hwnds: &HashSet<isize>
 
 struct BarFullscreenSnapshot {
     hwnd: isize,
+    monitor_name: String,
     bounds: RECT,
     work: RECT,
     fullscreen: bool,
@@ -1696,6 +1733,7 @@ fn snapshot_bars_for_fullscreen() -> (Vec<BarFullscreenSnapshot>, HashSet<isize>
         .values()
         .map(|e| BarFullscreenSnapshot {
             hwnd: e.hwnd,
+            monitor_name: e.monitor_name.clone(),
             bounds: e.bounds,
             work: e.work,
             fullscreen: e.fullscreen,
@@ -1707,9 +1745,6 @@ fn snapshot_bars_for_fullscreen() -> (Vec<BarFullscreenSnapshot>, HashSet<isize>
 
 fn evaluate_foreground(hint: HWND, via: &'static str) {
     let (bars, own_hwnds) = snapshot_bars_for_fullscreen();
-    if bars.is_empty() {
-        return;
-    }
 
     let fg = unsafe { GetForegroundWindow() };
     let target = if !fg.0.is_null() { fg } else { hint };
@@ -1728,6 +1763,10 @@ fn evaluate_foreground(hint: HWND, via: &'static str) {
     }
 
     retarget_location_hook(target);
+
+    if bars.is_empty() {
+        return;
+    }
 
     for bar in bars {
         let covers = is_window_fullscreen_on_bounds(target, bar.bounds, &own_hwnds);
@@ -1925,8 +1964,10 @@ unsafe extern "system" fn bar_subclass_proc(
                 let fg_covers_this =
                     is_window_fullscreen_on_bounds(fg, this_bar.bounds, &own_hwnds);
                 let fg_on_this = is_window_on_bounds(fg, this_bar.bounds);
-                let fg_covers_any_other = bars.iter().any(|other| {
-                    other.hwnd != key
+                // Check all connected monitors (not only those hosting a bar) so a fullscreen app
+                // on a barless secondary monitor does not hide the primary bar or Island.
+                let fg_covers_any_other = monitor::enumerate_monitors().iter().any(|other| {
+                    other.name != this_bar.monitor_name
                         && is_window_fullscreen_on_bounds(fg, other.bounds, &own_hwnds)
                 });
                 let remembered = HWND(this_bar.fullscreen_hwnd as *mut c_void);
@@ -2004,10 +2045,11 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{
-        abn_entering_applies_to_bar, abn_should_show, bars_lock, finalize_bar_rect,
-        is_capture_tool, is_foreground_window_move, is_ordinary_maximized, next_fullscreen,
-        plan_bar_reconcile, primary_bar_rect, propose_bar_rect, skip_if_rect_unchanged, BarAdd,
-        BarEntry, BarMove, ExistingBar, ReconcilePlan,
+        abn_entering_applies_to_bar, abn_should_show, bars_lock, filter_bar_monitors,
+        finalize_bar_rect, is_capture_tool, is_foreground_window_move, is_ordinary_maximized,
+        next_fullscreen, plan_bar_reconcile, plan_bar_reconcile_for_mode, primary_bar_rect,
+        propose_bar_rect, skip_if_rect_unchanged, BarAdd, BarEntry, BarMonitorsMode, BarMove,
+        ExistingBar, ReconcilePlan,
     };
     use crate::config::{BarConfig, BarEdge, MonitorBarOverride};
     use crate::monitor::MonitorInfo;
@@ -2263,7 +2305,28 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_plan_handles_add_move_remove_primary_swap_and_unmatched() {
+    fn filter_bar_monitors_selects_primary_secondary_or_both() {
+        let m1 = mon("DISPLAY1", 0, 0, 1920, 1080, 96, true);
+        let m2 = mon("DISPLAY2", 1920, 0, 3840, 1080, 144, false);
+        let m3 = mon("DISPLAY3", -1920, 0, 0, 1080, 120, false);
+        let all = [m1.clone(), m2.clone(), m3.clone()];
+
+        assert_eq!(filter_bar_monitors(&all, BarMonitorsMode::Primary), vec![m1.clone()]);
+        assert_eq!(
+            filter_bar_monitors(&all, BarMonitorsMode::Secondary),
+            vec![m2.clone(), m3.clone()]
+        );
+        assert_eq!(filter_bar_monitors(&all, BarMonitorsMode::Both), all.to_vec());
+
+        // Single monitor: secondary mode yields none.
+        assert!(filter_bar_monitors(std::slice::from_ref(&m1), BarMonitorsMode::Secondary).is_empty());
+        // No monitors or no primary flag: primary mode yields none.
+        assert!(filter_bar_monitors(&[], BarMonitorsMode::Primary).is_empty());
+        assert!(filter_bar_monitors(std::slice::from_ref(&m2), BarMonitorsMode::Primary).is_empty());
+    }
+
+    #[test]
+    fn reconcile_plan_targets_primary_only_and_handles_swaps_unplugs_and_overrides() {
         let mut overrides = BTreeMap::new();
         overrides.insert(
             "DISPLAY2".to_string(),
@@ -2284,7 +2347,9 @@ mod tests {
             ..BarConfig::default()
         };
 
-        // 1. Startup with 2 monitors: both added, DISPLAY9 unmatched.
+        // 1. Startup with 2 monitors: ONLY primary DISPLAY1 gets a bar; secondary DISPLAY2 gets
+        //    none, yet DISPLAY2's override is still matched as a connected monitor (only DISPLAY9
+        //    is unmatched).
         let m1 = mon("DISPLAY1", 0, 0, 1920, 1080, 96, true);
         let m2 = mon("DISPLAY2", 1920, 0, 3840, 1080, 144, false);
         let plan = plan_bar_reconcile(&[], &[m1.clone(), m2.clone()], &cfg);
@@ -2292,45 +2357,32 @@ mod tests {
             plan,
             ReconcilePlan {
                 to_remove: vec![],
-                to_add: vec![
-                    BarAdd { monitor: m1.clone(), edge: BarEdge::Top },
-                    BarAdd { monitor: m2.clone(), edge: BarEdge::Left },
-                ],
+                to_add: vec![BarAdd {
+                    monitor: m1.clone(),
+                    edge: BarEdge::Top,
+                }],
                 to_move: vec![],
                 unchanged: vec![],
                 unmatched_overrides: vec!["DISPLAY9".to_string()],
             }
         );
 
-        // Existing state matching m1 and m2
-        let existing = vec![
-            ExistingBar {
-                monitor_name: "DISPLAY1".to_string(),
-                edge: BarEdge::Top,
-                bounds: m1.bounds,
-                dpi: 96,
-                logical_height: 38,
-                is_primary: true,
-            },
-            ExistingBar {
-                monitor_name: "DISPLAY2".to_string(),
-                edge: BarEdge::Left,
-                bounds: m2.bounds,
-                dpi: 144,
-                logical_height: 38,
-                is_primary: false,
-            },
-        ];
+        let existing_m1 = vec![ExistingBar {
+            monitor_name: "DISPLAY1".to_string(),
+            edge: BarEdge::Top,
+            bounds: m1.bounds,
+            dpi: 96,
+            logical_height: 38,
+            is_primary: true,
+        }];
 
-        // 2. Unplug DISPLAY2, plug DISPLAY3, change DISPLAY1 DPI 96 -> 120.
+        // 2. Unplug secondary DISPLAY2, plug secondary DISPLAY3, change DISPLAY1 DPI 96 -> 120:
+        //    no bar is added for DISPLAY3, DISPLAY1 moves for DPI change, DISPLAY2 override is now unmatched.
         let m1_dpi = mon("DISPLAY1", 0, 0, 1920, 1080, 120, true);
         let m3 = mon("DISPLAY3", -1920, 0, 0, 1080, 96, false);
-        let plan = plan_bar_reconcile(&existing, &[m1_dpi.clone(), m3.clone()], &cfg);
-        assert_eq!(plan.to_remove, vec!["DISPLAY2"]);
-        assert_eq!(
-            plan.to_add,
-            vec![BarAdd { monitor: m3, edge: BarEdge::Top }]
-        );
+        let plan = plan_bar_reconcile(&existing_m1, &[m1_dpi.clone(), m3], &cfg);
+        assert!(plan.to_remove.is_empty());
+        assert!(plan.to_add.is_empty());
         assert_eq!(
             plan.to_move,
             vec![BarMove {
@@ -2344,13 +2396,13 @@ mod tests {
         assert!(plan.unchanged.is_empty());
         assert_eq!(plan.unmatched_overrides, vec!["DISPLAY2", "DISPLAY9"]);
 
-        // 3. Hot reload default edge top -> bottom: only DISPLAY1 moves, DISPLAY2 (overridden) stays unchanged!
+        // 3. Hot reload default edge top -> bottom: primary DISPLAY1 moves, secondary DISPLAY2 stays barless.
         let mut cfg_bottom = cfg.clone();
         cfg_bottom.edge = BarEdge::Bottom;
-        let plan = plan_bar_reconcile(&existing, &[m1.clone(), m2.clone()], &cfg_bottom);
+        let plan = plan_bar_reconcile(&existing_m1, &[m1.clone(), m2.clone()], &cfg_bottom);
         assert!(plan.to_remove.is_empty());
         assert!(plan.to_add.is_empty());
-        assert_eq!(plan.unchanged, vec!["DISPLAY2"]);
+        assert!(plan.unchanged.is_empty());
         assert_eq!(
             plan.to_move,
             vec![BarMove {
@@ -2363,17 +2415,57 @@ mod tests {
         );
 
         // 4. Primary swap: DISPLAY2 becomes primary (at 0,0), DISPLAY1 becomes secondary (at -1920,0).
+        //    DISPLAY1's bar must be removed (ABM_REMOVE), DISPLAY2 gets a new bar with its
+        //    existing [bar.monitor."DISPLAY2"] edge = "left" override.
         let m2_prim = mon("DISPLAY2", 0, 0, 1920, 1080, 144, true);
         let m1_sec = mon("DISPLAY1", -1920, 0, 0, 1080, 96, false);
-        let plan = plan_bar_reconcile(&existing, &[m2_prim.clone(), m1_sec.clone()], &cfg);
-        assert!(plan.to_remove.is_empty());
+        let plan = plan_bar_reconcile(&existing_m1, &[m2_prim.clone(), m1_sec.clone()], &cfg);
+        assert_eq!(plan.to_remove, vec!["DISPLAY1"]);
+        assert_eq!(
+            plan.to_add,
+            vec![BarAdd {
+                monitor: m2_prim.clone(),
+                edge: BarEdge::Left,
+            }]
+        );
+        assert!(plan.to_move.is_empty());
+        assert!(plan.unchanged.is_empty());
+        assert_eq!(plan.unmatched_overrides, vec!["DISPLAY9"]);
+
+        // 5. Stale secondary bar (e.g. from before mode change) is cleanly scheduled for removal.
+        let stale_both = vec![
+            existing_m1[0].clone(),
+            ExistingBar {
+                monitor_name: "DISPLAY2".to_string(),
+                edge: BarEdge::Left,
+                bounds: m2.bounds,
+                dpi: 144,
+                logical_height: 38,
+                is_primary: false,
+            },
+        ];
+        let plan = plan_bar_reconcile(&stale_both, &[m1.clone(), m2.clone()], &cfg);
+        assert_eq!(plan.to_remove, vec!["DISPLAY2"]);
         assert!(plan.to_add.is_empty());
-        assert_eq!(plan.to_move.len(), 2);
-        assert!(plan.to_move.iter().all(|m| m.primary_changed && m.geometry_changed));
-        assert_eq!(plan.to_move[0].monitor.name, "DISPLAY2");
-        assert_eq!(plan.to_move[0].edge, BarEdge::Left);
-        assert_eq!(plan.to_move[1].monitor.name, "DISPLAY1");
-        assert_eq!(plan.to_move[1].edge, BarEdge::Top);
+        assert!(plan.to_move.is_empty());
+        assert_eq!(plan.unchanged, vec!["DISPLAY1"]);
+
+        // 6. Future "both" mode remains a one-parameter change in plan_bar_reconcile_for_mode.
+        let plan_both =
+            plan_bar_reconcile_for_mode(&[], &[m1.clone(), m2.clone()], &cfg, BarMonitorsMode::Both);
+        assert_eq!(
+            plan_both.to_add,
+            vec![
+                BarAdd {
+                    monitor: m1,
+                    edge: BarEdge::Top,
+                },
+                BarAdd {
+                    monitor: m2,
+                    edge: BarEdge::Left,
+                },
+            ]
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 export type PlaybackState = "idle" | "playing" | "paused";
 export type MediaAction = "previous" | "play_pause" | "next";
-export type IslandViewKind = "hidden" | "peek" | "compact" | "pill" | "open" | "timer";
+export type IslandViewKind = "hidden" | "date" | "compact" | "pill" | "open" | "timer";
 
 export interface MediaControls {
   can_previous: boolean;
@@ -35,14 +35,14 @@ export interface IslandViewState {
   status: PlaybackState;
 }
 
-export interface NotchHitRect {
+export interface IslandHitRect {
   x: number;
   y: number;
   width: number;
   height: number;
   radius: number;
-  includeHotZone: boolean;
   expandsToOpen: boolean;
+  isOpen: boolean;
 }
 
 export interface IslandControllerState {
@@ -77,7 +77,7 @@ export interface IslandControllerState {
 
 /**
  * Internal switch for the collapsed Island shape while playing or paused:
- * - `true` (default): 190x30 notch (cover art, truncated title, four equaliser bars).
+ * - `true` (default): 190px pill aligned with bar modules (cover art, truncated title, four equaliser bars).
  * - `false`: 64x18 equaliser-only pill (reachable for a future user setting).
  */
 export const ISLAND_SHOW_TITLE = true;
@@ -85,11 +85,35 @@ export const ISLAND_SHOW_TITLE = true;
 export const IDLE_GRACE_MS = 2000;
 export const CONTROL_GRACE_MS = IDLE_GRACE_MS;
 export const CLOSE_DELAY_MS = 300;
-export const HOT_ZONE_WIDTH = 220;
-export const HOT_ZONE_HEIGHT = 6;
+export const DEFAULT_BAR_HEIGHT = 38;
+export const MIN_BAR_HEIGHT = 24;
+export const MAX_BAR_HEIGHT = 64;
+export const ISLAND_TOP_OFFSET = 5;
+export const ISLAND_DATE_WIDTH = 128;
+export const ISLAND_COMPACT_WIDTH = 190;
+export const ISLAND_MAX_RADIUS = 10;
+export const ISLAND_OPEN_WIDTH = 360;
+export const ISLAND_OPEN_HEIGHT = 132;
+export const ISLAND_OPEN_RADIUS = 22;
 export const PILL_WIDTH = 64;
 export const PILL_HEIGHT = 18;
 export const PILL_RADIUS = 9;
+
+/**
+ * Computes collapsed Island pill height (`bar.height - 10`) and corner radius (`min(10, height / 2)`),
+ * clamped to the valid `bar.height` range (`24..=64`).
+ */
+export function computeCollapsedPillMetrics(barHeight = DEFAULT_BAR_HEIGHT): {
+  height: number;
+  radius: number;
+} {
+  const safeBarHeight = Number.isFinite(barHeight)
+    ? Math.max(MIN_BAR_HEIGHT, Math.min(MAX_BAR_HEIGHT, barHeight))
+    : DEFAULT_BAR_HEIGHT;
+  const height = safeBarHeight - ISLAND_TOP_OFFSET * 2;
+  const radius = Math.min(ISLAND_MAX_RADIUS, height / 2);
+  return { height, radius };
+}
 
 export const IDLE_MEDIA_PAYLOAD: MediaPayload = {
   status: "idle",
@@ -212,13 +236,13 @@ function updatePendingFallback(
 }
 
 /**
- * Pure state machine for the island notch view given effective playback status, pointer hover,
+ * Pure state machine for the island view given effective playback status, pointer hover,
  * whether Hover (360x132) is currently locked open until the pointer leaves, whether the
- * collapsed Island shows cover art and title (`compact`, 190x30) or only equaliser bars (`pill`, 64x18),
- * and whether the Focus timer is active in the Island (running or just finished, with `show_in_island`).
+ * collapsed Island shows cover art and title (`compact`, 190px) or only equaliser bars (`pill`, 64x18),
+ * whether the Focus timer is active in the Island (running or just finished, with `show_in_island`),
+ * and whether the primary bar sits on the top edge (determines idle `date` pill vs `hidden`).
  *
- * Priority: active media (playing or paused) and locked-open media Hover always win over the timer;
- * the timer notch is shown only when no media is playing or paused.
+ * Priority: media (playing/paused or locked-open Hover), then timer, then idle date (top bar) / hidden.
  */
 export function deriveIslandViewState(
   status: PlaybackState,
@@ -226,6 +250,7 @@ export function deriveIslandViewState(
   hoverOpenLocked = false,
   showTitle = ISLAND_SHOW_TITLE,
   timerInIsland = false,
+  primaryBarOnTop = true,
 ): IslandViewState {
   if (hovered && hoverOpenLocked) {
     return {
@@ -242,7 +267,7 @@ export function deriveIslandViewState(
       };
     }
     return {
-      kind: hovered ? "peek" : "hidden",
+      kind: primaryBarOnTop ? "date" : "hidden",
       status,
     };
   }
@@ -509,6 +534,7 @@ export function selectIslandView(
   nowMs: number,
   showTitle = ISLAND_SHOW_TITLE,
   timerInIsland = false,
+  primaryBarOnTop = true,
 ): IslandViewState {
   const effective = advanceIslandTimers(state, nowMs);
   return deriveIslandViewState(
@@ -517,6 +543,7 @@ export function selectIslandView(
     effective.hoverOpenLocked,
     showTitle,
     timerInIsland,
+    primaryBarOnTop,
   );
 }
 
@@ -604,73 +631,75 @@ export function formatMediaSubtitle(artist: string, appName: string): string {
 }
 
 /**
- * Computes the logical click-through hit rect inside the island stage for the active state.
+ * Computes the logical visible pill rect inside the island stage for the active state.
  */
 export function computeHitRectForView(
   kind: IslandViewKind,
   stageWidth: number,
-): NotchHitRect {
+  barHeight = DEFAULT_BAR_HEIGHT,
+): IslandHitRect {
   const w = Number.isFinite(stageWidth) && stageWidth > 0 ? stageWidth : 480;
+  const { height, radius } = computeCollapsedPillMetrics(barHeight);
   switch (kind) {
     case "hidden":
       return {
-        x: Math.max(0, (w - HOT_ZONE_WIDTH) / 2),
+        x: 0,
         y: 0,
-        width: HOT_ZONE_WIDTH,
-        height: HOT_ZONE_HEIGHT,
+        width: 0,
+        height: 0,
         radius: 0,
-        includeHotZone: true,
         expandsToOpen: false,
+        isOpen: false,
       };
-    case "peek":
+    case "date":
       return {
-        x: Math.max(0, (w - 200) / 2),
-        y: 0,
-        width: 200,
-        height: 30,
-        radius: 15,
-        includeHotZone: true,
+        x: Math.max(0, (w - ISLAND_DATE_WIDTH) / 2),
+        y: ISLAND_TOP_OFFSET,
+        width: ISLAND_DATE_WIDTH,
+        height,
+        radius,
         expandsToOpen: false,
+        isOpen: false,
       };
     case "compact":
       return {
-        x: Math.max(0, (w - 190) / 2),
-        y: 0,
-        width: 190,
-        height: 30,
-        radius: 15,
-        includeHotZone: false,
+        x: Math.max(0, (w - ISLAND_COMPACT_WIDTH) / 2),
+        y: ISLAND_TOP_OFFSET,
+        width: ISLAND_COMPACT_WIDTH,
+        height,
+        radius,
         expandsToOpen: true,
+        isOpen: false,
       };
     case "pill":
       return {
         x: Math.max(0, (w - PILL_WIDTH) / 2),
-        y: 0,
+        y: ISLAND_TOP_OFFSET,
         width: PILL_WIDTH,
         height: PILL_HEIGHT,
         radius: PILL_RADIUS,
-        includeHotZone: false,
         expandsToOpen: true,
+        isOpen: false,
       };
     case "timer":
       return {
-        x: Math.max(0, (w - 190) / 2),
-        y: 0,
-        width: 190,
-        height: 30,
-        radius: 15,
-        includeHotZone: false,
+        x: Math.max(0, (w - ISLAND_COMPACT_WIDTH) / 2),
+        y: ISLAND_TOP_OFFSET,
+        width: ISLAND_COMPACT_WIDTH,
+        height,
+        radius,
         expandsToOpen: false,
+        isOpen: false,
       };
     case "open":
       return {
-        x: Math.max(0, (w - 360) / 2),
-        y: 0,
-        width: 360,
-        height: 132,
-        radius: 22,
-        includeHotZone: false,
+        x: Math.max(0, (w - ISLAND_OPEN_WIDTH) / 2),
+        y: ISLAND_TOP_OFFSET,
+        width: ISLAND_OPEN_WIDTH,
+        height: ISLAND_OPEN_HEIGHT,
+        radius: ISLAND_OPEN_RADIUS,
         expandsToOpen: true,
+        isOpen: true,
       };
   }
 }

@@ -12,11 +12,16 @@
     --bar-h: 38px;
     --bar-inset: 5px;
     --gap: 6px;
+    --island-w: 190px;
+    --island-idle-w: 128px;
+    --island-gap: 12px;
+    --title-max-w: 360px;
     --mod-t: calc(var(--bar-h) - 10px);
     --mod-r: min(10px, calc(var(--mod-t) / 2));
     --mod-pad-x: clamp(6px, calc(var(--mod-t) * 0.4), 11px);
     --mod-pad-y: clamp(5px, calc(var(--mod-t) * 0.35), 9px);
     --mod-font-size: clamp(10px, calc(var(--mod-t) - 3px), 12.5px);
+    --island-font-size: clamp(10px, calc(var(--mod-t) - 3px), 12px);
     --clock-font-size: clamp(10px, calc(var(--mod-t) - 3px), 13px);
     --clock-side-font-size: clamp(8.5px, calc((var(--mod-t) - 2px) * 0.72), 13px);
     --dot-h: clamp(8px, calc(var(--mod-t) - 4px), 13px);
@@ -166,6 +171,22 @@
     min-width: 0;
   }
 
+  /* Keep top-bar start/end zones at least 12px clear of the centred 190px Island on all viewports & DPIs. */
+  .bar[data-edge="top"] .bar-start,
+  .bar[data-edge="top"] .bar-end {
+    max-width: max(0px, calc(50vw - var(--island-w) / 2 - var(--island-gap) - var(--bar-inset)));
+  }
+
+  .bar[data-edge="top"][data-has-center="true"] .bar-start {
+    justify-self: start;
+    width: 100%;
+  }
+
+  .bar[data-edge="top"][data-has-center="true"] .bar-end {
+    justify-self: end;
+    width: 100%;
+  }
+
   /* Floating module pill */
   .mod {
     box-sizing: border-box;
@@ -190,7 +211,7 @@
     display: block;
     flex: 0 1 auto;
     min-width: 0;
-    max-width: 100%;
+    max-width: min(var(--title-max-w), 100%);
     line-height: calc(var(--mod-t) - 2px);
     text-overflow: ellipsis;
   }
@@ -274,7 +295,7 @@
     writing-mode: vertical-rl;
     flex: 0 1 auto;
     min-height: 0;
-    max-height: 100%;
+    max-height: min(var(--title-max-w), 100%);
     max-width: none;
     line-height: calc(var(--mod-t) - 2px);
     text-overflow: ellipsis;
@@ -308,7 +329,7 @@
     padding: 0;
   }
 
-  /* Island window — transparent stage, top-flush notch */
+  /* Island window — transparent stage, floating pill aligned with bar modules (5px from top) */
   .island-stage {
     position: relative;
     box-sizing: border-box;
@@ -320,26 +341,24 @@
 
   .island-notch {
     position: absolute;
-    top: 0;
+    top: var(--bar-inset);
     left: 50%;
     translate: -50% 0;
-    width: 190px;
-    height: 30px;
+    width: var(--island-w);
+    height: var(--mod-t);
     overflow: hidden;
     box-sizing: border-box;
     font-family: var(--font-sans);
     color: var(--ink);
     background: var(--surface);
     border: 1px solid var(--line);
-    border-top: 0;
-    border-radius: 0 0 15px 15px;
+    border-radius: var(--mod-r);
     cursor: default;
 
     @media (prefers-reduced-motion: no-preference) {
       transition:
         width 220ms ease,
         height 220ms ease,
-        transform 220ms ease,
         border-radius 220ms ease,
         background-color 220ms ease,
         border-color 220ms ease;
@@ -347,67 +366,58 @@
   }
 
   .island-notch[data-view="hidden"] {
-    width: 200px;
-    height: 30px;
-    border-radius: 0 0 15px 15px;
-    transform: translateY(-110%);
+    width: var(--island-idle-w);
+    height: var(--mod-t);
+    border-radius: var(--mod-r);
+    opacity: 0;
     visibility: hidden;
     pointer-events: none;
-
-    @media (prefers-reduced-motion: no-preference) {
-      transition:
-        transform 220ms ease,
-        width 220ms ease,
-        height 220ms ease,
-        border-radius 220ms ease,
-        visibility 0s 220ms;
-    }
   }
 
-  .island-notch[data-view="peek"] {
-    width: 200px;
-    height: 30px;
-    border-radius: 0 0 15px 15px;
-    transform: translateY(0);
+  .island-notch[data-view="date"] {
+    width: var(--island-idle-w);
+    height: var(--mod-t);
+    border-radius: var(--mod-r);
+    opacity: 1;
     visibility: visible;
   }
 
   .island-notch[data-view="compact"] {
-    width: 190px;
-    height: 30px;
-    border-radius: 0 0 15px 15px;
-    transform: translateY(0);
+    width: var(--island-w);
+    height: var(--mod-t);
+    border-radius: var(--mod-r);
+    opacity: 1;
     visibility: visible;
   }
 
   .island-notch[data-view="pill"] {
     width: 64px;
     height: 18px;
-    border-radius: 0 0 9px 9px;
-    transform: translateY(0);
+    border-radius: 9px;
+    opacity: 1;
     visibility: visible;
   }
 
   .island-notch[data-view="open"] {
     width: 360px;
     height: 132px;
-    border-radius: 0 0 22px 22px;
-    transform: translateY(0);
+    border-radius: 22px;
+    opacity: 1;
     visibility: visible;
   }
 
   .island-notch[data-view="timer"] {
-    width: 190px;
-    height: 30px;
-    border-radius: 0 0 15px 15px;
-    transform: translateY(0);
+    width: var(--island-w);
+    height: var(--mod-t);
+    border-radius: var(--mod-r);
+    opacity: 1;
     visibility: visible;
   }
 
   .island-compact,
   .island-pill,
   .island-full,
-  .island-empty,
+  .island-date,
   .island-timer {
     position: absolute;
     inset: 0;
@@ -418,10 +428,11 @@
   .island-notch[data-view="compact"] .island-compact {
     display: flex;
     align-items: center;
-    gap: 9px;
+    gap: 8px;
     padding: 0 10px;
-    font-size: 12px;
+    font-size: var(--island-font-size);
     font-weight: 600;
+    line-height: 1;
   }
 
   .island-notch[data-view="pill"] .island-pill {
@@ -430,14 +441,15 @@
     justify-content: center;
   }
 
-  .island-notch[data-view="peek"] .island-empty {
+  .island-notch[data-view="date"] .island-date {
     display: flex;
     align-items: center;
     justify-content: center;
     gap: 8px;
-    padding: 0 10px;
-    font-size: 12px;
+    padding: 0 11px;
+    font-size: var(--island-font-size);
     font-weight: 600;
+    line-height: 1;
     white-space: nowrap;
   }
 
@@ -445,9 +457,10 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 0 12px;
-    font-size: 12px;
+    padding: 0 11px;
+    font-size: var(--island-font-size);
     font-weight: 600;
+    line-height: 1;
     white-space: nowrap;
   }
 
@@ -461,7 +474,7 @@
   .island-timer-time {
     flex: none;
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: min(11px, var(--island-font-size));
     font-weight: 400;
     font-variant-numeric: tabular-nums;
     color: var(--ink);
@@ -480,16 +493,16 @@
     flex: none;
   }
 
-  .island-empty-text {
+  .island-date-text {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
   }
 
   .island-art {
-    width: 20px;
-    height: 20px;
-    border-radius: 5px;
+    width: min(18px, calc(var(--mod-t) - 4px));
+    height: min(18px, calc(var(--mod-t) - 4px));
+    border-radius: min(4px, calc(var(--mod-t) / 4));
     background: var(--line);
     overflow: hidden;
     flex: none;
@@ -521,7 +534,7 @@
     display: flex;
     gap: 3px;
     align-items: flex-end;
-    height: 10px;
+    height: min(10px, calc(var(--mod-t) - 4px));
     flex: none;
   }
 

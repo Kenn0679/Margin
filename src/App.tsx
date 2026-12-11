@@ -2,10 +2,11 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { BarEdge, ClockDigits, useMarginConfig } from "./theme";
-import { splitStackedClock, useClock, useIslandDateTime, useWidgetClock } from "./modules/clock";
+import { splitStackedClock, useClock, useIslandDate, useWidgetClock } from "./modules/clock";
 import { DotMatrixText, isDotMatrixCompatible } from "./modules/dotDigits";
 import {
   CLOSE_DELAY_MS,
+  DEFAULT_BAR_HEIGHT,
   ISLAND_SHOW_TITLE,
   computeHitRectForView,
   computeProgressPercent,
@@ -155,8 +156,8 @@ function usePomodoro(): {
 }
 
 function IslandView() {
-  const { revision } = useMarginConfig("island", null);
-  const { shortDate } = useIslandDateTime();
+  const { config, effectiveEdge, revision } = useMarginConfig("island", null);
+  const shortDate = useIslandDate();
   const { pomodoro } = usePomodoro();
   const {
     effectiveState: effectiveIsland,
@@ -212,24 +213,32 @@ function IslandView() {
     };
   }, [setHovered]);
 
+  const barHeight = config?.bar.height ?? DEFAULT_BAR_HEIGHT;
+  const primaryBarOnTop = config !== null && effectiveEdge === "top";
   const timerInIsland = isPomodoroVisibleInIsland(pomodoro);
-  const view = selectIslandView(effectiveIsland, nowMs, ISLAND_SHOW_TITLE, timerInIsland);
+  const view = selectIslandView(
+    effectiveIsland,
+    nowMs,
+    ISLAND_SHOW_TITLE,
+    timerInIsland,
+    primaryBarOnTop,
+  );
 
-  // Keep Rust click-through hit region synced with the active notch state / hot zone.
+  // Keep Rust click-through hit region synced with the active pill state and bar height.
   const reportHitRect = useCallback(() => {
-    const rect = computeHitRectForView(view.kind, window.innerWidth);
+    const rect = computeHitRectForView(view.kind, window.innerWidth, barHeight);
     void invoke("set_island_pill_rect", {
       x: rect.x,
       y: rect.y,
       width: rect.width,
       height: rect.height,
       radius: rect.radius,
-      includeHotZone: rect.includeHotZone,
       expandsToOpen: rect.expandsToOpen,
+      isOpen: rect.isOpen,
     }).catch((err) => {
       console.error("set_island_pill_rect failed:", err);
     });
-  }, [view.kind]);
+  }, [view.kind, barHeight]);
 
   useEffect(() => {
     reportHitRect();
@@ -324,9 +333,11 @@ function IslandView() {
         aria-label={
           view.kind === "timer"
             ? `${timerPhaseLabel}, ${timerTimeText}`
-            : isIdle
-              ? `${shortDate} · nothing playing`
-              : `${displayTitle}${subtitle ? ` — ${subtitle}` : ""}`
+            : view.kind === "date"
+              ? shortDate
+              : isIdle
+                ? "nothing playing"
+                : `${displayTitle}${subtitle ? ` — ${subtitle}` : ""}`
         }
         aria-hidden={view.kind === "hidden" ? "true" : undefined}
         onMouseDown={preventFocusSteal}
@@ -361,9 +372,9 @@ function IslandView() {
           </span>
         </div>
 
-        <div className="island-empty">
+        <div className="island-date">
           <span className="island-dot" aria-hidden="true" />
-          <span className="island-empty-text">{`${shortDate} · nothing playing`}</span>
+          <span className="island-date-text">{shortDate}</span>
         </div>
 
         <div className="island-timer">
@@ -1848,10 +1859,12 @@ function useActiveWindow(): ActiveWindowPayload {
 
   useEffect(() => {
     let disposed = false;
+    let receivedEvent = false;
     let unlisten: (() => void) | undefined;
 
     void listen<ActiveWindowPayload>("active-window", (event) => {
       if (!disposed) {
+        receivedEvent = true;
         setActive(event.payload);
       }
     }).then((fn) => {
@@ -1864,7 +1877,7 @@ function useActiveWindow(): ActiveWindowPayload {
 
     void invoke<ActiveWindowPayload>("get_active_window")
       .then((payload) => {
-        if (!disposed) {
+        if (!disposed && !receivedEvent) {
           setActive(payload);
         }
       })

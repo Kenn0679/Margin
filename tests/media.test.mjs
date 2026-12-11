@@ -2,14 +2,22 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   CONTROL_GRACE_MS,
+  DEFAULT_BAR_HEIGHT,
   IDLE_GRACE_MS,
   IDLE_MEDIA_PAYLOAD,
+  ISLAND_COMPACT_WIDTH,
+  ISLAND_DATE_WIDTH,
+  ISLAND_OPEN_HEIGHT,
+  ISLAND_OPEN_RADIUS,
+  ISLAND_OPEN_WIDTH,
   ISLAND_SHOW_TITLE,
+  ISLAND_TOP_OFFSET,
   PILL_HEIGHT,
   PILL_RADIUS,
   PILL_WIDTH,
   advanceIslandTimers,
   canSendMediaControl,
+  computeCollapsedPillMetrics,
   computeHitRectForView,
   computeProgressPercent,
   createInitialIslandState,
@@ -31,6 +39,7 @@ import {
 } from "../src/modules/media.ts";
 import {
   formatClock,
+  formatIslandShortDate,
   formatWidgetDate,
   msUntilNextMinute,
 } from "../src/modules/clockFormat.ts";
@@ -56,23 +65,40 @@ function makeTrackPayload(overrides = {}) {
   };
 }
 
-test("deriveIslandViewState defaults to permanent compact notch, keeps pill reachable, and preserves open lock", () => {
+test("deriveIslandViewState shows idle date on top bar, hidden on other edges, never opens Hover on idle, and preserves open lock", () => {
   assert.equal(ISLAND_SHOW_TITLE, true);
 
-  assert.deepEqual(deriveIslandViewState("idle", false), {
+  // Idle on top bar: date pill, pointing at it does nothing (never opens Hover).
+  assert.deepEqual(deriveIslandViewState("idle", false, false, true, false, true), {
+    kind: "date",
+    status: "idle",
+  });
+  assert.deepEqual(deriveIslandViewState("idle", true, false, true, false, true), {
+    kind: "date",
+    status: "idle",
+  });
+
+  // Idle on non-top bar (bottom/left/right): hidden, pointing does nothing.
+  assert.deepEqual(deriveIslandViewState("idle", false, false, true, false, false), {
     kind: "hidden",
     status: "idle",
   });
-  assert.deepEqual(deriveIslandViewState("idle", true), {
-    kind: "peek",
+  assert.deepEqual(deriveIslandViewState("idle", true, false, true, false, false), {
+    kind: "hidden",
     status: "idle",
   });
-  assert.deepEqual(deriveIslandViewState("idle", true, true), {
+
+  // Locked-open Hover stays open even if media drops to idle while pointer stays inside.
+  assert.deepEqual(deriveIslandViewState("idle", true, true, true, false, true), {
+    kind: "open",
+    status: "idle",
+  });
+  assert.deepEqual(deriveIslandViewState("idle", true, true, true, false, false), {
     kind: "open",
     status: "idle",
   });
 
-  // Default (ISLAND_SHOW_TITLE = true): permanently 190x30 compact notch when collapsed.
+  // Default (ISLAND_SHOW_TITLE = true): 190px compact pill when collapsed, Hover when hovered.
   assert.deepEqual(deriveIslandViewState("playing", false), {
     kind: "compact",
     status: "playing",
@@ -224,17 +250,25 @@ test("real session loss past grace keeps Hover open with nothing playing and dis
     can_next: false,
   });
 
-  // Pointer finally leaves -> normal idle view (hidden).
+  // Pointer finally leaves -> normal idle view (date on top bar, hidden on other edges).
   s = reduceHoverChange(s, false, expiredAt + 500);
-  assert.deepEqual(selectIslandView(s, expiredAt + 500), {
+  assert.deepEqual(selectIslandView(s, expiredAt + 500, true, false, true), {
+    kind: "date",
+    status: "idle",
+  });
+  assert.deepEqual(selectIslandView(s, expiredAt + 500, true, false, false), {
     kind: "hidden",
     status: "idle",
   });
 
-  // Re-entering top-centre hot zone while idle opens peek (200x30), not Hover.
+  // Pointing at the idle date pill does NOT open Hover.
   s = reduceHoverChange(s, true, expiredAt + 1000);
-  assert.deepEqual(selectIslandView(s, expiredAt + 1000), {
-    kind: "peek",
+  assert.deepEqual(selectIslandView(s, expiredAt + 1000, true, false, true), {
+    kind: "date",
+    status: "idle",
+  });
+  assert.deepEqual(selectIslandView(s, expiredAt + 1000, true, false, false), {
+    kind: "hidden",
     status: "idle",
   });
 });
@@ -266,14 +300,18 @@ test("short idle gap when NOT hovered keeps showing last track without flashing 
   assert.deepEqual(selectIslandView(s, 10_000), { kind: "compact", status: "playing" });
   assert.equal(s.displayMedia.title, "Song B");
 
-  // Real session loss when unhovered transitions cleanly to hidden after grace with no stale track.
+  // Real session loss when unhovered transitions cleanly to idle (date on top bar, hidden otherwise) after grace.
   s = reduceMediaPayload(s, { ...IDLE_MEDIA_PAYLOAD, art_revision: 5 }, 7000);
   assert.deepEqual(selectIslandView(s, 7000 + IDLE_GRACE_MS - 1), {
     kind: "compact",
     status: "playing",
   });
   s = advanceIslandTimers(s, 7000 + IDLE_GRACE_MS);
-  assert.deepEqual(selectIslandView(s, 7000 + IDLE_GRACE_MS), {
+  assert.deepEqual(selectIslandView(s, 7000 + IDLE_GRACE_MS, true, false, true), {
+    kind: "date",
+    status: "idle",
+  });
+  assert.deepEqual(selectIslandView(s, 7000 + IDLE_GRACE_MS, true, false, false), {
     kind: "hidden",
     status: "idle",
   });
@@ -325,15 +363,21 @@ test("hovering during idle grace, direct track change in Hover, and Peek upgrade
   s = reduceHoverChange(s, false, 9500);
   assert.deepEqual(selectIslandView(s, 9500), { kind: "compact", status: "playing" });
 
-  // 4. Peek while idle upgrades to Hover when media starts, and locks open past grace.
+  // 4. Starting media while idle upgrades cleanly to Hover if already hovered, and locks open past grace.
   let idleState = createInitialIslandState(0);
   idleState = reduceHoverChange(idleState, true, 100);
-  assert.deepEqual(selectIslandView(idleState, 100), { kind: "peek", status: "idle" });
+  assert.deepEqual(selectIslandView(idleState, 100, true, false, true), {
+    kind: "date",
+    status: "idle",
+  });
   idleState = reduceMediaPayload(idleState, trackA, 200);
-  assert.deepEqual(selectIslandView(idleState, 200), { kind: "open", status: "playing" });
+  assert.deepEqual(selectIslandView(idleState, 200, true, false, true), {
+    kind: "open",
+    status: "playing",
+  });
   idleState = reduceMediaPayload(idleState, IDLE_MEDIA_PAYLOAD, 300);
   idleState = advanceIslandTimers(idleState, 300 + IDLE_GRACE_MS);
-  assert.deepEqual(selectIslandView(idleState, 300 + IDLE_GRACE_MS), {
+  assert.deepEqual(selectIslandView(idleState, 300 + IDLE_GRACE_MS, true, false, true), {
     kind: "open",
     status: "idle",
   });
@@ -432,51 +476,77 @@ test("formatMediaSubtitle joins artist and app without stray separators", () => 
   assert.equal(formatMediaSubtitle("  ", "  "), "");
 });
 
-test("computeHitRectForView returns small 64x18 pill hit target and exact notch shapes", () => {
-  assert.deepEqual(computeHitRectForView("hidden", 480), {
-    x: 130,
+test("computeHitRectForView returns pill-aligned geometry across bar.height 24..64", () => {
+  assert.deepEqual(computeCollapsedPillMetrics(24), { height: 14, radius: 7 });
+  assert.deepEqual(computeCollapsedPillMetrics(30), { height: 20, radius: 10 });
+  assert.deepEqual(computeCollapsedPillMetrics(DEFAULT_BAR_HEIGHT), { height: 28, radius: 10 });
+  assert.deepEqual(computeCollapsedPillMetrics(64), { height: 54, radius: 10 });
+  // Clamps out-of-range inputs safely.
+  assert.deepEqual(computeCollapsedPillMetrics(10), { height: 14, radius: 7 });
+  assert.deepEqual(computeCollapsedPillMetrics(99), { height: 54, radius: 10 });
+
+  assert.deepEqual(computeHitRectForView("hidden", 480, 38), {
+    x: 0,
     y: 0,
-    width: 220,
-    height: 6,
+    width: 0,
+    height: 0,
     radius: 0,
-    includeHotZone: true,
     expandsToOpen: false,
+    isOpen: false,
   });
-  assert.deepEqual(computeHitRectForView("peek", 480), {
-    x: 140,
-    y: 0,
-    width: 200,
-    height: 30,
-    radius: 15,
-    includeHotZone: true,
+  assert.deepEqual(computeHitRectForView("date", 480, 38), {
+    x: (480 - ISLAND_DATE_WIDTH) / 2,
+    y: ISLAND_TOP_OFFSET,
+    width: ISLAND_DATE_WIDTH,
+    height: 28,
+    radius: 10,
     expandsToOpen: false,
+    isOpen: false,
   });
-  assert.deepEqual(computeHitRectForView("compact", 480), {
-    x: 145,
-    y: 0,
-    width: 190,
-    height: 30,
-    radius: 15,
-    includeHotZone: false,
+  assert.deepEqual(computeHitRectForView("compact", 480, 38), {
+    x: (480 - ISLAND_COMPACT_WIDTH) / 2,
+    y: ISLAND_TOP_OFFSET,
+    width: ISLAND_COMPACT_WIDTH,
+    height: 28,
+    radius: 10,
     expandsToOpen: true,
+    isOpen: false,
   });
-  assert.deepEqual(computeHitRectForView("pill", 480), {
+  assert.deepEqual(computeHitRectForView("compact", 480, 24), {
+    x: (480 - ISLAND_COMPACT_WIDTH) / 2,
+    y: ISLAND_TOP_OFFSET,
+    width: ISLAND_COMPACT_WIDTH,
+    height: 14,
+    radius: 7,
+    expandsToOpen: true,
+    isOpen: false,
+  });
+  assert.deepEqual(computeHitRectForView("compact", 480, 64), {
+    x: (480 - ISLAND_COMPACT_WIDTH) / 2,
+    y: ISLAND_TOP_OFFSET,
+    width: ISLAND_COMPACT_WIDTH,
+    height: 54,
+    radius: 10,
+    expandsToOpen: true,
+    isOpen: false,
+  });
+  assert.deepEqual(computeHitRectForView("pill", 480, 38), {
     x: (480 - PILL_WIDTH) / 2,
-    y: 0,
+    y: ISLAND_TOP_OFFSET,
     width: PILL_WIDTH,
     height: PILL_HEIGHT,
     radius: PILL_RADIUS,
-    includeHotZone: false,
     expandsToOpen: true,
+    isOpen: false,
   });
-  assert.deepEqual(computeHitRectForView("open", 480), {
-    x: 60,
-    y: 0,
-    width: 360,
-    height: 132,
-    radius: 22,
-    includeHotZone: false,
+  assert.deepEqual(computeHitRectForView("open", 480, 38), {
+    x: (480 - ISLAND_OPEN_WIDTH) / 2,
+    y: ISLAND_TOP_OFFSET,
+    width: ISLAND_OPEN_WIDTH,
+    height: ISLAND_OPEN_HEIGHT,
+    radius: ISLAND_OPEN_RADIUS,
     expandsToOpen: true,
+    isOpen: true,
   });
 });
 
@@ -661,7 +731,11 @@ test("when A does not return within grace, fallback B becomes the real current s
   bothClosed = reduceMediaPayload(bothClosed, { ...IDLE_MEDIA_PAYLOAD, art_revision: 4, cover_art: null }, 1500);
   assert.equal(bothClosed.idleSinceMs, 1000);
   bothClosed = advanceIslandTimers(bothClosed, 1000 + IDLE_GRACE_MS);
-  assert.deepEqual(selectIslandView(bothClosed, 1000 + IDLE_GRACE_MS), {
+  assert.deepEqual(selectIslandView(bothClosed, 1000 + IDLE_GRACE_MS, true, false, true), {
+    kind: "date",
+    status: "idle",
+  });
+  assert.deepEqual(selectIslandView(bothClosed, 1000 + IDLE_GRACE_MS, true, false, false), {
     kind: "hidden",
     status: "idle",
   });
@@ -947,90 +1021,113 @@ test("nextProgressTickDelayMs aligns to whole seconds and stops at track end", (
   assert.equal(nextProgressTickDelayMs(12_250, 0, 1), 766);
 });
 
-test("widget clock formats HH:mm, long English date without year, and minute-aligned delay", () => {
+test("widget clock and island date format HH:mm, Fri 11 Dec, midnight rollover, and minute-aligned delay", () => {
   // Friday, 11 December 2026 09:05:12.250 local time
   const sample = new Date(2026, 11, 11, 9, 5, 12, 250);
   assert.equal(formatClock(sample, "%H:%M"), "09:05");
+  assert.equal(formatIslandShortDate(sample), "Fri 11 Dec");
   assert.equal(formatWidgetDate(sample), "Friday, 11 December");
   assert.equal(msUntilNextMinute(sample), (60 - 12) * 1000 - 250 + 50);
+
+  // Midnight rollover updates short date without restart.
+  const beforeMidnight = new Date(2026, 11, 11, 23, 59, 59, 950);
+  const afterMidnight = new Date(2026, 11, 12, 0, 0, 0, 50);
+  assert.equal(formatIslandShortDate(beforeMidnight), "Fri 11 Dec");
+  assert.equal(formatIslandShortDate(afterMidnight), "Sat 12 Dec");
+  assert.equal(msUntilNextMinute(beforeMidnight), 100);
+
+  // Single-digit day has no leading zero.
+  assert.equal(formatIslandShortDate(new Date(2026, 0, 5, 8, 0, 0)), "Mon 5 Jan");
 
   // Near minute boundary: never returns < 50ms.
   const endOfMinute = new Date(2026, 11, 11, 9, 5, 59, 999);
   assert.equal(msUntilNextMinute(endOfMinute), 51);
 });
 
-test("Island view priority: media (playing or paused) always wins over Focus timer, and timer uses exact 190x30 hit rect", () => {
-  // No media + timer active -> timer (both unhovered and hovered; never idle peek or media open).
-  assert.deepEqual(deriveIslandViewState("idle", false, false, true, true), {
+test("Island view priority: media > timer > date (top bar) / hidden (other edges)", () => {
+  // No media + timer active -> timer beats both date (top bar) and hidden (other edges).
+  assert.deepEqual(deriveIslandViewState("idle", false, false, true, true, true), {
     kind: "timer",
     status: "idle",
   });
-  assert.deepEqual(deriveIslandViewState("idle", true, false, true, true), {
+  assert.deepEqual(deriveIslandViewState("idle", true, false, true, true, true), {
+    kind: "timer",
+    status: "idle",
+  });
+  assert.deepEqual(deriveIslandViewState("idle", false, false, true, true, false), {
     kind: "timer",
     status: "idle",
   });
 
-  // No media + timer inactive -> existing hidden / peek behavior unchanged.
-  assert.deepEqual(deriveIslandViewState("idle", false, false, true, false), {
+  // No media + timer inactive -> date pill on top bar, hidden on other edges; pointing does nothing.
+  assert.deepEqual(deriveIslandViewState("idle", false, false, true, false, true), {
+    kind: "date",
+    status: "idle",
+  });
+  assert.deepEqual(deriveIslandViewState("idle", true, false, true, false, true), {
+    kind: "date",
+    status: "idle",
+  });
+  assert.deepEqual(deriveIslandViewState("idle", false, false, true, false, false), {
     kind: "hidden",
     status: "idle",
   });
-  assert.deepEqual(deriveIslandViewState("idle", true, false, true, false), {
-    kind: "peek",
+  assert.deepEqual(deriveIslandViewState("idle", true, false, true, false, false), {
+    kind: "hidden",
     status: "idle",
   });
 
-  // Media playing or paused ALWAYS beats timer (compact, pill, and Hover open).
-  assert.deepEqual(deriveIslandViewState("playing", false, false, true, true), {
+  // Media playing or paused ALWAYS beats timer and date (compact, pill, and Hover open).
+  assert.deepEqual(deriveIslandViewState("playing", false, false, true, true, true), {
     kind: "compact",
     status: "playing",
   });
-  assert.deepEqual(deriveIslandViewState("paused", false, false, true, true), {
+  assert.deepEqual(deriveIslandViewState("paused", false, false, true, true, false), {
     kind: "compact",
     status: "paused",
   });
-  assert.deepEqual(deriveIslandViewState("playing", false, false, false, true), {
+  assert.deepEqual(deriveIslandViewState("playing", false, false, false, true, true), {
     kind: "pill",
     status: "playing",
   });
-  assert.deepEqual(deriveIslandViewState("paused", false, false, false, true), {
+  assert.deepEqual(deriveIslandViewState("paused", false, false, false, true, false), {
     kind: "pill",
     status: "paused",
   });
-  assert.deepEqual(deriveIslandViewState("playing", true, true, true, true), {
+  assert.deepEqual(deriveIslandViewState("playing", true, true, true, true, true), {
     kind: "open",
     status: "playing",
   });
-  assert.deepEqual(deriveIslandViewState("paused", true, true, true, true), {
+  assert.deepEqual(deriveIslandViewState("paused", true, true, true, true, false), {
     kind: "open",
     status: "paused",
   });
 
   // Locked-open Hover stays open while pointer remains inside even after media disappears;
-  // leaving Hover reveals the active timer notch.
+  // leaving Hover reveals the active timer pill.
   const trackA = makeTrackPayload({ title: "Song A", art_revision: 1 });
   let s = createInitialIslandState(0);
   s = reduceMediaPayload(s, trackA, 0);
   s = reduceHoverChange(s, true, 100);
-  assert.deepEqual(selectIslandView(s, 100, true, true), {
+  assert.deepEqual(selectIslandView(s, 100, true, true, true), {
     kind: "open",
     status: "playing",
   });
 
   // Media drops -> during 2s grace media still wins; after grace Hover stays open while hovered.
   s = reduceMediaPayload(s, { ...IDLE_MEDIA_PAYLOAD, art_revision: 2 }, 500);
-  assert.deepEqual(selectIslandView(s, 500 + IDLE_GRACE_MS - 1, true, true), {
+  assert.deepEqual(selectIslandView(s, 500 + IDLE_GRACE_MS - 1, true, true, true), {
     kind: "open",
     status: "playing",
   });
-  assert.deepEqual(selectIslandView(s, 500 + IDLE_GRACE_MS, true, true), {
+  assert.deepEqual(selectIslandView(s, 500 + IDLE_GRACE_MS, true, true, true), {
     kind: "open",
     status: "idle",
   });
 
   // Pointer leaves Hover -> now timer takes over the Island.
   s = reduceHoverChange(s, false, 500 + IDLE_GRACE_MS + 100);
-  assert.deepEqual(selectIslandView(s, 500 + IDLE_GRACE_MS + 100, true, true), {
+  assert.deepEqual(selectIslandView(s, 500 + IDLE_GRACE_MS + 100, true, true, true), {
     kind: "timer",
     status: "idle",
   });
@@ -1038,32 +1135,35 @@ test("Island view priority: media (playing or paused) always wins over Focus tim
   // Unhovered track-skip grace does not flicker to timer; real stop switches to timer after grace.
   let u = createInitialIslandState(0);
   u = reduceMediaPayload(u, trackA, 0);
-  assert.deepEqual(selectIslandView(u, 0, true, true), { kind: "compact", status: "playing" });
-  u = reduceMediaPayload(u, { ...IDLE_MEDIA_PAYLOAD, art_revision: 2 }, 1000);
-  assert.deepEqual(selectIslandView(u, 1000 + IDLE_GRACE_MS - 1, true, true), {
+  assert.deepEqual(selectIslandView(u, 0, true, true, true), {
     kind: "compact",
     status: "playing",
   });
-  assert.deepEqual(selectIslandView(u, 1000 + IDLE_GRACE_MS, true, true), {
+  u = reduceMediaPayload(u, { ...IDLE_MEDIA_PAYLOAD, art_revision: 2 }, 1000);
+  assert.deepEqual(selectIslandView(u, 1000 + IDLE_GRACE_MS - 1, true, true, true), {
+    kind: "compact",
+    status: "playing",
+  });
+  assert.deepEqual(selectIslandView(u, 1000 + IDLE_GRACE_MS, true, true, true), {
     kind: "timer",
     status: "idle",
   });
 
-  // Media starting (or paused) immediately preempts the timer notch.
+  // Media starting (or paused) immediately preempts the timer pill.
   u = reduceMediaPayload(u, makeTrackPayload({ status: "paused", title: "Paused Track" }), 4000);
-  assert.deepEqual(selectIslandView(u, 4000, true, true), {
+  assert.deepEqual(selectIslandView(u, 4000, true, true, true), {
     kind: "compact",
     status: "paused",
   });
 
-  // Timer hit rect covers only the visible 190x30 rounded notch (click-through outside, no open lock).
-  assert.deepEqual(computeHitRectForView("timer", 480), {
+  // Timer hit rect covers the visible 190x28 pill aligned at y=5 (does not expand to Hover).
+  assert.deepEqual(computeHitRectForView("timer", 480, 38), {
     x: 145,
-    y: 0,
+    y: 5,
     width: 190,
-    height: 30,
-    radius: 15,
-    includeHotZone: false,
+    height: 28,
+    radius: 10,
     expandsToOpen: false,
+    isOpen: false,
   });
 });

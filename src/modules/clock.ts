@@ -65,6 +65,39 @@ function snapshotIslandDateTime(now: Date): IslandDateTime {
   };
 }
 
+export function useIslandDate(): string {
+  const [shortDate, setShortDate] = useState<string>(() =>
+    formatIslandShortDate(new Date()),
+  );
+
+  useEffect(() => {
+    const refresh = () => {
+      const next = formatIslandShortDate(new Date());
+      setShortDate((prev) => (prev === next ? prev : next));
+    };
+    refresh();
+
+    let timeoutId: number | undefined;
+    const scheduleNextMinute = () => {
+      timeoutId = window.setTimeout(() => {
+        refresh();
+        scheduleNextMinute();
+      }, msUntilNextMinute(new Date()));
+    };
+
+    scheduleNextMinute();
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      if (timeoutId !== undefined) {
+        window.clearTimeout(timeoutId);
+      }
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, []);
+
+  return shortDate;
+}
+
 export function useIslandDateTime(): IslandDateTime {
   const [snapshot, setSnapshot] = useState<IslandDateTime>(() =>
     snapshotIslandDateTime(new Date()),
