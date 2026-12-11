@@ -48,7 +48,10 @@ Glass note: WebView2 `backdrop-filter` does not blur the desktop behind a transp
   - Later setting (not built): "show title and cover in the Island", default on; off gives a 64x18 equaliser-only pill (bottom radius 9).
   - Hover (pointer on the pill or notch): 360x132. 46px art (radius 10), title 13px/600, "artist · app" 12px muted, 3px progress line in accent with elapsed and total in JetBrains Mono 11px (display only, no seeking), then previous, play/pause, next (32x28 targets; disabled when the player does not allow it). Stays open at this size for as long as the pointer is inside it, updating in place through track changes; closes shortly after the pointer leaves. If the player really goes away, it shows "nothing playing" with the buttons disabled.
   - Missing cover art: a plain neutral square.
-- Desktop widgets (later milestone, not built): Ink modules on the wallpaper layer; first two are Clock & date and Now playing.
+- Desktop widgets: two Ink cards on the primary monitor's desktop, top centre, 120px below the top of the work area, 320px wide, 16px apart. They sit above the wallpaper and desktop icons and below every app window, and stay visible on Win+D. Radius 20px, padding 18px 20px, 1px line border, fill follows Material and Mode. Transparent areas never block desktop clicks.
+  - Clock & date: time HH:mm in Inter 72px/600 tabular, line height 1; 8px below, an 8px accent dot and "Friday, 11 December" 15px/500 muted.
+  - Now playing: 64px cover art (radius 10) beside title 16px/600 and "artist · app" 13px muted, both truncated; 3px accent progress line with elapsed and total in JetBrains Mono 11px (display only); previous, play/pause, next centred (44x36 targets, disabled when the player does not allow it). Hidden when nothing is playing or paused; same track-skip grace as the Island.
+  - No motion on widgets.
 - Workspaces and system status appear in the preview as future modules; they are not part of the current scope.
 
 ## States and motion
