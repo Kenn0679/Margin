@@ -204,6 +204,24 @@ pub fn reposition(hwnd: HWND, force: bool) {
     }
 }
 
+fn skip_if_rect_unchanged(
+    force: bool,
+    edge_changed: bool,
+    target: RECT,
+    current_rect: impl FnOnce() -> Option<RECT>,
+    on_unchanged: impl FnOnce(),
+) -> bool {
+    if !force && !edge_changed {
+        if let Some(prev) = last_bar_rect() {
+            if prev == target && current_rect() == Some(target) {
+                on_unchanged();
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn reposition_inner(hwnd: HWND, force: bool) -> Result<(), String> {
     let Some(mon) = monitor::resolve_primary_monitor(hwnd) else {
         return Err("reposition: primary monitor unavailable".to_string());
@@ -255,19 +273,21 @@ fn reposition_inner(hwnd: HWND, force: bool) -> Result<(), String> {
     }
     abd.rc = final_rc;
 
-    if !force && !edge_changed {
-        if let Ok(guard) = LAST_RECT.lock() {
-            if let Some(prev) = *guard {
-                let mut cur = RECT::default();
-                let got_cur = unsafe { GetWindowRect(hwnd, &mut cur) }.is_ok();
-                if prev == abd.rc && got_cur && cur == abd.rc {
-                    // The work area may still have changed (e.g. async SPI_SETWORKAREA after an
-                    // edge switch or a taskbar move); let the island re-check its position.
-                    crate::island::reposition_if_moved();
-                    return Ok(());
-                }
-            }
-        }
+    if skip_if_rect_unchanged(
+        force,
+        edge_changed,
+        abd.rc,
+        || {
+            let mut cur = RECT::default();
+            unsafe { GetWindowRect(hwnd, &mut cur) }.ok().map(|()| cur)
+        },
+        || {
+            // The work area may still have changed (e.g. async SPI_SETWORKAREA after an
+            // edge switch or a taskbar move); let the island re-check its position.
+            crate::island::reposition_if_moved();
+        },
+    ) {
+        return Ok(());
     }
 
     unsafe {
@@ -843,7 +863,8 @@ unsafe extern "system" fn appbar_subclass_proc(
 mod tests {
     use super::{
         abn_should_show, finalize_bar_rect, is_capture_tool, is_foreground_window_move,
-        is_ordinary_maximized, next_fullscreen, propose_bar_rect,
+        is_ordinary_maximized, last_bar_rect, next_fullscreen, propose_bar_rect,
+        skip_if_rect_unchanged, LAST_RECT,
     };
     use crate::config::BarEdge;
     use windows::Win32::Foundation::RECT;
@@ -1027,5 +1048,42 @@ mod tests {
         assert!(!abn_should_show(false, true));
         assert!(!abn_should_show(true, false));
         assert!(!abn_should_show(true, true));
+    }
+
+    #[test]
+    fn unchanged_reposition_releases_last_rect_before_callback() {
+        let rc = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 38,
+        };
+        *LAST_RECT.lock().unwrap() = Some(rc);
+
+        let mut was_unlocked = false;
+        let mut observed = None;
+        let skipped = skip_if_rect_unchanged(
+            false,
+            false,
+            rc,
+            || Some(rc),
+            || {
+                // island::reposition_if_moved calls last_bar_rect() on the same thread;
+                // check with try_lock() first so a regression fails instead of hanging.
+                was_unlocked = LAST_RECT.try_lock().is_ok();
+                if was_unlocked {
+                    observed = last_bar_rect();
+                }
+            },
+        );
+
+        *LAST_RECT.lock().unwrap() = None;
+
+        assert!(skipped);
+        assert!(
+            was_unlocked,
+            "LAST_RECT must be released before calling into other modules"
+        );
+        assert_eq!(observed, Some(rc));
     }
 }
