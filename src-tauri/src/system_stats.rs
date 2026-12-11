@@ -5,13 +5,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
 
 use crate::logger;
-use crate::widgets::WidgetId;
 
 const INITIAL_CPU_WARMUP: Duration = Duration::from_millis(250);
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
@@ -220,18 +219,18 @@ pub fn current_payload() -> SystemStatsPayload {
 }
 
 fn publish_and_emit(app: &AppHandle, payload: SystemStatsPayload) {
-    {
+    let changed = {
         let mut guard = latest_lock().lock().unwrap_or_else(|p| p.into_inner());
+        let changed = *guard != payload;
         *guard = payload.clone();
+        changed
+    };
+
+    if !changed {
+        return;
     }
 
-    for label in crate::widgets::window_labels_for(WidgetId::System) {
-        if let Err(e) = app.emit_to(&label, "system-stats-updated", &payload) {
-            logger::warn(format!(
-                "system_stats: emit_to('{label}') failed: {e}"
-            ));
-        }
-    }
+    crate::ui::widgets::notify_system_stats_updated(app, payload);
 }
 
 fn sample_and_publish(app: &AppHandle, prev_cpu: &mut Option<CpuTimes>) {

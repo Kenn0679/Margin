@@ -1,23 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  bytesToGiB,
-  clampPercent,
-  formatCpuPercent,
-  formatGigabytes,
-  formatRamSummary,
-} from "../src/modules/systemStats.ts";
-import {
-  BATTERY_RING_CIRCUMFERENCE,
-  BATTERY_RING_RADIUS,
-  BATTERY_RING_SIZE,
-  BATTERY_RING_STROKE,
-  clampBatteryPercent,
-  computeRingDashOffset,
-  formatBatteryCaption,
-  getBatteryRingTone,
-} from "../src/modules/batteries.ts";
-import {
   formatPomodoroPhase,
   formatPomodoroRound,
   formatPomodoroTime,
@@ -35,71 +18,6 @@ import {
   shouldCancelNoteFocusKeyDown,
   shouldSubmitNoteKeyDown,
 } from "../src/modules/notes.ts";
-import {
-  INITIAL_WEATHER_PAYLOAD,
-  WEATHER_ICON_SIZE,
-  formatHighLow,
-  formatOfflineTime,
-  formatTemperature,
-  formatWeatherAriaLabel,
-} from "../src/modules/weather.ts";
-
-test("systemStats formats CPU percent, GiB values, and RAM summary safely", () => {
-  assert.equal(formatCpuPercent(null), "--%");
-  assert.equal(formatCpuPercent(Number.NaN), "--%");
-  assert.equal(formatCpuPercent(0), "0%");
-  assert.equal(formatCpuPercent(42.4), "42%");
-  assert.equal(formatCpuPercent(120), "100%");
-  assert.equal(clampPercent(-5), 0);
-
-  const gib = 1024 ** 3;
-  assert.equal(bytesToGiB(32 * gib), 32);
-  assert.equal(formatGigabytes(32, true), "32");
-  assert.equal(formatGigabytes(31.8, true), "31.8");
-  assert.equal(formatGigabytes(18, false), "18.0");
-
-  assert.equal(
-    formatRamSummary(18.4 * gib, 32 * gib, 58),
-    "18.4 / 32 GB · 58%",
-  );
-  assert.equal(
-    formatRamSummary(12.25 * gib, 15.9 * gib, 77),
-    "12.3 / 15.9 GB · 77%",
-  );
-  assert.equal(formatRamSummary(0, 0, 0), "-- / -- GB");
-});
-
-test("batteries ring geometry, tone thresholds, and Plugged in captions match DESIGN_FROZEN", () => {
-  assert.equal(BATTERY_RING_SIZE, 56);
-  assert.equal(BATTERY_RING_STROKE, 5);
-  assert.equal(BATTERY_RING_RADIUS, 25.5);
-
-  // Track-only when no battery ("Plugged in").
-  assert.equal(getBatteryRingTone(null, false), "none");
-  assert.deepEqual(formatBatteryCaption(null), {
-    text: "Plugged in",
-    isPluggedIn: true,
-  });
-  assert.equal(computeRingDashOffset(null), BATTERY_RING_CIRCUMFERENCE);
-
-  // Warn at 20% or less when not charging; accent above 20% or whenever charging.
-  assert.equal(getBatteryRingTone(20, false), "warn");
-  assert.equal(getBatteryRingTone(5, false), "warn");
-  assert.equal(getBatteryRingTone(0, false), "warn");
-  assert.equal(getBatteryRingTone(21, false), "accent");
-  assert.equal(getBatteryRingTone(100, false), "accent");
-  assert.equal(getBatteryRingTone(12, true), "accent");
-  assert.equal(getBatteryRingTone(20, true), "accent");
-
-  assert.deepEqual(formatBatteryCaption(85), { text: "85%", isPluggedIn: false });
-  assert.equal(clampBatteryPercent(150), 100);
-  assert.equal(clampBatteryPercent(-10), 0);
-
-  // Ring offset at 0%, 50%, 100%.
-  assert.ok(Math.abs(computeRingDashOffset(0) - BATTERY_RING_CIRCUMFERENCE) < 1e-6);
-  assert.ok(Math.abs(computeRingDashOffset(50) - BATTERY_RING_CIRCUMFERENCE / 2) < 1e-6);
-  assert.ok(Math.abs(computeRingDashOffset(100)) < 1e-6);
-});
 
 test("pomodoro formats phase labels, rounds, and MM:SS time", () => {
   assert.equal(formatPomodoroPhase("focus"), "Focus");
@@ -179,57 +97,4 @@ test("notes helpers enforce caps, open count, untrusted text, and IME-safe Enter
   assert.equal(shouldCancelNoteFocusKeyDown({ key: "Escape" }, true), false);
   assert.equal(shouldCancelNoteFocusKeyDown({ key: "Escape", keyCode: 229 }, false), false);
   assert.equal(shouldCancelNoteFocusKeyDown({ key: "Enter" }, false), false);
-});
-
-test("weather helpers format temperatures, high/low, offline timestamps, and aria labels", () => {
-  assert.equal(WEATHER_ICON_SIZE, 40);
-  assert.equal(formatTemperature(31.4), "31°");
-  assert.equal(formatTemperature(-0.2), "0°");
-  assert.equal(formatTemperature(-5.6), "-6°");
-  assert.equal(formatTemperature(null), "--°");
-  assert.equal(formatTemperature(Number.NaN), "--°");
-
-  assert.equal(formatHighLow(33, 25), "H 33° · L 25°");
-  assert.equal(formatHighLow(33, null), "H 33°");
-  assert.equal(formatHighLow(null, 25), "L 25°");
-  assert.equal(formatHighLow(null, null), null);
-
-  assert.equal(formatOfflineTime("14:30"), "Offline · 14:30");
-  assert.equal(formatOfflineTime("  "), "Offline");
-  assert.equal(formatOfflineTime(null), null);
-
-  assert.equal(
-    formatWeatherAriaLabel(INITIAL_WEATHER_PAYLOAD),
-    "Weather: Set a city in config.toml",
-  );
-  assert.equal(
-    formatWeatherAriaLabel({
-      status: "unavailable",
-      configured_city: "Ho Chi Minh City",
-      units: "celsius",
-      offline: true,
-      reading: null,
-    }),
-    "Ho Chi Minh City: Weather unavailable",
-  );
-  assert.equal(
-    formatWeatherAriaLabel({
-      status: "ready",
-      configured_city: "Ho Chi Minh City",
-      units: "celsius",
-      offline: true,
-      reading: {
-        city: "Ho Chi Minh City",
-        temperature: 31,
-        high: 34,
-        low: 26,
-        units: "celsius",
-        weather_code: 2,
-        condition: "Partly cloudy",
-        icon: "partly_cloudy_day",
-        updated_at: "14:30",
-      },
-    }),
-    "Ho Chi Minh City: 31°C, Partly cloudy, H 34° · L 26°, Offline · 14:30",
-  );
 });

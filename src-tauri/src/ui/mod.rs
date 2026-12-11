@@ -17,6 +17,7 @@ pub mod draw;
 pub mod fonts;
 pub mod surface;
 pub mod tokens;
+pub mod widgets;
 pub mod window;
 
 #[cfg(test)]

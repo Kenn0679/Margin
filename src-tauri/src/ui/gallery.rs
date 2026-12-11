@@ -12,18 +12,25 @@ use crate::bar::{
     measure_tooltip_size, paint_app_pill, paint_bar_scene, paint_tooltip, AppCrossfadeFrame,
     AppCrossfadeState, AppPillVisual,
 };
-use crate::config::{BarEdge, ClockDigits, ColorMode, MarginConfig, Material};
+use crate::batteries::{BatteriesPayload, BatteryDeviceKind, BatteryEntry};
+use crate::config::{BarEdge, ClockDigits, ColorMode, MarginConfig, Material, WeatherUnits};
 use crate::island::{
     idle_media_payload, paint_island_scene, IslandPaintInput, IslandViewKind, IslandViewState,
     PillGeometry,
 };
 use crate::media::{MediaAction, MediaControls, MediaPayload, PlaybackState};
 use crate::pomodoro::{PomodoroPayload, PomodoroPhase, PomodoroStatus};
+use crate::system_stats::SystemStatsPayload;
 use crate::ui::draw::{Icon, Painter};
 use crate::ui::fonts::{inspect_resolved_runs, TextAlign, TextOptions, VertAlign};
 use crate::ui::surface::{DibSurface, Graphics, ImageData};
 use crate::ui::tokens::{radii, rgb, spacing, Theme};
+use crate::ui::widgets::{
+    paint_batteries_card, paint_clock_card, paint_system_card, paint_weather_card,
+    weather_icon_glyph,
+};
 use crate::ui::{Point, Rect, Size};
+use crate::weather::{WeatherIcon, WeatherPayload, WeatherReading, WeatherStatus};
 
 const VIET_SAMPLE: &str = "Tiếng Việt — Phở Hà Nội · Łódź · 12.4 / 32 GB";
 
@@ -158,7 +165,7 @@ fn draw_theme_column(
     paint_app_pill(p, theme, app_rect, pill_r, BarEdge::Top, &app_frame)?;
 
     let clk_x = app_x + spacing::APP_PILL_MAIN + bar.gap;
-    let clk_w = 58.0;
+    let clk_w = 62.0;
     p.fill_and_stroke_rounded_rect(Rect::new(clk_x, y, clk_w, pill_h), pill_r, pal.surface, pal.line)?;
     p.draw_text(
         "14:28",
@@ -1146,6 +1153,335 @@ fn draw_island_states_gallery(
     Ok(out_path)
 }
 
+fn draw_widgets_states_gallery(
+    gfx: &std::rc::Rc<Graphics>,
+    dpi: u32,
+    filename: &str,
+) -> Result<PathBuf> {
+    let sheet_w = 1068.0;
+    let sheet_h = 1074.0;
+    let out_path = gallery_dir().join(filename);
+
+    let dark_glass = Theme::new(ColorMode::Dark, Material::Glass, 38);
+    let light_glass = Theme::new(ColorMode::Light, Material::Glass, 38);
+    let dark_solid = Theme::new(ColorMode::Dark, Material::Solid, 38);
+    let light_solid = Theme::new(ColorMode::Light, Material::Solid, 38);
+
+    let gib: u64 = 1024 * 1024 * 1024;
+    let sys_active = SystemStatsPayload {
+        cpu_percent: Some(38),
+        ram_used_bytes: (18.4 * gib as f64).round() as u64,
+        ram_total_bytes: 32 * gib,
+        ram_percent: 58,
+    };
+    let sys_initial = SystemStatsPayload::default();
+    let sys_high = SystemStatsPayload {
+        cpu_percent: Some(92),
+        ram_used_bytes: (28.6 * gib as f64).round() as u64,
+        ram_total_bytes: 32 * gib,
+        ram_percent: 89,
+    };
+
+    let bat_four = BatteriesPayload {
+        devices: vec![
+            BatteryEntry {
+                id: "this-pc".into(),
+                name: "This PC".into(),
+                kind: BatteryDeviceKind::Pc,
+                percent: Some(84),
+                charging: true,
+            },
+            BatteryEntry {
+                id: "bt:1".into(),
+                name: "WH-1000XM5".into(),
+                kind: BatteryDeviceKind::Headphones,
+                percent: Some(62),
+                charging: false,
+            },
+            BatteryEntry {
+                id: "bt:2".into(),
+                name: "MX Master 3S".into(),
+                kind: BatteryDeviceKind::Mouse,
+                percent: Some(16),
+                charging: false,
+            },
+            BatteryEntry {
+                id: "bt:3".into(),
+                name: "Keychron Q1 Pro".into(),
+                kind: BatteryDeviceKind::Keyboard,
+                percent: Some(100),
+                charging: false,
+            },
+        ],
+    };
+    let bat_six = BatteriesPayload {
+        devices: vec![
+            BatteryEntry {
+                id: "this-pc".into(),
+                name: "This PC".into(),
+                kind: BatteryDeviceKind::Pc,
+                percent: Some(14),
+                charging: true,
+            },
+            BatteryEntry {
+                id: "bt:1".into(),
+                name: "Sony Speaker".into(),
+                kind: BatteryDeviceKind::Speaker,
+                percent: Some(75),
+                charging: false,
+            },
+            BatteryEntry {
+                id: "bt:2".into(),
+                name: "DualSense".into(),
+                kind: BatteryDeviceKind::Gamepad,
+                percent: Some(19),
+                charging: false,
+            },
+            BatteryEntry {
+                id: "bt:3".into(),
+                name: "Pixel 9".into(),
+                kind: BatteryDeviceKind::Phone,
+                percent: Some(52),
+                charging: false,
+            },
+            BatteryEntry {
+                id: "bt:4".into(),
+                name: "AirPods Pro".into(),
+                kind: BatteryDeviceKind::Headphones,
+                percent: Some(88),
+                charging: false,
+            },
+            BatteryEntry {
+                id: "bt:5".into(),
+                name: "BT Stylus".into(),
+                kind: BatteryDeviceKind::Bluetooth,
+                percent: Some(40),
+                charging: false,
+            },
+        ],
+    };
+    let bat_plugged = BatteriesPayload::default();
+
+    let wx_ready = WeatherPayload {
+        status: WeatherStatus::Ready,
+        configured_city: Some("Ho Chi Minh City".into()),
+        units: WeatherUnits::Celsius,
+        offline: false,
+        reading: Some(WeatherReading {
+            city: "Ho Chi Minh City".into(),
+            temperature: 31,
+            high: Some(34),
+            low: Some(26),
+            units: WeatherUnits::Celsius,
+            weather_code: 2,
+            condition: "Partly cloudy".into(),
+            icon: WeatherIcon::PartlyCloudyDay,
+            updated_at: "14:28".into(),
+        }),
+    };
+    let wx_offline = WeatherPayload {
+        status: WeatherStatus::Ready,
+        configured_city: Some("Hà Nội".into()),
+        units: WeatherUnits::Celsius,
+        offline: true,
+        reading: Some(WeatherReading {
+            city: "Hà Nội".into(),
+            temperature: 22,
+            high: Some(25),
+            low: Some(19),
+            units: WeatherUnits::Celsius,
+            weather_code: 61,
+            condition: "Light rain".into(),
+            icon: WeatherIcon::Rain,
+            updated_at: "14:30".into(),
+        }),
+    };
+    let wx_loading = WeatherPayload {
+        status: WeatherStatus::Loading,
+        configured_city: Some("Đà Nẵng".into()),
+        units: WeatherUnits::Celsius,
+        offline: false,
+        reading: None,
+    };
+    let wx_no_city = WeatherPayload::default();
+    let wx_snow = WeatherPayload {
+        status: WeatherStatus::Ready,
+        configured_city: Some("Reykjavík".into()),
+        units: WeatherUnits::Celsius,
+        offline: false,
+        reading: Some(WeatherReading {
+            city: "Reykjavík".into(),
+            temperature: -4,
+            high: Some(-1),
+            low: Some(-8),
+            units: WeatherUnits::Celsius,
+            weather_code: 85,
+            condition: "Snow showers".into(),
+            icon: WeatherIcon::Snow,
+            updated_at: "09:10".into(),
+        }),
+    };
+    let wx_unavail = WeatherPayload {
+        status: WeatherStatus::Unavailable,
+        configured_city: Some("Ho Chi Minh City".into()),
+        units: WeatherUnits::Celsius,
+        offline: true,
+        reading: None,
+    };
+    let wx_night_no_footer = WeatherPayload {
+        status: WeatherStatus::Ready,
+        configured_city: Some("Tokyo".into()),
+        units: WeatherUnits::Celsius,
+        offline: false,
+        reading: Some(WeatherReading {
+            city: "Tokyo".into(),
+            temperature: 18,
+            high: None,
+            low: None,
+            units: WeatherUnits::Celsius,
+            weather_code: 0,
+            condition: "Clear".into(),
+            icon: WeatherIcon::ClearNight,
+            updated_at: "22:00".into(),
+        }),
+    };
+    let wx_storm_offline = WeatherPayload {
+        status: WeatherStatus::Ready,
+        configured_city: Some("London".into()),
+        units: WeatherUnits::Celsius,
+        offline: true,
+        reading: Some(WeatherReading {
+            city: "London".into(),
+            temperature: 14,
+            high: Some(16),
+            low: Some(9),
+            units: WeatherUnits::Celsius,
+            weather_code: 95,
+            condition: "Thunderstorm".into(),
+            icon: WeatherIcon::Thunderstorm,
+            updated_at: "08:15".into(),
+        }),
+    };
+    let wx_fog = WeatherPayload {
+        status: WeatherStatus::Ready,
+        configured_city: Some("San Francisco".into()),
+        units: WeatherUnits::Fahrenheit,
+        offline: false,
+        reading: Some(WeatherReading {
+            city: "San Francisco".into(),
+            temperature: 59,
+            high: Some(64),
+            low: Some(52),
+            units: WeatherUnits::Fahrenheit,
+            weather_code: 45,
+            condition: "Fog".into(),
+            icon: WeatherIcon::Fog,
+            updated_at: "07:45".into(),
+        }),
+    };
+
+    DibSurface::render_to_png(
+        gfx.clone(),
+        sheet_w,
+        sheet_h,
+        dpi,
+        rgb(0x1E, 0x20, 0x24),
+        &out_path,
+        |p| {
+            let label_style = dark_glass.text.widget_mono_detail;
+            let dark_label = rgb(0xD4, 0xD4, 0xCE);
+            let light_label = rgb(0x2B, 0x2B, 0x29);
+            let dark_bg = rgb(0x2A, 0x2C, 0x30);
+            let light_bg = rgb(0xCE, 0xD1, 0xD6);
+
+            p.draw_text(
+                &format!(
+                    "NATIVE DESKTOP WIDGETS GALLERY (CLOCK · SYSTEM · BATTERIES · WEATHER) · {}% ({dpi} DPI)",
+                    dpi * 100 / 96
+                ),
+                Rect::new(16.0, 12.0, 1036.0, 18.0),
+                label_style,
+                dark_label,
+                TextOptions::default(),
+            )?;
+
+            // --- Column 0: DARK · GLASS ---
+            p.fill_rounded_rect(Rect::new(16.0, 38.0, 336.0, 1020.0), 12.0, dark_bg)?;
+            p.draw_text("DARK · GLASS", Rect::new(24.0, 46.0, 320.0, 16.0), label_style, dark_label, TextOptions::default())?;
+            let mut y = 68.0;
+            y += paint_clock_card(p, &dark_glass, Point::new(24.0, y), "14:28", "Friday, 11 December")?.height + 14.0;
+            y += paint_system_card(p, &dark_glass, Point::new(24.0, y), &sys_active)?.height + 14.0;
+            y += paint_batteries_card(p, &dark_glass, Point::new(24.0, y), &bat_four)?.height + 14.0;
+            y += paint_weather_card(p, &dark_glass, Point::new(24.0, y), &wx_ready)?.height + 14.0;
+            y += paint_weather_card(p, &dark_glass, Point::new(24.0, y), &wx_offline)?.height + 14.0;
+            y += paint_weather_card(p, &dark_glass, Point::new(24.0, y), &wx_loading)?.height + 14.0;
+            paint_weather_card(p, &dark_glass, Point::new(24.0, y), &wx_no_city)?;
+
+            // --- Column 1: LIGHT · GLASS ---
+            p.fill_rounded_rect(Rect::new(366.0, 38.0, 336.0, 1020.0), 12.0, light_bg)?;
+            p.draw_text("LIGHT · GLASS", Rect::new(374.0, 46.0, 320.0, 16.0), label_style, light_label, TextOptions::default())?;
+            let mut y = 68.0;
+            y += paint_clock_card(p, &light_glass, Point::new(374.0, y), "00:05", "Wednesday, 30 September")?.height + 14.0;
+            y += paint_system_card(p, &light_glass, Point::new(374.0, y), &sys_initial)?.height + 14.0;
+            y += paint_batteries_card(p, &light_glass, Point::new(374.0, y), &bat_six)?.height + 14.0;
+            y += paint_weather_card(p, &light_glass, Point::new(374.0, y), &wx_snow)?.height + 14.0;
+            y += paint_weather_card(p, &light_glass, Point::new(374.0, y), &wx_unavail)?.height + 14.0;
+            paint_weather_card(p, &light_glass, Point::new(374.0, y), &wx_night_no_footer)?;
+
+            // --- Column 2 Top: DARK · SOLID ---
+            p.fill_rounded_rect(Rect::new(716.0, 38.0, 336.0, 498.0), 12.0, dark_bg)?;
+            p.draw_text("DARK · SOLID", Rect::new(724.0, 46.0, 320.0, 16.0), label_style, dark_label, TextOptions::default())?;
+            let mut y = 68.0;
+            y += paint_clock_card(p, &dark_solid, Point::new(724.0, y), "23:59", "Sunday, 1 January")?.height + 14.0;
+            y += paint_system_card(p, &dark_solid, Point::new(724.0, y), &sys_high)?.height + 14.0;
+            paint_batteries_card(p, &dark_solid, Point::new(724.0, y), &bat_plugged)?;
+
+            // --- Column 2 Bottom: LIGHT · SOLID ---
+            p.fill_rounded_rect(Rect::new(716.0, 550.0, 336.0, 508.0), 12.0, light_bg)?;
+            p.draw_text("LIGHT · SOLID", Rect::new(724.0, 558.0, 320.0, 16.0), label_style, light_label, TextOptions::default())?;
+            let mut y = 580.0;
+            y += paint_weather_card(p, &light_solid, Point::new(724.0, y), &wx_storm_offline)?.height + 14.0;
+            y += paint_weather_card(p, &light_solid, Point::new(724.0, y), &wx_fog)?.height + 14.0;
+
+            // Compact card showcasing all 10 weather line icons in 2 rows of 5
+            let icons_card = Rect::new(724.0, y, spacing::WIDGET_W, 128.0);
+            p.fill_and_stroke_rounded_rect(
+                icons_card,
+                radii::WIDGET_CARD,
+                light_solid.palette.surface,
+                light_solid.palette.line,
+            )?;
+            let all_wx_icons = [
+                WeatherIcon::ClearDay,
+                WeatherIcon::ClearNight,
+                WeatherIcon::PartlyCloudyDay,
+                WeatherIcon::PartlyCloudyNight,
+                WeatherIcon::Cloudy,
+                WeatherIcon::Fog,
+                WeatherIcon::Drizzle,
+                WeatherIcon::Rain,
+                WeatherIcon::Snow,
+                WeatherIcon::Thunderstorm,
+            ];
+            for (i, icon) in all_wx_icons.iter().enumerate() {
+                let col = (i % 5) as f32;
+                let row = (i / 5) as f32;
+                let ix = icons_card.x + 24.0 + col * 58.0;
+                let iy = icons_card.y + 18.0 + row * 48.0;
+                p.draw_icon(
+                    weather_icon_glyph(*icon),
+                    Rect::new(ix, iy, 40.0, 40.0),
+                    light_solid.palette.ink,
+                )?;
+            }
+
+            Ok(())
+        },
+    )?;
+
+    Ok(out_path)
+}
+
 #[test]
 fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
     let gfx = Graphics::new().expect("Graphics::new failed");
@@ -1161,6 +1497,10 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         .expect("100% island PNG failed");
     let island_125 = draw_island_states_gallery(&gfx, 120, "island-states-125.png")
         .expect("125% island PNG failed");
+    let widgets_100 = draw_widgets_states_gallery(&gfx, 96, "widgets-states-100.png")
+        .expect("100% widgets PNG failed");
+    let widgets_125 = draw_widgets_states_gallery(&gfx, 120, "widgets-states-125.png")
+        .expect("125% widgets PNG failed");
 
     for (path, expected_w, expected_h) in [
         (&png_100, 800u32, 1096u32),
@@ -1169,6 +1509,8 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         (&bar_125, 1100u32, 775u32),
         (&island_100, 880u32, 820u32),
         (&island_125, 1100u32, 1025u32),
+        (&widgets_100, 1068u32, 1074u32),
+        (&widgets_125, 1335u32, 1343u32),
     ] {
         let bytes = std::fs::read(path).expect("sample sheet PNG must exist");
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "valid PNG signature");

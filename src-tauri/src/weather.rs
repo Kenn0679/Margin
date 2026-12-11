@@ -23,7 +23,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 use windows::core::{w, PCWSTR};
 use windows::Devices::Geolocation::{GeolocationAccessStatus, Geolocator, PositionAccuracy};
 use windows::Foundation::{AsyncOperationCompletedHandler, AsyncStatus, IAsyncOperation, TimeSpan};
@@ -43,7 +43,6 @@ use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTIT
 
 use crate::config::{self, SaveWeatherCityOutcome, WeatherUnits, WidgetsConfig};
 use crate::logger;
-use crate::widgets::WidgetId;
 
 pub const GEOCODING_HOST: &str = "geocoding-api.open-meteo.com";
 pub const FORECAST_HOST: &str = "api.open-meteo.com";
@@ -1616,11 +1615,7 @@ fn publish_and_emit(app: &AppHandle, payload: WeatherPayload) {
         return;
     }
 
-    for label in crate::widgets::window_labels_for(WidgetId::Weather) {
-        if let Err(e) = app.emit_to(&label, "weather-updated", &payload) {
-            logger::warn(format!("weather: emit_to('{label}') failed: {e}"));
-        }
-    }
+    crate::ui::widgets::notify_weather_updated(app, payload);
 }
 
 fn apply_cmd(

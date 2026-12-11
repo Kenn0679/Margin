@@ -21,11 +21,6 @@ import {
   reduceMediaPayload,
   sameMediaApp,
 } from "../src/modules/media.ts";
-import {
-  formatClock,
-  formatWidgetDate,
-  msUntilNextMinute,
-} from "../src/modules/clockFormat.ts";
 
 function makeTrackPayload(overrides = {}) {
   return {
@@ -162,7 +157,7 @@ test("cover art resync, mergeCoverArt, and isSafeCoverArtUri validate safely", (
   assert.equal(isSafeCoverArtUri(null), false);
 });
 
-test("media formatting, interpolation, sameMediaApp, and widget clock formatting match spec", () => {
+test("media formatting, interpolation, and sameMediaApp match spec", () => {
   assert.equal(formatMediaTime(-1000), "0:00");
   assert.equal(formatMediaTime(0), "0:00");
   assert.equal(formatMediaTime(102000), "1:42");
@@ -197,9 +192,4 @@ test("media formatting, interpolation, sameMediaApp, and widget clock formatting
   assert.equal(nextProgressTickDelayMs(1000, 60_000, 1), 1000);
   assert.equal(nextProgressTickDelayMs(1400, 60_000, 1), 616);
   assert.equal(nextProgressTickDelayMs(60_000, 60_000, 1), null);
-
-  const sample = new Date(2026, 11, 11, 9, 5, 12, 250);
-  assert.equal(formatClock(sample, "%H:%M"), "09:05");
-  assert.equal(formatWidgetDate(sample), "Friday, 11 December");
-  assert.equal(msUntilNextMinute(sample), (60 - 12) * 1000 - 250 + 50);
 });

@@ -348,12 +348,8 @@ impl TypeScale {
     pub const fn for_bar(bar: &BarMetrics) -> Self {
         Self {
             bar_module: TypeStyle::inter(FontWeight::Medium, bar.module_font_size, 1.0),
-            bar_clock: TypeStyle::inter_tabular(FontWeight::SemiBold, bar.clock_font_size, 1.0),
-            bar_clock_side: TypeStyle::inter_tabular(
-                FontWeight::SemiBold,
-                bar.clock_side_font_size,
-                1.0,
-            ),
+            bar_clock: TypeStyle::mono(bar.clock_font_size, 1.0),
+            bar_clock_side: TypeStyle::mono(bar.clock_side_font_size, 1.0),
             tooltip: TypeStyle::inter(FontWeight::Medium, 12.0, 1.2),
             island_pill: TypeStyle::inter(FontWeight::SemiBold, bar.island_font_size, 1.0),
             island_title: TypeStyle::inter(FontWeight::SemiBold, 13.0, 1.35),
@@ -448,6 +444,9 @@ mod tests {
         assert!(approx(t.text.bar_module.size, 12.5));
         assert!(approx(t.text.island_pill.size, 12.0));
         assert!(approx(t.text.bar_clock.size, 13.0));
+        assert_eq!(t.text.bar_clock.family, FontFamily::JetBrainsMono);
+        assert_eq!(t.text.bar_clock.weight, FontWeight::Regular);
+        assert_eq!(t.text.bar_clock_side.family, FontFamily::JetBrainsMono);
         assert!(t.text.bar_clock.tabular_nums);
         assert!(t.text.widget_clock_time.tabular_nums);
         assert_eq!(t.text.widget_mono_stat.family, FontFamily::JetBrainsMono);

@@ -16,7 +16,6 @@
     --muted: #A6A6A0;
     --line: rgb(255 255 255 / 0.13);
     --accent: #E0402F;
-    --warn: #E8962B;
 
     /* Glass material default */
     --surface: var(--glass);
@@ -31,7 +30,6 @@
     --muted: #A6A6A0;
     --line: rgb(255 255 255 / 0.13);
     --accent: #E0402F;
-    --warn: #E8962B;
   }
 
   html[data-mode="light"] {
@@ -42,7 +40,6 @@
     --muted: #55554F;
     --line: rgb(0 0 0 / 0.12);
     --accent: #E0402F;
-    --warn: #B96A0B;
   }
 
   html[data-material="glass"] {
@@ -102,50 +99,6 @@
 
   .widget-card[data-draggable="true"] {
     cursor: move;
-  }
-
-  .widget-clock {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-  }
-
-  .widget-clock-time {
-    font-family: var(--font-sans);
-    font-size: 72px;
-    font-weight: 600;
-    line-height: 1;
-    font-variant-numeric: tabular-nums;
-    color: var(--ink);
-  }
-
-  .widget-clock-date {
-    margin-top: 8px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: flex-start;
-    gap: 8px;
-    max-width: 100%;
-    font-family: var(--font-sans);
-    font-size: 15px;
-    font-weight: 500;
-    line-height: 1.2;
-    color: var(--text-muted);
-  }
-
-  .widget-clock-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 99px;
-    background: var(--accent);
-    flex: none;
-  }
-
-  .widget-clock-date-text {
-    min-width: 0;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
   }
 
   .widget-media {
@@ -272,176 +225,6 @@
     font-weight: 500;
     line-height: 1.2;
     color: var(--text-muted);
-  }
-
-  /* System monitor widget — CPU & RAM usage bars, no motion */
-  .widget-system {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
-
-  .widget-system-rows {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
-
-  .widget-system-row {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  .widget-system-head {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 8px;
-  }
-
-  .widget-system-name {
-    font-family: var(--font-sans);
-    font-size: 13px;
-    font-weight: 600;
-    line-height: 1.2;
-    color: var(--ink);
-  }
-
-  .widget-system-val {
-    font-family: var(--font-mono);
-    font-size: 11.5px;
-    font-weight: 400;
-    line-height: 1.2;
-    font-variant-numeric: tabular-nums;
-    color: var(--text-muted);
-    white-space: nowrap;
-  }
-
-  .widget-system-track {
-    width: 100%;
-    height: 3px;
-    border-radius: 3px;
-    background: var(--line);
-    overflow: hidden;
-  }
-
-  .widget-system-track span {
-    display: block;
-    height: 100%;
-    background: var(--accent);
-    border-radius: 3px;
-  }
-
-  /* Batteries widget — up to 4 columns of 56px rings, wraps past 4, no motion */
-  .widget-batteries {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
-
-  .widget-batteries-grid {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    column-gap: 6px;
-    row-gap: 14px;
-  }
-
-  .widget-battery-item {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    min-width: 0;
-  }
-
-  .widget-battery-ring {
-    position: relative;
-    width: 56px;
-    height: 56px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex: none;
-  }
-
-  .widget-battery-svg {
-    position: absolute;
-    inset: 0;
-    display: block;
-  }
-
-  .widget-battery-track {
-    fill: none;
-    stroke: var(--line);
-    stroke-width: 5;
-  }
-
-  .widget-battery-arc {
-    fill: none;
-    stroke: var(--accent);
-    stroke-width: 5;
-    stroke-linecap: round;
-  }
-
-  .widget-battery-arc[data-tone="warn"] {
-    stroke: var(--warn);
-  }
-
-  .widget-battery-icon {
-    position: relative;
-    color: var(--ink);
-    flex: none;
-  }
-
-  .widget-battery-name {
-    margin-top: 6px;
-    display: block;
-    max-width: 100%;
-    font-family: var(--font-sans);
-    font-size: 11px;
-    font-weight: 500;
-    line-height: 1.25;
-    color: var(--ink);
-    text-align: center;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .widget-battery-pct {
-    margin-top: 2px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 2px;
-    max-width: 100%;
-    font-family: var(--font-mono);
-    font-size: 11px;
-    font-weight: 400;
-    line-height: 1.25;
-    font-variant-numeric: tabular-nums;
-    color: var(--text-muted);
-    white-space: nowrap;
-  }
-
-  .widget-battery-caption {
-    margin-top: 2px;
-    display: block;
-    max-width: 100%;
-    font-family: var(--font-sans);
-    font-size: 11px;
-    font-weight: 400;
-    line-height: 1.25;
-    color: var(--text-muted);
-    text-align: center;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .widget-battery-bolt {
-    color: var(--accent);
-    flex: none;
   }
 
   /* Focus timer (Pomodoro) widget — no motion */
@@ -694,89 +477,6 @@
     color: var(--text-muted);
   }
 
-  /* Weather widget — current temp, 40px line icon, condition, high/low; no motion */
-  .widget-weather {
-    display: flex;
-    flex-direction: column;
-  }
-
-  .widget-weather-city {
-    font-family: var(--font-sans);
-    font-size: 13px;
-    font-weight: 500;
-    line-height: 1.2;
-    color: var(--text-muted);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .widget-weather-main {
-    margin-top: 6px;
-    display: flex;
-    align-items: center;
-    gap: 14px;
-  }
-
-  .widget-weather-temp {
-    font-family: var(--font-sans);
-    font-size: 48px;
-    font-weight: 600;
-    line-height: 1;
-    font-variant-numeric: tabular-nums;
-    color: var(--ink);
-  }
-
-  .widget-weather-icon {
-    width: 40px;
-    height: 40px;
-    color: var(--ink);
-    flex: none;
-  }
-
-  .widget-weather-condition {
-    margin-top: 6px;
-    font-family: var(--font-sans);
-    font-size: 15px;
-    font-weight: 500;
-    line-height: 1.25;
-    color: var(--ink);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .widget-weather-footer {
-    margin-top: 6px;
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 10px;
-    font-family: var(--font-mono);
-    font-size: 11.5px;
-    font-weight: 400;
-    line-height: 1.25;
-    font-variant-numeric: tabular-nums;
-    color: var(--text-muted);
-  }
-
-  .widget-weather-hilo,
-  .widget-weather-offline {
-    white-space: nowrap;
-  }
-
-  .widget-weather-message {
-    font-family: var(--font-sans);
-    font-size: 13px;
-    font-weight: 500;
-    line-height: 1.3;
-    color: var(--text-muted);
-  }
-
-  .widget-weather-city + .widget-weather-message {
-    margin-top: 8px;
-  }
-
   @media (forced-colors: active) {
     .widget-card {
       background: Canvas;
@@ -784,20 +484,8 @@
       border-color: CanvasText;
     }
 
-    .widget-clock-dot,
-    .widget-media-track span,
-    .widget-system-track span {
+    .widget-media-track span {
       background: Highlight;
-      forced-color-adjust: none;
-    }
-
-    .widget-battery-track {
-      stroke: GrayText;
-      forced-color-adjust: none;
-    }
-
-    .widget-battery-arc {
-      stroke: Highlight;
       forced-color-adjust: none;
     }
 

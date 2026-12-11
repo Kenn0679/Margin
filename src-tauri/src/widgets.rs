@@ -89,6 +89,22 @@ impl WidgetId {
         WidgetId::Weather,
     ];
 
+    pub const NATIVE_ALL: [WidgetId; 4] = [
+        WidgetId::Clock,
+        WidgetId::System,
+        WidgetId::Batteries,
+        WidgetId::Weather,
+    ];
+
+    /// Returns `true` for widgets hosted in native Direct2D layered windows (`src-tauri/src/ui/`).
+    /// Now Playing, Focus timer (Pomodoro), and Notes remain WebView2 until later milestones.
+    pub const fn is_native(self) -> bool {
+        matches!(
+            self,
+            Self::Clock | Self::System | Self::Batteries | Self::Weather
+        )
+    }
+
     pub const fn key(self) -> &'static str {
         match self {
             Self::Clock => "clock",
@@ -1317,36 +1333,62 @@ fn decide_sampler_activity(
 
 fn sync_sampler_activity() {
     let shutting_down = SHUTTING_DOWN.load(Ordering::SeqCst);
-    let (sys_enabled, sys_hwnd, sys_monitor, bat_enabled, bat_hwnd, bat_monitor, weather_exists) =
-        if shutting_down {
-            (false, false, String::new(), false, false, String::new(), false)
-        } else {
-            let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-            let (sys_hwnd, sys_monitor) = guard
+    let (
+        sys_enabled,
+        sys_hwnd,
+        sys_monitor,
+        bat_enabled,
+        bat_hwnd,
+        bat_monitor,
+        weather_exists,
+        native_monitors,
+    ) = if shutting_down {
+        (
+            false,
+            false,
+            String::new(),
+            false,
+            false,
+            String::new(),
+            false,
+            Vec::new(),
+        )
+    } else {
+        let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+        let (sys_hwnd, sys_monitor) = guard
+            .instances
+            .get(&WidgetId::System)
+            .map(|i| (i.hwnd != 0, i.monitor_name.clone()))
+            .unwrap_or((false, String::new()));
+        let (bat_hwnd, bat_monitor) = guard
+            .instances
+            .get(&WidgetId::Batteries)
+            .map(|i| (i.hwnd != 0, i.monitor_name.clone()))
+            .unwrap_or((false, String::new()));
+        let wx = is_widget_active(WidgetId::Weather)
+            && guard
                 .instances
-                .get(&WidgetId::System)
-                .map(|i| (i.hwnd != 0, i.monitor_name.clone()))
-                .unwrap_or((false, String::new()));
-            let (bat_hwnd, bat_monitor) = guard
-                .instances
-                .get(&WidgetId::Batteries)
-                .map(|i| (i.hwnd != 0, i.monitor_name.clone()))
-                .unwrap_or((false, String::new()));
-            let wx = is_widget_active(WidgetId::Weather)
-                && guard
-                    .instances
-                    .get(&WidgetId::Weather)
-                    .is_some_and(|i| i.hwnd != 0);
-            (
-                is_widget_active(WidgetId::System),
-                sys_hwnd,
-                sys_monitor,
-                is_widget_active(WidgetId::Batteries),
-                bat_hwnd,
-                bat_monitor,
-                wx,
-            )
-        };
+                .get(&WidgetId::Weather)
+                .is_some_and(|i| i.hwnd != 0);
+        let mut nat = Vec::with_capacity(WidgetId::NATIVE_ALL.len());
+        for id in WidgetId::NATIVE_ALL {
+            if let Some(inst) = guard.instances.get(&id) {
+                if inst.hwnd != 0 {
+                    nat.push((id, inst.monitor_name.clone()));
+                }
+            }
+        }
+        (
+            is_widget_active(WidgetId::System),
+            sys_hwnd,
+            sys_monitor,
+            is_widget_active(WidgetId::Batteries),
+            bat_hwnd,
+            bat_monitor,
+            wx,
+            nat,
+        )
+    };
 
     let sys = decide_sampler_activity(
         shutting_down,
@@ -1366,6 +1408,21 @@ fn sync_sampler_activity() {
     crate::system_stats::set_state(sys.active, sys.paused);
     crate::batteries::set_state(bat.active, bat.paused);
     crate::weather::set_active(weather_exists);
+
+    if !shutting_down && !native_monitors.is_empty() {
+        let paused_states: Vec<(WidgetId, bool)> = native_monitors
+            .into_iter()
+            .map(|(id, mon)| {
+                let paused = !mon.is_empty() && crate::appbar::is_monitor_fullscreen(&mon);
+                (id, paused)
+            })
+            .collect();
+        if let Some(app) = APP_HANDLE.get() {
+            let _ = app.run_on_main_thread(move || {
+                crate::ui::widgets::sync_fullscreen_paused_on_main_thread(&paused_states);
+            });
+        }
+    }
 }
 
 /// Re-evaluates whether CPU/RAM and battery samplers should pause or resume after a monitor's
@@ -1432,10 +1489,14 @@ fn cancel_active_drag(reason: &str) -> Option<(WidgetId, isize, bool)> {
     if raw_hwnd != 0 {
         if let Some(app) = APP_HANDLE.get() {
             let _ = app.run_on_main_thread(move || {
-                let hwnd = HWND(raw_hwnd as *mut c_void);
-                if unsafe { IsWindow(hwnd).as_bool() } {
-                    let _ = unsafe { SetTimer(hwnd, WIDGET_TIMER_ID, POLL_NEAR_MS, None) };
-                    sync_cursor_click_through(hwnd, id);
+                if id.is_native() {
+                    crate::ui::widgets::set_native_drag_timer_on_main_thread(id, false, 0);
+                } else {
+                    let hwnd = HWND(raw_hwnd as *mut c_void);
+                    if unsafe { IsWindow(hwnd).as_bool() } {
+                        let _ = unsafe { SetTimer(hwnd, WIDGET_TIMER_ID, POLL_NEAR_MS, None) };
+                        sync_cursor_click_through(hwnd, id);
+                    }
                 }
             });
         }
@@ -1682,87 +1743,91 @@ pub fn update_widget_layout(id: WidgetId, width: f64, height: f64, radius: f64, 
     }
 }
 
-/// Starts a Rust-driven Win32 drag for `id`. Called from the frontend on non-button left
-/// `mousedown` while unlocked. Movement only begins once the cursor moves past
-/// `DRAG_THRESHOLD_LOGICAL` logical px.
-pub fn start_drag(id: WidgetId, offset_x: f64, offset_y: f64) {
+/// Shared drag initialization for both WebView2 and native desktop widget cards.
+/// Returns the live HWND on success without holding `state_lock()`.
+fn begin_drag_state(id: WidgetId, offset_x: f64, offset_y: f64) -> Option<isize> {
     if SHUTTING_DOWN.load(Ordering::SeqCst)
         || !is_widget_active(id)
         || LOCKED.load(Ordering::SeqCst)
     {
-        return;
+        return None;
     }
 
     if !is_primary_mouse_button_down() {
-        return;
+        return None;
     }
 
     let mut pt = POINT::default();
     if unsafe { GetCursorPos(&mut pt) }.is_err() {
-        return;
+        return None;
     }
 
     let monitors = monitor::enumerate_monitors();
     if monitors.is_empty() {
-        return;
+        return None;
     }
 
-    let raw_hwnd = {
-        let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-        if guard.active_drag.is_some() {
-            return;
-        }
-        let Some(inst) = guard.instances.get_mut(&id) else {
-            return;
-        };
-        if inst.hwnd == 0 || !inst.content_visible {
-            return;
-        }
+    let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+    if guard.active_drag.is_some() {
+        return None;
+    }
+    let inst = guard.instances.get_mut(&id)?;
+    if inst.hwnd == 0 || !inst.content_visible {
+        return None;
+    }
 
-        let scale = inst.dpi.max(1) as f64 / 96.0;
-        let fallback_anchor_x = ((pt.x - inst.window_rect.left) as f64 / scale).clamp(0.0, inst.logical_w);
-        let fallback_anchor_y = ((pt.y - inst.window_rect.top) as f64 / scale).clamp(0.0, inst.logical_h);
+    let scale = inst.dpi.max(1) as f64 / 96.0;
+    let fallback_anchor_x = ((pt.x - inst.window_rect.left) as f64 / scale).clamp(0.0, inst.logical_w);
+    let fallback_anchor_y = ((pt.y - inst.window_rect.top) as f64 / scale).clamp(0.0, inst.logical_h);
 
-        let (anchor_x, anchor_y, start_cursor) =
-            if offset_x.is_finite() && offset_y.is_finite() {
-                let ax = offset_x.clamp(0.0, inst.logical_w);
-                let ay = offset_y.clamp(0.0, inst.logical_h);
-                let expected = POINT {
-                    x: inst.window_rect.left + scale_offset(ax, inst.dpi),
-                    y: inst.window_rect.top + scale_offset(ay, inst.dpi),
-                };
-                if (expected.x - pt.x).abs() <= 64 && (expected.y - pt.y).abs() <= 64 {
-                    (ax, ay, expected)
-                } else {
-                    (fallback_anchor_x, fallback_anchor_y, pt)
-                }
+    let (anchor_x, anchor_y, start_cursor) =
+        if offset_x.is_finite() && offset_y.is_finite() {
+            let ax = offset_x.clamp(0.0, inst.logical_w);
+            let ay = offset_y.clamp(0.0, inst.logical_h);
+            let expected = POINT {
+                x: inst.window_rect.left + scale_offset(ax, inst.dpi),
+                y: inst.window_rect.top + scale_offset(ay, inst.dpi),
+            };
+            if (expected.x - pt.x).abs() <= 64 && (expected.y - pt.y).abs() <= 64 {
+                (ax, ay, expected)
             } else {
                 (fallback_anchor_x, fallback_anchor_y, pt)
-            };
+            }
+        } else {
+            (fallback_anchor_x, fallback_anchor_y, pt)
+        };
 
-        let hwnd = inst.hwnd;
-        let start_dpi = inst.dpi;
-        let logical_w = inst.logical_w;
-        let logical_h = inst.logical_h;
-        inst.is_near = true;
-        inst.in_card = true;
-        inst.click_through = false;
+    let hwnd = inst.hwnd;
+    let start_dpi = inst.dpi;
+    let logical_w = inst.logical_w;
+    let logical_h = inst.logical_h;
+    inst.is_near = true;
+    inst.in_card = true;
+    inst.click_through = false;
 
-        guard.active_drag = Some(ActiveDrag {
-            widget: id,
-            hwnd,
-            phase: DragPhase::Pending,
-            start_cursor,
-            start_dpi,
-            anchor_logical_x: anchor_x,
-            anchor_logical_y: anchor_y,
-            logical_w,
-            logical_h,
-            monitors,
-            dpi_dirty: false,
-        });
+    guard.active_drag = Some(ActiveDrag {
+        widget: id,
+        hwnd,
+        phase: DragPhase::Pending,
+        start_cursor,
+        start_dpi,
+        anchor_logical_x: anchor_x,
+        anchor_logical_y: anchor_y,
+        logical_w,
+        logical_h,
+        monitors,
+        dpi_dirty: false,
+    });
 
-        hwnd
+    Some(hwnd)
+}
+
+/// Starts a Rust-driven Win32 drag for `id`. Called from the frontend on non-button left
+/// `mousedown` while unlocked. Movement only begins once the cursor moves past
+/// `DRAG_THRESHOLD_LOGICAL` logical px.
+pub fn start_drag(id: WidgetId, offset_x: f64, offset_y: f64) {
+    let Some(raw_hwnd) = begin_drag_state(id, offset_x, offset_y) else {
+        return;
     };
 
     if id == WidgetId::Notes && NOTES_ALLOW_ACTIVATE.load(Ordering::SeqCst) {
@@ -1771,12 +1836,150 @@ pub fn start_drag(id: WidgetId, offset_x: f64, offset_y: f64) {
 
     if let Some(app) = APP_HANDLE.get() {
         let _ = app.run_on_main_thread(move || {
-            let hwnd = HWND(raw_hwnd as *mut c_void);
-            if unsafe { IsWindow(hwnd).as_bool() } {
-                apply_widget_ex_style_for(hwnd, false, false, false);
-                let _ = unsafe { SetTimer(hwnd, WIDGET_TIMER_ID, POLL_DRAG_MS, None) };
+            if id.is_native() {
+                crate::ui::widgets::set_native_drag_timer_on_main_thread(id, true, POLL_DRAG_MS);
+            } else {
+                let hwnd = HWND(raw_hwnd as *mut c_void);
+                if unsafe { IsWindow(hwnd).as_bool() } {
+                    apply_widget_ex_style_for(hwnd, false, false, false);
+                    let _ = unsafe { SetTimer(hwnd, WIDGET_TIMER_ID, POLL_DRAG_MS, None) };
+                }
             }
         });
+    }
+}
+
+/// Starts a drag directly on the main UI thread for a native Direct2D widget card.
+pub(crate) fn start_native_drag_on_main_thread(id: WidgetId, offset_x: f64, offset_y: f64) {
+    if !id.is_native() {
+        return;
+    }
+    if begin_drag_state(id, offset_x, offset_y).is_some() {
+        crate::ui::widgets::set_native_drag_timer_on_main_thread(id, true, POLL_DRAG_MS);
+    }
+}
+
+/// Advances or finalizes an active drag for a native widget card on the main UI thread.
+pub(crate) fn step_native_drag_on_main_thread(hwnd: HWND, id: WidgetId) {
+    let is_active_hwnd = {
+        let Ok(guard) = state_lock().lock() else {
+            return;
+        };
+        guard
+            .instances
+            .get(&id)
+            .is_some_and(|inst| inst.hwnd == hwnd.0 as isize)
+    };
+
+    if SHUTTING_DOWN.load(Ordering::SeqCst) || !is_widget_active(id) || !is_active_hwnd {
+        crate::ui::widgets::set_native_drag_timer_on_main_thread(id, false, 0);
+        return;
+    }
+
+    match step_drag_on_main_thread(hwnd, id) {
+        DragTickOutcome::NotDraggingThisWidget => {
+            crate::ui::widgets::set_native_drag_timer_on_main_thread(id, false, 0);
+        }
+        DragTickOutcome::KeepWaiting | DragTickOutcome::NoOp => {}
+        DragTickOutcome::CancelNoMove => {
+            crate::ui::widgets::set_native_drag_timer_on_main_thread(id, false, 0);
+        }
+        DragTickOutcome::CancelAndReposition => {
+            crate::ui::widgets::set_native_drag_timer_on_main_thread(id, false, 0);
+            reposition_widget_on_main_thread(id, true);
+        }
+        DragTickOutcome::Move {
+            rect,
+            dpi,
+            logical_w,
+            logical_h,
+        } => {
+            crate::ui::widgets::sync_native_widget_bounds_on_main_thread(
+                id, rect, logical_w, logical_h, dpi, false, false,
+            );
+        }
+        DragTickOutcome::Commit {
+            rect,
+            dpi,
+            logical_w,
+            logical_h,
+            pos,
+        } => {
+            crate::ui::widgets::sync_native_widget_bounds_on_main_thread(
+                id, rect, logical_w, logical_h, dpi, false, false,
+            );
+            crate::ui::widgets::set_native_drag_timer_on_main_thread(id, false, 0);
+            sync_sampler_activity();
+            logger::info(format!(
+                "Widget '{}' dropped: monitor={} logical=({}, {})",
+                id.key(),
+                pos.monitor,
+                pos.x,
+                pos.y
+            ));
+            send_cmd(WidgetCmd::SavePosition { id, pos });
+        }
+    }
+}
+
+/// Handles `WM_DPICHANGED` for a native widget window on the main UI thread.
+pub(crate) fn on_native_dpi_changed(id: WidgetId) {
+    let dragged = if let Ok(mut guard) = state_lock().lock() {
+        if let Some(ref mut drag) = guard.active_drag {
+            if drag.widget == id {
+                drag.dpi_dirty = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !dragged {
+        logger::info(format!(
+            "WM_DPICHANGED received for native widget '{}'; scheduling reposition",
+            id.key()
+        ));
+        request_reposition(Some(id));
+    }
+}
+
+/// Handles unexpected destruction (`WM_NCDESTROY`, e.g. Explorer restart) of a native widget HWND.
+pub(crate) fn on_native_window_destroyed(id: WidgetId, raw: isize) {
+    let was_active = {
+        if let Ok(mut guard) = state_lock().lock() {
+            guard.hwnd_to_id.remove(&raw);
+            if guard.active_drag.as_ref().is_some_and(|d| d.widget == id) {
+                guard.active_drag = None;
+            }
+            if let Some(inst) = guard.instances.get_mut(&id) {
+                if inst.hwnd == raw {
+                    inst.reset_window_runtime(false);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+
+    if was_active {
+        sync_sampler_activity();
+        if !SHUTTING_DOWN.load(Ordering::SeqCst) && is_widget_active(id) {
+            logger::info(format!(
+                "widgets: native '{}' HWND {:#x} destroyed (likely Explorer restart); scheduling recreation",
+                id.key(),
+                raw as usize
+            ));
+            send_cmd(WidgetCmd::WindowDestroyed(id));
+        }
     }
 }
 
@@ -2033,7 +2236,7 @@ fn apply_widget_ex_style_for(
     }
 }
 
-fn current_owner_raw(hwnd: HWND) -> isize {
+pub(crate) fn current_owner_raw(hwnd: HWND) -> isize {
     unsafe { GetWindow(hwnd, GW_OWNER) }
         .map(|h| h.0 as isize)
         .unwrap_or(0)
@@ -2165,6 +2368,80 @@ fn reposition_widget_on_main_thread(id: WidgetId, force: bool) {
 
     let currently_visible = unsafe { IsWindowVisible(hwnd).as_bool() };
 
+    if id.is_native() {
+        if !content_visible {
+            if currently_visible {
+                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            }
+            let monitor_changed = {
+                let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(inst) = guard.instances.get_mut(&id) {
+                    let changed = inst.monitor_name != resolved.monitor_name;
+                    inst.window_rect = resolved.rect;
+                    inst.dpi = resolved.dpi;
+                    inst.monitor_name = resolved.monitor_name;
+                    changed
+                } else {
+                    false
+                }
+            };
+            if monitor_changed {
+                sync_sampler_activity();
+            }
+            return;
+        }
+
+        if !force && currently_visible && resolved.rect == prev_rect && resolved.dpi == prev_dpi {
+            return;
+        }
+
+        if !crate::ui::widgets::sync_native_widget_bounds_on_main_thread(
+            id,
+            resolved.rect,
+            logical_w,
+            logical_h,
+            resolved.dpi,
+            !currently_visible,
+            force || !currently_visible,
+        ) {
+            return;
+        }
+
+        let monitor_changed = {
+            let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(inst) = guard.instances.get_mut(&id) {
+                let changed = inst.monitor_name != resolved.monitor_name;
+                inst.window_rect = resolved.rect;
+                inst.dpi = resolved.dpi;
+                inst.monitor_name = resolved.monitor_name.clone();
+                changed
+            } else {
+                false
+            }
+        };
+
+        if monitor_changed {
+            sync_sampler_activity();
+        }
+
+        let width_px = resolved.rect.right - resolved.rect.left;
+        let height_px = resolved.rect.bottom - resolved.rect.top;
+        logger::info(format!(
+            "Native widget '{}' positioned: monitor={} fallback={} rect=({}, {}, {}, {}) size={}x{} dpi={}",
+            id.key(),
+            resolved.monitor_name,
+            resolved.used_fallback,
+            resolved.rect.left,
+            resolved.rect.top,
+            resolved.rect.right,
+            resolved.rect.bottom,
+            width_px,
+            height_px,
+            resolved.dpi
+        ));
+        return;
+    }
+
     if !content_visible {
         if let (Some(app), Some(ref lbl)) = (APP_HANDLE.get(), &label) {
             webview_visibility::hide_window(app, lbl, hwnd);
@@ -2257,8 +2534,19 @@ enum DragTickOutcome {
     NoOp,
     CancelNoMove,
     CancelAndReposition,
-    Move(RECT),
-    Commit { rect: RECT, pos: WidgetPosition },
+    Move {
+        rect: RECT,
+        dpi: u32,
+        logical_w: f64,
+        logical_h: f64,
+    },
+    Commit {
+        rect: RECT,
+        dpi: u32,
+        logical_w: f64,
+        logical_h: f64,
+        pos: WidgetPosition,
+    },
 }
 
 fn step_drag_on_main_thread(hwnd: HWND, id: WidgetId) -> DragTickOutcome {
@@ -2308,12 +2596,14 @@ fn step_drag_on_main_thread(hwnd: HWND, id: WidgetId) -> DragTickOutcome {
             return DragTickOutcome::CancelNoMove;
         }
 
+        let logical_w = drag.logical_w;
+        let logical_h = drag.logical_h;
         let frame_opt = compute_drag_frame(
             pt,
             drag.anchor_logical_x,
             drag.anchor_logical_y,
-            drag.logical_w,
-            drag.logical_h,
+            logical_w,
+            logical_h,
             &drag.monitors,
             &other_cards,
             alt_held,
@@ -2338,6 +2628,9 @@ fn step_drag_on_main_thread(hwnd: HWND, id: WidgetId) -> DragTickOutcome {
         }
         return DragTickOutcome::Commit {
             rect: frame.rect,
+            dpi: frame.dpi,
+            logical_w,
+            logical_h,
             pos,
         };
     }
@@ -2349,12 +2642,14 @@ fn step_drag_on_main_thread(hwnd: HWND, id: WidgetId) -> DragTickOutcome {
         drag.phase = DragPhase::Dragging;
     }
 
+    let logical_w = drag.logical_w;
+    let logical_h = drag.logical_h;
     let frame_opt = compute_drag_frame(
         pt,
         drag.anchor_logical_x,
         drag.anchor_logical_y,
-        drag.logical_w,
-        drag.logical_h,
+        logical_w,
+        logical_h,
         &drag.monitors,
         &other_cards,
         alt_held,
@@ -2376,7 +2671,12 @@ fn step_drag_on_main_thread(hwnd: HWND, id: WidgetId) -> DragTickOutcome {
         inst.monitor_name = frame.monitor_name;
     }
 
-    DragTickOutcome::Move(frame.rect)
+    DragTickOutcome::Move {
+        rect: frame.rect,
+        dpi: frame.dpi,
+        logical_w,
+        logical_h,
+    }
 }
 
 fn sync_cursor_click_through(hwnd: HWND, id: WidgetId) {
@@ -2552,10 +2852,10 @@ fn on_timer_tick(hwnd: HWND, id: WidgetId) {
             let _ = unsafe { SetTimer(hwnd, WIDGET_TIMER_ID, POLL_NEAR_MS, None) };
             reposition_widget_on_main_thread(id, true);
         }
-        DragTickOutcome::Move(rect) => {
+        DragTickOutcome::Move { rect, .. } => {
             let _ = apply_window_rect(hwnd, rect, false);
         }
-        DragTickOutcome::Commit { rect, pos } => {
+        DragTickOutcome::Commit { rect, pos, .. } => {
             let _ = apply_window_rect(hwnd, rect, false);
             let _ = unsafe { SetTimer(hwnd, WIDGET_TIMER_ID, POLL_NEAR_MS, None) };
             sync_cursor_click_through(hwnd, id);
@@ -2760,6 +3060,20 @@ fn destroy_widget_window(app: &AppHandle, id: WidgetId, reason: &str, reset_visi
 
     sync_sampler_activity();
 
+    if id.is_native() {
+        if old_hwnd != 0 {
+            logger::info(format!(
+                "widgets: destroying native '{}' window (hwnd={:#x}, reason={reason})",
+                id.key(),
+                old_hwnd as usize
+            ));
+            let _ = run_on_main_thread_sync(app, move || {
+                crate::ui::widgets::destroy_native_widget_on_main_thread(id);
+            });
+        }
+        return;
+    }
+
     if old_hwnd != 0 {
         let app_for_hide = app.clone();
         let label_for_hide = old_label.clone();
@@ -2831,7 +3145,9 @@ fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -
             let allow_activate = widget_allows_activate(id);
             match action {
                 RecoveryAction::Healthy => {
-                    apply_widget_ex_style_for(hwnd, click_through, allow_activate, true);
+                    if !id.is_native() {
+                        apply_widget_ex_style_for(hwnd, click_through, allow_activate, true);
+                    }
                     reposition_widget_on_main_thread(id, true);
                     (true, owner_before)
                 }
@@ -2839,7 +3155,9 @@ fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -
                     let ok = bind_owner_on_main_thread(hwnd, HWND(host_raw as *mut c_void));
                     let owner_after = current_owner_raw(hwnd);
                     if ok {
-                        apply_widget_ex_style_for(hwnd, click_through, allow_activate, true);
+                        if !id.is_native() {
+                            apply_widget_ex_style_for(hwnd, click_through, allow_activate, true);
+                        }
                         reposition_widget_on_main_thread(id, true);
                     }
                     (ok, owner_after)
@@ -2886,6 +3204,115 @@ fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -
 
     if SHUTTING_DOWN.load(Ordering::SeqCst) || !is_widget_active(id) {
         return true;
+    }
+
+    if id.is_native() {
+        let host_raw = host.hwnd.0 as isize;
+        let create_res = run_on_main_thread_sync(app, move || {
+            if SHUTTING_DOWN.load(Ordering::SeqCst) || !is_widget_active(id) {
+                return Some((0isize, 0isize, false, true, false));
+            }
+            let monitors = monitor::enumerate_monitors();
+            if monitors.is_empty() {
+                return None;
+            }
+            let (curr_w, curr_h) = crate::ui::widgets::current_logical_size_for(id);
+            let (saved_pos, preceding_heights, height_differs) = {
+                let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+                let preceding = guard.preceding_logical_heights(id);
+                let saved = guard.instances.get(&id).and_then(|i| i.saved_pos.clone());
+                let prev_h = guard
+                    .instances
+                    .get(&id)
+                    .map_or(id.default_logical_size().1, |i| i.logical_h);
+                if let Some(inst) = guard.instances.get_mut(&id) {
+                    inst.logical_w = curr_w;
+                    inst.logical_h = curr_h;
+                }
+                (saved, preceding, (prev_h - curr_h).abs() > 0.01)
+            };
+
+            let resolved = resolve_widget_placement(
+                id,
+                saved_pos.as_ref(),
+                curr_w,
+                curr_h,
+                &preceding_heights,
+                &monitors,
+            )?;
+            let paused = !resolved.monitor_name.is_empty()
+                && crate::appbar::is_monitor_fullscreen(&resolved.monitor_name);
+            let cfg = config::current_payload().config;
+            let (hwnd, effective_owner, actual_w, actual_h) =
+                crate::ui::widgets::create_native_widget_on_main_thread(
+                    id,
+                    HWND(host_raw as *mut c_void),
+                    resolved.rect,
+                    resolved.dpi,
+                    &cfg,
+                    paused,
+                )?;
+            let raw_hwnd = hwnd.0 as isize;
+            let owned = effective_owner == host_raw;
+
+            {
+                let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+                guard.hwnd_to_id.insert(raw_hwnd, id);
+                if let Some(inst) = guard.instances.get_mut(&id) {
+                    inst.label = None;
+                    inst.hwnd = raw_hwnd;
+                    inst.expected_owner = effective_owner;
+                    inst.window_rect = resolved.rect;
+                    inst.monitor_name = resolved.monitor_name;
+                    inst.dpi = resolved.dpi;
+                    inst.logical_w = actual_w;
+                    inst.logical_h = actual_h;
+                    inst.radius = WIDGET_CARD_RADIUS_LOGICAL;
+                    inst.content_visible = true;
+                    inst.is_near = false;
+                    inst.in_card = false;
+                    inst.click_through = true;
+                    inst.last_owner_check = Instant::now();
+                }
+            }
+
+            Some((raw_hwnd, effective_owner, owned, false, height_differs))
+        });
+
+        return match create_res.flatten() {
+            Some((_, _, _, true, _)) => {
+                sync_sampler_activity();
+                true
+            }
+            Some((raw_hwnd, effective_owner, owned, false, height_differs)) => {
+                sync_sampler_activity();
+                if height_differs && id.has_default_column_dependents() {
+                    request_reposition(None);
+                }
+                if owned {
+                    logger::info(format!(
+                        "widgets: created native '{}' HWND {:#x}, owned by {:#x} ({})",
+                        id.key(),
+                        raw_hwnd as usize,
+                        effective_owner as usize,
+                        host.desc
+                    ));
+                } else {
+                    logger::warn(format!(
+                        "widgets: created native '{}' HWND {:#x}, requested owner {:#x} but effective GW_OWNER={:#x}",
+                        id.key(),
+                        raw_hwnd as usize,
+                        host_raw as usize,
+                        effective_owner as usize
+                    ));
+                }
+                owned
+            }
+            None => {
+                sync_sampler_activity();
+                false
+            }
+        };
     }
 
     // Create a fresh widget window on the worker thread (never inside a Win32 message handler
@@ -4289,5 +4716,46 @@ mod tests {
                 paused: false,
             }
         );
+    }
+
+    #[test]
+    fn native_and_webview_widget_partition_coexists_for_snapping_and_fullscreen_exclusion() {
+        assert!(WidgetId::Clock.is_native());
+        assert!(WidgetId::Weather.is_native());
+        assert!(WidgetId::System.is_native());
+        assert!(WidgetId::Batteries.is_native());
+        assert!(!WidgetId::NowPlaying.is_native());
+        assert!(!WidgetId::Pomodoro.is_native());
+        assert!(!WidgetId::Notes.is_native());
+
+        let mut mgr = WidgetsManagerState::new(&WidgetsConfig::default());
+        // Native Clock (no webview label, live hwnd) and WebView2 Notes (label + live hwnd)
+        // both participate in card-to-card snapping on the same monitor.
+        let clock = mgr.instances.get_mut(&WidgetId::Clock).unwrap();
+        clock.hwnd = 0x1001;
+        clock.label = None;
+        clock.content_visible = true;
+        clock.monitor_name = "DISPLAY1".to_string();
+        clock.window_rect = RECT {
+            left: 800,
+            top: 158,
+            right: 1120,
+            bottom: 294,
+        };
+
+        let notes = mgr.instances.get_mut(&WidgetId::Notes).unwrap();
+        notes.hwnd = 0x1002;
+        notes.label = Some("widgets-notes-1".to_string());
+        notes.content_visible = true;
+        notes.monitor_name = "DISPLAY1".to_string();
+        notes.window_rect = RECT {
+            left: 464,
+            top: 336,
+            right: 784,
+            bottom: 456,
+        };
+
+        assert_eq!(mgr.other_visible_cards(WidgetId::Clock).len(), 1);
+        assert_eq!(mgr.other_visible_cards(WidgetId::Notes).len(), 1);
     }
 }

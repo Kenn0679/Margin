@@ -1372,6 +1372,7 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant, allow_supp
         tray::sync_with_config(&payload_for_main.config);
         crate::bar::apply_config_to_all_bars(&payload_for_main);
         crate::island::apply_config(&payload_for_main);
+        crate::ui::widgets::apply_config(&payload_for_main);
     }) {
         logger::warn(format!("config reload: run_on_main_thread failed: {e}"));
     }

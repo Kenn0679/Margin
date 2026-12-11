@@ -63,16 +63,6 @@ fn start_widget_drag(widget: widgets::WidgetId, offset_x: f64, offset_y: f64) {
 }
 
 #[tauri::command]
-fn get_system_stats() -> system_stats::SystemStatsPayload {
-    system_stats::current_payload()
-}
-
-#[tauri::command]
-fn get_batteries_state() -> batteries::BatteriesPayload {
-    batteries::current_payload()
-}
-
-#[tauri::command]
 fn get_pomodoro_state() -> pomodoro::PomodoroPayload {
     pomodoro::current_payload()
 }
@@ -114,11 +104,6 @@ fn notes_end_input(restore_previous: bool) {
     widgets::end_notes_input(restore_previous);
 }
 
-#[tauri::command]
-fn get_weather_state() -> weather::WeatherPayload {
-    weather::current_payload()
-}
-
 fn main() {
     logger::init("core.log");
     std::panic::set_hook(Box::new(|info| {
@@ -147,8 +132,6 @@ fn main() {
             media_control,
             set_widget_layout,
             start_widget_drag,
-            get_system_stats,
-            get_batteries_state,
             get_pomodoro_state,
             pomodoro_action,
             get_notes_state,
@@ -156,8 +139,7 @@ fn main() {
             notes_toggle,
             notes_remove,
             notes_begin_input,
-            notes_end_input,
-            get_weather_state
+            notes_end_input
         ])
         .setup(move |app| {
             active_window::init(app.handle().clone());
@@ -209,6 +191,7 @@ fn main() {
             logger::info("App exiting; removing AppBars");
             active_window::shutdown();
             widgets::shutdown();
+            ui::widgets::destroy_all_native_widgets();
             weather::shutdown();
             pomodoro::shutdown();
             system_stats::shutdown();

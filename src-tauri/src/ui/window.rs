@@ -30,12 +30,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindow, KillTimer,
     LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_BOTTOM, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WINDOWPOS, WINDOW_EX_STYLE, WM_APP, WM_CAPTURECHANGED,
-    WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_NCDESTROY, WM_NCHITTEST, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER,
-    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+    SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+    WINDOWPOS, WINDOW_EX_STYLE, WM_APP, WM_CAPTURECHANGED, WM_DPICHANGED, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_POWERBROADCAST,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::island::{point_in_rounded_rect, PillRect};
@@ -435,9 +435,13 @@ pub trait WindowHandler {
 
     fn on_time_change(&mut self, _ctx: &mut WindowCtx<'_>) {}
 
+    fn on_power_resume(&mut self, _ctx: &mut WindowCtx<'_>) {}
+
     fn on_animations_changed(&mut self, _enabled: bool, _ctx: &mut WindowCtx<'_>) {}
 
     fn on_capture_changed(&mut self, _ctx: &mut WindowCtx<'_>) {}
+
+    fn on_destroy(&mut self, _hwnd: HWND) {}
 }
 
 struct WindowInner {
@@ -683,6 +687,42 @@ impl LayeredWindow {
                 inner.physical_size = None;
                 inner.logical_size = size_dip;
                 let _ = inner.redraw(self.hwnd, Some(pos_px));
+            }
+        }
+    }
+
+    /// Moves and/or resizes the window to `(pos_px, size_dip, dpi)`, only re-rendering the
+    /// Direct2D surface when DPI, logical size, or `force_redraw` changed (so dragging on the same
+    /// monitor moves with zero redraw overhead, while crossing DPI boundaries re-renders crisply).
+    pub fn sync_bounds_dip(&self, pos_px: POINT, size_dip: Size, dpi: u32, force_redraw: bool) {
+        let scale = DpiScale::from_dpi(dpi);
+        unsafe {
+            if let Some(inner) = inner_mut(self.hwnd) {
+                let needs_render = force_redraw
+                    || inner.dpi.dpi() != scale.dpi()
+                    || inner.physical_size.is_some()
+                    || (inner.logical_size.width - size_dip.width).abs() > 0.01
+                    || (inner.logical_size.height - size_dip.height).abs() > 0.01;
+                if needs_render {
+                    inner.dpi = scale;
+                    inner.physical_size = None;
+                    inner.logical_size = size_dip;
+                    let _ = inner.redraw(self.hwnd, Some(pos_px));
+                } else {
+                    let z = match inner.mode {
+                        WindowMode::Topmost => HWND_TOPMOST,
+                        WindowMode::DesktopPinned => HWND_BOTTOM,
+                    };
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        z,
+                        pos_px.x,
+                        pos_px.y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
             }
         }
     }
@@ -1041,6 +1081,26 @@ unsafe extern "system" fn wnd_proc(
             }
             return LRESULT(0);
         }
+        WM_POWERBROADCAST => {
+            let ev = wparam.0 as u32;
+            if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
+                if let Some(inner) = inner_mut(hwnd) {
+                    let mut dirty = false;
+                    let mut ctx = WindowCtx {
+                        hwnd,
+                        dpi: inner.dpi,
+                        logical_size: inner.logical_size,
+                        animations: &mut inner.animations,
+                        dirty: &mut dirty,
+                    };
+                    inner.handler.on_power_resume(&mut ctx);
+                    inner.animations.sync_timer(hwnd);
+                    if dirty {
+                        inner.schedule_redraw(hwnd);
+                    }
+                }
+            }
+        }
         WM_TIMER if wparam.0 == ANIM_TIMER_ID => {
             if let Some(inner) = inner_mut(hwnd) {
                 let now = Instant::now();
@@ -1091,7 +1151,9 @@ unsafe extern "system" fn wnd_proc(
             let _ = KillTimer(hwnd, ANIM_TIMER_ID);
             let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut WindowInner;
             if !ptr.is_null() {
-                drop(Box::from_raw(ptr));
+                let mut boxed = Box::from_raw(ptr);
+                boxed.handler.on_destroy(hwnd);
+                drop(boxed);
             }
         }
         _ => {}

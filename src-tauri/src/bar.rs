@@ -33,8 +33,10 @@ use crate::ui::{DpiScale, Point, Rect, Size};
 pub const APP_SWITCH_ANIM_ID: u32 = 1;
 pub const APP_SWITCH_DURATION: Duration = Duration::from_millis(120);
 pub const APP_SCALE_IN_START: f32 = 0.85;
+pub const TOOLTIP_HOVER_DELAY_MS: u32 = 250;
 
 const CLOCK_TIMER_ID: usize = 6201;
+const TOOLTIP_DELAY_TIMER_ID: usize = 6202;
 const HIT_ACTIVE_APP: u32 = 1;
 const HIT_CONFIG_ERROR: u32 = 2;
 
@@ -921,6 +923,128 @@ impl Drop for TooltipHost {
 }
 
 // ---------------------------------------------------------------------------
+// 250ms hover-delay tooltip state machine (pure, unit-tested)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TooltipAction {
+    None,
+    ArmDelay(u32),
+    CancelAndHide,
+    ShowNow,
+    HideNow,
+}
+
+/// Tracks pointer hover delay (`TOOLTIP_HOVER_DELAY_MS = 250ms`) before revealing the bar's
+/// floating tooltip window, ensuring immediate dismissal on leave or when the pill hides.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TooltipHoverState {
+    hovered_hit: Option<u32>,
+    delay_pending: bool,
+    revealed: bool,
+}
+
+impl TooltipHoverState {
+    pub const fn hovered_hit(&self) -> Option<u32> {
+        self.hovered_hit
+    }
+
+    #[cfg(test)]
+    pub const fn is_delay_pending(&self) -> bool {
+        self.delay_pending
+    }
+
+    #[cfg(test)]
+    pub const fn is_revealed(&self) -> bool {
+        self.revealed
+    }
+
+    pub fn on_hover_enter(&mut self, id: u32, has_target: bool) -> TooltipAction {
+        if self.hovered_hit == Some(id) {
+            return TooltipAction::None;
+        }
+        self.hovered_hit = Some(id);
+        self.revealed = false;
+        if has_target {
+            self.delay_pending = true;
+            TooltipAction::ArmDelay(TOOLTIP_HOVER_DELAY_MS)
+        } else {
+            self.delay_pending = false;
+            TooltipAction::CancelAndHide
+        }
+    }
+
+    pub fn on_hover_leave(&mut self, id: u32) -> TooltipAction {
+        if self.hovered_hit != Some(id) {
+            return TooltipAction::None;
+        }
+        let had_active = self.delay_pending || self.revealed;
+        self.hovered_hit = None;
+        self.delay_pending = false;
+        self.revealed = false;
+        if had_active {
+            TooltipAction::CancelAndHide
+        } else {
+            TooltipAction::None
+        }
+    }
+
+    pub fn on_delay_timer_fired(&mut self, has_target: bool) -> TooltipAction {
+        self.delay_pending = false;
+        if self.hovered_hit.is_some() && has_target {
+            self.revealed = true;
+            TooltipAction::ShowNow
+        } else {
+            self.revealed = false;
+            TooltipAction::HideNow
+        }
+    }
+
+    pub fn on_pill_hidden(&mut self, id: u32) -> TooltipAction {
+        if self.hovered_hit != Some(id) {
+            return TooltipAction::None;
+        }
+        let had_active = self.delay_pending || self.revealed;
+        self.hovered_hit = None;
+        self.delay_pending = false;
+        self.revealed = false;
+        if had_active {
+            TooltipAction::CancelAndHide
+        } else {
+            TooltipAction::None
+        }
+    }
+
+    pub fn on_target_updated(&mut self, has_target: bool) -> TooltipAction {
+        if self.hovered_hit.is_none() {
+            return TooltipAction::None;
+        }
+        if !has_target {
+            let had_active = self.delay_pending || self.revealed;
+            self.delay_pending = false;
+            self.revealed = false;
+            if had_active {
+                TooltipAction::CancelAndHide
+            } else {
+                TooltipAction::None
+            }
+        } else if self.revealed {
+            TooltipAction::ShowNow
+        } else {
+            TooltipAction::None
+        }
+    }
+
+    pub fn reset(&mut self) -> bool {
+        let had = self.hovered_hit.is_some() || self.delay_pending || self.revealed;
+        self.hovered_hit = None;
+        self.delay_pending = false;
+        self.revealed = false;
+        had
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Live bar window state & WindowHandler (main thread only)
 // ---------------------------------------------------------------------------
 
@@ -940,7 +1064,7 @@ struct BarState {
     crossfade: AppCrossfadeState,
     last_app_pill_rect: Option<Rect>,
     last_error_pill_rect: Option<Rect>,
-    hovered_hit: Option<u32>,
+    tooltip_hover: TooltipHoverState,
 }
 
 impl BarState {
@@ -988,20 +1112,78 @@ impl BarState {
         }
     }
 
-    fn active_tooltip_target(&self) -> Option<(Rect, String)> {
+    fn tooltip_target_for_hit(&self, hit: u32) -> Option<(Rect, String)> {
         if self.hidden {
             return None;
         }
-        match self.hovered_hit {
-            Some(HIT_ACTIVE_APP) if self.crossfade.is_visible() && !self.app_tooltip.is_empty() => {
+        match hit {
+            HIT_ACTIVE_APP if self.crossfade.is_visible() && !self.app_tooltip.is_empty() => {
                 self.last_app_pill_rect
                     .map(|r| (r, self.app_tooltip.clone()))
             }
-            Some(HIT_CONFIG_ERROR) => match (&self.last_error_pill_rect, &self.config_error) {
+            HIT_CONFIG_ERROR => match (&self.last_error_pill_rect, &self.config_error) {
                 (Some(r), Some(err)) if !err.is_empty() => Some((*r, err.clone())),
                 _ => None,
             },
             _ => None,
+        }
+    }
+
+    fn active_tooltip_target(&self) -> Option<TooltipTarget> {
+        let hit = self.tooltip_hover.hovered_hit()?;
+        let (pill_dip, text) = self.tooltip_target_for_hit(hit)?;
+        Some(TooltipTarget {
+            pill_screen_rect: self.pill_screen_rect(pill_dip),
+            edge: self.edge,
+            monitor_bounds: self.monitor_bounds,
+            dpi: self.dpi,
+            theme: self.theme,
+            text,
+        })
+    }
+}
+
+fn arm_tooltip_delay_timer(hwnd: HWND, delay_ms: u32) {
+    unsafe {
+        let _ = SetTimer(hwnd, TOOLTIP_DELAY_TIMER_ID, delay_ms, None);
+    }
+}
+
+fn cancel_tooltip_delay_timer(hwnd: HWND) {
+    unsafe {
+        let _ = KillTimer(hwnd, TOOLTIP_DELAY_TIMER_ID);
+    }
+}
+
+fn execute_tooltip_action(hwnd: HWND, action: TooltipAction, target: Option<TooltipTarget>) {
+    let bar_hwnd = hwnd.0 as isize;
+    match action {
+        TooltipAction::None => {}
+        TooltipAction::ArmDelay(delay_ms) => {
+            hide_tooltip_for_bar(bar_hwnd);
+            arm_tooltip_delay_timer(hwnd, delay_ms);
+        }
+        TooltipAction::CancelAndHide => {
+            cancel_tooltip_delay_timer(hwnd);
+            hide_tooltip_for_bar(bar_hwnd);
+        }
+        TooltipAction::ShowNow => {
+            if let Some(t) = target {
+                show_tooltip_on_main_thread(
+                    bar_hwnd,
+                    t.pill_screen_rect,
+                    t.edge,
+                    t.monitor_bounds,
+                    t.dpi,
+                    t.theme,
+                    &t.text,
+                );
+            } else {
+                hide_tooltip_for_bar(bar_hwnd);
+            }
+        }
+        TooltipAction::HideNow => {
+            hide_tooltip_for_bar(bar_hwnd);
         }
     }
 }
@@ -1046,40 +1228,25 @@ impl WindowHandler for BarWindowHandler {
     }
 
     fn on_pointer(&mut self, event: PointerEvent, ctx: &mut WindowCtx<'_>) {
-        let bar_hwnd = ctx.hwnd.0 as isize;
-        let show_target = {
+        let (action, target) = {
             let mut st = self.state.borrow_mut();
-            match event {
+            let action = match event {
                 PointerEvent::HoverEnter { id, .. } => {
-                    st.hovered_hit = Some(id);
+                    let has_target = st.tooltip_target_for_hit(id).is_some();
+                    st.tooltip_hover.on_hover_enter(id, has_target)
                 }
-                PointerEvent::HoverLeave { id } => {
-                    if st.hovered_hit == Some(id) {
-                        st.hovered_hit = None;
-                    }
-                }
+                PointerEvent::HoverLeave { id } => st.tooltip_hover.on_hover_leave(id),
                 _ => return,
-            }
-            st.active_tooltip_target().map(|(pill_dip, text)| {
-                (
-                    st.pill_screen_rect(pill_dip),
-                    st.edge,
-                    st.monitor_bounds,
-                    st.dpi,
-                    st.theme,
-                    text,
-                )
-            })
+            };
+            let target = if action == TooltipAction::ShowNow {
+                st.active_tooltip_target()
+            } else {
+                None
+            };
+            (action, target)
         };
 
-        match show_target {
-            Some((pill_px, edge, mon_bounds, dpi, theme, text)) => {
-                show_tooltip_on_main_thread(bar_hwnd, pill_px, edge, mon_bounds, dpi, theme, &text);
-            }
-            None => {
-                hide_tooltip_for_bar(bar_hwnd);
-            }
-        }
+        execute_tooltip_action(ctx.hwnd, action, target);
     }
 
     fn on_animation_tick(&mut self, now: Instant, ctx: &mut WindowCtx<'_>) {
@@ -1088,14 +1255,24 @@ impl WindowHandler for BarWindowHandler {
     }
 
     fn on_timer(&mut self, timer_id: usize, ctx: &mut WindowCtx<'_>) {
-        if timer_id != CLOCK_TIMER_ID {
+        if timer_id == CLOCK_TIMER_ID {
+            let mut st = self.state.borrow_mut();
+            let changed = st.refresh_clock_text();
+            st.sync_clock_timer(ctx.hwnd);
+            if changed && !st.hidden {
+                ctx.request_redraw();
+            }
             return;
         }
-        let mut st = self.state.borrow_mut();
-        let changed = st.refresh_clock_text();
-        st.sync_clock_timer(ctx.hwnd);
-        if changed && !st.hidden {
-            ctx.request_redraw();
+        if timer_id == TOOLTIP_DELAY_TIMER_ID {
+            cancel_tooltip_delay_timer(ctx.hwnd);
+            let (action, target) = {
+                let mut st = self.state.borrow_mut();
+                let target = st.active_tooltip_target();
+                let action = st.tooltip_hover.on_delay_timer_fired(target.is_some());
+                (action, target)
+            };
+            execute_tooltip_action(ctx.hwnd, action, target);
         }
     }
 
@@ -1213,26 +1390,6 @@ fn hide_tooltip_for_bar(owner_bar_hwnd: isize) {
     });
 }
 
-/// Refreshes the tooltip if `bar_hwnd` is currently showing it (e.g. title or theme changed while hovered).
-fn refresh_tooltip_if_hovered(bar_hwnd: isize, st: &BarState) {
-    let target = st.active_tooltip_target().map(|(pill_dip, text)| {
-        (
-            st.pill_screen_rect(pill_dip),
-            st.edge,
-            st.monitor_bounds,
-            st.dpi,
-            st.theme,
-            text,
-        )
-    });
-    match target {
-        Some((pill_px, edge, mon_bounds, dpi, theme, text)) => {
-            show_tooltip_on_main_thread(bar_hwnd, pill_px, edge, mon_bounds, dpi, theme, &text);
-        }
-        None => hide_tooltip_for_bar(bar_hwnd),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Public main-thread API called by `appbar.rs`, `config.rs`, and `active_window.rs`
 // ---------------------------------------------------------------------------
@@ -1289,7 +1446,7 @@ pub fn create_bar_window(
         crossfade,
         last_app_pill_rect: None,
         last_error_pill_rect: None,
-        hovered_hit: None,
+        tooltip_hover: TooltipHoverState::default(),
     }));
 
     let cfg = WindowConfig {
@@ -1370,15 +1527,14 @@ pub fn sync_bar_rect(
             }
             st.sync_clock_timer(hwnd);
             if hidden || geom_changed {
-                let had = st.hovered_hit.is_some();
-                st.hovered_hit = None;
-                had
+                st.tooltip_hover.reset()
             } else {
                 false
             }
         };
 
         if hidden {
+            cancel_tooltip_delay_timer(hwnd);
             handle.window.cancel_hover();
             hide_tooltip_for_bar(key);
             unsafe {
@@ -1386,6 +1542,7 @@ pub fn sync_bar_rect(
             }
         } else {
             if was_hovered {
+                cancel_tooltip_delay_timer(hwnd);
                 hide_tooltip_for_bar(key);
             }
             handle.window.set_bounds_px(rect, dpi);
@@ -1403,9 +1560,10 @@ pub fn hide_bar_window(hwnd: HWND) {
             {
                 let mut st = handle.state.borrow_mut();
                 st.hidden = true;
-                st.hovered_hit = None;
+                st.tooltip_hover.reset();
                 st.sync_clock_timer(hwnd);
             }
+            cancel_tooltip_delay_timer(hwnd);
             handle.window.cancel_hover();
         }
     });
@@ -1423,6 +1581,7 @@ pub fn destroy_bar_window(hwnd: HWND) {
         if let Some(handle) = bars.borrow_mut().remove(&key) {
             unsafe {
                 let _ = KillTimer(hwnd, CLOCK_TIMER_ID);
+                let _ = KillTimer(hwnd, TOOLTIP_DELAY_TIMER_ID);
             }
             drop(handle);
         }
@@ -1440,6 +1599,7 @@ pub fn destroy_all_bars() {
         for (_, handle) in drained {
             unsafe {
                 let _ = KillTimer(handle.window.hwnd(), CLOCK_TIMER_ID);
+                let _ = KillTimer(handle.window.hwnd(), TOOLTIP_DELAY_TIMER_ID);
             }
             drop(handle);
         }
@@ -1461,13 +1621,13 @@ pub fn apply_config_to_all_bars(payload: &ConfigPayload) {
     let theme = Theme::from_config(&payload.config);
     let now_st = current_local_time();
 
-    let mut tooltip_updates: Vec<(isize, Option<TooltipTarget>)> = Vec::new();
+    let mut tooltip_updates: Vec<(HWND, TooltipAction, Option<TooltipTarget>)> = Vec::new();
 
     NATIVE_BARS.with(|bars| {
         let map = bars.borrow();
-        for (&key, handle) in map.iter() {
+        for handle in map.values() {
             let hwnd = handle.window.hwnd();
-            let (needs_redraw, tip_update) = {
+            let (needs_redraw, tip_action, tip_target) = {
                 let mut st = handle.state.borrow_mut();
                 let next_edge = payload.config.bar.effective_edge(&st.monitor_name);
                 let next_clock = format_clock_time(&now_st, &payload.config.modules.clock.format);
@@ -1482,43 +1642,22 @@ pub fn apply_config_to_all_bars(payload: &ConfigPayload) {
                 st.edge = next_edge;
                 st.clock_text = next_clock;
                 st.sync_clock_timer(hwnd);
-                let tip = st.hovered_hit.map(|_| {
-                    st.active_tooltip_target().map(|(pill_dip, text)| TooltipTarget {
-                        pill_screen_rect: st.pill_screen_rect(pill_dip),
-                        edge: st.edge,
-                        monitor_bounds: st.monitor_bounds,
-                        dpi: st.dpi,
-                        theme: st.theme,
-                        text,
-                    })
-                });
-                (changed && !st.hidden, tip)
+                let target = st.active_tooltip_target();
+                let action = st.tooltip_hover.on_target_updated(target.is_some());
+                (changed && !st.hidden, action, target)
             };
 
             if needs_redraw {
                 handle.window.request_redraw();
             }
-            if let Some(tip) = tip_update {
-                tooltip_updates.push((key, tip));
+            if tip_action != TooltipAction::None {
+                tooltip_updates.push((hwnd, tip_action, tip_target));
             }
         }
     });
 
-    for (bar_hwnd, tip) in tooltip_updates {
-        match tip {
-            Some(t) => {
-                show_tooltip_on_main_thread(
-                    bar_hwnd,
-                    t.pill_screen_rect,
-                    t.edge,
-                    t.monitor_bounds,
-                    t.dpi,
-                    t.theme,
-                    &t.text,
-                );
-            }
-            None => hide_tooltip_for_bar(bar_hwnd),
-        }
+    for (hwnd, action, target) in tooltip_updates {
+        execute_tooltip_action(hwnd, action, target);
     }
 }
 
@@ -1535,21 +1674,26 @@ pub fn notify_active_app_changed() {
 
     NATIVE_BARS.with(|bars| {
         let map = bars.borrow();
-        for (&key, handle) in map.iter() {
+        for handle in map.values() {
+            let hwnd = handle.window.hwnd();
             let anim_enabled = handle.window.is_animations_enabled();
-            let (visual_changed, start_anim, should_refresh_tip, hidden) = {
+            let (visual_changed, start_anim, tip_action, tip_target, hidden) = {
                 let mut st = handle.state.borrow_mut();
                 let tip_changed = st.app_tooltip != tooltip_text;
                 st.app_tooltip = tooltip_text.clone();
                 let (v_changed, started) =
                     st.crossfade
                         .set_app(visual.clone(), anim_enabled, None, now);
-                if !st.crossfade.is_visible() && st.hovered_hit == Some(HIT_ACTIVE_APP) {
-                    st.hovered_hit = None;
-                }
-                let refresh_tip =
-                    tip_changed || !st.crossfade.is_visible() || st.hovered_hit == Some(HIT_ACTIVE_APP);
-                (v_changed, started, refresh_tip, st.hidden)
+                let (action, target) = if !st.crossfade.is_visible() {
+                    (st.tooltip_hover.on_pill_hidden(HIT_ACTIVE_APP), None)
+                } else if tip_changed {
+                    let target = st.active_tooltip_target();
+                    let act = st.tooltip_hover.on_target_updated(target.is_some());
+                    (act, target)
+                } else {
+                    (TooltipAction::None, None)
+                };
+                (v_changed, started, action, target, st.hidden)
             };
 
             if visual.is_none() {
@@ -1566,9 +1710,8 @@ pub fn notify_active_app_changed() {
                 }
             }
 
-            if should_refresh_tip {
-                let st = handle.state.borrow();
-                refresh_tooltip_if_hovered(key, &st);
+            if tip_action != TooltipAction::None {
+                execute_tooltip_action(hwnd, tip_action, tip_target);
             }
         }
     });
@@ -1908,5 +2051,88 @@ mod tests {
         let pixels = surf.pixels_pbgra();
         let idx = (19 * 400 + 20) * 4;
         assert_eq!(pixels[idx + 3], 0, "pill area must be unpainted (alpha=0)");
+    }
+
+    #[test]
+    fn tooltip_hover_waits_250ms_and_closes_immediately_on_leave_or_pill_hide() {
+        let mut hover = TooltipHoverState::default();
+        assert_eq!(TOOLTIP_HOVER_DELAY_MS, 250);
+
+        // Entering active app pill arms the 250ms timer without showing immediately.
+        assert_eq!(
+            hover.on_hover_enter(HIT_ACTIVE_APP, true),
+            TooltipAction::ArmDelay(250)
+        );
+        assert!(hover.is_delay_pending());
+        assert!(!hover.is_revealed());
+
+        // Re-entering same id while waiting is a no-op (never resets timer).
+        assert_eq!(hover.on_hover_enter(HIT_ACTIVE_APP, true), TooltipAction::None);
+
+        // Title updates before 250ms must NOT reveal tooltip early.
+        assert_eq!(hover.on_target_updated(true), TooltipAction::None);
+        assert!(!hover.is_revealed());
+
+        // Leaving before 250ms cancels timer and never reveals tooltip.
+        assert_eq!(
+            hover.on_hover_leave(HIT_ACTIVE_APP),
+            TooltipAction::CancelAndHide
+        );
+        assert!(!hover.is_delay_pending());
+        assert!(!hover.is_revealed());
+        assert_eq!(hover.hovered_hit(), None);
+
+        // Stale timer callback after leave does not show anything.
+        assert_eq!(hover.on_delay_timer_fired(true), TooltipAction::HideNow);
+        assert!(!hover.is_revealed());
+
+        // Hover again and let the 250ms timer fire -> tooltip reveals.
+        assert_eq!(
+            hover.on_hover_enter(HIT_ACTIVE_APP, true),
+            TooltipAction::ArmDelay(250)
+        );
+        assert_eq!(hover.on_delay_timer_fired(true), TooltipAction::ShowNow);
+        assert!(!hover.is_delay_pending());
+        assert!(hover.is_revealed());
+
+        // Title or theme update while revealed updates tooltip in place immediately.
+        assert_eq!(hover.on_target_updated(true), TooltipAction::ShowNow);
+
+        // When the active-app pill hides, tooltip closes immediately.
+        assert_eq!(
+            hover.on_pill_hidden(HIT_ACTIVE_APP),
+            TooltipAction::CancelAndHide
+        );
+        assert!(!hover.is_revealed());
+        assert_eq!(hover.hovered_hit(), None);
+
+        // Leaving after reveal also closes immediately.
+        assert_eq!(
+            hover.on_hover_enter(HIT_ACTIVE_APP, true),
+            TooltipAction::ArmDelay(250)
+        );
+        assert_eq!(hover.on_delay_timer_fired(true), TooltipAction::ShowNow);
+        assert_eq!(
+            hover.on_hover_leave(HIT_ACTIVE_APP),
+            TooltipAction::CancelAndHide
+        );
+        assert!(!hover.is_revealed());
+    }
+
+    #[test]
+    fn bar_clock_pill_resolves_jetbrains_mono_13px_in_directwrite() {
+        let gfx = Graphics::new().expect("Graphics::new failed");
+        let theme = Theme::from_config(&MarginConfig::default());
+        assert_eq!(theme.text.bar_clock.size, 13.0);
+        let layout = gfx
+            .fonts
+            .create_layout("14:28", theme.text.bar_clock, TextOptions::default(), 200.0, 28.0)
+            .unwrap();
+        let runs = crate::ui::fonts::inspect_resolved_runs(&layout).unwrap();
+        assert!(!runs.is_empty());
+        for run in &runs {
+            assert_eq!(run.family, "JetBrains Mono");
+            assert_eq!(run.weight, 400);
+        }
     }
 }

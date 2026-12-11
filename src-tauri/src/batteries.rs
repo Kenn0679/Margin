@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 use windows::core::{GUID, PCWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Get_DevNode_PropertyW, CM_Get_Device_ID_ListW, CM_Get_Device_ID_List_SizeW,
@@ -27,7 +27,6 @@ use windows::Win32::Devices::Properties::{
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 
 use crate::logger;
-use crate::widgets::WidgetId;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(45);
 const DEVICE_CHANGE_DEBOUNCE: Duration = Duration::from_millis(1500);
@@ -842,11 +841,7 @@ fn publish_and_emit(app: &AppHandle, payload: BatteriesPayload) {
         return;
     }
 
-    for label in crate::widgets::window_labels_for(WidgetId::Batteries) {
-        if let Err(e) = app.emit_to(&label, "batteries-updated", &payload) {
-            logger::warn(format!("batteries: emit_to('{label}') failed: {e}"));
-        }
-    }
+    crate::ui::widgets::notify_batteries_updated(app, payload);
 }
 
 fn sample_and_publish(app: &AppHandle) {
