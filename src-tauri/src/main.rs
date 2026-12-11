@@ -65,8 +65,19 @@ fn media_control(action: media::MediaAction, expected_source_app_id: Option<Stri
 }
 
 #[tauri::command]
-fn set_widgets_layout(width: f64, height: f64, cards: Vec<widgets::CardHitRect>) {
-    widgets::update_layout(width, height, cards);
+fn set_widget_layout(
+    widget: widgets::WidgetId,
+    width: f64,
+    height: f64,
+    radius: f64,
+    visible: bool,
+) {
+    widgets::update_widget_layout(widget, width, height, radius, visible);
+}
+
+#[tauri::command]
+fn start_widget_drag(widget: widgets::WidgetId, offset_x: f64, offset_y: f64) {
+    widgets::start_drag(widget, offset_x, offset_y);
 }
 
 fn main() {
@@ -94,7 +105,8 @@ fn main() {
             get_active_window,
             get_media_state,
             media_control,
-            set_widgets_layout
+            set_widget_layout,
+            start_widget_drag
         ])
         .setup(move |app| {
             active_window::init(app.handle().clone());
@@ -119,7 +131,7 @@ fn main() {
 
             guard::spawn();
             appbar::init(app.handle().clone(), island_hwnd);
-            widgets::init(app.handle().clone(), initial_cfg.widgets.enabled);
+            widgets::init(app.handle().clone(), initial_cfg.widgets.clone());
 
             tray::init(app.handle(), &initial_cfg);
             // A broken config must not remove the user's autostart entry.

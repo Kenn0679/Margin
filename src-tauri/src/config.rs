@@ -40,6 +40,7 @@ digits = "inter"          # inter | dot
 
 [widgets]
 enabled = true            # show desktop widgets on the primary monitor
+locked = false            # prevent dragging desktop widgets
 "##;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,14 +96,54 @@ pub struct MarginConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WidgetPosition {
+    pub monitor: String,
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WidgetsConfig {
     pub enabled: bool,
+    pub locked: bool,
+    pub clock: Option<WidgetPosition>,
+    pub now_playing: Option<WidgetPosition>,
 }
 
 impl Default for WidgetsConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: true,
+            locked: false,
+            clock: None,
+            now_playing: None,
+        }
+    }
+}
+
+impl WidgetsConfig {
+    pub fn position(&self, key: &str) -> Option<&WidgetPosition> {
+        match key {
+            "clock" => self.clock.as_ref(),
+            "now_playing" => self.now_playing.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn set_position(&mut self, key: &str, pos: Option<WidgetPosition>) -> bool {
+        match key {
+            "clock" => {
+                self.clock = pos;
+                true
+            }
+            "now_playing" => {
+                self.now_playing = pos;
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -226,6 +267,13 @@ struct PendingAck {
     widgets_ack_ms: Option<u128>,
 }
 
+const SELF_WRITE_SUPPRESS_WINDOW: Duration = Duration::from_secs(3);
+
+struct SelfWriteRecord {
+    content: String,
+    written_at: Instant,
+}
+
 pub struct ConfigState {
     pub current: MarginConfig,
     pub user_css: String,
@@ -234,6 +282,7 @@ pub struct ConfigState {
     pub primary_monitor: Option<String>,
     last_warned_removed: Vec<&'static str>,
     pending_ack: Option<PendingAck>,
+    last_self_write: Option<SelfWriteRecord>,
 }
 
 impl ConfigState {
@@ -246,6 +295,44 @@ impl ConfigState {
             primary_monitor: None,
             last_warned_removed: Vec::new(),
             pending_ack: None,
+            last_self_write: None,
+        }
+    }
+
+    fn record_self_write(&mut self, content: String, now: Instant) {
+        self.last_self_write = Some(SelfWriteRecord {
+            content,
+            written_at: now,
+        });
+    }
+
+    fn clear_self_write(&mut self) {
+        self.last_self_write = None;
+    }
+
+    /// Returns true when a watcher-triggered reload matches a recent self-write of `config.toml`
+    /// and `user.css` has not changed, preventing a self-reload loop.
+    fn should_suppress_self_reload(
+        &mut self,
+        raw_toml: &str,
+        user_css: &std::io::Result<String>,
+        now: Instant,
+    ) -> bool {
+        let Some(rec) = self.last_self_write.as_ref() else {
+            return false;
+        };
+        if now.saturating_duration_since(rec.written_at) > SELF_WRITE_SUPPRESS_WINDOW {
+            self.last_self_write = None;
+            return false;
+        }
+        if raw_toml != rec.content {
+            self.last_self_write = None;
+            return false;
+        }
+        match user_css {
+            Ok(css) => css == &self.user_css,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.user_css.is_empty(),
+            Err(_) => true,
         }
     }
 
@@ -310,9 +397,14 @@ impl ConfigState {
 }
 
 static STATE: OnceLock<Mutex<ConfigState>> = OnceLock::new();
+static CONFIG_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn state_lock() -> &'static Mutex<ConfigState> {
     STATE.get_or_init(|| Mutex::new(ConfigState::new()))
+}
+
+fn config_io_lock() -> &'static Mutex<()> {
+    CONFIG_IO_LOCK.get_or_init(|| Mutex::new(()))
 }
 
 pub fn config_dir() -> PathBuf {
@@ -391,7 +483,43 @@ pub fn parse_and_validate_with_warnings(
         }
     }
 
+    for (name, pos_opt) in [
+        ("clock", &cfg.widgets.clock),
+        ("now_playing", &cfg.widgets.now_playing),
+    ] {
+        if let Some(pos) = pos_opt {
+            validate_widget_position(name, pos)?;
+        }
+    }
+
     Ok((cfg, removed))
+}
+
+fn validate_widget_position(name: &str, pos: &WidgetPosition) -> Result<(), String> {
+    if pos.monitor.is_empty() || pos.monitor.trim() != pos.monitor {
+        return Err(format!(
+            "widgets.{name}.monitor must be a non-empty GDI device name without surrounding whitespace"
+        ));
+    }
+    if pos.monitor.contains('\\') || pos.monitor.chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "widgets.{name}.monitor must be the GDI device name without the \\\\.\\ prefix (got '{}')",
+            pos.monitor
+        ));
+    }
+    if !(0..=32_768).contains(&pos.x) {
+        return Err(format!(
+            "widgets.{name}.x must be in 0..=32768 (got {})",
+            pos.x
+        ));
+    }
+    if !(0..=32_768).contains(&pos.y) {
+        return Err(format!(
+            "widgets.{name}.y must be in 0..=32768 (got {})",
+            pos.y
+        ));
+    }
+    Ok(())
 }
 
 pub fn parse_and_validate(raw: &str) -> Result<MarginConfig, String> {
@@ -505,7 +633,22 @@ pub fn set_primary_monitor(name: Option<&str>) -> Option<ConfigPayload> {
 
 pub fn reload_now(app: &AppHandle) {
     let dir = config_dir();
-    reload_from_disk(app, &dir, Instant::now());
+    reload_from_disk(app, &dir, Instant::now(), false);
+}
+
+fn set_table_value_preserving_decor(
+    table: &mut dyn toml_edit::TableLike,
+    key: &str,
+    val: toml_edit::Value,
+) {
+    if let Some(toml_edit::Item::Value(existing)) = table.get_mut(key) {
+        let decor = existing.decor().clone();
+        let mut replacement = val;
+        *replacement.decor_mut() = decor;
+        *existing = replacement;
+    } else {
+        table.insert(key, toml_edit::Item::Value(val));
+    }
 }
 
 pub fn patch_toml_value(
@@ -536,17 +679,54 @@ pub fn patch_toml_value(
         table = table[*seg]
             .as_table_mut()
             .ok_or_else(|| format!("section [{section}] is not a table"))?;
+        if is_leaf {
+            table.set_implicit(false);
+        }
     }
 
-    let val: toml_edit::Value = value.into();
-    if let Some(toml_edit::Item::Value(existing)) = table.get_mut(key) {
-        let decor = existing.decor().clone();
-        let mut replacement = val;
-        *replacement.decor_mut() = decor;
-        *existing = replacement;
-    } else {
-        table[key] = toml_edit::Item::Value(val);
+    set_table_value_preserving_decor(table, key, value.into());
+
+    let updated = doc.to_string();
+    parse_and_validate(&updated)?;
+    Ok(updated)
+}
+
+/// Patches `[widgets.<widget_key>]` (`monitor`, `x`, `y`) in one atomic TOML edit while
+/// preserving the user's comments and formatting.
+pub fn patch_widget_position_toml(
+    raw: &str,
+    widget_key: &str,
+    pos: &WidgetPosition,
+) -> Result<String, String> {
+    validate_widget_position(widget_key, pos)?;
+
+    let mut doc = raw
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| format!("TOML edit parse error: {e}"))?;
+
+    let root = doc.as_table_mut();
+    if !root.contains_key("widgets") {
+        let mut widgets_tbl = toml_edit::Table::new();
+        widgets_tbl.set_implicit(true);
+        root["widgets"] = toml_edit::Item::Table(widgets_tbl);
     }
+
+    let widgets_tbl = root["widgets"]
+        .as_table_mut()
+        .ok_or_else(|| "section [widgets] is not a table".to_string())?;
+
+    if !widgets_tbl.contains_key(widget_key) {
+        widgets_tbl[widget_key] = toml_edit::Item::Table(toml_edit::Table::new());
+    }
+
+    let entry = widgets_tbl
+        .get_mut(widget_key)
+        .and_then(|item| item.as_table_like_mut())
+        .ok_or_else(|| format!("section [widgets.{widget_key}] is not a table"))?;
+
+    set_table_value_preserving_decor(entry, "monitor", pos.monitor.as_str().into());
+    set_table_value_preserving_decor(entry, "x", i64::from(pos.x).into());
+    set_table_value_preserving_decor(entry, "y", i64::from(pos.y).into());
 
     let updated = doc.to_string();
     parse_and_validate(&updated)?;
@@ -558,6 +738,8 @@ pub fn update_config_key(
     key: &str,
     value: impl Into<toml_edit::Value>,
 ) -> Result<(), String> {
+    let _io_guard = config_io_lock().lock().unwrap_or_else(|p| p.into_inner());
+
     // Do not overwrite config.toml while it currently has a validation error.
     {
         let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
@@ -572,7 +754,55 @@ pub fn update_config_key(
     parse_and_validate(&raw)?;
 
     let updated = patch_toml_value(&raw, section, key, value)?;
+    {
+        let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+        guard.clear_self_write();
+    }
     fs::write(&path, updated).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    Ok(())
+}
+
+/// Persists a single widget's position to `config.toml` while preserving user comments and
+/// formatting, refusing to overwrite a broken config, and suppressing the resulting file-watcher
+/// self-reload loop.
+pub fn save_widget_position(widget_key: &str, pos: &WidgetPosition) -> Result<(), String> {
+    let _io_guard = config_io_lock().lock().unwrap_or_else(|p| p.into_inner());
+
+    // Never overwrite config.toml while it currently has a validation error.
+    {
+        let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ref err) = guard.error {
+            return Err(format!("refusing to save widget position into invalid config.toml: {err}"));
+        }
+    }
+
+    let path = config_dir().join("config.toml");
+    let raw = read_file_with_retry(&path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    parse_and_validate(&raw)?;
+
+    let updated = patch_widget_position_toml(&raw, widget_key, pos)?;
+
+    // Record self-write BEFORE touching disk so the watcher recognizes it even if notified immediately.
+    {
+        let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ref err) = guard.error {
+            return Err(format!("refusing to save widget position into invalid config.toml: {err}"));
+        }
+        guard.record_self_write(updated.clone(), Instant::now());
+    }
+
+    if let Err(e) = fs::write(&path, &updated) {
+        let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+        guard.clear_self_write();
+        return Err(format!("failed to write {}: {e}", path.display()));
+    }
+
+    {
+        let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+        guard.current.widgets.set_position(widget_key, Some(pos.clone()));
+    }
+
     Ok(())
 }
 
@@ -590,7 +820,7 @@ pub fn ack_applied(window: &str, revision: u64) {
     if window == "island" {
         pending.island_ack_ms = Some(ack_ms);
     } else if window == "widgets" || window.starts_with("widgets-") {
-        pending.widgets_ack_ms = Some(ack_ms);
+        pending.widgets_ack_ms = Some(pending.widgets_ack_ms.map_or(ack_ms, |m| m.max(ack_ms)));
     } else {
         pending.max_bar_ack_ms = Some(pending.max_bar_ack_ms.map_or(ack_ms, |m| m.max(ack_ms)));
     }
@@ -635,7 +865,7 @@ fn is_relevant_event(event: &Event) -> bool {
     })
 }
 
-fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
+fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant, allow_suppress: bool) {
     let read_start = Instant::now();
     let config_path = dir.join("config.toml");
     let raw_toml = match read_file_with_retry(&config_path) {
@@ -645,11 +875,20 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
     let user_css = read_file_with_retry(&dir.join("user.css"));
     let read_ms = read_start.elapsed().as_millis();
 
+    if allow_suppress {
+        if let Ok(ref raw) = raw_toml {
+            let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+            if guard.should_suppress_self_reload(raw, &user_css, Instant::now()) {
+                return;
+            }
+        }
+    }
+
     let bar_labels = appbar::bar_labels();
-    let widgets_label_before = crate::widgets::window_label();
+    let widgets_labels_before = crate::widgets::window_labels();
 
     let parse_start = Instant::now();
-    let (payload, bar_changed, reload_ok, rev, emit_widgets_label) = {
+    let (payload, bar_changed, reload_ok, rev, emit_widgets_labels) = {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         guard.apply_user_css(user_css);
 
@@ -668,14 +907,14 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
             }
         };
 
-        let emit_widgets_label = if guard.current.widgets.enabled {
-            widgets_label_before
+        let emit_widgets_labels = if guard.current.widgets.enabled {
+            widgets_labels_before
         } else {
-            None
+            Vec::new()
         };
         let mut expected_windows: HashSet<String> = bar_labels.iter().cloned().collect();
         expected_windows.insert("island".to_string());
-        if let Some(ref label) = emit_widgets_label {
+        for label in &emit_widgets_labels {
             expected_windows.insert(label.clone());
         }
 
@@ -696,12 +935,12 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
             widgets_ack_ms: None,
         });
 
-        (guard.payload(), bar_changed, reload_ok, rev, emit_widgets_label)
+        (guard.payload(), bar_changed, reload_ok, rev, emit_widgets_labels)
     };
 
     if reload_ok {
         crate::autostart::apply(payload.config.general.autostart);
-        crate::widgets::set_enabled(payload.config.widgets.enabled);
+        crate::widgets::apply_config(&payload.config.widgets);
     }
 
     let emit_start = Instant::now();
@@ -725,7 +964,7 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
     if let Err(e) = app.emit_to("island", "config-updated", &payload) {
         logger::warn(format!("config reload: emit_to('island') failed: {e}"));
     }
-    if let Some(ref label) = emit_widgets_label {
+    for label in &emit_widgets_labels {
         if let Err(e) = app.emit_to(label, "config-updated", &payload) {
             logger::warn(format!("config reload: emit_to('{label}') failed: {e}"));
         }
@@ -802,7 +1041,7 @@ pub fn start_watcher(app: AppHandle) {
                     }
                 }
 
-                reload_from_disk(&app, &dir, first);
+                reload_from_disk(&app, &dir, first, true);
             }
         })
         .ok();
@@ -1410,5 +1649,216 @@ mod tests {
             .is_err());
         assert!(state.current.widgets.enabled);
         assert!(state.error.is_some());
+    }
+
+    #[test]
+    fn widgets_locked_and_positions_parse_validate_and_reject_invalid() {
+        assert!(DEFAULT_CONFIG_TOML.contains("locked = false"));
+
+        // Defaults: locked = false, missing positions = None.
+        let empty = parse_and_validate("").expect("empty config");
+        assert!(!empty.widgets.locked);
+        assert!(empty.widgets.clock.is_none());
+        assert!(empty.widgets.now_playing.is_none());
+
+        let valid = parse_and_validate(
+            r#"
+            [widgets]
+            enabled = true
+            locked = true
+
+            [widgets.clock]
+            monitor = "DISPLAY1"
+            x = 824
+            y = 120
+
+            [widgets.now_playing]
+            monitor = "DISPLAY2"
+            x = 0
+            y = 272
+            "#,
+        )
+        .expect("valid widget positions should parse");
+        assert!(valid.widgets.locked);
+        assert_eq!(
+            valid.widgets.clock,
+            Some(WidgetPosition {
+                monitor: "DISPLAY1".to_string(),
+                x: 824,
+                y: 120,
+            })
+        );
+        assert_eq!(
+            valid.widgets.now_playing,
+            Some(WidgetPosition {
+                monitor: "DISPLAY2".to_string(),
+                x: 0,
+                y: 272,
+            })
+        );
+
+        // Invalid values and partial / unknown tables must be rejected.
+        for bad in [
+            "[widgets]\nlocked = \"true\"\n",
+            "[widgets]\nlocked = 1\n",
+            "[widgets.clock]\nmonitor = \"DISPLAY1\"\nx = 100\n",
+            "[widgets.clock]\nmonitor = \"\"\nx = 10\ny = 20\n",
+            "[widgets.clock]\nmonitor = \" DISPLAY1\"\nx = 10\ny = 20\n",
+            "[widgets.clock]\nmonitor = \"\\\\\\\\.\\\\DISPLAY1\"\nx = 10\ny = 20\n",
+            "[widgets.clock]\nmonitor = \"DISPLAY1\"\nx = -1\ny = 20\n",
+            "[widgets.clock]\nmonitor = \"DISPLAY1\"\nx = 10\ny = -5\n",
+            "[widgets.clock]\nmonitor = \"DISPLAY1\"\nx = 10.5\ny = 20\n",
+            "[widgets.clock]\nmonitor = \"DISPLAY1\"\nx = 99999\ny = 20\n",
+            "[widgets.clock]\nmonitor = \"DISPLAY1\"\nx = 10\ny = 20\nextra = 1\n",
+            "[widgets.now_playing]\nmonitor = \"DISPLAY1\"\nx = \"10\"\ny = 20\n",
+            "[widgets.weather]\nmonitor = \"DISPLAY1\"\nx = 10\ny = 20\n",
+        ] {
+            assert!(
+                parse_and_validate(bad).is_err(),
+                "expected invalid widget config to be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn broken_config_preserves_saved_widget_positions() {
+        let mut state = ConfigState::new();
+        assert!(state
+            .apply_toml(
+                r#"
+                [widgets]
+                locked = false
+                [widgets.clock]
+                monitor = "DISPLAY1"
+                x = 400
+                y = 120
+                "#,
+            )
+            .is_ok());
+
+        // Broken reload must keep saved position and record error.
+        assert!(state
+            .apply_toml(
+                r#"
+                [widgets.clock]
+                monitor = "DISPLAY2"
+                x = -50
+                y = 10
+                "#,
+            )
+            .is_err());
+        assert_eq!(
+            state.current.widgets.clock,
+            Some(WidgetPosition {
+                monitor: "DISPLAY1".to_string(),
+                x: 400,
+                y: 120,
+            })
+        );
+        assert!(state.error.is_some());
+    }
+
+    #[test]
+    fn patch_widget_position_preserves_comments_and_formatting_and_handles_missing_sections() {
+        let pos1 = WidgetPosition {
+            monitor: "DISPLAY1".to_string(),
+            x: 824,
+            y: 120,
+        };
+        let patched = patch_widget_position_toml(DEFAULT_CONFIG_TOML, "clock", &pos1)
+            .expect("patching clock position into default config should succeed");
+        assert!(patched.contains("# Margin configuration"));
+        assert!(patched.contains("# show desktop widgets on the primary monitor"));
+        assert!(patched.contains("[widgets.clock]"));
+        let parsed = parse_and_validate(&patched).expect("patched default config valid");
+        assert_eq!(parsed.widgets.clock, Some(pos1.clone()));
+        assert!(parsed.widgets.now_playing.is_none());
+
+        // Updating an existing [widgets.clock] keeps inline comments on every key.
+        let with_comments = "# Header\n[widgets.clock]\nmonitor = \"DISPLAY1\" # main screen\nx = 10 # left\ny = 20 # top\n";
+        let pos2 = WidgetPosition {
+            monitor: "DISPLAY2".to_string(),
+            x: 500,
+            y: 300,
+        };
+        let updated = patch_widget_position_toml(with_comments, "clock", &pos2)
+            .expect("updating existing clock section should succeed");
+        assert!(updated.contains("# Header"));
+        assert!(updated.contains("# main screen"));
+        assert!(updated.contains("# left"));
+        assert!(updated.contains("# top"));
+        let parsed2 = parse_and_validate(&updated).expect("updated config valid");
+        assert_eq!(parsed2.widgets.clock, Some(pos2));
+
+        // Patching widgets.locked into a file that only had [widgets.clock] must emit [widgets].
+        let locked_added = patch_toml_value(&updated, "widgets", "locked", true)
+            .expect("adding locked to implicit [widgets] should succeed");
+        let parsed3 = parse_and_validate(&locked_added).expect("locked config valid");
+        assert!(parsed3.widgets.locked);
+        assert_eq!(
+            parsed3.widgets.clock,
+            Some(WidgetPosition {
+                monitor: "DISPLAY2".to_string(),
+                x: 500,
+                y: 300,
+            })
+        );
+
+        // Missing [widgets] section entirely creates [widgets.now_playing] cleanly.
+        let minimal = "# user file\n[appearance]\nmode = \"light\"\n";
+        let np_pos = WidgetPosition {
+            monitor: "DISPLAY1".to_string(),
+            x: 16,
+            y: 280,
+        };
+        let with_np = patch_widget_position_toml(minimal, "now_playing", &np_pos)
+            .expect("adding now_playing to minimal config should succeed");
+        assert!(with_np.contains("# user file"));
+        assert!(with_np.contains("[widgets.now_playing]"));
+        let parsed_np = parse_and_validate(&with_np).expect("valid");
+        assert_eq!(parsed_np.widgets.now_playing, Some(np_pos));
+    }
+
+    #[test]
+    fn self_reload_suppression_skips_own_write_but_allows_external_edits_and_css_changes() {
+        use std::io::{Error, ErrorKind};
+
+        let mut state = ConfigState::new();
+        let now = Instant::now();
+        let written = "[widgets.clock]\nmonitor = \"DISPLAY1\"\nx = 100\ny = 200\n";
+        state.record_self_write(written.to_string(), now);
+
+        let no_css: std::io::Result<String> = Err(Error::from(ErrorKind::NotFound));
+        // Matching content within window and unchanged CSS -> suppressed.
+        assert!(state.should_suppress_self_reload(written, &no_css, now + Duration::from_millis(200)));
+        // Duplicate OS notification within window -> still suppressed.
+        assert!(state.should_suppress_self_reload(written, &no_css, now + Duration::from_millis(400)));
+        // user.css changed -> do NOT suppress!
+        assert!(!state.should_suppress_self_reload(
+            written,
+            &Ok(".bar { color: red; }".to_string()),
+            now + Duration::from_millis(500)
+        ));
+        // External edit to config.toml -> do NOT suppress, and clears record.
+        let external = "[widgets.clock]\nmonitor = \"DISPLAY1\"\nx = 500\ny = 200\n";
+        assert!(!state.should_suppress_self_reload(
+            external,
+            &no_css,
+            now + Duration::from_millis(600)
+        ));
+        // Even reverting back to old text after record was cleared will reload.
+        assert!(!state.should_suppress_self_reload(
+            written,
+            &no_css,
+            now + Duration::from_millis(700)
+        ));
+
+        // Expired window -> do NOT suppress.
+        state.record_self_write(written.to_string(), now);
+        assert!(!state.should_suppress_self_reload(
+            written,
+            &no_css,
+            now + SELF_WRITE_SUPPRESS_WINDOW + Duration::from_millis(1)
+        ));
     }
 }

@@ -18,8 +18,14 @@ import {
 import { useMediaSession } from "./modules/useMediaSession";
 
 type AppView = "island" | "widgets" | "bar";
+type WidgetKind = "clock" | "now_playing";
 
-function getViewParams(): { view: AppView; monitorName: string | null; windowLabel: string } {
+function getViewParams(): {
+  view: AppView;
+  monitorName: string | null;
+  windowLabel: string;
+  widgetKind: WidgetKind;
+} {
   const params = new URLSearchParams(window.location.search);
   const rawView = params.get("view");
   const view: AppView =
@@ -27,7 +33,8 @@ function getViewParams(): { view: AppView; monitorName: string | null; windowLab
   const monitorName = params.get("monitor");
   const defaultLabel = view === "island" ? "island" : view === "widgets" ? "widgets" : "bar";
   const windowLabel = params.get("label") || defaultLabel;
-  return { view, monitorName, windowLabel };
+  const widgetKind: WidgetKind = params.get("widget") === "now_playing" ? "now_playing" : "clock";
+  return { view, monitorName, windowLabel, widgetKind };
 }
 
 function IslandView() {
@@ -318,9 +325,171 @@ function IslandView() {
   );
 }
 
-function WidgetsView({ windowLabel }: { windowLabel: string }) {
-  const { revision } = useMarginConfig(windowLabel, null);
+function isEventInsideButton(e: React.MouseEvent<HTMLElement>): boolean {
+  const target = e.target as Element | null;
+  if (target?.closest("button")) {
+    return true;
+  }
+  const buttons = e.currentTarget.querySelectorAll("button");
+  for (const btn of buttons) {
+    const r = btn.getBoundingClientRect();
+    if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function useWidgetWindow({
+  windowLabel,
+  widgetId,
+  cardRef,
+  visible,
+}: {
+  windowLabel: string;
+  widgetId: WidgetKind;
+  cardRef: React.RefObject<HTMLElement | null>;
+  visible: boolean;
+}) {
+  const { config, revision } = useMarginConfig(windowLabel, null);
+  const locked = config?.widgets.locked ?? false;
+  const lastLayoutKeyRef = useRef<string>("");
+
+  const reportLayout = useCallback(() => {
+    if (!visible) {
+      const key = "hidden";
+      if (lastLayoutKeyRef.current === key) {
+        return;
+      }
+      lastLayoutKeyRef.current = key;
+      void invoke("set_widget_layout", {
+        widget: widgetId,
+        width: 320,
+        height: 180,
+        radius: 20,
+        visible: false,
+      }).catch((err) => {
+        console.error("set_widget_layout failed:", err);
+      });
+      return;
+    }
+
+    const cardEl = cardRef.current;
+    if (!cardEl) {
+      return;
+    }
+    const r = cardEl.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) {
+      return;
+    }
+
+    const width = Math.ceil(r.width);
+    const height = Math.ceil(r.height);
+    const key = `visible:${width}x${height}`;
+    if (lastLayoutKeyRef.current === key) {
+      return;
+    }
+    lastLayoutKeyRef.current = key;
+
+    void invoke("set_widget_layout", {
+      widget: widgetId,
+      width,
+      height,
+      radius: 20,
+      visible: true,
+    }).catch((err) => {
+      console.error("set_widget_layout failed:", err);
+    });
+  }, [cardRef, visible, widgetId]);
+
+  useLayoutEffect(() => {
+    reportLayout();
+  }, [reportLayout, revision]);
+
+  useEffect(() => {
+    if (!visible) {
+      return;
+    }
+    const cardEl = cardRef.current;
+    if (!cardEl) {
+      return;
+    }
+
+    const observer = new ResizeObserver(() => {
+      reportLayout();
+    });
+    observer.observe(cardEl);
+
+    let disposed = false;
+    if (document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (!disposed) {
+          reportLayout();
+        }
+      });
+    }
+
+    return () => {
+      disposed = true;
+      observer.disconnect();
+    };
+  }, [cardRef, reportLayout, visible]);
+
+  const preventFocusSteal = useCallback((e: React.MouseEvent) => {
+    e.preventDefault();
+  }, []);
+
+  const handleCardMouseDown = useCallback(
+    (e: React.MouseEvent<HTMLElement>) => {
+      e.preventDefault();
+      if (locked || e.button !== 0 || isEventInsideButton(e)) {
+        return;
+      }
+      const rect = e.currentTarget.getBoundingClientRect();
+      void invoke("start_widget_drag", {
+        widget: widgetId,
+        offsetX: e.clientX - rect.left,
+        offsetY: e.clientY - rect.top,
+      }).catch((err) => {
+        console.error("start_widget_drag failed:", err);
+      });
+    },
+    [locked, widgetId],
+  );
+
+  return { locked, preventFocusSteal, handleCardMouseDown };
+}
+
+function ClockWidgetView({ windowLabel }: { windowLabel: string }) {
   const { time, date } = useWidgetClock();
+  const cardRef = useRef<HTMLElement | null>(null);
+  const { locked, preventFocusSteal, handleCardMouseDown } = useWidgetWindow({
+    windowLabel,
+    widgetId: "clock",
+    cardRef,
+    visible: true,
+  });
+
+  return (
+    <main className="widgets-stage" onMouseDown={preventFocusSteal}>
+      <section
+        className="widget-card widget-clock"
+        ref={cardRef}
+        data-draggable={!locked ? "true" : undefined}
+        aria-label={`${time}, ${date}`}
+        onMouseDown={handleCardMouseDown}
+      >
+        <div className="widget-clock-time">{time}</div>
+        <div className="widget-clock-date">
+          <span className="widget-clock-dot" aria-hidden="true" />
+          <span className="widget-clock-date-text">{date}</span>
+        </div>
+      </section>
+    </main>
+  );
+}
+
+function NowPlayingWidgetView({ windowLabel }: { windowLabel: string }) {
   const {
     effectiveState,
     media,
@@ -330,14 +499,17 @@ function WidgetsView({ windowLabel }: { windowLabel: string }) {
   } = useMediaSession();
 
   const [displayPositionMs, setDisplayPositionMs] = useState(0);
-
-  const stackRef = useRef<HTMLDivElement | null>(null);
-  const clockCardRef = useRef<HTMLElement | null>(null);
-  const mediaCardRef = useRef<HTMLElement | null>(null);
-  const lastLayoutKeyRef = useRef<string>("");
+  const cardRef = useRef<HTMLElement | null>(null);
 
   const showMedia = media.status !== "idle";
   const syncedAtMs = effectiveState.positionSyncedAtMs;
+
+  const { locked, preventFocusSteal, handleCardMouseDown } = useWidgetWindow({
+    windowLabel,
+    widgetId: "now_playing",
+    cardRef,
+    visible: showMedia,
+  });
 
   // Update progress on whole-second boundaries only while playing (no 60fps animation loop).
   useEffect(() => {
@@ -387,85 +559,6 @@ function WidgetsView({ windowLabel }: { windowLabel: string }) {
     };
   }, [showMedia, media, syncedAtMs]);
 
-  const reportLayout = useCallback(() => {
-    const stackEl = stackRef.current;
-    const clockEl = clockCardRef.current;
-    if (!stackEl || !clockEl) {
-      return;
-    }
-
-    const stackRect = stackEl.getBoundingClientRect();
-    if (stackRect.width <= 0 || stackRect.height <= 0) {
-      return;
-    }
-
-    const cards: { x: number; y: number; width: number; height: number; radius: number }[] = [];
-    for (const el of [clockEl, mediaCardRef.current]) {
-      if (!el) continue;
-      const r = el.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0) {
-        cards.push({
-          x: Math.round((r.left - stackRect.left) * 10) / 10,
-          y: Math.round((r.top - stackRect.top) * 10) / 10,
-          width: Math.round(r.width * 10) / 10,
-          height: Math.round(r.height * 10) / 10,
-          radius: 20,
-        });
-      }
-    }
-    if (cards.length === 0) {
-      return;
-    }
-
-    const width = Math.ceil(stackRect.width);
-    const height = Math.ceil(stackRect.height);
-    const key = `${width}x${height}:${cards
-      .map((c) => `${c.x},${c.y},${c.width},${c.height}`)
-      .join("|")}`;
-    if (lastLayoutKeyRef.current === key) {
-      return;
-    }
-    lastLayoutKeyRef.current = key;
-
-    void invoke("set_widgets_layout", { width, height, cards }).catch((err) => {
-      console.error("set_widgets_layout failed:", err);
-    });
-  }, []);
-
-  useLayoutEffect(() => {
-    reportLayout();
-  }, [reportLayout, showMedia, revision]);
-
-  useEffect(() => {
-    const stackEl = stackRef.current;
-    if (!stackEl) {
-      return;
-    }
-
-    const observer = new ResizeObserver(() => {
-      reportLayout();
-    });
-    observer.observe(stackEl);
-
-    let disposed = false;
-    if (document.fonts?.ready) {
-      void document.fonts.ready.then(() => {
-        if (!disposed) {
-          reportLayout();
-        }
-      });
-    }
-
-    return () => {
-      disposed = true;
-      observer.disconnect();
-    };
-  }, [reportLayout]);
-
-  const preventFocusSteal = useCallback((e: React.MouseEvent) => {
-    e.preventDefault();
-  }, []);
-
   const displayTitle = formatMediaTitle(media);
   const subtitle = showMedia ? formatMediaSubtitle(media.artist, media.app_name) : "";
   const isPlaying = media.status === "playing";
@@ -478,114 +571,118 @@ function WidgetsView({ windowLabel }: { windowLabel: string }) {
 
   return (
     <main className="widgets-stage" onMouseDown={preventFocusSteal}>
-      <div className="widgets-stack" ref={stackRef}>
+      {showMedia && (
         <section
-          className="widget-card widget-clock"
-          ref={clockCardRef}
-          aria-label={`${time}, ${date}`}
+          className="widget-card widget-media"
+          ref={cardRef}
+          data-draggable={!locked ? "true" : undefined}
+          aria-label={`${displayTitle}${subtitle ? ` — ${subtitle}` : ""}`}
+          onMouseDown={handleCardMouseDown}
         >
-          <div className="widget-clock-time">{time}</div>
-          <div className="widget-clock-date">
-            <span className="widget-clock-dot" aria-hidden="true" />
-            <span className="widget-clock-date-text">{date}</span>
+          <div className="widget-media-head">
+            <span className="widget-media-art" aria-hidden="true">
+              {safeCoverArt && (
+                <img
+                  className="widget-media-art-img"
+                  src={safeCoverArt}
+                  alt=""
+                  draggable={false}
+                  onError={() => markArtBroken(safeCoverArt)}
+                />
+              )}
+            </span>
+            <div className="widget-media-meta">
+              <strong className="widget-media-title" title={displayTitle}>
+                {displayTitle}
+              </strong>
+              {subtitle && (
+                <small className="widget-media-sub" title={subtitle}>
+                  {subtitle}
+                </small>
+              )}
+            </div>
+          </div>
+
+          <div className="widget-media-bar">
+            <span>{elapsedText}</span>
+            <div className="widget-media-track" aria-hidden="true">
+              <span style={{ width: `${progressPct}%` }} />
+            </div>
+            <span>{totalText}</span>
+          </div>
+
+          <div className="widget-media-ctl">
+            <button
+              type="button"
+              aria-label="Previous"
+              disabled={!media.controls.can_previous}
+              onMouseDown={preventFocusSteal}
+              onClick={() => sendControl("previous")}
+            >
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                <path d="M2 3h2v10H2zM14 3v10L5 8z" />
+              </svg>
+            </button>
+
+            <button
+              type="button"
+              aria-label={isPlaying ? "Pause" : "Play"}
+              disabled={!media.controls.can_play_pause}
+              onMouseDown={preventFocusSteal}
+              onClick={() => sendControl("play_pause")}
+            >
+              {isPlaying ? (
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                  <path d="M4 3h3v10H4zM9 3h3v10H9z" />
+                </svg>
+              ) : (
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                  <path d="M4 3v10l9-5z" />
+                </svg>
+              )}
+            </button>
+
+            <button
+              type="button"
+              aria-label="Next"
+              disabled={!media.controls.can_next}
+              onMouseDown={preventFocusSteal}
+              onClick={() => sendControl("next")}
+            >
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                <path d="M12 3h2v10h-2zM2 3v10l9-5z" />
+              </svg>
+            </button>
           </div>
         </section>
-
-        {showMedia && (
-          <section
-            className="widget-card widget-media"
-            ref={mediaCardRef}
-            aria-label={`${displayTitle}${subtitle ? ` — ${subtitle}` : ""}`}
-          >
-            <div className="widget-media-head">
-              <span className="widget-media-art" aria-hidden="true">
-                {safeCoverArt && (
-                  <img
-                    className="widget-media-art-img"
-                    src={safeCoverArt}
-                    alt=""
-                    draggable={false}
-                    onError={() => markArtBroken(safeCoverArt)}
-                  />
-                )}
-              </span>
-              <div className="widget-media-meta">
-                <strong className="widget-media-title" title={displayTitle}>
-                  {displayTitle}
-                </strong>
-                {subtitle && (
-                  <small className="widget-media-sub" title={subtitle}>
-                    {subtitle}
-                  </small>
-                )}
-              </div>
-            </div>
-
-            <div className="widget-media-bar">
-              <span>{elapsedText}</span>
-              <div className="widget-media-track" aria-hidden="true">
-                <span style={{ width: `${progressPct}%` }} />
-              </div>
-              <span>{totalText}</span>
-            </div>
-
-            <div className="widget-media-ctl">
-              <button
-                type="button"
-                aria-label="Previous"
-                disabled={!media.controls.can_previous}
-                onMouseDown={preventFocusSteal}
-                onClick={() => sendControl("previous")}
-              >
-                <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-                  <path d="M2 3h2v10H2zM14 3v10L5 8z" />
-                </svg>
-              </button>
-
-              <button
-                type="button"
-                aria-label={isPlaying ? "Pause" : "Play"}
-                disabled={!media.controls.can_play_pause}
-                onMouseDown={preventFocusSteal}
-                onClick={() => sendControl("play_pause")}
-              >
-                {isPlaying ? (
-                  <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-                    <path d="M4 3h3v10H4zM9 3h3v10H9z" />
-                  </svg>
-                ) : (
-                  <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-                    <path d="M4 3v10l9-5z" />
-                  </svg>
-                )}
-              </button>
-
-              <button
-                type="button"
-                aria-label="Next"
-                disabled={!media.controls.can_next}
-                onMouseDown={preventFocusSteal}
-                onClick={() => sendControl("next")}
-              >
-                <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-                  <path d="M12 3h2v10h-2zM2 3v10l9-5z" />
-                </svg>
-              </button>
-            </div>
-          </section>
-        )}
-      </div>
+      )}
     </main>
   );
 }
 
+function WidgetsView({
+  windowLabel,
+  widgetKind,
+}: {
+  windowLabel: string;
+  widgetKind: WidgetKind;
+}) {
+  switch (widgetKind) {
+    case "now_playing":
+      return <NowPlayingWidgetView windowLabel={windowLabel} />;
+    case "clock":
+    default:
+      return <ClockWidgetView windowLabel={windowLabel} />;
+  }
+}
+
 export default function App() {
-  const { view, monitorName, windowLabel } = getViewParams();
+  const { view, monitorName, windowLabel, widgetKind } = getViewParams();
   if (view === "island") {
     return <IslandView />;
   }
   if (view === "widgets") {
-    return <WidgetsView windowLabel={windowLabel} />;
+    return <WidgetsView windowLabel={windowLabel} widgetKind={widgetKind} />;
   }
 
   return <BarView windowLabel={windowLabel} monitorName={monitorName} />;

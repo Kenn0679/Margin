@@ -1233,8 +1233,8 @@ fn reposition_bar_inner(hwnd: HWND, force: bool) -> Result<(), String> {
 
     if is_primary {
         crate::island::reposition();
-        crate::widgets::on_display_or_workarea_changed();
     }
+    crate::widgets::on_display_or_workarea_changed();
 
     logger::info(format!(
         "AppBar positioned: monitor={} primary={} edge={} rect=({}, {}, {}, {}) size={}x{} dpi={} bounds=({}, {}, {}, {})",
@@ -1689,8 +1689,7 @@ fn snapshot_bars_for_fullscreen() -> (Vec<BarFullscreenSnapshot>, HashSet<isize>
     if host != 0 {
         own.insert(host);
     }
-    let widgets_hwnd = crate::widgets::hwnd_raw();
-    if widgets_hwnd != 0 {
+    for widgets_hwnd in crate::widgets::all_hwnds() {
         own.insert(widgets_hwnd);
     }
     let snaps = map

@@ -11,6 +11,12 @@ export interface MonitorBarOverride {
   edge?: BarEdge;
 }
 
+export interface WidgetPositionConfig {
+  monitor: string;
+  x: number;
+  y: number;
+}
+
 export interface MarginConfig {
   general: {
     autostart: boolean;
@@ -35,6 +41,9 @@ export interface MarginConfig {
   };
   widgets: {
     enabled: boolean;
+    locked: boolean;
+    clock?: WidgetPositionConfig | null;
+    now_playing?: WidgetPositionConfig | null;
   };
 }
 

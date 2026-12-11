@@ -23,6 +23,7 @@ struct TrayHandles {
     digits_inter: CheckMenuItem<Wry>,
     digits_dot: CheckMenuItem<Wry>,
     widgets_enabled: CheckMenuItem<Wry>,
+    widgets_locked: CheckMenuItem<Wry>,
     autostart: CheckMenuItem<Wry>,
 }
 
@@ -164,6 +165,21 @@ pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
         }
     };
 
+    let widgets_locked = match CheckMenuItem::with_id(
+        app,
+        "widgets_locked",
+        "Lock widget positions",
+        true,
+        initial_cfg.widgets.locked,
+        None::<&str>,
+    ) {
+        Ok(i) => i,
+        Err(e) => {
+            logger::error(format!("tray: failed to create widgets_locked item: {e}"));
+            return;
+        }
+    };
+
     let autostart = match CheckMenuItem::with_id(
         app,
         "autostart",
@@ -203,6 +219,7 @@ pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
                 &mode_sub,
                 &digits_sub,
                 &widgets_enabled,
+                &widgets_locked,
                 &autostart,
                 &open_config,
                 &open_user_css,
@@ -243,6 +260,7 @@ pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
                 digits_inter,
                 digits_dot,
                 widgets_enabled,
+                widgets_locked,
                 autostart,
             }));
             logger::info("System tray icon initialized");
@@ -282,6 +300,7 @@ pub fn sync_with_config(cfg: &MarginConfig) {
     let _ = handles
         .widgets_enabled
         .set_checked(cfg.widgets.enabled);
+    let _ = handles.widgets_locked.set_checked(cfg.widgets.locked);
     let _ = handles.autostart.set_checked(cfg.general.autostart);
 
     let _ = handles.tray.set_tooltip(Some(tooltip_for(cfg)));
@@ -311,6 +330,10 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
         "widgets_enabled" => {
             let next = !config::current_payload().config.widgets.enabled;
             apply_config_edit("widgets", "enabled", next);
+        }
+        "widgets_locked" => {
+            let next = !config::current_payload().config.widgets.locked;
+            apply_config_edit("widgets", "locked", next);
         }
         "autostart" => {
             let next = !config::current_payload().config.general.autostart;

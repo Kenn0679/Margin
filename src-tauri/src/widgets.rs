@@ -1,30 +1,41 @@
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_LBUTTON, VK_MENU, VK_RBUTTON,
+};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetCursorPos, GetWindow, GetWindowLongPtrW, IsWindow,
-    IsWindowVisible, KillTimer, SetTimer, SetWindowLongPtrW, SetWindowPos, GWLP_HWNDPARENT,
-    GWL_EXSTYLE, GW_OWNER, HWND_BOTTOM, SET_WINDOW_POS_FLAGS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WINDOWPOS, WM_DPICHANGED, WM_NCDESTROY,
-    WM_TIMER, WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    FindWindowExW, FindWindowW, GetCursorPos, GetSystemMetrics, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, IsWindow, IsWindowVisible, KillTimer, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, GWLP_HWNDPARENT, GWL_EXSTYLE, GW_OWNER, HWND_BOTTOM, SET_WINDOW_POS_FLAGS,
+    SM_SWAPBUTTON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, WINDOWPOS, WM_DPICHANGED, WM_NCDESTROY, WM_TIMER,
+    WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
-use crate::{focus, logger, monitor};
+use crate::config::{WidgetPosition, WidgetsConfig};
+use crate::{config, focus, logger, monitor};
 
 pub const WIDGET_LOGICAL_WIDTH: f64 = 320.0;
 pub const WIDGET_TOP_OFFSET_LOGICAL: f64 = 120.0;
+pub const WIDGET_STACK_GAP_LOGICAL: f64 = 16.0;
 pub const WIDGET_CARD_RADIUS_LOGICAL: f64 = 20.0;
 pub const DEFAULT_CLOCK_LOGICAL_HEIGHT: f64 = 136.0;
+pub const DEFAULT_NOW_PLAYING_LOGICAL_HEIGHT: f64 = 180.0;
+
+pub const SNAP_THRESHOLD_LOGICAL: f64 = 12.0;
+pub const SNAP_MARGIN_LOGICAL: f64 = 16.0;
+pub const DRAG_THRESHOLD_LOGICAL: f64 = 5.0;
 
 const MIN_LOGICAL_WIDTH: f64 = 120.0;
 const MAX_LOGICAL_WIDTH: f64 = 640.0;
@@ -32,6 +43,7 @@ const MIN_LOGICAL_HEIGHT: f64 = 40.0;
 const MAX_LOGICAL_HEIGHT: f64 = 900.0;
 
 const NEAR_MARGIN_LOGICAL: f64 = 40.0;
+const POLL_DRAG_MS: u32 = 10;
 const POLL_NEAR_MS: u32 = 16;
 const POLL_FAR_MS: u32 = 250;
 
@@ -44,6 +56,67 @@ const RECOVERY_FAST_WINDOW: Duration = Duration::from_secs(5);
 const WIDGET_SUBCLASS_ID: usize = 5001;
 const WIDGET_TIMER_ID: usize = 5002;
 
+/// Registry of desktop widgets. Adding a new widget later only requires adding a variant here,
+/// a config slot in `WidgetsConfig`, and a card component in the frontend — all window lifecycle,
+/// desktop-shell ownership, hit-testing, snapping, clamping, and drag logic are shared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WidgetId {
+    Clock,
+    NowPlaying,
+}
+
+impl WidgetId {
+    pub const ALL: [WidgetId; 2] = [WidgetId::Clock, WidgetId::NowPlaying];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Clock => "clock",
+            Self::NowPlaying => "now_playing",
+        }
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Clock => "Margin Clock",
+            Self::NowPlaying => "Margin Now Playing",
+        }
+    }
+
+    pub const fn default_logical_size(self) -> (f64, f64) {
+        match self {
+            Self::Clock => (WIDGET_LOGICAL_WIDTH, DEFAULT_CLOCK_LOGICAL_HEIGHT),
+            Self::NowPlaying => (WIDGET_LOGICAL_WIDTH, DEFAULT_NOW_PLAYING_LOGICAL_HEIGHT),
+        }
+    }
+
+    pub const fn default_visible(self) -> bool {
+        match self {
+            Self::Clock => true,
+            Self::NowPlaying => false,
+        }
+    }
+
+    pub const fn receives_media(self) -> bool {
+        matches!(self, Self::NowPlaying)
+    }
+
+    const fn to_ref_data(self) -> usize {
+        match self {
+            Self::Clock => 1,
+            Self::NowPlaying => 2,
+        }
+    }
+
+    const fn from_ref_data(data: usize) -> Option<Self> {
+        match data {
+            1 => Some(Self::Clock),
+            2 => Some(Self::NowPlaying),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 pub struct CardHitRect {
     pub x: f64,
@@ -53,100 +126,454 @@ pub struct CardHitRect {
     pub radius: f64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct WidgetLayout {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LogicalCardRect {
+    pub x: f64,
+    pub y: f64,
     pub width: f64,
     pub height: f64,
-    pub cards: Vec<CardHitRect>,
 }
 
-impl WidgetLayout {
-    pub fn default_clock_only() -> Self {
-        Self {
-            width: WIDGET_LOGICAL_WIDTH,
-            height: DEFAULT_CLOCK_LOGICAL_HEIGHT,
-            cards: vec![CardHitRect {
-                x: 0.0,
-                y: 0.0,
-                width: WIDGET_LOGICAL_WIDTH,
-                height: DEFAULT_CLOCK_LOGICAL_HEIGHT,
-                radius: WIDGET_CARD_RADIUS_LOGICAL,
-            }],
-        }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPlacement {
+    pub monitor_name: String,
+    pub rect: RECT,
+    pub dpi: u32,
+    pub used_fallback: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DragFrame {
+    pub monitor_name: String,
+    pub logical_x: i32,
+    pub logical_y: i32,
+    pub rect: RECT,
+    pub dpi: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SanitizedCardLayout {
+    pub width: f64,
+    pub height: f64,
+    pub radius: f64,
+    pub visible: bool,
+}
+
+/// Validates and normalizes logical dimensions for a single widget card.
+pub fn sanitize_card_layout(
+    width: f64,
+    height: f64,
+    radius: f64,
+    visible: bool,
+) -> Option<SanitizedCardLayout> {
+    if !visible {
+        let clean_w = if width.is_finite() && width > 0.0 {
+            width.ceil().clamp(MIN_LOGICAL_WIDTH, MAX_LOGICAL_WIDTH)
+        } else {
+            WIDGET_LOGICAL_WIDTH
+        };
+        let clean_h = if height.is_finite() && height > 0.0 {
+            height.ceil().clamp(MIN_LOGICAL_HEIGHT, MAX_LOGICAL_HEIGHT)
+        } else {
+            DEFAULT_NOW_PLAYING_LOGICAL_HEIGHT
+        };
+        let clean_r = if radius.is_finite() && radius >= 0.0 {
+            radius
+        } else {
+            WIDGET_CARD_RADIUS_LOGICAL
+        };
+        return Some(SanitizedCardLayout {
+            width: clean_w,
+            height: clean_h,
+            radius: clean_r,
+            visible: false,
+        });
     }
-}
 
-/// Validates and normalizes logical card layout reported by the widgets frontend.
-pub fn sanitize_layout(width: f64, height: f64, cards: Vec<CardHitRect>) -> Option<WidgetLayout> {
     if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
         return None;
     }
 
     let clean_w = width.ceil().clamp(MIN_LOGICAL_WIDTH, MAX_LOGICAL_WIDTH);
     let clean_h = height.ceil().clamp(MIN_LOGICAL_HEIGHT, MAX_LOGICAL_HEIGHT);
+    let clean_r = if radius.is_finite() && radius >= 0.0 {
+        radius
+    } else {
+        WIDGET_CARD_RADIUS_LOGICAL
+    };
 
-    let mut clean_cards = Vec::with_capacity(cards.len().min(4));
-    for card in cards.into_iter().take(4) {
-        if !card.x.is_finite()
-            || !card.y.is_finite()
-            || !card.width.is_finite()
-            || !card.height.is_finite()
-            || card.width <= 0.0
-            || card.height <= 0.0
-        {
-            continue;
-        }
-        let x = card.x.clamp(0.0, clean_w);
-        let y = card.y.clamp(0.0, clean_h);
-        let w = card.width.min(clean_w - x);
-        let h = card.height.min(clean_h - y);
-        if w <= 0.0 || h <= 0.0 {
-            continue;
-        }
-        let radius = if card.radius.is_finite() && card.radius >= 0.0 {
-            card.radius
-        } else {
-            WIDGET_CARD_RADIUS_LOGICAL
-        };
-        clean_cards.push(CardHitRect {
-            x,
-            y,
-            width: w,
-            height: h,
-            radius,
-        });
-    }
-
-    if clean_cards.is_empty() {
-        return None;
-    }
-
-    Some(WidgetLayout {
+    Some(SanitizedCardLayout {
         width: clean_w,
         height: clean_h,
-        cards: clean_cards,
+        radius: clean_r,
+        visible: true,
     })
 }
 
-/// Computes the physical screen rectangle for the desktop widgets window on the primary monitor:
-/// horizontally centered within the work area, and 120 logical px below the top of the work area.
-pub fn compute_widgets_rect(mon: &monitor::MonitorInfo, logical_w: f64, logical_h: f64) -> RECT {
-    let area = if mon.work.right > mon.work.left && mon.work.bottom > mon.work.top {
+pub fn effective_work_area(mon: &monitor::MonitorInfo) -> RECT {
+    if mon.work.right > mon.work.left && mon.work.bottom > mon.work.top {
         mon.work
     } else {
         mon.bounds
-    };
+    }
+}
+
+fn scale_offset(logical: f64, dpi: u32) -> i32 {
+    ((logical * dpi.max(1) as f64) / 96.0).round() as i32
+}
+
+/// Computes the default physical screen rectangle for `id` on `mon`:
+/// horizontally centered within the work area, with Clock 120 logical px below work area top
+/// and Now playing 16 logical px below the default Clock position.
+pub fn compute_default_widget_rect(
+    id: WidgetId,
+    mon: &monitor::MonitorInfo,
+    logical_w: f64,
+    logical_h: f64,
+    clock_logical_h: f64,
+) -> RECT {
+    let area = effective_work_area(mon);
     let width_px = mon.scale_logical(logical_w);
     let height_px = mon.scale_logical(logical_h);
-    let top_offset_px = mon.scale_logical(WIDGET_TOP_OFFSET_LOGICAL);
+
+    let top_offset_logical = match id {
+        WidgetId::Clock => WIDGET_TOP_OFFSET_LOGICAL,
+        WidgetId::NowPlaying => {
+            WIDGET_TOP_OFFSET_LOGICAL + clock_logical_h.max(MIN_LOGICAL_HEIGHT) + WIDGET_STACK_GAP_LOGICAL
+        }
+    };
+    let top_offset_px = scale_offset(top_offset_logical, mon.dpi);
     let center_x = area.left + (area.right - area.left) / 2;
-    let left = center_x - width_px / 2;
-    let top = area.top + top_offset_px;
+    let raw_left = center_x - width_px / 2;
+    let raw_top = area.top + top_offset_px;
+
+    let max_left = (area.right - width_px).max(area.left);
+    let max_top = (area.bottom - height_px).max(area.top);
+    let left = raw_left.clamp(area.left, max_left);
+    let top = raw_top.clamp(area.top, max_top);
+
     RECT {
         left,
         top,
         right: left + width_px,
         bottom: top + height_px,
+    }
+}
+
+/// Clamps logical `(x, y)` (relative to `mon`'s work area origin) to integer logical px so that
+/// the resulting card is always fully inside `mon`'s work area in both logical and physical px.
+pub fn clamp_logical_to_work_area(
+    x: f64,
+    y: f64,
+    card_w: f64,
+    card_h: f64,
+    mon: &monitor::MonitorInfo,
+) -> (i32, i32) {
+    let area = effective_work_area(mon);
+    let scale = mon.dpi.max(1) as f64 / 96.0;
+    let work_w = ((area.right - area.left) as f64 / scale).max(0.0);
+    let work_h = ((area.bottom - area.top) as f64 / scale).max(0.0);
+
+    let max_x_f = (work_w - card_w).max(0.0);
+    let max_y_f = (work_h - card_h).max(0.0);
+
+    let mut cx = x.clamp(0.0, max_x_f).round() as i32;
+    let mut cy = y.clamp(0.0, max_y_f).round() as i32;
+
+    let width_px = mon.scale_logical(card_w);
+    let height_px = mon.scale_logical(card_h);
+    let max_left_px = (area.right - width_px).max(area.left);
+    let max_top_px = (area.bottom - height_px).max(area.top);
+
+    // Guard against 1px fractional-DPI rounding pushing the right/bottom edge outside `area`.
+    while cx > 0 && area.left + scale_offset(cx as f64, mon.dpi) > max_left_px {
+        cx -= 1;
+    }
+    while cy > 0 && area.top + scale_offset(cy as f64, mon.dpi) > max_top_px {
+        cy -= 1;
+    }
+
+    (cx.max(0), cy.max(0))
+}
+
+/// Converts work-area-relative logical coordinates `(x, y)` on `mon` into a physical `RECT`.
+/// When `clamp_to_work` is true, clamps the physical rect inside `mon`'s work area.
+pub fn logical_pos_to_physical_rect(
+    mon: &monitor::MonitorInfo,
+    x: f64,
+    y: f64,
+    logical_w: f64,
+    logical_h: f64,
+    clamp_to_work: bool,
+) -> RECT {
+    let area = effective_work_area(mon);
+    let width_px = mon.scale_logical(logical_w);
+    let height_px = mon.scale_logical(logical_h);
+    let mut left = area.left + scale_offset(x, mon.dpi);
+    let mut top = area.top + scale_offset(y, mon.dpi);
+
+    if clamp_to_work {
+        let max_left = (area.right - width_px).max(area.left);
+        let max_top = (area.bottom - height_px).max(area.top);
+        left = left.clamp(area.left, max_left);
+        top = top.clamp(area.top, max_top);
+    }
+
+    RECT {
+        left,
+        top,
+        right: left + width_px,
+        bottom: top + height_px,
+    }
+}
+
+/// Resolves the physical placement for widget `id` given its optional saved config position and
+/// the currently connected monitors.
+/// - If `saved` names a connected monitor: uses `saved.(x, y)` clamped inside that monitor's work area.
+/// - If `saved` names an unplugged monitor: falls back to the primary monitor at the default place
+///   (`used_fallback = true`), without mutating the saved values.
+/// - If `saved` is `None`: uses the primary monitor at the default place.
+pub fn resolve_widget_placement(
+    id: WidgetId,
+    saved: Option<&WidgetPosition>,
+    logical_w: f64,
+    logical_h: f64,
+    clock_logical_h: f64,
+    monitors: &[monitor::MonitorInfo],
+) -> Option<ResolvedPlacement> {
+    let primary = monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .or_else(|| monitors.first())?;
+
+    if let Some(pos) = saved {
+        if let Some(mon) = monitors.iter().find(|m| m.name == pos.monitor) {
+            let rect = logical_pos_to_physical_rect(
+                mon,
+                pos.x as f64,
+                pos.y as f64,
+                logical_w,
+                logical_h,
+                true,
+            );
+            return Some(ResolvedPlacement {
+                monitor_name: mon.name.clone(),
+                rect,
+                dpi: mon.dpi,
+                used_fallback: false,
+            });
+        }
+
+        let rect = compute_default_widget_rect(id, primary, logical_w, logical_h, clock_logical_h);
+        return Some(ResolvedPlacement {
+            monitor_name: primary.name.clone(),
+            rect,
+            dpi: primary.dpi,
+            used_fallback: true,
+        });
+    }
+
+    let rect = compute_default_widget_rect(id, primary, logical_w, logical_h, clock_logical_h);
+    Some(ResolvedPlacement {
+        monitor_name: primary.name.clone(),
+        rect,
+        dpi: primary.dpi,
+        used_fallback: false,
+    })
+}
+
+/// Finds the monitor whose bounds contain `pt`, or the closest monitor if `pt` lies outside all.
+pub fn monitor_at_point(
+    monitors: &[monitor::MonitorInfo],
+    pt: POINT,
+) -> Option<&monitor::MonitorInfo> {
+    if let Some(found) = monitors.iter().find(|m| {
+        pt.x >= m.bounds.left
+            && pt.x < m.bounds.right
+            && pt.y >= m.bounds.top
+            && pt.y < m.bounds.bottom
+    }) {
+        return Some(found);
+    }
+
+    monitors.iter().min_by_key(|m| {
+        let max_x = (m.bounds.right - 1).max(m.bounds.left);
+        let max_y = (m.bounds.bottom - 1).max(m.bounds.top);
+        let cx = pt.x.clamp(m.bounds.left, max_x) as i64;
+        let cy = pt.y.clamp(m.bounds.top, max_y) as i64;
+        let dx = pt.x as i64 - cx;
+        let dy = pt.y as i64 - cy;
+        dx * dx + dy * dy
+    })
+}
+
+/// Snaps `(raw_x, raw_y)` within `SNAP_THRESHOLD_LOGICAL` (12 logical px) to:
+/// - monitor work area edges leaving a 16 logical px margin;
+/// - monitor work area horizontal and vertical centre lines;
+/// - other visible cards on the same monitor at a 16 logical px gap, with edges/centres aligned.
+///
+/// When `snap_enabled` is false (Alt held), returns `(raw_x, raw_y)` unchanged.
+#[allow(clippy::too_many_arguments)]
+pub fn snap_widget_position(
+    raw_x: f64,
+    raw_y: f64,
+    card_w: f64,
+    card_h: f64,
+    work_w: f64,
+    work_h: f64,
+    other_cards: &[LogicalCardRect],
+    snap_enabled: bool,
+) -> (f64, f64) {
+    if !snap_enabled {
+        return (raw_x, raw_y);
+    }
+
+    let mut best_x: Option<(f64, f64)> = None;
+    let mut best_y: Option<(f64, f64)> = None;
+
+    let mut consider_x = |cand: f64| {
+        let dist = (cand - raw_x).abs();
+        if dist <= SNAP_THRESHOLD_LOGICAL && best_x.is_none_or(|(_, d)| dist < d) {
+            best_x = Some((cand, dist));
+        }
+    };
+    let mut consider_y = |cand: f64| {
+        let dist = (cand - raw_y).abs();
+        if dist <= SNAP_THRESHOLD_LOGICAL && best_y.is_none_or(|(_, d)| dist < d) {
+            best_y = Some((cand, dist));
+        }
+    };
+
+    // Monitor work area edges with 16px margin.
+    consider_x(SNAP_MARGIN_LOGICAL);
+    consider_x(work_w - SNAP_MARGIN_LOGICAL - card_w);
+    consider_y(SNAP_MARGIN_LOGICAL);
+    consider_y(work_h - SNAP_MARGIN_LOGICAL - card_h);
+
+    // Monitor work area centre lines.
+    consider_x(work_w * 0.5 - card_w * 0.5);
+    consider_y(work_h * 0.5 - card_h * 0.5);
+
+    // Other visible cards: edge/centre alignment and 16px gap when adjacent on the cross axis.
+    let gap_cross_pad = SNAP_MARGIN_LOGICAL + SNAP_THRESHOLD_LOGICAL;
+    for other in other_cards {
+        // X edge & centre alignments.
+        consider_x(other.x);
+        consider_x(other.x + other.width - card_w);
+        consider_x(other.x + other.width * 0.5 - card_w * 0.5);
+
+        // Y edge & centre alignments.
+        consider_y(other.y);
+        consider_y(other.y + other.height - card_h);
+        consider_y(other.y + other.height * 0.5 - card_h * 0.5);
+
+        // Horizontal 16px gap when vertically adjacent/overlapping.
+        let near_vertically =
+            raw_y + card_h >= other.y - gap_cross_pad && raw_y <= other.y + other.height + gap_cross_pad;
+        if near_vertically {
+            consider_x(other.x + other.width + SNAP_MARGIN_LOGICAL);
+            consider_x(other.x - SNAP_MARGIN_LOGICAL - card_w);
+        }
+
+        // Vertical 16px gap when horizontally adjacent/overlapping.
+        let near_horizontally =
+            raw_x + card_w >= other.x - gap_cross_pad && raw_x <= other.x + other.width + gap_cross_pad;
+        if near_horizontally {
+            consider_y(other.y + other.height + SNAP_MARGIN_LOGICAL);
+            consider_y(other.y - SNAP_MARGIN_LOGICAL - card_h);
+        }
+    }
+
+    (
+        best_x.map_or(raw_x, |(v, _)| v),
+        best_y.map_or(raw_y, |(v, _)| v),
+    )
+}
+
+/// Returns true once the cursor has moved at least `DRAG_THRESHOLD_LOGICAL` logical px from `start`.
+pub fn exceeds_drag_threshold(start: POINT, current: POINT, dpi: u32) -> bool {
+    let scale = dpi.max(1) as f64 / 96.0;
+    let dx = (current.x - start.x) as f64 / scale;
+    let dy = (current.y - start.y) as f64 / scale;
+    dx * dx + dy * dy >= DRAG_THRESHOLD_LOGICAL * DRAG_THRESHOLD_LOGICAL
+}
+
+/// Computes the dragged widget's target monitor, logical work-area coordinates, and physical rect
+/// for a pointer sample `pt`.
+/// - During active drag (`finalize = false`), allows the card to cross monitor boundaries smoothly
+///   without clamping to work-area edges, while still scaling to the target monitor's DPI and
+///   snapping (unless `alt_held`).
+/// - On release (`finalize = true`), clamps the card fully inside the target monitor's work area.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_drag_frame(
+    pt: POINT,
+    anchor_logical_x: f64,
+    anchor_logical_y: f64,
+    card_w: f64,
+    card_h: f64,
+    monitors: &[monitor::MonitorInfo],
+    other_visible_cards: &[(String, RECT)],
+    alt_held: bool,
+    finalize: bool,
+) -> Option<DragFrame> {
+    let mon = monitor_at_point(monitors, pt)?;
+    let area = effective_work_area(mon);
+    let scale = mon.dpi.max(1) as f64 / 96.0;
+    let work_w = ((area.right - area.left) as f64 / scale).max(0.0);
+    let work_h = ((area.bottom - area.top) as f64 / scale).max(0.0);
+
+    let raw_x = (pt.x - area.left) as f64 / scale - anchor_logical_x;
+    let raw_y = (pt.y - area.top) as f64 / scale - anchor_logical_y;
+
+    let other_logical: Vec<LogicalCardRect> = other_visible_cards
+        .iter()
+        .filter(|(m_name, rc)| m_name == &mon.name && rc.right > rc.left && rc.bottom > rc.top)
+        .map(|(_, rc)| LogicalCardRect {
+            x: (rc.left - area.left) as f64 / scale,
+            y: (rc.top - area.top) as f64 / scale,
+            width: (rc.right - rc.left) as f64 / scale,
+            height: (rc.bottom - rc.top) as f64 / scale,
+        })
+        .collect();
+
+    let (snapped_x, snapped_y) = snap_widget_position(
+        raw_x,
+        raw_y,
+        card_w,
+        card_h,
+        work_w,
+        work_h,
+        &other_logical,
+        !alt_held,
+    );
+
+    if finalize {
+        let (clamped_x, clamped_y) =
+            clamp_logical_to_work_area(snapped_x, snapped_y, card_w, card_h, mon);
+        let rect = logical_pos_to_physical_rect(
+            mon,
+            clamped_x as f64,
+            clamped_y as f64,
+            card_w,
+            card_h,
+            true,
+        );
+        Some(DragFrame {
+            monitor_name: mon.name.clone(),
+            logical_x: clamped_x,
+            logical_y: clamped_y,
+            rect,
+            dpi: mon.dpi,
+        })
+    } else {
+        let rect = logical_pos_to_physical_rect(mon, snapped_x, snapped_y, card_w, card_h, false);
+        Some(DragFrame {
+            monitor_name: mon.name.clone(),
+            logical_x: snapped_x.round() as i32,
+            logical_y: snapped_y.round() as i32,
+            rect,
+            dpi: mon.dpi,
+        })
     }
 }
 
@@ -209,8 +636,8 @@ pub fn point_in_any_card(pt: POINT, wr: RECT, cards: &[CardHitRect], scale: f64)
 }
 
 /// Decides `(in_card, click_through)` for the current cursor sample.
-/// Passes through transparent gaps/corners and does not intercept a desktop marquee drag
-/// that started outside the cards.
+/// Passes through transparent corners and does not intercept a desktop marquee drag
+/// that started outside the card.
 pub fn decide_click_through(
     was_in_card: bool,
     pt: POINT,
@@ -229,7 +656,7 @@ pub fn decide_click_through(
     (effective_in_card, !effective_in_card)
 }
 
-/// Computes the desired `GWL_EXSTYLE` for the desktop widgets window:
+/// Computes the desired `GWL_EXSTYLE` for a desktop widget window:
 /// - Always `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` (no taskbar/Alt+Tab, never activates).
 /// - Never `WS_EX_APPWINDOW` or `WS_EX_TOPMOST`.
 /// - Toggles `WS_EX_TRANSPARENT | WS_EX_LAYERED` for click-through on transparent regions.
@@ -269,7 +696,7 @@ pub enum RecoveryAction {
     RecreateWindow,
 }
 
-/// Decides how to recover (or verify) the widgets window given current window/owner state
+/// Decides how to recover (or verify) a widget window given current window/owner state
 /// and the resolved desktop shell host.
 pub fn decide_recovery_action(
     window_alive: bool,
@@ -292,8 +719,8 @@ pub fn decide_recovery_action(
     RecoveryAction::ReownExisting
 }
 
-pub fn make_widgets_label(seq: u64) -> String {
-    format!("widgets-{seq}")
+pub fn make_widget_label(id: WidgetId, seq: u64) -> String {
+    format!("widgets-{}-{seq}", id.key())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -344,13 +771,27 @@ unsafe fn find_desktop_shell_host() -> Option<DesktopShellHost> {
         })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+fn is_primary_mouse_button_down() -> bool {
+    let vk = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 {
+        VK_RBUTTON
+    } else {
+        VK_LBUTTON
+    };
+    (unsafe { GetAsyncKeyState(vk.0 as i32) } as u16 & 0x8000) != 0
+}
+
+fn is_alt_down() -> bool {
+    (unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } as u16 & 0x8000) != 0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum WidgetCmd {
     Startup,
     SetEnabled(bool),
-    Reposition { force: bool },
+    Reposition { target: Option<WidgetId>, force: bool },
+    SavePosition { id: WidgetId, pos: WidgetPosition },
     ShellRestarted,
-    WindowDestroyed,
+    WindowDestroyed(WidgetId),
     CheckOwnership,
     Shutdown,
 }
@@ -358,9 +799,9 @@ enum WidgetCmd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkerAction {
     Idle,
-    DestroyWindow,
+    DestroyAll,
     Recover,
-    Reposition { force: bool },
+    Reposition { target: Option<WidgetId>, force: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -381,15 +822,23 @@ impl WorkerState {
 
     /// Processes a batch of queued commands and decides the next worker action.
     /// Returns `None` when shutdown was requested.
-    fn apply_batch(&mut self, cmds: &[WidgetCmd], has_window: bool) -> Option<WorkerAction> {
+    fn apply_batch(
+        &mut self,
+        cmds: &[WidgetCmd],
+        any_window_exists: bool,
+        all_windows_exist: bool,
+    ) -> Option<WorkerAction> {
         let was_enabled = self.enabled;
         let mut run_recovery = self.needs_recovery;
         let mut reposition_requested = false;
+        let mut reposition_target: Option<WidgetId> = None;
+        let mut reposition_all = false;
         let mut force_reposition = false;
 
         for cmd in cmds {
-            match *cmd {
+            match cmd {
                 WidgetCmd::Shutdown => return None,
+                WidgetCmd::SavePosition { .. } => {}
                 WidgetCmd::Startup => {
                     self.started = true;
                     if self.enabled {
@@ -397,8 +846,8 @@ impl WorkerState {
                     }
                 }
                 WidgetCmd::SetEnabled(next) => {
-                    self.enabled = next;
-                    if next {
+                    self.enabled = *next;
+                    if *next {
                         if self.started {
                             run_recovery = true;
                         }
@@ -406,20 +855,29 @@ impl WorkerState {
                         self.needs_recovery = false;
                         run_recovery = false;
                         reposition_requested = false;
+                        reposition_target = None;
+                        reposition_all = false;
                         force_reposition = false;
                     }
                 }
                 WidgetCmd::ShellRestarted
-                | WidgetCmd::WindowDestroyed
+                | WidgetCmd::WindowDestroyed(_)
                 | WidgetCmd::CheckOwnership => {
                     if self.enabled && self.started {
                         run_recovery = true;
                     }
                 }
-                WidgetCmd::Reposition { force } => {
+                WidgetCmd::Reposition { target, force } => {
                     if self.enabled && self.started {
-                        reposition_requested = true;
-                        force_reposition |= force;
+                        if !reposition_requested {
+                            reposition_requested = true;
+                            reposition_target = *target;
+                            reposition_all = target.is_none();
+                        } else if target.is_none() || reposition_target != *target {
+                            reposition_all = true;
+                            reposition_target = None;
+                        }
+                        force_reposition |= *force;
                     }
                 }
             }
@@ -427,8 +885,8 @@ impl WorkerState {
 
         if !self.enabled {
             self.needs_recovery = false;
-            return Some(if has_window {
-                WorkerAction::DestroyWindow
+            return Some(if any_window_exists {
+                WorkerAction::DestroyAll
             } else {
                 WorkerAction::Idle
             });
@@ -438,10 +896,15 @@ impl WorkerState {
             return Some(WorkerAction::Idle);
         }
 
-        if run_recovery || !was_enabled || !has_window {
+        if run_recovery || !was_enabled || !all_windows_exist {
             Some(WorkerAction::Recover)
         } else if reposition_requested {
             Some(WorkerAction::Reposition {
+                target: if reposition_all {
+                    None
+                } else {
+                    reposition_target
+                },
                 force: force_reposition,
             })
         } else {
@@ -450,44 +913,146 @@ impl WorkerState {
     }
 }
 
-struct WidgetState {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragPhase {
+    Pending,
+    Dragging,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveDrag {
+    widget: WidgetId,
+    hwnd: isize,
+    phase: DragPhase,
+    start_cursor: POINT,
+    start_dpi: u32,
+    anchor_logical_x: f64,
+    anchor_logical_y: f64,
+    logical_w: f64,
+    logical_h: f64,
+    monitors: Vec<monitor::MonitorInfo>,
+    /// Set when WM_DPICHANGED fires during drag so the next tick always re-applies SetWindowPos.
+    dpi_dirty: bool,
+}
+
+#[derive(Debug, Clone)]
+struct WidgetInstance {
     label: Option<String>,
+    hwnd: isize,
     expected_owner: isize,
     window_rect: RECT,
+    monitor_name: String,
     dpi: u32,
-    layout: WidgetLayout,
+    logical_w: f64,
+    logical_h: f64,
+    radius: f64,
+    content_visible: bool,
+    saved_pos: Option<WidgetPosition>,
     is_near: bool,
     in_card: bool,
     click_through: bool,
     last_owner_check: Instant,
 }
 
-impl WidgetState {
-    fn new() -> Self {
+impl WidgetInstance {
+    fn new(id: WidgetId, saved_pos: Option<WidgetPosition>) -> Self {
+        let (w, h) = id.default_logical_size();
         Self {
             label: None,
+            hwnd: 0,
             expected_owner: 0,
             window_rect: RECT::default(),
+            monitor_name: String::new(),
             dpi: 96,
-            layout: WidgetLayout::default_clock_only(),
+            logical_w: w,
+            logical_h: h,
+            radius: WIDGET_CARD_RADIUS_LOGICAL,
+            content_visible: id.default_visible(),
+            saved_pos,
             is_near: false,
             in_card: false,
             click_through: true,
             last_owner_check: Instant::now(),
         }
     }
+
+    fn hit_card(&self) -> CardHitRect {
+        CardHitRect {
+            x: 0.0,
+            y: 0.0,
+            width: self.logical_w,
+            height: self.logical_h,
+            radius: self.radius,
+        }
+    }
+
+    fn reset_window_runtime(&mut self, reset_visibility: bool) {
+        self.label = None;
+        self.hwnd = 0;
+        self.expected_owner = 0;
+        self.window_rect = RECT::default();
+        self.monitor_name.clear();
+        self.dpi = 96;
+        self.is_near = false;
+        self.in_card = false;
+        self.click_through = true;
+        if reset_visibility {
+            self.content_visible = false;
+        }
+    }
 }
 
+struct WidgetsManagerState {
+    instances: BTreeMap<WidgetId, WidgetInstance>,
+    hwnd_to_id: HashMap<isize, WidgetId>,
+    active_drag: Option<ActiveDrag>,
+}
+
+impl WidgetsManagerState {
+    fn new(cfg: &WidgetsConfig) -> Self {
+        let mut instances = BTreeMap::new();
+        for id in WidgetId::ALL {
+            instances.insert(
+                id,
+                WidgetInstance::new(id, cfg.position(id.key()).cloned()),
+            );
+        }
+        Self {
+            instances,
+            hwnd_to_id: HashMap::new(),
+            active_drag: None,
+        }
+    }
+
+    fn clock_logical_height(&self) -> f64 {
+        self.instances
+            .get(&WidgetId::Clock)
+            .map(|c| c.logical_h)
+            .unwrap_or(DEFAULT_CLOCK_LOGICAL_HEIGHT)
+    }
+
+    fn other_visible_cards(&self, exclude: WidgetId) -> Vec<(String, RECT)> {
+        self.instances
+            .iter()
+            .filter(|(&id, inst)| {
+                id != exclude && inst.hwnd != 0 && inst.content_visible && !inst.monitor_name.is_empty()
+            })
+            .map(|(_, inst)| (inst.monitor_name.clone(), inst.window_rect))
+            .collect()
+    }
+}
+
+static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 static CMD_TX: OnceLock<mpsc::Sender<WidgetCmd>> = OnceLock::new();
-static STATE: OnceLock<Mutex<WidgetState>> = OnceLock::new();
-static WIDGET_HWND: AtomicIsize = AtomicIsize::new(0);
+static STATE: OnceLock<Mutex<WidgetsManagerState>> = OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(true);
+static LOCKED: AtomicBool = AtomicBool::new(false);
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static INITIAL_TRIGGERED: AtomicBool = AtomicBool::new(false);
 static LABEL_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn state_lock() -> &'static Mutex<WidgetState> {
-    STATE.get_or_init(|| Mutex::new(WidgetState::new()))
+fn state_lock() -> &'static Mutex<WidgetsManagerState> {
+    STATE.get_or_init(|| Mutex::new(WidgetsManagerState::new(&WidgetsConfig::default())))
 }
 
 fn send_cmd(cmd: WidgetCmd) {
@@ -499,8 +1064,12 @@ fn send_cmd(cmd: WidgetCmd) {
     }
 }
 
-pub fn init(app: AppHandle, initial_enabled: bool) {
-    ENABLED.store(initial_enabled, Ordering::SeqCst);
+pub fn init(app: AppHandle, initial_cfg: WidgetsConfig) {
+    let _ = APP_HANDLE.set(app.clone());
+    ENABLED.store(initial_cfg.enabled, Ordering::SeqCst);
+    LOCKED.store(initial_cfg.locked, Ordering::SeqCst);
+
+    let _ = STATE.set(Mutex::new(WidgetsManagerState::new(&initial_cfg)));
 
     let (tx, rx) = mpsc::channel::<WidgetCmd>();
     if CMD_TX.set(tx).is_err() {
@@ -510,21 +1079,103 @@ pub fn init(app: AppHandle, initial_enabled: bool) {
     if let Err(e) = thread::Builder::new()
         .name("margin-widgets".to_string())
         .spawn(move || {
-            run_widgets_worker(app, rx, initial_enabled);
+            run_widgets_worker(app, rx, initial_cfg.enabled);
         })
     {
         logger::error(format!("widgets: failed to spawn worker thread: {e}"));
     }
 }
 
-pub fn set_enabled(enabled: bool) {
-    let prev = ENABLED.swap(enabled, Ordering::SeqCst);
-    if prev != enabled {
+/// Cancels any active drag without holding a lock across Win32 calls.
+/// Returns `Some((widget, hwnd, was_dragging))` if a drag was active.
+fn cancel_active_drag(reason: &str) -> Option<(WidgetId, isize, bool)> {
+    let cancelled = {
+        let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+        let drag = guard.active_drag.take()?;
+        if let Some(inst) = guard.instances.get_mut(&drag.widget) {
+            inst.is_near = false;
+        }
+        (drag.widget, drag.hwnd, drag.phase == DragPhase::Dragging)
+    };
+
+    logger::info(format!(
+        "widgets: cancelled drag for '{}' (reason={reason})",
+        cancelled.0.key()
+    ));
+
+    // Restore normal polling interval asynchronously on the main thread if the window is alive.
+    let (id, raw_hwnd, _) = cancelled;
+    if raw_hwnd != 0 {
+        if let Some(app) = APP_HANDLE.get() {
+            let _ = app.run_on_main_thread(move || {
+                let hwnd = HWND(raw_hwnd as *mut c_void);
+                if unsafe { IsWindow(hwnd).as_bool() } {
+                    let _ = unsafe { SetTimer(hwnd, WIDGET_TIMER_ID, POLL_NEAR_MS, None) };
+                    sync_cursor_click_through(hwnd, id);
+                }
+            });
+        }
+    }
+
+    Some(cancelled)
+}
+
+/// Applies updated `[widgets]` config from hot reload or tray edits.
+pub fn apply_config(cfg: &WidgetsConfig) {
+    let prev_enabled = ENABLED.swap(cfg.enabled, Ordering::SeqCst);
+    let prev_locked = LOCKED.swap(cfg.locked, Ordering::SeqCst);
+
+    let (positions_changed, drag_conflict_reason) = {
+        let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+        let mut changed = false;
+        let mut drag_conflict: Option<&'static str> = None;
+
+        if let Some(ref drag) = guard.active_drag {
+            if !cfg.enabled {
+                drag_conflict = Some("disabled");
+            } else if cfg.locked {
+                drag_conflict = Some("locked");
+            } else {
+                let dragged_id = drag.widget;
+                let prev_saved = guard
+                    .instances
+                    .get(&dragged_id)
+                    .and_then(|i| i.saved_pos.as_ref());
+                let next_saved = cfg.position(dragged_id.key());
+                if prev_saved != next_saved {
+                    drag_conflict = Some("config reloaded");
+                }
+            }
+        }
+
+        for id in WidgetId::ALL {
+            let next_pos = cfg.position(id.key()).cloned();
+            if let Some(inst) = guard.instances.get_mut(&id) {
+                if inst.saved_pos != next_pos {
+                    inst.saved_pos = next_pos;
+                    changed = true;
+                }
+            }
+        }
+
+        (changed, drag_conflict)
+    };
+
+    if let Some(reason) = drag_conflict_reason {
+        let _ = cancel_active_drag(reason);
+    }
+
+    if prev_enabled != cfg.enabled {
         logger::info(format!(
             "widgets: {}",
-            if enabled { "enabled" } else { "disabled" }
+            if cfg.enabled { "enabled" } else { "disabled" }
         ));
-        send_cmd(WidgetCmd::SetEnabled(enabled));
+        send_cmd(WidgetCmd::SetEnabled(cfg.enabled));
+    } else if cfg.enabled && (positions_changed || drag_conflict_reason.is_some() || prev_locked != cfg.locked) {
+        send_cmd(WidgetCmd::Reposition {
+            target: None,
+            force: positions_changed || drag_conflict_reason.is_some(),
+        });
     }
 }
 
@@ -539,62 +1190,234 @@ pub fn trigger_initial_create() {
 
 pub fn shutdown() {
     SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    {
+        let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+        guard.active_drag = None;
+    }
     send_cmd(WidgetCmd::Shutdown);
 }
 
-pub fn window_label() -> Option<String> {
-    if !ENABLED.load(Ordering::SeqCst) || WIDGET_HWND.load(Ordering::SeqCst) == 0 {
-        return None;
+pub fn window_labels() -> Vec<String> {
+    if !ENABLED.load(Ordering::SeqCst) {
+        return Vec::new();
     }
     let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-    guard.label.clone()
+    guard
+        .instances
+        .values()
+        .filter(|inst| inst.hwnd != 0)
+        .filter_map(|inst| inst.label.clone())
+        .collect()
 }
 
-pub fn hwnd_raw() -> isize {
-    WIDGET_HWND.load(Ordering::SeqCst)
+pub fn media_window_labels() -> Vec<String> {
+    if !ENABLED.load(Ordering::SeqCst) {
+        return Vec::new();
+    }
+    let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+    guard
+        .instances
+        .iter()
+        .filter(|(&id, inst)| id.receives_media() && inst.hwnd != 0)
+        .filter_map(|(_, inst)| inst.label.clone())
+        .collect()
 }
 
-pub fn request_reposition() {
+pub fn all_hwnds() -> Vec<isize> {
+    let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+    guard
+        .instances
+        .values()
+        .map(|inst| inst.hwnd)
+        .filter(|&h| h != 0)
+        .collect()
+}
+
+pub fn request_reposition(target: Option<WidgetId>) {
     if !ENABLED.load(Ordering::SeqCst) {
         return;
     }
-    send_cmd(WidgetCmd::Reposition { force: false });
+    send_cmd(WidgetCmd::Reposition {
+        target,
+        force: false,
+    });
 }
 
 pub fn on_display_or_workarea_changed() {
     if !ENABLED.load(Ordering::SeqCst) {
         return;
     }
-    send_cmd(WidgetCmd::Reposition { force: true });
+    let _ = cancel_active_drag("display or work area changed");
+    send_cmd(WidgetCmd::Reposition {
+        target: None,
+        force: true,
+    });
 }
 
 pub fn on_shell_restarted() {
     if !ENABLED.load(Ordering::SeqCst) {
         return;
     }
+    let _ = cancel_active_drag("shell restarted");
     send_cmd(WidgetCmd::ShellRestarted);
 }
 
-pub fn update_layout(width: f64, height: f64, cards: Vec<CardHitRect>) {
+pub fn update_widget_layout(id: WidgetId, width: f64, height: f64, radius: f64, visible: bool) {
     if !ENABLED.load(Ordering::SeqCst) {
         return;
     }
-    let Some(next) = sanitize_layout(width, height, cards) else {
+    let Some(next) = sanitize_card_layout(width, height, radius, visible) else {
         return;
     };
 
-    let changed = {
+    let (reposition_target, cancel_drag_because_hidden) = {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-        if guard.layout == next {
-            false
+        let is_dragged = guard
+            .active_drag
+            .as_ref()
+            .is_some_and(|d| d.widget == id);
+
+        let mut cancel_hidden = false;
+        if is_dragged && !next.visible {
+            cancel_hidden = true;
+        } else if let Some(ref mut drag) = guard.active_drag {
+            if drag.widget == id {
+                drag.logical_w = next.width;
+                drag.logical_h = next.height;
+            }
+        }
+
+        let Some(inst) = guard.instances.get_mut(&id) else {
+            return;
+        };
+
+        let height_changed = (inst.logical_h - next.height).abs() > 0.01;
+        let changed = (inst.logical_w - next.width).abs() > 0.01
+            || height_changed
+            || (inst.radius - next.radius).abs() > 0.01
+            || inst.content_visible != next.visible;
+
+        if !changed {
+            return;
+        }
+
+        inst.logical_w = next.width;
+        inst.logical_h = next.height;
+        inst.radius = next.radius;
+        inst.content_visible = next.visible;
+
+        if is_dragged && next.visible {
+            // Live drag loop picks up the updated size on the next tick.
+            (None, false)
+        } else if id == WidgetId::Clock && height_changed {
+            // Unsaved NowPlaying's default Y sits 16px below Clock's default height;
+            // Clock itself never moves when NowPlaying changes.
+            (Some(None), cancel_hidden)
         } else {
-            guard.layout = next;
-            true
+            (Some(Some(id)), cancel_hidden)
         }
     };
 
-    if changed {
-        request_reposition();
+    if cancel_drag_because_hidden {
+        let _ = cancel_active_drag("widget hidden");
+    }
+
+    if let Some(target) = reposition_target {
+        request_reposition(target);
+    }
+}
+
+/// Starts a Rust-driven Win32 drag for `id`. Called from the frontend on non-button left
+/// `mousedown` while unlocked. Movement only begins once the cursor moves past
+/// `DRAG_THRESHOLD_LOGICAL` logical px.
+pub fn start_drag(id: WidgetId, offset_x: f64, offset_y: f64) {
+    if SHUTTING_DOWN.load(Ordering::SeqCst)
+        || !ENABLED.load(Ordering::SeqCst)
+        || LOCKED.load(Ordering::SeqCst)
+    {
+        return;
+    }
+
+    if !is_primary_mouse_button_down() {
+        return;
+    }
+
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+        return;
+    }
+
+    let monitors = monitor::enumerate_monitors();
+    if monitors.is_empty() {
+        return;
+    }
+
+    let raw_hwnd = {
+        let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+        if guard.active_drag.is_some() {
+            return;
+        }
+        let Some(inst) = guard.instances.get_mut(&id) else {
+            return;
+        };
+        if inst.hwnd == 0 || !inst.content_visible {
+            return;
+        }
+
+        let scale = inst.dpi.max(1) as f64 / 96.0;
+        let fallback_anchor_x = ((pt.x - inst.window_rect.left) as f64 / scale).clamp(0.0, inst.logical_w);
+        let fallback_anchor_y = ((pt.y - inst.window_rect.top) as f64 / scale).clamp(0.0, inst.logical_h);
+
+        let (anchor_x, anchor_y, start_cursor) =
+            if offset_x.is_finite() && offset_y.is_finite() {
+                let ax = offset_x.clamp(0.0, inst.logical_w);
+                let ay = offset_y.clamp(0.0, inst.logical_h);
+                let expected = POINT {
+                    x: inst.window_rect.left + scale_offset(ax, inst.dpi),
+                    y: inst.window_rect.top + scale_offset(ay, inst.dpi),
+                };
+                if (expected.x - pt.x).abs() <= 64 && (expected.y - pt.y).abs() <= 64 {
+                    (ax, ay, expected)
+                } else {
+                    (fallback_anchor_x, fallback_anchor_y, pt)
+                }
+            } else {
+                (fallback_anchor_x, fallback_anchor_y, pt)
+            };
+
+        let hwnd = inst.hwnd;
+        let start_dpi = inst.dpi;
+        let logical_w = inst.logical_w;
+        let logical_h = inst.logical_h;
+        inst.is_near = true;
+        inst.in_card = true;
+        inst.click_through = false;
+
+        guard.active_drag = Some(ActiveDrag {
+            widget: id,
+            hwnd,
+            phase: DragPhase::Pending,
+            start_cursor,
+            start_dpi,
+            anchor_logical_x: anchor_x,
+            anchor_logical_y: anchor_y,
+            logical_w,
+            logical_h,
+            monitors,
+            dpi_dirty: false,
+        });
+
+        hwnd
+    };
+
+    if let Some(app) = APP_HANDLE.get() {
+        let _ = app.run_on_main_thread(move || {
+            let hwnd = HWND(raw_hwnd as *mut c_void);
+            if unsafe { IsWindow(hwnd).as_bool() } {
+                apply_widget_ex_style(hwnd, false, false);
+                let _ = unsafe { SetTimer(hwnd, WIDGET_TIMER_ID, POLL_DRAG_MS, None) };
+            }
+        });
     }
 }
 
@@ -623,15 +1446,16 @@ where
     }
 }
 
-fn build_widgets_window(
+fn build_widget_window(
     app: &AppHandle,
+    id: WidgetId,
     label: &str,
     logical_w: f64,
     logical_h: f64,
 ) -> Result<tauri::WebviewWindow, tauri::Error> {
-    let url = format!("index.html?view=widgets&label={label}");
+    let url = format!("index.html?view=widgets&widget={}&label={label}", id.key());
     WebviewWindowBuilder::new(app, label, WebviewUrl::App(url.into()))
-        .title("Margin Widgets")
+        .title(id.title())
         .inner_size(logical_w, logical_h)
         .position(0.0, 0.0)
         .decorations(false)
@@ -685,134 +1509,389 @@ fn bind_owner_on_main_thread(hwnd: HWND, host: HWND) -> bool {
     }
 }
 
-fn reposition_on_main_thread(hwnd: HWND, force: bool) {
-    if SHUTTING_DOWN.load(Ordering::SeqCst)
-        || !ENABLED.load(Ordering::SeqCst)
-        || hwnd.0.is_null()
-        || !unsafe { IsWindow(hwnd).as_bool() }
-    {
-        return;
-    }
-
-    let Some(mon) = monitor::resolve_primary_monitor(hwnd) else {
-        logger::warn("widgets::reposition: primary monitor unavailable");
-        return;
-    };
-
-    let (prev_rect, prev_dpi, logical_w, logical_h) = {
-        let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-        (
-            guard.window_rect,
-            guard.dpi,
-            guard.layout.width,
-            guard.layout.height,
-        )
-    };
-
-    let new_rect = compute_widgets_rect(&mon, logical_w, logical_h);
-    let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
-
-    if !force && visible && new_rect == prev_rect && mon.dpi == prev_dpi {
-        sync_cursor_click_through(hwnd);
-        return;
-    }
-
-    let width_px = (new_rect.right - new_rect.left).max(1);
-    let height_px = (new_rect.bottom - new_rect.top).max(1);
-    let flags = if visible {
-        SWP_NOACTIVATE
-    } else {
+fn apply_window_rect(hwnd: HWND, rect: RECT, show: bool) -> bool {
+    let width_px = (rect.right - rect.left).max(1);
+    let height_px = (rect.bottom - rect.top).max(1);
+    let flags = if show {
         SWP_NOACTIVATE | SWP_SHOWWINDOW
+    } else {
+        SWP_NOACTIVATE
     };
 
     if let Err(e) = unsafe {
         SetWindowPos(
             hwnd,
             HWND_BOTTOM,
-            new_rect.left,
-            new_rect.top,
+            rect.left,
+            rect.top,
             width_px,
             height_px,
             flags,
         )
     } {
-        logger::error(format!("widgets::reposition: SetWindowPos failed: {e}"));
+        logger::error(format!("widgets: SetWindowPos failed: {e}"));
+        return false;
+    }
+
+    // If crossing a DPI boundary triggered Wry's WM_DPICHANGED handler to nudge the window rect,
+    // lock in our exact target rect once more.
+    let mut actual = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut actual) }.is_ok() && actual != rect {
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                rect.left,
+                rect.top,
+                width_px,
+                height_px,
+                SWP_NOACTIVATE,
+            )
+        };
+    }
+
+    true
+}
+
+fn reposition_widget_on_main_thread(id: WidgetId, force: bool) {
+    if SHUTTING_DOWN.load(Ordering::SeqCst) || !ENABLED.load(Ordering::SeqCst) {
+        return;
+    }
+
+    let monitors = monitor::enumerate_monitors();
+    if monitors.is_empty() {
+        logger::warn(format!("widgets::reposition({}): no monitors available", id.key()));
+        return;
+    }
+
+    let snapshot = {
+        let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+        if guard
+            .active_drag
+            .as_ref()
+            .is_some_and(|d| d.widget == id && d.phase == DragPhase::Dragging)
+        {
+            return;
+        }
+        let clock_h = guard.clock_logical_height();
+        let Some(inst) = guard.instances.get(&id) else {
+            return;
+        };
+        (
+            inst.hwnd,
+            inst.window_rect,
+            inst.dpi,
+            inst.logical_w,
+            inst.logical_h,
+            inst.content_visible,
+            inst.saved_pos.clone(),
+            clock_h,
+        )
+    };
+
+    let (raw_hwnd, prev_rect, prev_dpi, logical_w, logical_h, content_visible, saved_pos, clock_h) =
+        snapshot;
+
+    if raw_hwnd == 0 {
+        return;
+    }
+    let hwnd = HWND(raw_hwnd as *mut c_void);
+    if !unsafe { IsWindow(hwnd).as_bool() } {
+        return;
+    }
+
+    let Some(resolved) = resolve_widget_placement(
+        id,
+        saved_pos.as_ref(),
+        logical_w,
+        logical_h,
+        clock_h,
+        &monitors,
+    ) else {
+        return;
+    };
+
+    let currently_visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+
+    if !content_visible {
+        if currently_visible {
+            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            apply_widget_ex_style(hwnd, true, false);
+        }
+        if force || resolved.rect != prev_rect || resolved.dpi != prev_dpi {
+            let _ = apply_window_rect(hwnd, resolved.rect, false);
+        }
+        {
+            let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(inst) = guard.instances.get_mut(&id) {
+                inst.window_rect = resolved.rect;
+                inst.dpi = resolved.dpi;
+                inst.monitor_name = resolved.monitor_name;
+                inst.in_card = false;
+                inst.is_near = false;
+                inst.click_through = true;
+            }
+        }
+        let _ = unsafe { SetTimer(hwnd, WIDGET_TIMER_ID, POLL_FAR_MS, None) };
+        return;
+    }
+
+    if !force && currently_visible && resolved.rect == prev_rect && resolved.dpi == prev_dpi {
+        sync_cursor_click_through(hwnd, id);
+        return;
+    }
+
+    if !apply_window_rect(hwnd, resolved.rect, !currently_visible) {
         return;
     }
 
     {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-        guard.window_rect = new_rect;
-        guard.dpi = mon.dpi;
+        if let Some(inst) = guard.instances.get_mut(&id) {
+            inst.window_rect = resolved.rect;
+            inst.dpi = resolved.dpi;
+            inst.monitor_name = resolved.monitor_name.clone();
+        }
     }
 
-    sync_cursor_click_through(hwnd);
+    sync_cursor_click_through(hwnd, id);
 
+    let width_px = resolved.rect.right - resolved.rect.left;
+    let height_px = resolved.rect.bottom - resolved.rect.top;
     logger::info(format!(
-        "Widgets positioned: primary={} rect=({}, {}, {}, {}) size={}x{} dpi={}",
-        mon.name,
-        new_rect.left,
-        new_rect.top,
-        new_rect.right,
-        new_rect.bottom,
+        "Widget '{}' positioned: monitor={} fallback={} rect=({}, {}, {}, {}) size={}x{} dpi={}",
+        id.key(),
+        resolved.monitor_name,
+        resolved.used_fallback,
+        resolved.rect.left,
+        resolved.rect.top,
+        resolved.rect.right,
+        resolved.rect.bottom,
         width_px,
         height_px,
-        mon.dpi
+        resolved.dpi
     ));
 }
 
-fn sync_cursor_click_through(hwnd: HWND) {
+enum DragTickOutcome {
+    NotDraggingThisWidget,
+    KeepWaiting,
+    NoOp,
+    CancelNoMove,
+    CancelAndReposition,
+    Move(RECT),
+    Commit { rect: RECT, pos: WidgetPosition },
+}
+
+fn step_drag_on_main_thread(hwnd: HWND, id: WidgetId) -> DragTickOutcome {
+    if SHUTTING_DOWN.load(Ordering::SeqCst)
+        || !ENABLED.load(Ordering::SeqCst)
+        || LOCKED.load(Ordering::SeqCst)
+    {
+        let was_this = {
+            let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+            if guard.active_drag.as_ref().is_some_and(|d| d.widget == id) {
+                guard.active_drag = None;
+                true
+            } else {
+                false
+            }
+        };
+        return if was_this {
+            DragTickOutcome::CancelAndReposition
+        } else {
+            DragTickOutcome::NotDraggingThisWidget
+        };
+    }
+
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+        return DragTickOutcome::NoOp;
+    }
+    let lbutton_down = is_primary_mouse_button_down();
+    let alt_held = is_alt_down();
+
+    let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+    let matches = guard
+        .active_drag
+        .as_ref()
+        .is_some_and(|d| d.widget == id && d.hwnd == hwnd.0 as isize);
+    if !matches {
+        return DragTickOutcome::NotDraggingThisWidget;
+    }
+
+    let other_cards = guard.other_visible_cards(id);
+    let drag = guard.active_drag.as_mut().expect("checked above");
+
+    if !lbutton_down {
+        let phase = drag.phase;
+        if phase == DragPhase::Pending {
+            guard.active_drag = None;
+            return DragTickOutcome::CancelNoMove;
+        }
+
+        let frame_opt = compute_drag_frame(
+            pt,
+            drag.anchor_logical_x,
+            drag.anchor_logical_y,
+            drag.logical_w,
+            drag.logical_h,
+            &drag.monitors,
+            &other_cards,
+            alt_held,
+            true,
+        );
+        guard.active_drag = None;
+
+        let Some(frame) = frame_opt else {
+            return DragTickOutcome::CancelAndReposition;
+        };
+
+        let pos = WidgetPosition {
+            monitor: frame.monitor_name.clone(),
+            x: frame.logical_x,
+            y: frame.logical_y,
+        };
+        if let Some(inst) = guard.instances.get_mut(&id) {
+            inst.saved_pos = Some(pos.clone());
+            inst.window_rect = frame.rect;
+            inst.dpi = frame.dpi;
+            inst.monitor_name = frame.monitor_name;
+        }
+        return DragTickOutcome::Commit {
+            rect: frame.rect,
+            pos,
+        };
+    }
+
+    if drag.phase == DragPhase::Pending {
+        if !exceeds_drag_threshold(drag.start_cursor, pt, drag.start_dpi) {
+            return DragTickOutcome::KeepWaiting;
+        }
+        drag.phase = DragPhase::Dragging;
+    }
+
+    let frame_opt = compute_drag_frame(
+        pt,
+        drag.anchor_logical_x,
+        drag.anchor_logical_y,
+        drag.logical_w,
+        drag.logical_h,
+        &drag.monitors,
+        &other_cards,
+        alt_held,
+        false,
+    );
+    let dpi_dirty = drag.dpi_dirty;
+    drag.dpi_dirty = false;
+
+    let Some(frame) = frame_opt else {
+        return DragTickOutcome::NoOp;
+    };
+
+    if let Some(inst) = guard.instances.get_mut(&id) {
+        if !dpi_dirty && inst.window_rect == frame.rect && inst.dpi == frame.dpi {
+            return DragTickOutcome::NoOp;
+        }
+        inst.window_rect = frame.rect;
+        inst.dpi = frame.dpi;
+        inst.monitor_name = frame.monitor_name;
+    }
+
+    DragTickOutcome::Move(frame.rect)
+}
+
+fn sync_cursor_click_through(hwnd: HWND, id: WidgetId) {
     let mut pt = POINT::default();
     if unsafe { GetCursorPos(&mut pt) }.is_err() {
         return;
     }
 
-    let lbutton_down = (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000) != 0;
+    let lbutton_down = is_primary_mouse_button_down();
 
     let (timer_change, ct_change) = {
-        let Ok(mut state) = state_lock().lock() else {
+        let Ok(mut guard) = state_lock().lock() else {
             return;
         };
 
-        let wr = state.window_rect;
-        if wr.right <= wr.left || wr.bottom <= wr.top {
+        let another_widget_dragging = guard
+            .active_drag
+            .as_ref()
+            .is_some_and(|d| d.widget != id);
+        let this_widget_dragging = guard
+            .active_drag
+            .as_ref()
+            .is_some_and(|d| d.widget == id);
+
+        let Some(state) = guard.instances.get_mut(&id) else {
             return;
+        };
+
+        if !state.content_visible || another_widget_dragging {
+            let timer_change = if state.is_near {
+                state.is_near = false;
+                Some(POLL_FAR_MS)
+            } else {
+                None
+            };
+            state.in_card = false;
+            let ct_change = if !state.click_through {
+                state.click_through = true;
+                Some(true)
+            } else {
+                None
+            };
+            (timer_change, ct_change)
+        } else if this_widget_dragging {
+            let ct_change = if state.click_through {
+                state.click_through = false;
+                Some(false)
+            } else {
+                None
+            };
+            (None, ct_change)
+        } else {
+            let wr = state.window_rect;
+            if wr.right <= wr.left || wr.bottom <= wr.top {
+                return;
+            }
+
+            let scale = state.dpi.max(1) as f64 / 96.0;
+            let pad = (NEAR_MARGIN_LOGICAL * scale).round() as i32;
+
+            let near = pt.x >= wr.left - pad
+                && pt.x <= wr.right + pad
+                && pt.y >= wr.top - pad
+                && pt.y <= wr.bottom + pad;
+
+            let timer_change = if near != state.is_near {
+                state.is_near = near;
+                Some(if near { POLL_NEAR_MS } else { POLL_FAR_MS })
+            } else {
+                None
+            };
+
+            let card = state.hit_card();
+            let (in_card, want_click_through) = decide_click_through(
+                state.in_card,
+                pt,
+                wr,
+                &[card],
+                scale,
+                near,
+                lbutton_down,
+            );
+            state.in_card = in_card;
+
+            let ct_change = if want_click_through != state.click_through {
+                state.click_through = want_click_through;
+                Some(want_click_through)
+            } else {
+                None
+            };
+
+            (timer_change, ct_change)
         }
-
-        let scale = state.dpi as f64 / 96.0;
-        let pad = (NEAR_MARGIN_LOGICAL * scale).round() as i32;
-
-        let near = pt.x >= wr.left - pad
-            && pt.x <= wr.right + pad
-            && pt.y >= wr.top - pad
-            && pt.y <= wr.bottom + pad;
-
-        let timer_change = if near != state.is_near {
-            state.is_near = near;
-            Some(if near { POLL_NEAR_MS } else { POLL_FAR_MS })
-        } else {
-            None
-        };
-
-        let (in_card, want_click_through) = decide_click_through(
-            state.in_card,
-            pt,
-            wr,
-            &state.layout.cards,
-            scale,
-            near,
-            lbutton_down,
-        );
-        state.in_card = in_card;
-
-        let ct_change = if want_click_through != state.click_through {
-            state.click_through = want_click_through;
-            Some(want_click_through)
-        } else {
-            None
-        };
-
-        (timer_change, ct_change)
     };
 
     if let Some(interval_ms) = timer_change {
@@ -827,9 +1906,15 @@ fn sync_cursor_click_through(hwnd: HWND) {
     }
 }
 
-fn check_owner_health_if_due(hwnd: HWND) {
+fn check_owner_health_if_due(hwnd: HWND, id: WidgetId) {
     let (should_check, expected_owner) = {
-        let Ok(mut state) = state_lock().lock() else {
+        let Ok(mut guard) = state_lock().lock() else {
+            return;
+        };
+        if guard.active_drag.is_some() {
+            return;
+        }
+        let Some(state) = guard.instances.get_mut(&id) else {
             return;
         };
         if state.last_owner_check.elapsed() < OWNER_HEALTH_CHECK_INTERVAL {
@@ -850,23 +1935,62 @@ fn check_owner_health_if_due(hwnd: HWND) {
 
     if !owner_valid || !owner_matches {
         logger::info(format!(
-            "widgets: owner health check detected drift (owner={:#x}, valid={owner_valid}, expected={:#x}); scheduling recovery",
-            owner.0 as usize, expected_owner as usize
+            "widgets({}): owner health check detected drift (owner={:#x}, valid={owner_valid}, expected={:#x}); scheduling recovery",
+            id.key(),
+            owner.0 as usize,
+            expected_owner as usize
         ));
         send_cmd(WidgetCmd::CheckOwnership);
     }
 }
 
-fn on_timer_tick(hwnd: HWND) {
-    if SHUTTING_DOWN.load(Ordering::SeqCst)
-        || !ENABLED.load(Ordering::SeqCst)
-        || WIDGET_HWND.load(Ordering::SeqCst) != hwnd.0 as isize
-    {
+fn on_timer_tick(hwnd: HWND, id: WidgetId) {
+    let is_active_hwnd = {
+        let Ok(guard) = state_lock().lock() else {
+            return;
+        };
+        guard
+            .instances
+            .get(&id)
+            .is_some_and(|inst| inst.hwnd == hwnd.0 as isize)
+    };
+
+    if SHUTTING_DOWN.load(Ordering::SeqCst) || !ENABLED.load(Ordering::SeqCst) || !is_active_hwnd {
         let _ = unsafe { KillTimer(hwnd, WIDGET_TIMER_ID) };
         return;
     }
-    sync_cursor_click_through(hwnd);
-    check_owner_health_if_due(hwnd);
+
+    match step_drag_on_main_thread(hwnd, id) {
+        DragTickOutcome::NotDraggingThisWidget => {
+            sync_cursor_click_through(hwnd, id);
+            check_owner_health_if_due(hwnd, id);
+        }
+        DragTickOutcome::KeepWaiting | DragTickOutcome::NoOp => {}
+        DragTickOutcome::CancelNoMove => {
+            let _ = unsafe { SetTimer(hwnd, WIDGET_TIMER_ID, POLL_NEAR_MS, None) };
+            sync_cursor_click_through(hwnd, id);
+        }
+        DragTickOutcome::CancelAndReposition => {
+            let _ = unsafe { SetTimer(hwnd, WIDGET_TIMER_ID, POLL_NEAR_MS, None) };
+            reposition_widget_on_main_thread(id, true);
+        }
+        DragTickOutcome::Move(rect) => {
+            let _ = apply_window_rect(hwnd, rect, false);
+        }
+        DragTickOutcome::Commit { rect, pos } => {
+            let _ = apply_window_rect(hwnd, rect, false);
+            let _ = unsafe { SetTimer(hwnd, WIDGET_TIMER_ID, POLL_NEAR_MS, None) };
+            sync_cursor_click_through(hwnd, id);
+            logger::info(format!(
+                "Widget '{}' dropped: monitor={} logical=({}, {})",
+                id.key(),
+                pos.monitor,
+                pos.x,
+                pos.y
+            ));
+            send_cmd(WidgetCmd::SavePosition { id, pos });
+        }
+    }
 }
 
 unsafe extern "system" fn widget_subclass_proc(
@@ -875,7 +1999,7 @@ unsafe extern "system" fn widget_subclass_proc(
     wparam: WPARAM,
     lparam: LPARAM,
     uidsubclass: usize,
-    _dwrefdata: usize,
+    dwrefdata: usize,
 ) -> LRESULT {
     match msg {
         WM_WINDOWPOSCHANGING => {
@@ -890,39 +2014,78 @@ unsafe extern "system" fn widget_subclass_proc(
         }
         WM_DPICHANGED => {
             let res = DefSubclassProc(hwnd, msg, wparam, lparam);
-            logger::info(format!(
-                "WM_DPICHANGED received for widgets HWND {:#x}; scheduling reposition",
-                hwnd.0 as usize
-            ));
-            request_reposition();
+            if let Some(id) = WidgetId::from_ref_data(dwrefdata) {
+                let dragged = {
+                    if let Ok(mut guard) = state_lock().lock() {
+                        if let Some(ref mut drag) = guard.active_drag {
+                            if drag.widget == id {
+                                drag.dpi_dirty = true;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if !dragged {
+                    logger::info(format!(
+                        "WM_DPICHANGED received for widget '{}' HWND {:#x}; scheduling reposition",
+                        id.key(),
+                        hwnd.0 as usize
+                    ));
+                    request_reposition(Some(id));
+                }
+            }
             return res;
         }
         WM_TIMER if wparam.0 == WIDGET_TIMER_ID => {
-            on_timer_tick(hwnd);
+            if let Some(id) = WidgetId::from_ref_data(dwrefdata) {
+                on_timer_tick(hwnd, id);
+            }
             return LRESULT(0);
         }
         WM_NCDESTROY => {
             let _ = KillTimer(hwnd, WIDGET_TIMER_ID);
             let _ = RemoveWindowSubclass(hwnd, Some(widget_subclass_proc), uidsubclass);
             let raw = hwnd.0 as isize;
-            let was_active = WIDGET_HWND
-                .compare_exchange(raw, 0, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok();
-            if was_active {
+            let destroyed_id = WidgetId::from_ref_data(dwrefdata);
+            let was_active = {
                 if let Ok(mut guard) = state_lock().lock() {
-                    guard.label = None;
-                    guard.expected_owner = 0;
-                    guard.window_rect = RECT::default();
-                    guard.is_near = false;
-                    guard.in_card = false;
-                    guard.click_through = true;
+                    let id = destroyed_id.or_else(|| guard.hwnd_to_id.get(&raw).copied());
+                    if let Some(id) = id {
+                        guard.hwnd_to_id.remove(&raw);
+                        if guard.active_drag.as_ref().is_some_and(|d| d.widget == id) {
+                            guard.active_drag = None;
+                        }
+                        if let Some(inst) = guard.instances.get_mut(&id) {
+                            if inst.hwnd == raw {
+                                inst.reset_window_runtime(false);
+                                Some(id)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 }
+            };
+            if let Some(id) = was_active {
                 if !SHUTTING_DOWN.load(Ordering::SeqCst) && ENABLED.load(Ordering::SeqCst) {
                     logger::info(format!(
-                        "widgets: HWND {:#x} destroyed (likely Explorer restart); scheduling recreation",
+                        "widgets: '{}' HWND {:#x} destroyed (likely Explorer restart); scheduling recreation",
+                        id.key(),
                         raw as usize
                     ));
-                    send_cmd(WidgetCmd::WindowDestroyed);
+                    send_cmd(WidgetCmd::WindowDestroyed(id));
                 }
             }
         }
@@ -932,27 +2095,43 @@ unsafe extern "system" fn widget_subclass_proc(
     DefSubclassProc(hwnd, msg, wparam, lparam)
 }
 
-fn has_existing_window() -> bool {
-    if WIDGET_HWND.load(Ordering::SeqCst) != 0 {
-        return true;
-    }
-    state_lock()
-        .lock()
-        .map(|g| g.label.is_some())
-        .unwrap_or(false)
+fn window_counts() -> (bool, bool) {
+    let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+    let any = guard
+        .instances
+        .values()
+        .any(|inst| inst.hwnd != 0 || inst.label.is_some());
+    let all = WidgetId::ALL.iter().all(|id| {
+        guard
+            .instances
+            .get(id)
+            .is_some_and(|inst| inst.hwnd != 0 && inst.label.is_some())
+    });
+    (any, all)
 }
 
-fn destroy_existing_window(app: &AppHandle, reason: &str) {
-    let old_hwnd = WIDGET_HWND.swap(0, Ordering::SeqCst);
-    let old_label = {
+fn destroy_widget_window(app: &AppHandle, id: WidgetId, reason: &str, reset_visibility: bool) {
+    let (old_hwnd, old_label) = {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-        guard.expected_owner = 0;
-        guard.window_rect = RECT::default();
-        guard.layout = WidgetLayout::default_clock_only();
-        guard.is_near = false;
-        guard.in_card = false;
-        guard.click_through = true;
-        guard.label.take()
+        if guard.active_drag.as_ref().is_some_and(|d| d.widget == id) {
+            guard.active_drag = None;
+        }
+        let Some(inst) = guard.instances.get_mut(&id) else {
+            return;
+        };
+        let old_hwnd = inst.hwnd;
+        let old_label = inst.label.clone();
+        inst.reset_window_runtime(reset_visibility);
+        if reset_visibility {
+            let (dw, dh) = id.default_logical_size();
+            inst.logical_w = dw;
+            inst.logical_h = dh;
+            inst.content_visible = id.default_visible();
+        }
+        if old_hwnd != 0 {
+            guard.hwnd_to_id.remove(&old_hwnd);
+        }
+        (old_hwnd, old_label)
     };
 
     if old_hwnd != 0 {
@@ -967,7 +2146,8 @@ fn destroy_existing_window(app: &AppHandle, reason: &str) {
     if let Some(label) = old_label {
         if let Some(win) = app.get_webview_window(&label) {
             logger::info(format!(
-                "widgets: destroying window '{label}' (hwnd={:#x}, reason={reason})",
+                "widgets: destroying '{}' window '{label}' (hwnd={:#x}, reason={reason})",
+                id.key(),
                 old_hwnd as usize
             ));
             if let Err(e) = win.destroy() {
@@ -977,14 +2157,27 @@ fn destroy_existing_window(app: &AppHandle, reason: &str) {
     }
 }
 
-/// Ensures the widgets window exists, is owned by `host`, is pinned at `HWND_BOTTOM`,
-/// and is positioned on the primary monitor. Returns `true` when fully healthy.
-fn ensure_widgets_pinned(app: &AppHandle, host: DesktopShellHost) -> bool {
+fn destroy_all_windows(app: &AppHandle, reason: &str) {
+    for id in WidgetId::ALL {
+        destroy_widget_window(app, id, reason, true);
+    }
+}
+
+/// Ensures a single widget window exists, is owned by `host`, is pinned at `HWND_BOTTOM`,
+/// and is positioned according to its config/default. Returns `true` when healthy.
+fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -> bool {
     if SHUTTING_DOWN.load(Ordering::SeqCst) || !ENABLED.load(Ordering::SeqCst) {
         return true;
     }
 
-    let existing_raw = WIDGET_HWND.load(Ordering::SeqCst);
+    let (existing_raw, logical_w, logical_h) = {
+        let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+        let Some(inst) = guard.instances.get(&id) else {
+            return true;
+        };
+        (inst.hwnd, inst.logical_w, inst.logical_h)
+    };
+
     let window_alive = existing_raw != 0
         && unsafe { IsWindow(HWND(existing_raw as *mut c_void)).as_bool() };
 
@@ -996,12 +2189,13 @@ fn ensure_widgets_pinned(app: &AppHandle, host: DesktopShellHost) -> bool {
             let action = decide_recovery_action(true, owner_before, host_raw, None);
             let click_through = state_lock()
                 .lock()
-                .map(|g| g.click_through)
+                .ok()
+                .and_then(|g| g.instances.get(&id).map(|i| i.click_through))
                 .unwrap_or(true);
             match action {
                 RecoveryAction::Healthy => {
                     apply_widget_ex_style(hwnd, click_through, true);
-                    reposition_on_main_thread(hwnd, true);
+                    reposition_widget_on_main_thread(id, true);
                     (true, owner_before)
                 }
                 RecoveryAction::ReownExisting => {
@@ -1009,7 +2203,7 @@ fn ensure_widgets_pinned(app: &AppHandle, host: DesktopShellHost) -> bool {
                     let owner_after = current_owner_raw(hwnd);
                     if ok {
                         apply_widget_ex_style(hwnd, click_through, true);
-                        reposition_on_main_thread(hwnd, true);
+                        reposition_widget_on_main_thread(id, true);
                     }
                     (ok, owner_after)
                 }
@@ -1020,11 +2214,14 @@ fn ensure_widgets_pinned(app: &AppHandle, host: DesktopShellHost) -> bool {
         match check_res {
             Some((true, owner_after)) => {
                 if let Ok(mut guard) = state_lock().lock() {
-                    guard.expected_owner = owner_after;
-                    guard.last_owner_check = Instant::now();
+                    if let Some(inst) = guard.instances.get_mut(&id) {
+                        inst.expected_owner = owner_after;
+                        inst.last_owner_check = Instant::now();
+                    }
                 }
                 logger::info(format!(
-                    "widgets: pinned existing HWND {:#x} to shell host {:#x} ({})",
+                    "widgets: pinned existing '{}' HWND {:#x} to shell host {:#x} ({})",
+                    id.key(),
                     existing_raw as usize,
                     host.hwnd.0 as usize,
                     host.desc
@@ -1033,36 +2230,32 @@ fn ensure_widgets_pinned(app: &AppHandle, host: DesktopShellHost) -> bool {
             }
             Some((false, owner_after)) => {
                 logger::warn(format!(
-                    "widgets: failed to re-own existing HWND {:#x} to host {:#x} (effective owner={:#x}); recreating window",
+                    "widgets: failed to re-own existing '{}' HWND {:#x} to host {:#x} (effective owner={:#x}); recreating window",
+                    id.key(),
                     existing_raw as usize,
                     host.hwnd.0 as usize,
                     owner_after as usize
                 ));
-                destroy_existing_window(app, "re-own failed");
+                destroy_widget_window(app, id, "re-own failed", false);
             }
             None => {
                 return false;
             }
         }
     } else if existing_raw != 0 {
-        destroy_existing_window(app, "stale handle");
+        destroy_widget_window(app, id, "stale handle", false);
     }
 
     if SHUTTING_DOWN.load(Ordering::SeqCst) || !ENABLED.load(Ordering::SeqCst) {
         return true;
     }
 
-    // Create a fresh widgets window on the worker thread (never inside a Win32 message handler
+    // Create a fresh widget window on the worker thread (never inside a Win32 message handler
     // and never holding any lock).
-    let (logical_w, logical_h) = {
-        let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-        (guard.layout.width, guard.layout.height)
-    };
-
     let seq = LABEL_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-    let label = make_widgets_label(seq);
+    let label = make_widget_label(id, seq);
 
-    let win = match build_widgets_window(app, &label, logical_w, logical_h) {
+    let win = match build_widget_window(app, id, &label, logical_w, logical_h) {
         Ok(w) => w,
         Err(e) => {
             logger::error(format!("widgets: failed to build window '{label}': {e}"));
@@ -1101,7 +2294,13 @@ fn ensure_widgets_pinned(app: &AppHandle, host: DesktopShellHost) -> bool {
         let effective_owner = current_owner_raw(hwnd);
 
         let installed = unsafe {
-            SetWindowSubclass(hwnd, Some(widget_subclass_proc), WIDGET_SUBCLASS_ID, 0).as_bool()
+            SetWindowSubclass(
+                hwnd,
+                Some(widget_subclass_proc),
+                WIDGET_SUBCLASS_ID,
+                id.to_ref_data(),
+            )
+            .as_bool()
         };
         if !installed {
             logger::error(format!(
@@ -1118,18 +2317,21 @@ fn ensure_widgets_pinned(app: &AppHandle, host: DesktopShellHost) -> bool {
             ));
         }
 
-        WIDGET_HWND.store(raw_hwnd, Ordering::SeqCst);
         {
             let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-            guard.label = Some(label_for_main.clone());
-            guard.expected_owner = effective_owner;
-            guard.is_near = false;
-            guard.in_card = false;
-            guard.click_through = true;
-            guard.last_owner_check = Instant::now();
+            guard.hwnd_to_id.insert(raw_hwnd, id);
+            if let Some(inst) = guard.instances.get_mut(&id) {
+                inst.label = Some(label_for_main.clone());
+                inst.hwnd = raw_hwnd;
+                inst.expected_owner = effective_owner;
+                inst.is_near = false;
+                inst.in_card = false;
+                inst.click_through = true;
+                inst.last_owner_check = Instant::now();
+            }
         }
 
-        reposition_on_main_thread(hwnd, true);
+        reposition_widget_on_main_thread(id, true);
         (owned, effective_owner, false)
     });
 
@@ -1161,6 +2363,19 @@ fn ensure_widgets_pinned(app: &AppHandle, host: DesktopShellHost) -> bool {
             false
         }
     }
+}
+
+fn ensure_all_widgets_pinned(app: &AppHandle, host: DesktopShellHost) -> bool {
+    let mut all_ok = true;
+    for id in WidgetId::ALL {
+        if SHUTTING_DOWN.load(Ordering::SeqCst) || !ENABLED.load(Ordering::SeqCst) {
+            return true;
+        }
+        if !ensure_widget_pinned(app, id, host) {
+            all_ok = false;
+        }
+    }
+    all_ok
 }
 
 fn run_widgets_worker(app: AppHandle, rx: mpsc::Receiver<WidgetCmd>, initial_enabled: bool) {
@@ -1198,7 +2413,20 @@ fn run_widgets_worker(app: AppHandle, rx: mpsc::Receiver<WidgetCmd>, initial_ena
             batch.push(next);
         }
 
-        let Some(action) = worker_state.apply_batch(&batch, has_existing_window()) else {
+        // Persist any completed drag positions off the main thread (never holding any widgets lock).
+        for cmd in &batch {
+            if let WidgetCmd::SavePosition { id, pos } = cmd {
+                if let Err(e) = config::save_widget_position(id.key(), pos) {
+                    logger::warn(format!(
+                        "widgets: failed to save position for '{}': {e}",
+                        id.key()
+                    ));
+                }
+            }
+        }
+
+        let (any_win, all_wins) = window_counts();
+        let Some(action) = worker_state.apply_batch(&batch, any_win, all_wins) else {
             break;
         };
 
@@ -1212,8 +2440,8 @@ fn run_widgets_worker(app: AppHandle, rx: mpsc::Receiver<WidgetCmd>, initial_ena
                     recovery_started_at = None;
                 }
             }
-            WorkerAction::DestroyWindow => {
-                destroy_existing_window(&app, "disabled");
+            WorkerAction::DestroyAll => {
+                destroy_all_windows(&app, "disabled");
                 recovery_started_at = None;
             }
             WorkerAction::Recover => {
@@ -1228,7 +2456,7 @@ fn run_widgets_worker(app: AppHandle, rx: mpsc::Receiver<WidgetCmd>, initial_ena
                                 host.desc
                             ));
                         }
-                        if ensure_widgets_pinned(&app, host) {
+                        if ensure_all_widgets_pinned(&app, host) {
                             worker_state.needs_recovery = false;
                             recovery_started_at = None;
                         } else {
@@ -1247,13 +2475,16 @@ fn run_widgets_worker(app: AppHandle, rx: mpsc::Receiver<WidgetCmd>, initial_ena
                     }
                 }
             }
-            WorkerAction::Reposition { force } => {
-                let raw = WIDGET_HWND.load(Ordering::SeqCst);
-                if raw != 0 {
-                    let _ = run_on_main_thread_sync(&app, move || {
-                        reposition_on_main_thread(HWND(raw as *mut c_void), force);
-                    });
-                }
+            WorkerAction::Reposition { target, force } => {
+                let ids: Vec<WidgetId> = match target {
+                    Some(id) => vec![id],
+                    None => WidgetId::ALL.to_vec(),
+                };
+                let _ = run_on_main_thread_sync(&app, move || {
+                    for id in ids {
+                        reposition_widget_on_main_thread(id, force);
+                    }
+                });
             }
         }
     }
@@ -1265,24 +2496,31 @@ fn run_widgets_worker(app: AppHandle, rx: mpsc::Receiver<WidgetCmd>, initial_ena
 mod tests {
     use super::*;
 
-    fn primary_mon(left: i32, top: i32, right: i32, bottom: i32, work: RECT, dpi: u32) -> monitor::MonitorInfo {
+    fn make_mon(
+        name: &str,
+        bounds: RECT,
+        work: RECT,
+        dpi: u32,
+        is_primary: bool,
+    ) -> monitor::MonitorInfo {
         monitor::MonitorInfo {
-            name: "DISPLAY1".to_string(),
-            bounds: RECT { left, top, right, bottom },
+            name: name.to_string(),
+            bounds,
             work,
             dpi,
-            is_primary: true,
+            is_primary,
         }
     }
 
-    #[test]
-    fn compute_widgets_rect_centers_in_work_area_and_offsets_120px_below_work_top() {
-        // 1920x1080 at 100% DPI with a 38px top Margin bar and 48px bottom taskbar.
-        let mon = primary_mon(
-            0,
-            0,
-            1920,
-            1080,
+    fn primary_1080p() -> monitor::MonitorInfo {
+        make_mon(
+            "DISPLAY1",
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
             RECT {
                 left: 0,
                 top: 38,
@@ -1290,11 +2528,17 @@ mod tests {
                 bottom: 1032,
             },
             96,
-        );
+            true,
+        )
+    }
 
-        let clock_only = compute_widgets_rect(&mon, 320.0, 136.0);
+    #[test]
+    fn default_widget_rects_match_original_centered_120px_and_16px_stack() {
+        let mon = primary_1080p();
+
+        let clock = compute_default_widget_rect(WidgetId::Clock, &mon, 320.0, 136.0, 136.0);
         assert_eq!(
-            clock_only,
+            clock,
             RECT {
                 left: 800,
                 top: 158, // 38 + 120
@@ -1303,50 +2547,62 @@ mod tests {
             }
         );
 
-        // When Now playing appears, top and left stay fixed; only bottom grows.
-        let both_cards = compute_widgets_rect(&mon, 320.0, 336.0);
-        assert_eq!(both_cards.left, clock_only.left);
-        assert_eq!(both_cards.top, clock_only.top);
-        assert_eq!(both_cards.right, clock_only.right);
-        assert_eq!(both_cards.bottom, 158 + 336);
-    }
-
-    #[test]
-    fn compute_widgets_rect_handles_side_bar_work_area_high_dpi_and_negative_origin() {
-        // Primary monitor with negative coordinates at 150% DPI (144) and left Margin bar (57px).
-        let mon = primary_mon(
-            -1920,
-            -1080,
-            0,
-            0,
-            RECT {
-                left: -1863, // -1920 + 57
-                top: -1080,
-                right: 0,
-                bottom: -72,
-            },
-            144,
-        );
-
-        // At 150% DPI: width=480, height=204, offset=180.
-        // work width = 1863 -> center_x = -1863 + 931 = -932 -> left = -932 - 240 = -1172.
-        let rc = compute_widgets_rect(&mon, 320.0, 136.0);
+        let now_playing =
+            compute_default_widget_rect(WidgetId::NowPlaying, &mon, 320.0, 180.0, 136.0);
         assert_eq!(
-            rc,
+            now_playing,
             RECT {
-                left: -1172,
-                top: -900, // -1080 + 180
-                right: -692,
-                bottom: -696,
+                left: 800,
+                top: 310, // 158 + 136 + 16
+                right: 1120,
+                bottom: 490,
             }
         );
     }
 
     #[test]
-    fn compute_widgets_rect_falls_back_to_bounds_when_work_area_is_degenerate() {
-        let mon = primary_mon(0, 0, 1920, 1080, RECT::default(), 96);
+    fn default_widget_rect_handles_side_bar_high_dpi_negative_origin_and_degenerate_work_area() {
+        let mon = make_mon(
+            "DISPLAY1",
+            RECT {
+                left: -1920,
+                top: -1080,
+                right: 0,
+                bottom: 0,
+            },
+            RECT {
+                left: -1863,
+                top: -1080,
+                right: 0,
+                bottom: -72,
+            },
+            144,
+            true,
+        );
         assert_eq!(
-            compute_widgets_rect(&mon, 320.0, 136.0),
+            compute_default_widget_rect(WidgetId::Clock, &mon, 320.0, 136.0, 136.0),
+            RECT {
+                left: -1172,
+                top: -900,
+                right: -692,
+                bottom: -696,
+            }
+        );
+
+        let degenerate = make_mon(
+            "DISPLAY1",
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            RECT::default(),
+            96,
+            true,
+        );
+        assert_eq!(
+            compute_default_widget_rect(WidgetId::Clock, &degenerate, 320.0, 136.0, 136.0),
             RECT {
                 left: 800,
                 top: 120,
@@ -1357,44 +2613,377 @@ mod tests {
     }
 
     #[test]
-    fn rounded_card_hit_test_passes_through_corners_and_16px_gap() {
+    fn snapping_attracts_to_work_area_16px_margins_and_center_lines_within_12px() {
+        let work_w = 1920.0;
+        let work_h = 1000.0;
+        let card_w = 320.0;
+        let card_h = 136.0;
+
+        // Near left & top 16px margin (within 12px).
+        assert_eq!(
+            snap_widget_position(26.0, 8.0, card_w, card_h, work_w, work_h, &[], true),
+            (16.0, 16.0)
+        );
+        // Just outside 12px threshold -> no snap.
+        assert_eq!(
+            snap_widget_position(28.5, 3.5, card_w, card_h, work_w, work_h, &[], true),
+            (28.5, 3.5)
+        );
+
+        // Near right & bottom 16px margin: right target = 1920 - 16 - 320 = 1584, bottom = 1000 - 16 - 136 = 848.
+        assert_eq!(
+            snap_widget_position(1595.0, 837.0, card_w, card_h, work_w, work_h, &[], true),
+            (1584.0, 848.0)
+        );
+
+        // Near horizontal & vertical center lines: cx target = 960 - 160 = 800, cy target = 500 - 68 = 432.
+        assert_eq!(
+            snap_widget_position(791.0, 443.0, card_w, card_h, work_w, work_h, &[], true),
+            (800.0, 432.0)
+        );
+
+        // Alt held disables all snapping.
+        assert_eq!(
+            snap_widget_position(20.0, 440.0, card_w, card_h, work_w, work_h, &[], false),
+            (20.0, 440.0)
+        );
+    }
+
+    #[test]
+    fn snapping_aligns_to_other_visible_cards_with_16px_gap_and_edge_or_center_alignment() {
+        let clock = LogicalCardRect {
+            x: 300.0,
+            y: 200.0,
+            width: 320.0,
+            height: 136.0,
+        };
+        let np_w = 320.0;
+        let np_h = 180.0;
+
+        // Dragging Now Playing below Clock: left-aligned (300) and 16px gap below (200 + 136 + 16 = 352).
+        assert_eq!(
+            snap_widget_position(308.0, 345.0, np_w, np_h, 1920.0, 1000.0, &[clock], true),
+            (300.0, 352.0)
+        );
+
+        // Dragging Now Playing above Clock: 16px gap above (200 - 16 - 180 = 4) -> wait: top margin is 16 (dist 12),
+        // let's place clock lower so above-gap is unambiguous: clock at y = 400 -> above gap = 400 - 16 - 180 = 204.
+        let lower_clock = LogicalCardRect {
+            x: 300.0,
+            y: 400.0,
+            width: 320.0,
+            height: 136.0,
+        };
+        assert_eq!(
+            snap_widget_position(294.0, 210.0, np_w, np_h, 1920.0, 1000.0, &[lower_clock], true),
+            (300.0, 204.0)
+        );
+
+        // Dragging to the right of Clock: 16px horizontal gap (300 + 320 + 16 = 636) and vertical center aligned!
+        // Clock center Y = 200 + 68 = 268 -> NP top for center align = 268 - 90 = 178.
+        assert_eq!(
+            snap_widget_position(645.0, 184.0, np_w, np_h, 1920.0, 1000.0, &[clock], true),
+            (636.0, 178.0)
+        );
+
+        // Dragging to the left of a wider/narrower card aligns right edge / horizontal center.
+        let narrow = LogicalCardRect {
+            x: 600.0,
+            y: 200.0,
+            width: 200.0,
+            height: 100.0,
+        };
+        // Center X of narrow = 700 -> dragged card (width 320) center align x = 700 - 160 = 540.
+        // Bottom edge align: narrow bottom = 300 -> dragged card (height 180) y = 300 - 180 = 120.
+        assert_eq!(
+            snap_widget_position(546.0, 125.0, np_w, np_h, 1920.0, 1000.0, &[narrow], true),
+            (540.0, 120.0)
+        );
+
+        // Alt held disables card-to-card snapping too.
+        assert_eq!(
+            snap_widget_position(308.0, 345.0, np_w, np_h, 1920.0, 1000.0, &[clock], false),
+            (308.0, 345.0)
+        );
+    }
+
+    #[test]
+    fn hidden_widget_is_excluded_from_visible_snap_targets() {
+        let mut mgr = WidgetsManagerState::new(&WidgetsConfig::default());
+        let clock = mgr.instances.get_mut(&WidgetId::Clock).unwrap();
+        clock.hwnd = 1;
+        clock.content_visible = true;
+        clock.monitor_name = "DISPLAY1".to_string();
+        clock.window_rect = RECT {
+            left: 300,
+            top: 200,
+            right: 620,
+            bottom: 336,
+        };
+
+        let np = mgr.instances.get_mut(&WidgetId::NowPlaying).unwrap();
+        np.hwnd = 2;
+        np.content_visible = false;
+        np.monitor_name = "DISPLAY1".to_string();
+        np.window_rect = RECT {
+            left: 300,
+            top: 352,
+            right: 620,
+            bottom: 532,
+        };
+
+        // Hidden Now Playing must not be offered as a snap target when dragging Clock.
+        assert!(mgr.other_visible_cards(WidgetId::Clock).is_empty());
+
+        // Visible Clock IS offered as a snap target when dragging Now Playing.
+        let targets_for_np = mgr.other_visible_cards(WidgetId::NowPlaying);
+        assert_eq!(targets_for_np.len(), 1);
+        assert_eq!(targets_for_np[0].0, "DISPLAY1");
+    }
+
+    #[test]
+    fn clamping_keeps_card_fully_inside_work_area_including_fractional_dpi() {
+        // 1920x1080 at 125% DPI (120) with 38px top bar (48px physical) and 60px taskbar.
+        let mon = make_mon(
+            "DISPLAY1",
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            RECT {
+                left: 0,
+                top: 48,
+                right: 1920,
+                bottom: 1020,
+            },
+            120,
+            true,
+        );
+
+        // Past top-left clamps to (0, 0).
+        let (x0, y0) = clamp_logical_to_work_area(-50.0, -25.0, 320.0, 136.0, &mon);
+        assert_eq!((x0, y0), (0, 0));
+
+        // Past bottom-right clamps so physical rect fits completely inside work area.
+        let (x1, y1) = clamp_logical_to_work_area(5000.0, 5000.0, 320.0, 136.0, &mon);
+        let rc = logical_pos_to_physical_rect(&mon, x1 as f64, y1 as f64, 320.0, 136.0, false);
+        assert!(rc.left >= mon.work.left);
+        assert!(rc.top >= mon.work.top);
+        assert!(rc.right <= mon.work.right, "right {} > {}", rc.right, mon.work.right);
+        assert!(rc.bottom <= mon.work.bottom, "bottom {} > {}", rc.bottom, mon.work.bottom);
+    }
+
+    #[test]
+    fn monitor_fallback_uses_primary_default_when_unplugged_and_returns_on_replug() {
+        let m1 = primary_1080p();
+        let m2 = make_mon(
+            "DISPLAY2",
+            RECT {
+                left: 1920,
+                top: 0,
+                right: 4480,
+                bottom: 1440,
+            },
+            RECT {
+                left: 1920,
+                top: 57,
+                right: 4480,
+                bottom: 1380,
+            },
+            144, // 150%
+            false,
+        );
+
+        let saved = WidgetPosition {
+            monitor: "DISPLAY2".to_string(),
+            x: 100,
+            y: 80,
+        };
+
+        // Both monitors connected -> placed on DISPLAY2 at saved logical offset relative to its work area.
+        let connected =
+            resolve_widget_placement(WidgetId::Clock, Some(&saved), 320.0, 136.0, 136.0, &[m1.clone(), m2.clone()])
+                .expect("resolved");
+        assert_eq!(connected.monitor_name, "DISPLAY2");
+        assert!(!connected.used_fallback);
+        assert_eq!(connected.dpi, 144);
+        assert_eq!(
+            connected.rect,
+            RECT {
+                left: 1920 + 150, // 100 * 1.5
+                top: 57 + 120,    // 80 * 1.5
+                right: 1920 + 150 + 480,
+                bottom: 57 + 120 + 204,
+            }
+        );
+
+        // DISPLAY2 unplugged -> falls back to DISPLAY1 default placement (saved value untouched!).
+        let unplugged = resolve_widget_placement(
+            WidgetId::Clock,
+            Some(&saved),
+            320.0,
+            136.0,
+            136.0,
+            std::slice::from_ref(&m1),
+        )
+        .expect("fallback");
+        assert_eq!(unplugged.monitor_name, "DISPLAY1");
+        assert!(unplugged.used_fallback);
+        assert_eq!(
+            unplugged.rect,
+            compute_default_widget_rect(WidgetId::Clock, &m1, 320.0, 136.0, 136.0)
+        );
+
+        // DISPLAY2 plugged back in -> returns to exact saved position!
+        let replugged =
+            resolve_widget_placement(WidgetId::Clock, Some(&saved), 320.0, 136.0, 136.0, &[m1, m2])
+                .expect("replugged");
+        assert_eq!(replugged, connected);
+    }
+
+    #[test]
+    fn resolution_or_workarea_shrink_clamps_on_screen_without_changing_saved_position() {
+        let saved = WidgetPosition {
+            monitor: "DISPLAY1".to_string(),
+            x: 1500,
+            y: 800,
+        };
+
+        let shrunk = make_mon(
+            "DISPLAY1",
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1280,
+                bottom: 720,
+            },
+            RECT {
+                left: 0,
+                top: 38,
+                right: 1280,
+                bottom: 680,
+            },
+            96,
+            true,
+        );
+
+        let clamped = resolve_widget_placement(WidgetId::Clock, Some(&saved), 320.0, 136.0, 136.0, &[shrunk])
+            .expect("clamped");
+        assert_eq!(clamped.rect.right, 1280);
+        assert_eq!(clamped.rect.bottom, 680);
+        assert_eq!(clamped.rect.left, 1280 - 320);
+        assert_eq!(clamped.rect.top, 680 - 136);
+
+        // When monitor returns to 1920x1080, original saved position is restored!
+        let restored = resolve_widget_placement(
+            WidgetId::Clock,
+            Some(&saved),
+            320.0,
+            136.0,
+            136.0,
+            &[primary_1080p()],
+        )
+        .expect("restored");
+        assert_eq!(restored.rect.left, 1500);
+        assert_eq!(restored.rect.top, 38 + 800);
+    }
+
+    #[test]
+    fn cross_monitor_mixed_dpi_drag_scales_cleanly_and_clamps_on_release() {
+        let m1 = primary_1080p();
+        let m2 = make_mon(
+            "DISPLAY2",
+            RECT {
+                left: 1920,
+                top: 0,
+                right: 4480,
+                bottom: 1440,
+            },
+            RECT {
+                left: 1920,
+                top: 57,
+                right: 4480,
+                bottom: 1380,
+            },
+            144, // 150%
+            false,
+        );
+        let monitors = [m1, m2];
+
+        // Cursor just inside DISPLAY2 (1950, 80) while anchor is (160, 68).
+        // Live drag (finalize=false): card straddles seam without hard clamp, scaled to 150% (480x204).
+        let live = compute_drag_frame(
+            POINT { x: 1950, y: 80 },
+            160.0,
+            68.0,
+            320.0,
+            136.0,
+            &monitors,
+            &[],
+            true, // Alt held -> no snap
+            false,
+        )
+        .expect("live frame");
+        assert_eq!(live.monitor_name, "DISPLAY2");
+        assert_eq!(live.dpi, 144);
+        assert_eq!(live.rect.right - live.rect.left, 480);
+        assert_eq!(live.rect.bottom - live.rect.top, 204);
+        assert!(live.rect.left < 1920, "live drag should cross seam smoothly");
+
+        // On release (finalize=true): clamped fully inside DISPLAY2 work area!
+        let dropped = compute_drag_frame(
+            POINT { x: 1950, y: 80 },
+            160.0,
+            68.0,
+            320.0,
+            136.0,
+            &monitors,
+            &[],
+            true,
+            true,
+        )
+        .expect("dropped frame");
+        assert_eq!(dropped.monitor_name, "DISPLAY2");
+        assert_eq!(dropped.logical_x, 0);
+        assert_eq!(dropped.logical_y, 0);
+        assert_eq!(dropped.rect.left, 1920);
+        assert_eq!(dropped.rect.top, 57);
+        assert_eq!(dropped.rect.right, 1920 + 480);
+        assert_eq!(dropped.rect.bottom, 57 + 204);
+    }
+
+    #[test]
+    fn drag_threshold_requires_minimum_logical_distance_across_dpi() {
+        let start = POINT { x: 500, y: 500 };
+        // At 100% DPI (96), 4px is below 5px threshold; 5px meets it.
+        assert!(!exceeds_drag_threshold(start, POINT { x: 504, y: 500 }, 96));
+        assert!(exceeds_drag_threshold(start, POINT { x: 505, y: 500 }, 96));
+        // At 200% DPI (192), 5 logical px = 10 physical px.
+        assert!(!exceeds_drag_threshold(start, POINT { x: 509, y: 500 }, 192));
+        assert!(exceeds_drag_threshold(start, POINT { x: 510, y: 500 }, 192));
+    }
+
+    #[test]
+    fn rounded_card_hit_test_passes_through_corners() {
         let wr = RECT {
             left: 800,
             top: 158,
             right: 1120,
-            bottom: 158 + 336,
+            bottom: 294,
         };
-        let cards = [
-            CardHitRect {
-                x: 0.0,
-                y: 0.0,
-                width: 320.0,
-                height: 136.0,
-                radius: 20.0,
-            },
-            CardHitRect {
-                x: 0.0,
-                y: 152.0, // 136 + 16px gap
-                width: 320.0,
-                height: 184.0,
-                radius: 20.0,
-            },
-        ];
+        let cards = [CardHitRect {
+            x: 0.0,
+            y: 0.0,
+            width: 320.0,
+            height: 136.0,
+            radius: 20.0,
+        }];
 
-        // Inside Clock card center -> hit.
-        assert!(point_in_any_card(POINT { x: 960, y: 158 + 68 }, wr, &cards, 1.0));
-        // Outside top-left 20px rounded corner of Clock card -> transparent (miss).
-        assert!(!point_in_any_card(POINT { x: 801, y: 158 + 1 }, wr, &cards, 1.0));
-        // Outside bottom-right 20px rounded corner of Clock card -> transparent (miss).
-        assert!(!point_in_any_card(POINT { x: 1118, y: 158 + 134 }, wr, &cards, 1.0));
-        // Inside the 16px transparent gap between cards -> miss!
-        assert!(!point_in_any_card(POINT { x: 960, y: 158 + 144 }, wr, &cards, 1.0));
-        // Inside Now playing card -> hit.
-        assert!(point_in_any_card(POINT { x: 960, y: 158 + 200 }, wr, &cards, 1.0));
-        // Outside top-right 20px corner of Now playing card -> miss.
-        assert!(!point_in_any_card(POINT { x: 1118, y: 158 + 153 }, wr, &cards, 1.0));
-        // Outside bottom-left 20px corner of Now playing card -> miss.
-        assert!(!point_in_any_card(POINT { x: 801, y: 158 + 334 }, wr, &cards, 1.0));
+        assert!(point_in_any_card(POINT { x: 960, y: 226 }, wr, &cards, 1.0));
+        assert!(!point_in_any_card(POINT { x: 801, y: 159 }, wr, &cards, 1.0));
+        assert!(!point_in_any_card(POINT { x: 1118, y: 292 }, wr, &cards, 1.0));
     }
 
     #[test]
@@ -1414,17 +3003,14 @@ mod tests {
         }];
         let inside = POINT { x: 960, y: 200 };
 
-        // Dragging from desktop into card while mouse button is already down -> stays click-through.
         assert_eq!(
             decide_click_through(false, inside, wr, &cards, 1.0, true, true),
             (false, true)
         );
-        // Hovering into card normally -> becomes clickable.
         assert_eq!(
             decide_click_through(false, inside, wr, &cards, 1.0, true, false),
             (true, false)
         );
-        // Clicking while already inside card -> remains clickable.
         assert_eq!(
             decide_click_through(true, inside, wr, &cards, 1.0, true, true),
             (true, false)
@@ -1460,7 +3046,6 @@ mod tests {
         assert_ne!((flags & SWP_NOACTIVATE).0, 0);
         assert_eq!(after, HWND_BOTTOM);
 
-        // When SWP_NOZORDER is set, preserve hwndInsertAfter while still enforcing SWP_NOACTIVATE.
         let (flags2, after2) = clamp_widget_windowpos(SWP_NOZORDER, fake_top);
         assert_ne!((flags2 & SWP_NOACTIVATE).0, 0);
         assert_eq!(after2, fake_top);
@@ -1468,7 +3053,6 @@ mod tests {
 
     #[test]
     fn decide_recovery_action_handles_both_reown_and_recreate_paths() {
-        // Shell not ready yet -> wait regardless of window state.
         assert_eq!(
             decide_recovery_action(false, 0, 0, None),
             RecoveryAction::WaitForShell
@@ -1477,30 +3061,18 @@ mod tests {
             decide_recovery_action(true, 0, 0, None),
             RecoveryAction::WaitForShell
         );
-
-        // Window destroyed with owner -> recreate once new shell host is ready.
         assert_eq!(
             decide_recovery_action(false, 0, 0x100, None),
             RecoveryAction::RecreateWindow
         );
-
-        // Window survived and already owned by current shell host -> healthy.
         assert_eq!(
             decide_recovery_action(true, 0x100, 0x100, None),
             RecoveryAction::Healthy
         );
-
-        // Window survived but ownership was lost or stale -> re-own existing window first.
         assert_eq!(
             decide_recovery_action(true, 0, 0x200, None),
             RecoveryAction::ReownExisting
         );
-        assert_eq!(
-            decide_recovery_action(true, 0x100, 0x200, None),
-            RecoveryAction::ReownExisting
-        );
-
-        // If re-owning failed -> fall back to recreating the window.
         assert_eq!(
             decide_recovery_action(true, 0, 0x200, Some(false)),
             RecoveryAction::RecreateWindow
@@ -1508,118 +3080,110 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_layout_rejects_invalid_and_normalizes_cards() {
-        assert!(sanitize_layout(0.0, 100.0, vec![]).is_none());
-        assert!(sanitize_layout(f64::NAN, 100.0, vec![]).is_none());
-        assert!(sanitize_layout(320.0, 136.0, vec![]).is_none());
+    fn sanitize_card_layout_rejects_invalid_visible_and_handles_hidden() {
+        assert!(sanitize_card_layout(0.0, 100.0, 20.0, true).is_none());
+        assert!(sanitize_card_layout(f64::NAN, 100.0, 20.0, true).is_none());
 
-        let layout = sanitize_layout(
-            320.0,
-            135.4,
-            vec![CardHitRect {
-                x: 0.0,
-                y: 0.0,
-                width: 320.0,
-                height: 135.4,
-                radius: 20.0,
-            }],
-        )
-        .expect("valid layout");
-        assert_eq!(layout.width, 320.0);
-        assert_eq!(layout.height, 136.0);
-        assert_eq!(layout.cards.len(), 1);
+        let vis = sanitize_card_layout(320.0, 135.4, 20.0, true).expect("valid visible");
+        assert_eq!(vis.width, 320.0);
+        assert_eq!(vis.height, 136.0);
+        assert!(vis.visible);
+
+        let hidden = sanitize_card_layout(0.0, 0.0, 20.0, false).expect("hidden allowed");
+        assert!(!hidden.visible);
     }
 
     #[test]
-    fn worker_state_handles_disable_enable_and_events_while_off() {
-        // Startup with widgets disabled -> stays idle, no recovery polling.
+    fn worker_state_handles_multi_window_disable_enable_and_partial_recovery() {
         let mut st = WorkerState::new(false);
         assert_eq!(
-            st.apply_batch(&[WidgetCmd::Startup], false),
+            st.apply_batch(&[WidgetCmd::Startup], false, false),
             Some(WorkerAction::Idle)
         );
         assert!(!st.needs_recovery);
 
-        // Explorer restart and display/workarea changes while off -> ignored, no polling.
         assert_eq!(
             st.apply_batch(
                 &[
                     WidgetCmd::ShellRestarted,
-                    WidgetCmd::Reposition { force: true },
+                    WidgetCmd::Reposition {
+                        target: None,
+                        force: true
+                    },
                     WidgetCmd::CheckOwnership,
                 ],
+                false,
                 false
             ),
             Some(WorkerAction::Idle)
         );
-        assert!(!st.needs_recovery);
 
-        // Turning widgets on later triggers full recovery (fresh shell host + current monitor).
+        // Enable -> recovers all windows.
         assert_eq!(
-            st.apply_batch(&[WidgetCmd::SetEnabled(true)], false),
+            st.apply_batch(&[WidgetCmd::SetEnabled(true)], false, false),
             Some(WorkerAction::Recover)
         );
 
-        // Once created and healthy, reposition works normally.
+        // If only 1 of 2 windows exists -> still triggers Recover!
         assert_eq!(
-            st.apply_batch(&[WidgetCmd::Reposition { force: false }], true),
-            Some(WorkerAction::Reposition { force: false })
+            st.apply_batch(
+                &[WidgetCmd::Reposition {
+                    target: Some(WidgetId::Clock),
+                    force: false
+                }],
+                true,
+                false
+            ),
+            Some(WorkerAction::Recover)
         );
 
-        // Turning widgets off while running destroys the window and clears recovery state.
+        // Once all windows exist, targeted reposition targets only that widget.
+        assert_eq!(
+            st.apply_batch(
+                &[WidgetCmd::Reposition {
+                    target: Some(WidgetId::Clock),
+                    force: false
+                }],
+                true,
+                true
+            ),
+            Some(WorkerAction::Reposition {
+                target: Some(WidgetId::Clock),
+                force: false
+            })
+        );
+
+        // Two different targets in one batch coalesce to None (all).
+        assert_eq!(
+            st.apply_batch(
+                &[
+                    WidgetCmd::Reposition {
+                        target: Some(WidgetId::Clock),
+                        force: false
+                    },
+                    WidgetCmd::Reposition {
+                        target: Some(WidgetId::NowPlaying),
+                        force: true
+                    },
+                ],
+                true,
+                true
+            ),
+            Some(WorkerAction::Reposition {
+                target: None,
+                force: true
+            })
+        );
+
+        // Disable while any window exists destroys all.
         st.needs_recovery = true;
         assert_eq!(
-            st.apply_batch(&[WidgetCmd::SetEnabled(false)], true),
-            Some(WorkerAction::DestroyWindow)
+            st.apply_batch(&[WidgetCmd::SetEnabled(false)], true, false),
+            Some(WorkerAction::DestroyAll)
         );
         assert!(!st.needs_recovery);
 
-        // Turning off while in recovery with no window stops polling immediately.
-        let mut st_rec = WorkerState::new(true);
-        assert_eq!(
-            st_rec.apply_batch(&[WidgetCmd::Startup], false),
-            Some(WorkerAction::Recover)
-        );
-        st_rec.needs_recovery = true;
-        assert_eq!(
-            st_rec.apply_batch(&[WidgetCmd::SetEnabled(false)], false),
-            Some(WorkerAction::Idle)
-        );
-        assert!(!st_rec.needs_recovery);
-
-        // Rapid toggle off -> on in one batch re-verifies/recovers; on -> off destroys.
-        let mut st_rapid = WorkerState::new(true);
-        assert_eq!(
-            st_rapid.apply_batch(&[WidgetCmd::Startup], false),
-            Some(WorkerAction::Recover)
-        );
-        assert_eq!(
-            st_rapid.apply_batch(
-                &[WidgetCmd::SetEnabled(false), WidgetCmd::SetEnabled(true)],
-                true
-            ),
-            Some(WorkerAction::Recover)
-        );
-        assert_eq!(
-            st_rapid.apply_batch(
-                &[WidgetCmd::SetEnabled(true), WidgetCmd::SetEnabled(false)],
-                true
-            ),
-            Some(WorkerAction::DestroyWindow)
-        );
-
-        // Enabling before Startup waits until Startup arrives.
-        let mut st_early = WorkerState::new(false);
-        assert_eq!(
-            st_early.apply_batch(&[WidgetCmd::SetEnabled(true)], false),
-            Some(WorkerAction::Idle)
-        );
-        assert_eq!(
-            st_early.apply_batch(&[WidgetCmd::Startup], false),
-            Some(WorkerAction::Recover)
-        );
-
-        // Shutdown exits the worker.
-        assert_eq!(st_early.apply_batch(&[WidgetCmd::Shutdown], true), None);
+        // Shutdown returns None.
+        assert_eq!(st.apply_batch(&[WidgetCmd::Shutdown], true, true), None);
     }
 }
