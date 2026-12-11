@@ -33,6 +33,9 @@ export interface MarginConfig {
       digits: ClockDigits;
     };
   };
+  widgets: {
+    enabled: boolean;
+  };
 }
 
 export interface ConfigPayload {

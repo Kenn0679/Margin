@@ -17,6 +17,7 @@ Approved preview: `.claude/design/margin-ink.html`. Visual reference: familiarde
 | Material | glass, solid | glass |
 | Mode | dark, light | dark |
 | Clock digits | inter, dot matrix | inter |
+| Desktop widgets | on, off | on |
 
 ## Color tokens
 | Token | Dark | Light | Role |

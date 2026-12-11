@@ -37,6 +37,9 @@ modules_right = ["clock"]
 [modules.clock]
 format = "%H:%M"          # tokens: %H %M %S %d %m %Y %a %b %%
 digits = "inter"          # inter | dot
+
+[widgets]
+enabled = true            # show desktop widgets on the primary monitor
 "##;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +91,19 @@ pub struct MarginConfig {
     pub appearance: AppearanceConfig,
     pub bar: BarConfig,
     pub modules: ModulesConfig,
+    pub widgets: WidgetsConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WidgetsConfig {
+    pub enabled: bool,
+}
+
+impl Default for WidgetsConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -405,6 +421,7 @@ fn read_file_with_retry(path: &Path) -> std::io::Result<String> {
 /// defaults, which must not drive side effects such as removing the autostart entry.
 fn load_startup_toml(state: &mut ConfigState, raw: Option<&str>) -> bool {
     let Some(raw) = raw else {
+        state.error = Some("Failed to read config.toml".to_string());
         return false;
     };
     match state.apply_toml(raw) {
@@ -629,15 +646,10 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
     let read_ms = read_start.elapsed().as_millis();
 
     let bar_labels = appbar::bar_labels();
-    let widgets_label = crate::widgets::window_label();
-    let mut expected_windows: HashSet<String> = bar_labels.iter().cloned().collect();
-    expected_windows.insert("island".to_string());
-    if let Some(ref label) = widgets_label {
-        expected_windows.insert(label.clone());
-    }
+    let widgets_label_before = crate::widgets::window_label();
 
     let parse_start = Instant::now();
-    let (payload, bar_changed, reload_ok, rev) = {
+    let (payload, bar_changed, reload_ok, rev, emit_widgets_label) = {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         guard.apply_user_css(user_css);
 
@@ -656,6 +668,17 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
             }
         };
 
+        let emit_widgets_label = if guard.current.widgets.enabled {
+            widgets_label_before
+        } else {
+            None
+        };
+        let mut expected_windows: HashSet<String> = bar_labels.iter().cloned().collect();
+        expected_windows.insert("island".to_string());
+        if let Some(ref label) = emit_widgets_label {
+            expected_windows.insert(label.clone());
+        }
+
         let parse_ms = parse_start.elapsed().as_millis();
         guard.revision += 1;
         let rev = guard.revision;
@@ -673,11 +696,12 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
             widgets_ack_ms: None,
         });
 
-        (guard.payload(), bar_changed, reload_ok, rev)
+        (guard.payload(), bar_changed, reload_ok, rev, emit_widgets_label)
     };
 
     if reload_ok {
         crate::autostart::apply(payload.config.general.autostart);
+        crate::widgets::set_enabled(payload.config.widgets.enabled);
     }
 
     let emit_start = Instant::now();
@@ -701,7 +725,7 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
     if let Err(e) = app.emit_to("island", "config-updated", &payload) {
         logger::warn(format!("config reload: emit_to('island') failed: {e}"));
     }
-    if let Some(ref label) = widgets_label {
+    if let Some(ref label) = emit_widgets_label {
         if let Err(e) = app.emit_to(label, "config-updated", &payload) {
             logger::warn(format!("config reload: emit_to('{label}') failed: {e}"));
         }
@@ -803,6 +827,7 @@ mod tests {
         assert_eq!(cfg.bar.modules_right, vec!["clock"]);
         assert_eq!(cfg.modules.clock.format, "%H:%M");
         assert_eq!(cfg.modules.clock.digits, ClockDigits::Inter);
+        assert!(cfg.widgets.enabled);
     }
 
     #[test]
@@ -1057,6 +1082,7 @@ mod tests {
         assert_eq!(cfg.appearance.material, Material::Glass);
         assert_eq!(cfg.appearance.mode, ColorMode::Dark);
         assert!(!cfg.general.autostart);
+        assert!(cfg.widgets.enabled);
     }
 
     #[test]
@@ -1250,5 +1276,139 @@ mod tests {
         state.primary_monitor = Some("DISPLAY2".to_string());
         assert_eq!(state.primary_edge(), BarEdge::Left);
         assert_eq!(state.payload().primary_edge, BarEdge::Left);
+    }
+
+    #[test]
+    fn widgets_enabled_defaults_true_parses_bool_and_rejects_invalid_or_unknown() {
+        assert!(DEFAULT_CONFIG_TOML.contains("[widgets]"));
+        assert!(DEFAULT_CONFIG_TOML.contains("enabled = true"));
+
+        // Omitted [widgets] and empty [widgets] both default to enabled = true.
+        assert!(parse_and_validate("").expect("empty").widgets.enabled);
+        assert!(
+            parse_and_validate("[widgets]\n")
+                .expect("empty [widgets]")
+                .widgets
+                .enabled
+        );
+        assert!(
+            parse_and_validate("[widgets]\nenabled = true\n")
+                .expect("explicit true")
+                .widgets
+                .enabled
+        );
+        assert!(
+            !parse_and_validate("[widgets]\nenabled = false\n")
+                .expect("explicit false")
+                .widgets
+                .enabled
+        );
+
+        // Wrong types for enabled are rejected.
+        for bad_value in [
+            "[widgets]\nenabled = \"false\"\n",
+            "[widgets]\nenabled = \"true\"\n",
+            "[widgets]\nenabled = 0\n",
+            "[widgets]\nenabled = 1\n",
+        ] {
+            assert!(
+                parse_and_validate(bad_value).is_err(),
+                "expected invalid [widgets] value to be rejected: {bad_value}"
+            );
+        }
+
+        // Unknown keys under [widgets] are rejected like elsewhere.
+        for bad_key in [
+            "[widgets]\nunknown = true\n",
+            "[widgets]\nenabled = false\nposition = \"left\"\n",
+        ] {
+            let err = parse_and_validate(bad_key).unwrap_err();
+            assert!(
+                err.contains("unknown field"),
+                "expected unknown field error for {bad_key}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn widgets_enabled_patch_preserves_comments_and_creates_missing_section() {
+        let patched_off = patch_toml_value(DEFAULT_CONFIG_TOML, "widgets", "enabled", false)
+            .expect("disabling widgets in default config should succeed");
+        assert!(patched_off.contains("# Margin configuration"));
+        assert!(patched_off.contains("# show desktop widgets on the primary monitor"));
+        assert!(!parse_and_validate(&patched_off).expect("valid").widgets.enabled);
+
+        let patched_on = patch_toml_value(&patched_off, "widgets", "enabled", true)
+            .expect("re-enabling widgets should succeed");
+        assert!(patched_on.contains("# show desktop widgets on the primary monitor"));
+        assert!(parse_and_validate(&patched_on).expect("valid").widgets.enabled);
+
+        // Existing user config without [widgets] gets the section added while keeping comments.
+        let without_widgets = "# My custom comment\n[appearance]\nmode = \"light\" # keep me\n";
+        let added = patch_toml_value(without_widgets, "widgets", "enabled", false)
+            .expect("patching config without [widgets] should succeed");
+        assert!(added.contains("# My custom comment"));
+        assert!(added.contains("# keep me"));
+        assert!(added.contains("[widgets]"));
+        let parsed = parse_and_validate(&added).expect("patched config should validate");
+        assert!(!parsed.widgets.enabled);
+        assert_eq!(parsed.appearance.mode, ColorMode::Light);
+    }
+
+    #[test]
+    fn broken_config_at_startup_or_reload_does_not_flip_widgets_enabled() {
+        // Broken config at startup keeps default (true) and records an error.
+        let mut startup_state = ConfigState::new();
+        assert!(!load_startup_toml(&mut startup_state, None));
+        assert!(startup_state.current.widgets.enabled);
+        assert!(startup_state.error.is_some());
+
+        for broken in [
+            "[widgets]\nenabled = fals\n",
+            "[widgets]\nenabled = false\nunknown_key = 1\n",
+            "[widgets]\nenabled = false\n[bar]\nheight = 999\n",
+        ] {
+            let mut st = ConfigState::new();
+            assert!(!load_startup_toml(&mut st, Some(broken)));
+            assert!(
+                st.current.widgets.enabled,
+                "broken startup config must not flip widgets.enabled: {broken}"
+            );
+            assert!(st.error.is_some());
+        }
+
+        // Valid startup with widgets disabled -> broken reloads must keep false.
+        let mut state = ConfigState::new();
+        assert!(load_startup_toml(
+            &mut state,
+            Some("[widgets]\nenabled = false\n")
+        ));
+        assert!(!state.current.widgets.enabled);
+        assert!(state.error.is_none());
+
+        for broken_reload in [
+            "[widgets\nenabled = true",
+            "[widgets]\nenabled = \"yes\"\n",
+            "[widgets]\nenabled = true\nunknown = 1\n",
+            "[widgets]\nenabled = true\n[bar]\nheight = 999\n",
+        ] {
+            assert!(state.apply_toml(broken_reload).is_err());
+            assert!(
+                !state.current.widgets.enabled,
+                "broken reload must not flip widgets.enabled from false to true: {broken_reload}"
+            );
+            assert!(state.error.is_some());
+        }
+
+        // Valid reload flipping to true clears error, and subsequent broken reload keeps true.
+        assert_eq!(state.apply_toml("[widgets]\nenabled = true\n"), Ok(false));
+        assert!(state.current.widgets.enabled);
+        assert!(state.error.is_none());
+
+        assert!(state
+            .apply_toml("[widgets]\nenabled = false\n[bar]\nheight = 5\n")
+            .is_err());
+        assert!(state.current.widgets.enabled);
+        assert!(state.error.is_some());
     }
 }

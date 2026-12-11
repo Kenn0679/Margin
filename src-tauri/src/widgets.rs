@@ -344,14 +344,110 @@ unsafe fn find_desktop_shell_host() -> Option<DesktopShellHost> {
         })
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WidgetCmd {
     Startup,
+    SetEnabled(bool),
     Reposition { force: bool },
     ShellRestarted,
     WindowDestroyed,
     CheckOwnership,
     Shutdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerAction {
+    Idle,
+    DestroyWindow,
+    Recover,
+    Reposition { force: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WorkerState {
+    started: bool,
+    enabled: bool,
+    needs_recovery: bool,
+}
+
+impl WorkerState {
+    fn new(initial_enabled: bool) -> Self {
+        Self {
+            started: false,
+            enabled: initial_enabled,
+            needs_recovery: false,
+        }
+    }
+
+    /// Processes a batch of queued commands and decides the next worker action.
+    /// Returns `None` when shutdown was requested.
+    fn apply_batch(&mut self, cmds: &[WidgetCmd], has_window: bool) -> Option<WorkerAction> {
+        let was_enabled = self.enabled;
+        let mut run_recovery = self.needs_recovery;
+        let mut reposition_requested = false;
+        let mut force_reposition = false;
+
+        for cmd in cmds {
+            match *cmd {
+                WidgetCmd::Shutdown => return None,
+                WidgetCmd::Startup => {
+                    self.started = true;
+                    if self.enabled {
+                        run_recovery = true;
+                    }
+                }
+                WidgetCmd::SetEnabled(next) => {
+                    self.enabled = next;
+                    if next {
+                        if self.started {
+                            run_recovery = true;
+                        }
+                    } else {
+                        self.needs_recovery = false;
+                        run_recovery = false;
+                        reposition_requested = false;
+                        force_reposition = false;
+                    }
+                }
+                WidgetCmd::ShellRestarted
+                | WidgetCmd::WindowDestroyed
+                | WidgetCmd::CheckOwnership => {
+                    if self.enabled && self.started {
+                        run_recovery = true;
+                    }
+                }
+                WidgetCmd::Reposition { force } => {
+                    if self.enabled && self.started {
+                        reposition_requested = true;
+                        force_reposition |= force;
+                    }
+                }
+            }
+        }
+
+        if !self.enabled {
+            self.needs_recovery = false;
+            return Some(if has_window {
+                WorkerAction::DestroyWindow
+            } else {
+                WorkerAction::Idle
+            });
+        }
+
+        if !self.started {
+            return Some(WorkerAction::Idle);
+        }
+
+        if run_recovery || !was_enabled || !has_window {
+            Some(WorkerAction::Recover)
+        } else if reposition_requested {
+            Some(WorkerAction::Reposition {
+                force: force_reposition,
+            })
+        } else {
+            Some(WorkerAction::Idle)
+        }
+    }
 }
 
 struct WidgetState {
@@ -385,6 +481,7 @@ impl WidgetState {
 static CMD_TX: OnceLock<mpsc::Sender<WidgetCmd>> = OnceLock::new();
 static STATE: OnceLock<Mutex<WidgetState>> = OnceLock::new();
 static WIDGET_HWND: AtomicIsize = AtomicIsize::new(0);
+static ENABLED: AtomicBool = AtomicBool::new(true);
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static INITIAL_TRIGGERED: AtomicBool = AtomicBool::new(false);
 static LABEL_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -402,7 +499,9 @@ fn send_cmd(cmd: WidgetCmd) {
     }
 }
 
-pub fn init(app: AppHandle) {
+pub fn init(app: AppHandle, initial_enabled: bool) {
+    ENABLED.store(initial_enabled, Ordering::SeqCst);
+
     let (tx, rx) = mpsc::channel::<WidgetCmd>();
     if CMD_TX.set(tx).is_err() {
         return;
@@ -411,10 +510,21 @@ pub fn init(app: AppHandle) {
     if let Err(e) = thread::Builder::new()
         .name("margin-widgets".to_string())
         .spawn(move || {
-            run_widgets_worker(app, rx);
+            run_widgets_worker(app, rx, initial_enabled);
         })
     {
         logger::error(format!("widgets: failed to spawn worker thread: {e}"));
+    }
+}
+
+pub fn set_enabled(enabled: bool) {
+    let prev = ENABLED.swap(enabled, Ordering::SeqCst);
+    if prev != enabled {
+        logger::info(format!(
+            "widgets: {}",
+            if enabled { "enabled" } else { "disabled" }
+        ));
+        send_cmd(WidgetCmd::SetEnabled(enabled));
     }
 }
 
@@ -433,7 +543,7 @@ pub fn shutdown() {
 }
 
 pub fn window_label() -> Option<String> {
-    if WIDGET_HWND.load(Ordering::SeqCst) == 0 {
+    if !ENABLED.load(Ordering::SeqCst) || WIDGET_HWND.load(Ordering::SeqCst) == 0 {
         return None;
     }
     let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
@@ -445,18 +555,30 @@ pub fn hwnd_raw() -> isize {
 }
 
 pub fn request_reposition() {
+    if !ENABLED.load(Ordering::SeqCst) {
+        return;
+    }
     send_cmd(WidgetCmd::Reposition { force: false });
 }
 
 pub fn on_display_or_workarea_changed() {
+    if !ENABLED.load(Ordering::SeqCst) {
+        return;
+    }
     send_cmd(WidgetCmd::Reposition { force: true });
 }
 
 pub fn on_shell_restarted() {
+    if !ENABLED.load(Ordering::SeqCst) {
+        return;
+    }
     send_cmd(WidgetCmd::ShellRestarted);
 }
 
 pub fn update_layout(width: f64, height: f64, cards: Vec<CardHitRect>) {
+    if !ENABLED.load(Ordering::SeqCst) {
+        return;
+    }
     let Some(next) = sanitize_layout(width, height, cards) else {
         return;
     };
@@ -564,7 +686,11 @@ fn bind_owner_on_main_thread(hwnd: HWND, host: HWND) -> bool {
 }
 
 fn reposition_on_main_thread(hwnd: HWND, force: bool) {
-    if hwnd.0.is_null() || !unsafe { IsWindow(hwnd).as_bool() } {
+    if SHUTTING_DOWN.load(Ordering::SeqCst)
+        || !ENABLED.load(Ordering::SeqCst)
+        || hwnd.0.is_null()
+        || !unsafe { IsWindow(hwnd).as_bool() }
+    {
         return;
     }
 
@@ -732,6 +858,13 @@ fn check_owner_health_if_due(hwnd: HWND) {
 }
 
 fn on_timer_tick(hwnd: HWND) {
+    if SHUTTING_DOWN.load(Ordering::SeqCst)
+        || !ENABLED.load(Ordering::SeqCst)
+        || WIDGET_HWND.load(Ordering::SeqCst) != hwnd.0 as isize
+    {
+        let _ = unsafe { KillTimer(hwnd, WIDGET_TIMER_ID) };
+        return;
+    }
     sync_cursor_click_through(hwnd);
     check_owner_health_if_due(hwnd);
 }
@@ -784,7 +917,7 @@ unsafe extern "system" fn widget_subclass_proc(
                     guard.in_card = false;
                     guard.click_through = true;
                 }
-                if !SHUTTING_DOWN.load(Ordering::SeqCst) {
+                if !SHUTTING_DOWN.load(Ordering::SeqCst) && ENABLED.load(Ordering::SeqCst) {
                     logger::info(format!(
                         "widgets: HWND {:#x} destroyed (likely Explorer restart); scheduling recreation",
                         raw as usize
@@ -799,22 +932,42 @@ unsafe extern "system" fn widget_subclass_proc(
     DefSubclassProc(hwnd, msg, wparam, lparam)
 }
 
-fn destroy_existing_window(app: &AppHandle) {
+fn has_existing_window() -> bool {
+    if WIDGET_HWND.load(Ordering::SeqCst) != 0 {
+        return true;
+    }
+    state_lock()
+        .lock()
+        .map(|g| g.label.is_some())
+        .unwrap_or(false)
+}
+
+fn destroy_existing_window(app: &AppHandle, reason: &str) {
     let old_hwnd = WIDGET_HWND.swap(0, Ordering::SeqCst);
     let old_label = {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         guard.expected_owner = 0;
         guard.window_rect = RECT::default();
+        guard.layout = WidgetLayout::default_clock_only();
         guard.is_near = false;
         guard.in_card = false;
         guard.click_through = true;
         guard.label.take()
     };
 
+    if old_hwnd != 0 {
+        let _ = run_on_main_thread_sync(app, move || {
+            let hwnd = HWND(old_hwnd as *mut c_void);
+            if unsafe { IsWindow(hwnd).as_bool() } {
+                let _ = unsafe { KillTimer(hwnd, WIDGET_TIMER_ID) };
+            }
+        });
+    }
+
     if let Some(label) = old_label {
         if let Some(win) = app.get_webview_window(&label) {
             logger::info(format!(
-                "widgets: destroying stale window '{label}' (hwnd={:#x})",
+                "widgets: destroying window '{label}' (hwnd={:#x}, reason={reason})",
                 old_hwnd as usize
             ));
             if let Err(e) = win.destroy() {
@@ -827,7 +980,7 @@ fn destroy_existing_window(app: &AppHandle) {
 /// Ensures the widgets window exists, is owned by `host`, is pinned at `HWND_BOTTOM`,
 /// and is positioned on the primary monitor. Returns `true` when fully healthy.
 fn ensure_widgets_pinned(app: &AppHandle, host: DesktopShellHost) -> bool {
-    if SHUTTING_DOWN.load(Ordering::SeqCst) {
+    if SHUTTING_DOWN.load(Ordering::SeqCst) || !ENABLED.load(Ordering::SeqCst) {
         return true;
     }
 
@@ -885,14 +1038,18 @@ fn ensure_widgets_pinned(app: &AppHandle, host: DesktopShellHost) -> bool {
                     host.hwnd.0 as usize,
                     owner_after as usize
                 ));
-                destroy_existing_window(app);
+                destroy_existing_window(app, "re-own failed");
             }
             None => {
                 return false;
             }
         }
     } else if existing_raw != 0 {
-        destroy_existing_window(app);
+        destroy_existing_window(app, "stale handle");
+    }
+
+    if SHUTTING_DOWN.load(Ordering::SeqCst) || !ENABLED.load(Ordering::SeqCst) {
+        return true;
     }
 
     // Create a fresh widgets window on the worker thread (never inside a Win32 message handler
@@ -913,6 +1070,11 @@ fn ensure_widgets_pinned(app: &AppHandle, host: DesktopShellHost) -> bool {
         }
     };
 
+    if SHUTTING_DOWN.load(Ordering::SeqCst) || !ENABLED.load(Ordering::SeqCst) {
+        let _ = win.destroy();
+        return true;
+    }
+
     let raw_hwnd = match win.hwnd() {
         Ok(h) => h.0 as isize,
         Err(e) => {
@@ -925,6 +1087,10 @@ fn ensure_widgets_pinned(app: &AppHandle, host: DesktopShellHost) -> bool {
     let host_raw = host.hwnd.0 as isize;
     let label_for_main = label.clone();
     let setup_res = run_on_main_thread_sync(app, move || {
+        if SHUTTING_DOWN.load(Ordering::SeqCst) || !ENABLED.load(Ordering::SeqCst) {
+            return (false, 0, true);
+        }
+
         let hwnd = HWND(raw_hwnd as *mut c_void);
         let host_hwnd = HWND(host_raw as *mut c_void);
 
@@ -964,11 +1130,15 @@ fn ensure_widgets_pinned(app: &AppHandle, host: DesktopShellHost) -> bool {
         }
 
         reposition_on_main_thread(hwnd, true);
-        (owned, effective_owner)
+        (owned, effective_owner, false)
     });
 
     match setup_res {
-        Some((owned, effective_owner)) => {
+        Some((_, _, true)) => {
+            let _ = win.destroy();
+            true
+        }
+        Some((owned, effective_owner, false)) => {
             if owned {
                 logger::info(format!(
                     "widgets: created '{label}' HWND {:#x}, owned by {:#x} ({})",
@@ -993,12 +1163,13 @@ fn ensure_widgets_pinned(app: &AppHandle, host: DesktopShellHost) -> bool {
     }
 }
 
-fn run_widgets_worker(app: AppHandle, rx: mpsc::Receiver<WidgetCmd>) {
-    let mut needs_recovery = false;
+fn run_widgets_worker(app: AppHandle, rx: mpsc::Receiver<WidgetCmd>, initial_enabled: bool) {
+    let mut worker_state = WorkerState::new(initial_enabled);
     let mut recovery_started_at: Option<Instant> = None;
+    let mut batch: Vec<WidgetCmd> = Vec::with_capacity(8);
 
     loop {
-        let first = if needs_recovery {
+        let first = if worker_state.needs_recovery {
             let elapsed = recovery_started_at
                 .map(|t| t.elapsed())
                 .unwrap_or(Duration::ZERO);
@@ -1019,91 +1190,70 @@ fn run_widgets_worker(app: AppHandle, rx: mpsc::Receiver<WidgetCmd>) {
             }
         };
 
-        let mut shutdown_requested = false;
-        let mut run_recovery = needs_recovery;
-        let mut reposition_requested = false;
-        let mut force_reposition = false;
-
-        let mut ingest = |cmd: WidgetCmd| -> bool {
-            match cmd {
-                WidgetCmd::Shutdown => {
-                    shutdown_requested = true;
-                    return true;
-                }
-                WidgetCmd::Startup
-                | WidgetCmd::ShellRestarted
-                | WidgetCmd::WindowDestroyed
-                | WidgetCmd::CheckOwnership => {
-                    run_recovery = true;
-                    if recovery_started_at.is_none() {
-                        recovery_started_at = Some(Instant::now());
-                    }
-                }
-                WidgetCmd::Reposition { force } => {
-                    reposition_requested = true;
-                    if force {
-                        force_reposition = true;
-                    }
-                }
-            }
-            false
-        };
-
+        batch.clear();
         if let Some(cmd) = first {
-            if ingest(cmd) {
-                break;
-            }
+            batch.push(cmd);
         }
         while let Ok(next) = rx.try_recv() {
-            if ingest(next) {
-                break;
-            }
+            batch.push(next);
         }
 
-        if shutdown_requested || SHUTTING_DOWN.load(Ordering::SeqCst) {
+        let Some(action) = worker_state.apply_batch(&batch, has_existing_window()) else {
+            break;
+        };
+
+        if SHUTTING_DOWN.load(Ordering::SeqCst) {
             break;
         }
 
-        if run_recovery {
-            let started = *recovery_started_at.get_or_insert_with(Instant::now);
-            let host_opt = unsafe { find_desktop_shell_host() };
-            match host_opt {
-                Some(host) if host.has_defview || started.elapsed() >= SHELL_DEFVIEW_GRACE => {
-                    if !host.has_defview {
-                        logger::warn(format!(
-                            "widgets: SHELLDLL_DefView not found after {:?}; proceeding with {}",
-                            started.elapsed(),
-                            host.desc
-                        ));
-                    }
-                    if ensure_widgets_pinned(&app, host) {
-                        needs_recovery = false;
-                        recovery_started_at = None;
-                        // ensure_widgets_pinned already repositioned with force=true.
-                        reposition_requested = false;
-                    } else {
-                        needs_recovery = true;
-                    }
-                }
-                Some(host) => {
-                    logger::info(format!(
-                        "widgets: waiting for SHELLDLL_DefView before pinning (saw {:#x}: {})",
-                        host.hwnd.0 as usize, host.desc
-                    ));
-                    needs_recovery = true;
-                }
-                None => {
-                    needs_recovery = true;
+        match action {
+            WorkerAction::Idle => {
+                if !worker_state.enabled {
+                    recovery_started_at = None;
                 }
             }
-        }
-
-        if reposition_requested {
-            let raw = WIDGET_HWND.load(Ordering::SeqCst);
-            if raw != 0 {
-                let _ = run_on_main_thread_sync(&app, move || {
-                    reposition_on_main_thread(HWND(raw as *mut c_void), force_reposition);
-                });
+            WorkerAction::DestroyWindow => {
+                destroy_existing_window(&app, "disabled");
+                recovery_started_at = None;
+            }
+            WorkerAction::Recover => {
+                let started = *recovery_started_at.get_or_insert_with(Instant::now);
+                let host_opt = unsafe { find_desktop_shell_host() };
+                match host_opt {
+                    Some(host) if host.has_defview || started.elapsed() >= SHELL_DEFVIEW_GRACE => {
+                        if !host.has_defview {
+                            logger::warn(format!(
+                                "widgets: SHELLDLL_DefView not found after {:?}; proceeding with {}",
+                                started.elapsed(),
+                                host.desc
+                            ));
+                        }
+                        if ensure_widgets_pinned(&app, host) {
+                            worker_state.needs_recovery = false;
+                            recovery_started_at = None;
+                        } else {
+                            worker_state.needs_recovery = true;
+                        }
+                    }
+                    Some(host) => {
+                        logger::info(format!(
+                            "widgets: waiting for SHELLDLL_DefView before pinning (saw {:#x}: {})",
+                            host.hwnd.0 as usize, host.desc
+                        ));
+                        worker_state.needs_recovery = true;
+                    }
+                    None => {
+                        worker_state.needs_recovery = true;
+                    }
+                }
+            }
+            WorkerAction::Reposition { force } => {
+                let raw = WIDGET_HWND.load(Ordering::SeqCst);
+                if raw != 0 {
+                    let _ = run_on_main_thread_sync(&app, move || {
+                        reposition_on_main_thread(HWND(raw as *mut c_void), force);
+                    });
+                }
             }
         }
     }
@@ -1378,5 +1528,98 @@ mod tests {
         assert_eq!(layout.width, 320.0);
         assert_eq!(layout.height, 136.0);
         assert_eq!(layout.cards.len(), 1);
+    }
+
+    #[test]
+    fn worker_state_handles_disable_enable_and_events_while_off() {
+        // Startup with widgets disabled -> stays idle, no recovery polling.
+        let mut st = WorkerState::new(false);
+        assert_eq!(
+            st.apply_batch(&[WidgetCmd::Startup], false),
+            Some(WorkerAction::Idle)
+        );
+        assert!(!st.needs_recovery);
+
+        // Explorer restart and display/workarea changes while off -> ignored, no polling.
+        assert_eq!(
+            st.apply_batch(
+                &[
+                    WidgetCmd::ShellRestarted,
+                    WidgetCmd::Reposition { force: true },
+                    WidgetCmd::CheckOwnership,
+                ],
+                false
+            ),
+            Some(WorkerAction::Idle)
+        );
+        assert!(!st.needs_recovery);
+
+        // Turning widgets on later triggers full recovery (fresh shell host + current monitor).
+        assert_eq!(
+            st.apply_batch(&[WidgetCmd::SetEnabled(true)], false),
+            Some(WorkerAction::Recover)
+        );
+
+        // Once created and healthy, reposition works normally.
+        assert_eq!(
+            st.apply_batch(&[WidgetCmd::Reposition { force: false }], true),
+            Some(WorkerAction::Reposition { force: false })
+        );
+
+        // Turning widgets off while running destroys the window and clears recovery state.
+        st.needs_recovery = true;
+        assert_eq!(
+            st.apply_batch(&[WidgetCmd::SetEnabled(false)], true),
+            Some(WorkerAction::DestroyWindow)
+        );
+        assert!(!st.needs_recovery);
+
+        // Turning off while in recovery with no window stops polling immediately.
+        let mut st_rec = WorkerState::new(true);
+        assert_eq!(
+            st_rec.apply_batch(&[WidgetCmd::Startup], false),
+            Some(WorkerAction::Recover)
+        );
+        st_rec.needs_recovery = true;
+        assert_eq!(
+            st_rec.apply_batch(&[WidgetCmd::SetEnabled(false)], false),
+            Some(WorkerAction::Idle)
+        );
+        assert!(!st_rec.needs_recovery);
+
+        // Rapid toggle off -> on in one batch re-verifies/recovers; on -> off destroys.
+        let mut st_rapid = WorkerState::new(true);
+        assert_eq!(
+            st_rapid.apply_batch(&[WidgetCmd::Startup], false),
+            Some(WorkerAction::Recover)
+        );
+        assert_eq!(
+            st_rapid.apply_batch(
+                &[WidgetCmd::SetEnabled(false), WidgetCmd::SetEnabled(true)],
+                true
+            ),
+            Some(WorkerAction::Recover)
+        );
+        assert_eq!(
+            st_rapid.apply_batch(
+                &[WidgetCmd::SetEnabled(true), WidgetCmd::SetEnabled(false)],
+                true
+            ),
+            Some(WorkerAction::DestroyWindow)
+        );
+
+        // Enabling before Startup waits until Startup arrives.
+        let mut st_early = WorkerState::new(false);
+        assert_eq!(
+            st_early.apply_batch(&[WidgetCmd::SetEnabled(true)], false),
+            Some(WorkerAction::Idle)
+        );
+        assert_eq!(
+            st_early.apply_batch(&[WidgetCmd::Startup], false),
+            Some(WorkerAction::Recover)
+        );
+
+        // Shutdown exits the worker.
+        assert_eq!(st_early.apply_batch(&[WidgetCmd::Shutdown], true), None);
     }
 }

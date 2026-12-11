@@ -669,7 +669,7 @@
   .widget-clock {
     display: flex;
     flex-direction: column;
-    align-items: center;
+    align-items: flex-start;
   }
 
   .widget-clock-time {
@@ -685,7 +685,7 @@
     margin-top: 8px;
     display: inline-flex;
     align-items: center;
-    justify-content: center;
+    justify-content: flex-start;
     gap: 8px;
     max-width: 100%;
     font-family: var(--font-sans);

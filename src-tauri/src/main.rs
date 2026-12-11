@@ -119,7 +119,7 @@ fn main() {
 
             guard::spawn();
             appbar::init(app.handle().clone(), island_hwnd);
-            widgets::init(app.handle().clone());
+            widgets::init(app.handle().clone(), initial_cfg.widgets.enabled);
 
             tray::init(app.handle(), &initial_cfg);
             // A broken config must not remove the user's autostart entry.

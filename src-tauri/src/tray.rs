@@ -22,6 +22,7 @@ struct TrayHandles {
     mode_light: CheckMenuItem<Wry>,
     digits_inter: CheckMenuItem<Wry>,
     digits_dot: CheckMenuItem<Wry>,
+    widgets_enabled: CheckMenuItem<Wry>,
     autostart: CheckMenuItem<Wry>,
 }
 
@@ -148,6 +149,21 @@ pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
         }
     };
 
+    let widgets_enabled = match CheckMenuItem::with_id(
+        app,
+        "widgets_enabled",
+        "Desktop widgets",
+        true,
+        initial_cfg.widgets.enabled,
+        None::<&str>,
+    ) {
+        Ok(i) => i,
+        Err(e) => {
+            logger::error(format!("tray: failed to create widgets_enabled item: {e}"));
+            return;
+        }
+    };
+
     let autostart = match CheckMenuItem::with_id(
         app,
         "autostart",
@@ -186,6 +202,7 @@ pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
                 &material_sub,
                 &mode_sub,
                 &digits_sub,
+                &widgets_enabled,
                 &autostart,
                 &open_config,
                 &open_user_css,
@@ -225,6 +242,7 @@ pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
                 mode_light,
                 digits_inter,
                 digits_dot,
+                widgets_enabled,
                 autostart,
             }));
             logger::info("System tray icon initialized");
@@ -261,6 +279,9 @@ pub fn sync_with_config(cfg: &MarginConfig) {
     let _ = handles
         .digits_dot
         .set_checked(cfg.modules.clock.digits == ClockDigits::Dot);
+    let _ = handles
+        .widgets_enabled
+        .set_checked(cfg.widgets.enabled);
     let _ = handles.autostart.set_checked(cfg.general.autostart);
 
     let _ = handles.tray.set_tooltip(Some(tooltip_for(cfg)));
@@ -287,6 +308,10 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
         "mode_light" => apply_config_edit("appearance", "mode", "light"),
         "digits_inter" => apply_config_edit("modules.clock", "digits", "inter"),
         "digits_dot" => apply_config_edit("modules.clock", "digits", "dot"),
+        "widgets_enabled" => {
+            let next = !config::current_payload().config.widgets.enabled;
+            apply_config_edit("widgets", "enabled", next);
+        }
         "autostart" => {
             let next = !config::current_payload().config.general.autostart;
             apply_config_edit("general", "autostart", next);
