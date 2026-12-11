@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Minimal capability for Margin bar and island windows",
-  "windows": ["bar", "bar-*", "island"],
+  "description": "Minimal capability for Margin bar, island, and widgets windows",
+  "windows": ["bar", "bar-*", "island", "widgets", "widgets-*"],
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten"

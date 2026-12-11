@@ -16,15 +16,24 @@ import {
   deriveIslandViewState,
   formatMediaSubtitle,
   formatMediaTime,
+  formatMediaTitle,
   interpolatePositionMs,
+  isSafeCoverArtUri,
+  isWidgetMediaVisible,
   mergeCoverArt,
   nextIslandDeadlineMs,
+  nextProgressTickDelayMs,
   reduceHoverChange,
   reduceHoverControl,
   reduceMediaPayload,
   sameMediaApp,
   selectIslandView,
 } from "../src/modules/media.ts";
+import {
+  formatClock,
+  formatWidgetDate,
+  msUntilNextMinute,
+} from "../src/modules/clockFormat.ts";
 
 function makeTrackPayload(overrides = {}) {
   return {
@@ -849,4 +858,103 @@ test("sameMediaApp prefers source_app_id when present and falls back to trimmed 
   assert.equal(sameMediaApp(noId1, noId2), true);
   assert.equal(sameMediaApp(noId1, noId3), false);
   assert.equal(sameMediaApp(IDLE_MEDIA_PAYLOAD, a1), false);
+});
+
+test("isSafeCoverArtUri accepts only inline base64 raster data URIs and rejects untrusted schemes/SVG", () => {
+  assert.equal(isSafeCoverArtUri("data:image/png;base64,iVBORw0KGgo="), true);
+  assert.equal(isSafeCoverArtUri("data:image/jpeg;base64,/9j/4AAQ"), true);
+  assert.equal(isSafeCoverArtUri("data:image/webp;base64,UklGRg=="), true);
+  assert.equal(isSafeCoverArtUri("data:image/gif;base64,R0lGODlh"), true);
+  assert.equal(isSafeCoverArtUri("data:image/bmp;base64,Qk0="), true);
+
+  assert.equal(isSafeCoverArtUri(null), false);
+  assert.equal(isSafeCoverArtUri(undefined), false);
+  assert.equal(isSafeCoverArtUri(""), false);
+  assert.equal(isSafeCoverArtUri("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="), false);
+  assert.equal(isSafeCoverArtUri("https://example.com/cover.png"), false);
+  assert.equal(isSafeCoverArtUri("javascript:alert(1)"), false);
+  assert.equal(isSafeCoverArtUri("data:image/png;base64,"), false);
+  assert.equal(isSafeCoverArtUri("data:image/png;base64,not valid!"), false);
+});
+
+test("isWidgetMediaVisible shares track-skip grace and second-player fallback with the Island", () => {
+  const trackA = makeTrackPayload({
+    title: "Song A",
+    app_name: "YouTube Music",
+    source_app_id: "MSEdge",
+  });
+  const pausedB = makeTrackPayload({
+    status: "paused",
+    title: "Song B",
+    app_name: "Spotify",
+    source_app_id: "SpotifyAB.SpotifyMusic!Spotify",
+  });
+
+  let s = createInitialIslandState(0);
+  assert.equal(isWidgetMediaVisible(s, 0), false);
+
+  // Playing -> visible.
+  s = reduceMediaPayload(s, trackA, 100);
+  assert.equal(isWidgetMediaVisible(s, 100), true);
+  assert.equal(formatMediaTitle(s.displayMedia), "Song A");
+
+  // Brief idle gap during track skip -> stays visible with Song A inside 2s grace.
+  s = reduceMediaPayload(s, IDLE_MEDIA_PAYLOAD, 1000);
+  assert.equal(isWidgetMediaVisible(s, 1000 + IDLE_GRACE_MS - 1), true);
+  assert.equal(s.displayMedia.title, "Song A");
+  assert.equal(canSendMediaControl(s, 1500), false);
+
+  // Fallback to paused B during grace -> stays on Song A until grace expires.
+  s = reduceMediaPayload(s, pausedB, 1050);
+  assert.equal(isWidgetMediaVisible(s, 2000), true);
+  assert.equal(s.displayMedia.title, "Song A");
+
+  // Grace expires -> switches to paused B (still visible because paused).
+  const afterGrace = 1000 + IDLE_GRACE_MS;
+  assert.equal(isWidgetMediaVisible(s, afterGrace), true);
+  s = advanceIslandTimers(s, afterGrace);
+  assert.equal(s.displayMedia.title, "Song B");
+
+  // Real stop -> hidden after grace expires.
+  s = reduceMediaPayload(s, IDLE_MEDIA_PAYLOAD, 5000);
+  assert.equal(isWidgetMediaVisible(s, 5000 + IDLE_GRACE_MS - 1), true);
+  assert.equal(isWidgetMediaVisible(s, 5000 + IDLE_GRACE_MS), false);
+});
+
+test("formatMediaTitle falls back cleanly when title or app is missing", () => {
+  assert.equal(formatMediaTitle(IDLE_MEDIA_PAYLOAD), "nothing playing");
+  assert.equal(
+    formatMediaTitle(makeTrackPayload({ title: "Track", app_name: "App" })),
+    "Track",
+  );
+  assert.equal(
+    formatMediaTitle(makeTrackPayload({ title: "", app_name: "Spotify" })),
+    "Spotify",
+  );
+  assert.equal(
+    formatMediaTitle(makeTrackPayload({ title: "", app_name: "" })),
+    "Now playing",
+  );
+});
+
+test("nextProgressTickDelayMs aligns to whole seconds and stops at track end", () => {
+  assert.equal(nextProgressTickDelayMs(1000, 60_000, 1), 1000);
+  assert.equal(nextProgressTickDelayMs(1400, 60_000, 1), 616);
+  assert.equal(nextProgressTickDelayMs(1500, 60_000, 2), 266);
+  assert.equal(nextProgressTickDelayMs(60_000, 60_000, 1), null);
+  assert.equal(nextProgressTickDelayMs(65_000, 60_000, 1), null);
+  // Unknown duration (0) continues ticking cleanly.
+  assert.equal(nextProgressTickDelayMs(12_250, 0, 1), 766);
+});
+
+test("widget clock formats HH:mm, long English date without year, and minute-aligned delay", () => {
+  // Friday, 11 December 2026 09:05:12.250 local time
+  const sample = new Date(2026, 11, 11, 9, 5, 12, 250);
+  assert.equal(formatClock(sample, "%H:%M"), "09:05");
+  assert.equal(formatWidgetDate(sample), "Friday, 11 December");
+  assert.equal(msUntilNextMinute(sample), (60 - 12) * 1000 - 250 + 50);
+
+  // Near minute boundary: never returns < 50ms.
+  const endOfMinute = new Date(2026, 11, 11, 9, 5, 59, 999);
+  assert.equal(msUntilNextMinute(endOfMinute), 51);
 });

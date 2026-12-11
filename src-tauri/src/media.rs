@@ -889,6 +889,13 @@ fn publish_state(app: &AppHandle, model: &WorkerModel, art_changed: bool) {
     if let Err(e) = app.emit_to("island", "media-updated", &payload) {
         logger::warn(format!("media: emit_to('island', 'media-updated') failed: {e}"));
     }
+    if let Some(label) = crate::widgets::window_label() {
+        if let Err(e) = app.emit_to(&label, "media-updated", &payload) {
+            logger::warn(format!(
+                "media: emit_to('{label}', 'media-updated') failed: {e}"
+            ));
+        }
+    }
 }
 
 fn refresh_session_state(

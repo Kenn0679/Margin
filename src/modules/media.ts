@@ -677,3 +677,56 @@ export function mergeCoverArt(
     needsResync: true,
   };
 }
+
+const SAFE_COVER_ART_RE =
+  /^data:image\/(?:png|jpeg|gif|webp|bmp);base64,[A-Za-z0-9+/]+={0,2}$/i;
+
+/**
+ * Validates that a cover art URI is a safe inline raster data URI (never SVG, HTML, or network URL).
+ */
+export function isSafeCoverArtUri(uri: string | null | undefined): uri is string {
+  return typeof uri === "string" && SAFE_COVER_ART_RE.test(uri);
+}
+
+/**
+ * Resolves the display title for a non-idle media payload with safe fallbacks.
+ */
+export function formatMediaTitle(media: MediaPayload): string {
+  if (media.status === "idle") {
+    return "nothing playing";
+  }
+  return media.title || media.app_name || "Now playing";
+}
+
+/**
+ * Returns true when the desktop Now playing widget card should be visible at `nowMs`.
+ * Shares the exact same track-skip grace and second-player fallback state machine as the Island.
+ */
+export function isWidgetMediaVisible(
+  state: IslandControllerState,
+  nowMs: number,
+): boolean {
+  return advanceIslandTimers(state, nowMs).displayMedia.status !== "idle";
+}
+
+/**
+ * Computes the wall-clock delay (ms) until the next whole-second playback display tick,
+ * or null if playback has already reached the end of the track.
+ */
+export function nextProgressTickDelayMs(
+  positionMs: number,
+  durationMs: number,
+  playbackRate: number,
+): number | null {
+  const pos = Number.isFinite(positionMs) && positionMs > 0 ? positionMs : 0;
+  const dur = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 0;
+  if (dur > 0 && pos >= dur) {
+    return null;
+  }
+  const rate =
+    Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1;
+  const nextWholeSecMs = (Math.floor(pos / 1000) + 1) * 1000;
+  const remainingMediaMs = Math.max(1, nextWholeSecMs - pos);
+  const wallMs = Math.ceil(remainingMediaMs / rate) + 16;
+  return Math.max(100, Math.min(1000, wallMs));
+}

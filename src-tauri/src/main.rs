@@ -11,6 +11,7 @@ mod logger;
 mod media;
 mod monitor;
 mod tray;
+mod widgets;
 
 use tauri::{Manager, RunEvent};
 use windows::Win32::Foundation::HWND;
@@ -63,6 +64,11 @@ fn media_control(action: media::MediaAction, expected_source_app_id: Option<Stri
     media::send_control(action, expected_source_app_id);
 }
 
+#[tauri::command]
+fn set_widgets_layout(width: f64, height: f64, cards: Vec<widgets::CardHitRect>) {
+    widgets::update_layout(width, height, cards);
+}
+
 fn main() {
     logger::init("core.log");
     std::panic::set_hook(Box::new(|info| {
@@ -87,7 +93,8 @@ fn main() {
             ack_config_applied,
             get_active_window,
             get_media_state,
-            media_control
+            media_control,
+            set_widgets_layout
         ])
         .setup(move |app| {
             active_window::init(app.handle().clone());
@@ -112,6 +119,7 @@ fn main() {
 
             guard::spawn();
             appbar::init(app.handle().clone(), island_hwnd);
+            widgets::init(app.handle().clone());
 
             tray::init(app.handle(), &initial_cfg);
             // A broken config must not remove the user's autostart entry.
@@ -134,9 +142,11 @@ fn main() {
     app.run(|_app_handle, event| match event {
         RunEvent::Ready => {
             appbar::trigger_initial_reconcile();
+            widgets::trigger_initial_create();
         }
         RunEvent::ExitRequested { .. } | RunEvent::Exit => {
             logger::info("App exiting; removing AppBars");
+            widgets::shutdown();
             media::shutdown();
             appbar::unregister_all();
         }

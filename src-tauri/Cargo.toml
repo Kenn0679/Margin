@@ -40,8 +40,3 @@ windows = { version = "0.58", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-[target.'cfg(windows)'.dev-dependencies]
-windows = { version = "0.58", features = [
-    "Win32_System_LibraryLoader",
-] }

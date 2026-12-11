@@ -733,6 +733,8 @@ fn reconcile_bars(app: &AppHandle, reason: ReconcileReason) {
         check_foreground();
     });
 
+    crate::widgets::on_display_or_workarea_changed();
+
     sync_guard_state(None);
 }
 
@@ -1231,6 +1233,7 @@ fn reposition_bar_inner(hwnd: HWND, force: bool) -> Result<(), String> {
 
     if is_primary {
         crate::island::reposition();
+        crate::widgets::on_display_or_workarea_changed();
     }
 
     logger::info(format!(
@@ -1686,6 +1689,10 @@ fn snapshot_bars_for_fullscreen() -> (Vec<BarFullscreenSnapshot>, HashSet<isize>
     if host != 0 {
         own.insert(host);
     }
+    let widgets_hwnd = crate::widgets::hwnd_raw();
+    if widgets_hwnd != 0 {
+        own.insert(widgets_hwnd);
+    }
     let snaps = map
         .values()
         .map(|e| BarFullscreenSnapshot {
@@ -1813,6 +1820,8 @@ fn handle_taskbar_created() {
         crate::island::set_suspended(false);
         crate::island::reposition();
     }
+
+    crate::widgets::on_shell_restarted();
 }
 
 fn handle_workarea_change() {
@@ -1823,12 +1832,14 @@ fn handle_workarea_change() {
 
     if hwnds.is_empty() {
         crate::island::reposition_if_moved();
+        crate::widgets::on_display_or_workarea_changed();
         return;
     }
 
     for raw_hwnd in hwnds {
         reposition_bar(HWND(raw_hwnd as *mut c_void), false);
     }
+    crate::widgets::on_display_or_workarea_changed();
 }
 
 /// Global broadcast message handler installed on the permanent host window (the island).
