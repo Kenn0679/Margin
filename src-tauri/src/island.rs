@@ -834,4 +834,34 @@ mod tests {
         assert!(!hit.hovered);
         assert!(!hit.hover_locked_open);
     }
+
+    #[test]
+    fn timer_notch_is_click_through_outside_visible_190x30_and_never_locks_open() {
+        let wr = test_window_rect();
+        let mut hit = HoverHitState::new();
+        let timer_notch = compact_hit_rect(); // 190x30, bottom radius 15 (screen x=865..1055, y=0..30)
+
+        // Timer notch: include_hot_zone = false, expands_to_open = false.
+        hit.update_hit_rect(timer_notch, false, false);
+
+        // Hot-zone wing outside 190x30 (x=855, y=2) stays click-through.
+        assert!(!hit.step_cursor(POINT { x: 855, y: 2 }, wr, 1.0, true, false));
+        assert!(!hit.hover_locked_open);
+
+        // Rounded bottom-left corner outside 190x30 radius 15 stays click-through.
+        assert!(!hit.step_cursor(POINT { x: 866, y: 29 }, wr, 1.0, true, false));
+
+        // Inside the visible 190x30 notch is interactive (not click-through) and does NOT lock open.
+        assert!(hit.step_cursor(POINT { x: 960, y: 15 }, wr, 1.0, true, false));
+        assert!(!hit.hover_locked_open);
+
+        // Moving below the 30px notch (y=35) immediately returns to click-through.
+        assert!(!hit.step_cursor(POINT { x: 960, y: 35 }, wr, 1.0, true, false));
+
+        // If media takes over while cursor is inside the timer notch, upgrading to open locks cleanly.
+        assert!(hit.step_cursor(POINT { x: 960, y: 15 }, wr, 1.0, true, false));
+        hit.update_hit_rect(open_hit_rect(), false, true);
+        assert!(hit.hover_locked_open);
+        assert!(hit.step_cursor(POINT { x: 960, y: 105 }, wr, 1.0, true, false));
+    }
 }

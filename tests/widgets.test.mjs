@@ -17,6 +17,13 @@ import {
   formatBatteryCaption,
   getBatteryRingTone,
 } from "../src/modules/batteries.ts";
+import {
+  DEFAULT_POMODORO_PAYLOAD,
+  formatPomodoroPhase,
+  formatPomodoroRound,
+  formatPomodoroTime,
+  isPomodoroVisibleInIsland,
+} from "../src/modules/pomodoro.ts";
 
 test("systemStats formats CPU percent, GiB values, and RAM summary safely", () => {
   assert.equal(formatCpuPercent(null), "--%");
@@ -73,4 +80,71 @@ test("batteries ring geometry, tone thresholds, and Plugged in captions match DE
   assert.ok(Math.abs(computeRingDashOffset(0) - BATTERY_RING_CIRCUMFERENCE) < 1e-6);
   assert.ok(Math.abs(computeRingDashOffset(50) - BATTERY_RING_CIRCUMFERENCE / 2) < 1e-6);
   assert.ok(Math.abs(computeRingDashOffset(100)) < 1e-6);
+});
+
+test("pomodoro formats phase labels, rounds, MM:SS time, and island visibility rules", () => {
+  assert.equal(formatPomodoroPhase("focus"), "Focus");
+  assert.equal(formatPomodoroPhase("break"), "Break");
+  assert.equal(formatPomodoroPhase("long_break"), "Long break");
+
+  assert.equal(formatPomodoroRound(1, 4), "1 of 4");
+  assert.equal(formatPomodoroRound(2, 4), "2 of 4");
+  assert.equal(formatPomodoroRound(4, 4), "4 of 4");
+  assert.equal(formatPomodoroRound(0, 4), "1 of 4");
+  assert.equal(formatPomodoroRound(9, 4), "4 of 4");
+
+  assert.equal(formatPomodoroTime(25 * 60 * 1000), "25:00");
+  assert.equal(formatPomodoroTime(5 * 60 * 1000), "05:00");
+  assert.equal(formatPomodoroTime(15 * 60 * 1000), "15:00");
+  assert.equal(formatPomodoroTime(180 * 60 * 1000), "180:00");
+  assert.equal(formatPomodoroTime(1001), "00:02");
+  assert.equal(formatPomodoroTime(1000), "00:01");
+  assert.equal(formatPomodoroTime(1), "00:01");
+  assert.equal(formatPomodoroTime(0), "00:00");
+  assert.equal(formatPomodoroTime(-5000), "00:00");
+  assert.equal(formatPomodoroTime(Number.NaN), "00:00");
+
+  // Island visibility: only running or finished with island_visible && show_in_island.
+  assert.equal(isPomodoroVisibleInIsland(DEFAULT_POMODORO_PAYLOAD), false);
+  assert.equal(
+    isPomodoroVisibleInIsland({
+      ...DEFAULT_POMODORO_PAYLOAD,
+      status: "running",
+      island_visible: true,
+    }),
+    true,
+  );
+  assert.equal(
+    isPomodoroVisibleInIsland({
+      ...DEFAULT_POMODORO_PAYLOAD,
+      status: "finished",
+      island_visible: true,
+    }),
+    true,
+  );
+  assert.equal(
+    isPomodoroVisibleInIsland({
+      ...DEFAULT_POMODORO_PAYLOAD,
+      status: "paused",
+      island_visible: true,
+    }),
+    false,
+  );
+  assert.equal(
+    isPomodoroVisibleInIsland({
+      ...DEFAULT_POMODORO_PAYLOAD,
+      status: "running",
+      show_in_island: false,
+      island_visible: true,
+    }),
+    false,
+  );
+  assert.equal(
+    isPomodoroVisibleInIsland({
+      ...DEFAULT_POMODORO_PAYLOAD,
+      status: "running",
+      island_visible: false,
+    }),
+    false,
+  );
 });

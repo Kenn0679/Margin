@@ -18,6 +18,13 @@ export interface WidgetSlotConfig {
   y?: number;
 }
 
+export interface PomodoroWidgetConfig extends WidgetSlotConfig {
+  focus_minutes: number;
+  break_minutes: number;
+  long_break_minutes: number;
+  show_in_island: boolean;
+}
+
 export interface MarginConfig {
   general: {
     autostart: boolean;
@@ -47,6 +54,7 @@ export interface MarginConfig {
     now_playing: WidgetSlotConfig;
     system: WidgetSlotConfig;
     batteries: WidgetSlotConfig;
+    pomodoro: PomodoroWidgetConfig;
   };
 }
 

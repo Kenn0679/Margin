@@ -6,6 +6,7 @@ import { splitStackedClock, useClock, useIslandDateTime, useWidgetClock } from "
 import { DotMatrixText, isDotMatrixCompatible } from "./modules/dotDigits";
 import {
   CLOSE_DELAY_MS,
+  ISLAND_SHOW_TITLE,
   computeHitRectForView,
   computeProgressPercent,
   formatMediaSubtitle,
@@ -35,9 +36,18 @@ import {
   formatBatteryCaption,
   getBatteryRingTone,
 } from "./modules/batteries";
+import {
+  DEFAULT_POMODORO_PAYLOAD,
+  PomodoroAction,
+  PomodoroPayload,
+  formatPomodoroPhase,
+  formatPomodoroRound,
+  formatPomodoroTime,
+  isPomodoroVisibleInIsland,
+} from "./modules/pomodoro";
 
 type AppView = "island" | "widgets" | "bar";
-type WidgetKind = "clock" | "now_playing" | "system" | "batteries";
+type WidgetKind = "clock" | "now_playing" | "system" | "batteries" | "pomodoro";
 
 function parseWidgetKind(raw: string | null): WidgetKind {
   switch (raw) {
@@ -47,6 +57,8 @@ function parseWidgetKind(raw: string | null): WidgetKind {
       return "system";
     case "batteries":
       return "batteries";
+    case "pomodoro":
+      return "pomodoro";
     case "clock":
     default:
       return "clock";
@@ -70,9 +82,59 @@ function getViewParams(): {
   return { view, monitorName, windowLabel, widgetKind };
 }
 
+function usePomodoro(): {
+  pomodoro: PomodoroPayload;
+  sendAction: (action: PomodoroAction) => void;
+} {
+  const [pomodoro, setPomodoro] = useState<PomodoroPayload>(DEFAULT_POMODORO_PAYLOAD);
+
+  useEffect(() => {
+    let disposed = false;
+    let receivedEvent = false;
+    let unlisten: (() => void) | undefined;
+
+    void listen<PomodoroPayload>("pomodoro-updated", (event) => {
+      if (!disposed) {
+        receivedEvent = true;
+        setPomodoro(event.payload);
+      }
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+
+    void invoke<PomodoroPayload>("get_pomodoro_state")
+      .then((payload) => {
+        if (!disposed && !receivedEvent) {
+          setPomodoro(payload);
+        }
+      })
+      .catch((err) => {
+        console.error("get_pomodoro_state failed:", err);
+      });
+
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  const sendAction = useCallback((action: PomodoroAction) => {
+    void invoke("pomodoro_action", { action }).catch((err) => {
+      console.error("pomodoro_action failed:", err);
+    });
+  }, []);
+
+  return { pomodoro, sendAction };
+}
+
 function IslandView() {
   const { revision } = useMarginConfig("island", null);
   const { shortDate } = useIslandDateTime();
+  const { pomodoro } = usePomodoro();
   const {
     effectiveState: effectiveIsland,
     nowMs,
@@ -127,7 +189,8 @@ function IslandView() {
     };
   }, [setHovered]);
 
-  const view = selectIslandView(effectiveIsland, nowMs);
+  const timerInIsland = isPomodoroVisibleInIsland(pomodoro);
+  const view = selectIslandView(effectiveIsland, nowMs, ISLAND_SHOW_TITLE, timerInIsland);
 
   // Keep Rust click-through hit region synced with the active notch state / hot zone.
   const reportHitRect = useCallback(() => {
@@ -219,6 +282,8 @@ function IslandView() {
   const displayTitle = isIdle ? "nothing playing" : formatMediaTitle(media);
   const subtitle = isIdle ? "" : formatMediaSubtitle(media.artist, media.app_name);
   const isPlaying = view.status === "playing";
+  const timerPhaseLabel = formatPomodoroPhase(pomodoro.phase);
+  const timerTimeText = formatPomodoroTime(pomodoro.remaining_ms);
   const progressPct = isIdle
     ? 0
     : computeProgressPercent(displayPositionMs, media.duration_ms);
@@ -234,9 +299,11 @@ function IslandView() {
         data-status={view.status}
         role="region"
         aria-label={
-          isIdle
-            ? `${shortDate} · nothing playing`
-            : `${displayTitle}${subtitle ? ` — ${subtitle}` : ""}`
+          view.kind === "timer"
+            ? `${timerPhaseLabel}, ${timerTimeText}`
+            : isIdle
+              ? `${shortDate} · nothing playing`
+              : `${displayTitle}${subtitle ? ` — ${subtitle}` : ""}`
         }
         aria-hidden={view.kind === "hidden" ? "true" : undefined}
         onMouseDown={preventFocusSteal}
@@ -274,6 +341,12 @@ function IslandView() {
         <div className="island-empty">
           <span className="island-dot" aria-hidden="true" />
           <span className="island-empty-text">{`${shortDate} · nothing playing`}</span>
+        </div>
+
+        <div className="island-timer">
+          <span className="island-dot" aria-hidden="true" />
+          <span className="island-timer-phase">{timerPhaseLabel}</span>
+          <span className="island-timer-time">{timerTimeText}</span>
         </div>
 
         <div className="island-full">
@@ -995,6 +1068,100 @@ function BatteriesWidgetView({ windowLabel }: { windowLabel: string }) {
   );
 }
 
+function PomodoroWidgetView({ windowLabel }: { windowLabel: string }) {
+  const { pomodoro, sendAction } = usePomodoro();
+  const cardRef = useRef<HTMLElement | null>(null);
+  const { locked, preventFocusSteal, handleCardMouseDown } = useWidgetWindow({
+    windowLabel,
+    widgetId: "pomodoro",
+    cardRef,
+    visible: true,
+  });
+
+  const phaseLabel = formatPomodoroPhase(pomodoro.phase);
+  const roundLabel = formatPomodoroRound(pomodoro.round, pomodoro.total_rounds);
+  const timeText = formatPomodoroTime(pomodoro.remaining_ms);
+  const isRunning = pomodoro.status === "running";
+
+  return (
+    <main className="widgets-stage" onMouseDown={preventFocusSteal}>
+      <section
+        className="widget-card widget-pomodoro"
+        ref={cardRef}
+        data-draggable={!locked ? "true" : undefined}
+        aria-label={`${phaseLabel}, ${roundLabel}, ${timeText}`}
+        onMouseDown={handleCardMouseDown}
+      >
+        <div className="widget-pomodoro-head">
+          <span className="widget-label">{phaseLabel}</span>
+          <span className="widget-pomodoro-round">{roundLabel}</span>
+        </div>
+
+        <div className="widget-pomodoro-time">{timeText}</div>
+
+        <div className="widget-pomodoro-ctl">
+          <button
+            type="button"
+            aria-label={isRunning ? "Pause" : "Start"}
+            onMouseDown={preventFocusSteal}
+            onClick={() => sendAction("toggle")}
+          >
+            {isRunning ? (
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                <path d="M4 3h3v10H4zM9 3h3v10H9z" />
+              </svg>
+            ) : (
+              <svg
+                className="widget-pomodoro-play"
+                width="16"
+                height="16"
+                viewBox="0 0 16 16"
+                fill="currentColor"
+                aria-hidden="true"
+              >
+                <path d="M4 3v10l9-5z" />
+              </svg>
+            )}
+          </button>
+
+          <button
+            type="button"
+            aria-label="Reset"
+            onMouseDown={preventFocusSteal}
+            onClick={() => sendAction("reset")}
+          >
+            <svg
+              width="16"
+              height="16"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M3.5 8a4.5 4.5 0 1 0 1.2-3.05" />
+              <path d="M3.5 3v2.5H6" />
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            aria-label="Skip"
+            onMouseDown={preventFocusSteal}
+            onClick={() => sendAction("skip")}
+          >
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+              <path d="M12 3h2v10h-2zM2 3v10l9-5z" />
+            </svg>
+          </button>
+        </div>
+      </section>
+    </main>
+  );
+}
+
 function WidgetsView({
   windowLabel,
   widgetKind,
@@ -1009,6 +1176,8 @@ function WidgetsView({
       return <SystemWidgetView windowLabel={windowLabel} />;
     case "batteries":
       return <BatteriesWidgetView windowLabel={windowLabel} />;
+    case "pomodoro":
+      return <PomodoroWidgetView windowLabel={windowLabel} />;
     case "clock":
     default:
       return <ClockWidgetView windowLabel={windowLabel} />;

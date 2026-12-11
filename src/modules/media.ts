@@ -1,6 +1,6 @@
 export type PlaybackState = "idle" | "playing" | "paused";
 export type MediaAction = "previous" | "play_pause" | "next";
-export type IslandViewKind = "hidden" | "peek" | "compact" | "pill" | "open";
+export type IslandViewKind = "hidden" | "peek" | "compact" | "pill" | "open" | "timer";
 
 export interface MediaControls {
   can_previous: boolean;
@@ -213,14 +213,19 @@ function updatePendingFallback(
 
 /**
  * Pure state machine for the island notch view given effective playback status, pointer hover,
- * whether Hover (360x132) is currently locked open until the pointer leaves, and whether the
- * collapsed Island shows cover art and title (`compact`, 190x30) or only equaliser bars (`pill`, 64x18).
+ * whether Hover (360x132) is currently locked open until the pointer leaves, whether the
+ * collapsed Island shows cover art and title (`compact`, 190x30) or only equaliser bars (`pill`, 64x18),
+ * and whether the Focus timer is active in the Island (running or just finished, with `show_in_island`).
+ *
+ * Priority: active media (playing or paused) and locked-open media Hover always win over the timer;
+ * the timer notch is shown only when no media is playing or paused.
  */
 export function deriveIslandViewState(
   status: PlaybackState,
   hovered: boolean,
   hoverOpenLocked = false,
   showTitle = ISLAND_SHOW_TITLE,
+  timerInIsland = false,
 ): IslandViewState {
   if (hovered && hoverOpenLocked) {
     return {
@@ -230,6 +235,12 @@ export function deriveIslandViewState(
   }
 
   if (status === "idle") {
+    if (timerInIsland) {
+      return {
+        kind: "timer",
+        status,
+      };
+    }
     return {
       kind: hovered ? "peek" : "hidden",
       status,
@@ -497,6 +508,7 @@ export function selectIslandView(
   state: IslandControllerState,
   nowMs: number,
   showTitle = ISLAND_SHOW_TITLE,
+  timerInIsland = false,
 ): IslandViewState {
   const effective = advanceIslandTimers(state, nowMs);
   return deriveIslandViewState(
@@ -504,6 +516,7 @@ export function selectIslandView(
     effective.hovered,
     effective.hoverOpenLocked,
     showTitle,
+    timerInIsland,
   );
 }
 
@@ -638,6 +651,16 @@ export function computeHitRectForView(
         radius: PILL_RADIUS,
         includeHotZone: false,
         expandsToOpen: true,
+      };
+    case "timer":
+      return {
+        x: Math.max(0, (w - 190) / 2),
+        y: 0,
+        width: 190,
+        height: 30,
+        radius: 15,
+        includeHotZone: false,
+        expandsToOpen: false,
       };
     case "open":
       return {

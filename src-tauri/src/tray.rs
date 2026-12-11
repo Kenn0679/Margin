@@ -27,6 +27,7 @@ struct TrayHandles {
     widget_show_now_playing: CheckMenuItem<Wry>,
     widget_show_system: CheckMenuItem<Wry>,
     widget_show_batteries: CheckMenuItem<Wry>,
+    widget_show_pomodoro: CheckMenuItem<Wry>,
     widgets_locked: CheckMenuItem<Wry>,
     autostart: CheckMenuItem<Wry>,
 }
@@ -229,6 +230,22 @@ pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
             return;
         }
     };
+    let widget_show_pomodoro = match CheckMenuItem::with_id(
+        app,
+        "widget_show_pomodoro",
+        "Focus timer",
+        true,
+        initial_cfg.widgets.pomodoro.enabled,
+        None::<&str>,
+    ) {
+        Ok(i) => i,
+        Err(e) => {
+            logger::error(format!(
+                "tray: failed to create widget_show_pomodoro item: {e}"
+            ));
+            return;
+        }
+    };
 
     let widgets_locked = match CheckMenuItem::with_id(
         app,
@@ -275,6 +292,7 @@ pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
                 &widget_show_now_playing,
                 &widget_show_system,
                 &widget_show_batteries,
+                &widget_show_pomodoro,
             ],
         )?;
         let open_config =
@@ -341,6 +359,7 @@ pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
                 widget_show_now_playing,
                 widget_show_system,
                 widget_show_batteries,
+                widget_show_pomodoro,
                 widgets_locked,
                 autostart,
             }));
@@ -393,6 +412,9 @@ pub fn sync_with_config(cfg: &MarginConfig) {
     let _ = handles
         .widget_show_batteries
         .set_checked(cfg.widgets.batteries.enabled);
+    let _ = handles
+        .widget_show_pomodoro
+        .set_checked(cfg.widgets.pomodoro.enabled);
     let _ = handles.widgets_locked.set_checked(cfg.widgets.locked);
     let _ = handles.autostart.set_checked(cfg.general.autostart);
 
@@ -439,6 +461,10 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
         "widget_show_batteries" => {
             let next = !config::current_payload().config.widgets.batteries.enabled;
             apply_config_edit("widgets.batteries", "enabled", next);
+        }
+        "widget_show_pomodoro" => {
+            let next = !config::current_payload().config.widgets.pomodoro.enabled;
+            apply_config_edit("widgets.pomodoro", "enabled", next);
         }
         "widgets_locked" => {
             let next = !config::current_payload().config.widgets.locked;

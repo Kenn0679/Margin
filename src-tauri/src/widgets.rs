@@ -35,6 +35,7 @@ pub const DEFAULT_CLOCK_LOGICAL_HEIGHT: f64 = 136.0;
 pub const DEFAULT_NOW_PLAYING_LOGICAL_HEIGHT: f64 = 180.0;
 pub const DEFAULT_SYSTEM_LOGICAL_HEIGHT: f64 = 128.0;
 pub const DEFAULT_BATTERIES_LOGICAL_HEIGHT: f64 = 158.0;
+pub const DEFAULT_POMODORO_LOGICAL_HEIGHT: f64 = 162.0;
 
 pub const SNAP_THRESHOLD_LOGICAL: f64 = 12.0;
 pub const SNAP_MARGIN_LOGICAL: f64 = 16.0;
@@ -69,14 +70,16 @@ pub enum WidgetId {
     NowPlaying,
     System,
     Batteries,
+    Pomodoro,
 }
 
 impl WidgetId {
-    pub const ALL: [WidgetId; 4] = [
+    pub const ALL: [WidgetId; 5] = [
         WidgetId::Clock,
         WidgetId::NowPlaying,
         WidgetId::System,
         WidgetId::Batteries,
+        WidgetId::Pomodoro,
     ];
 
     pub const fn key(self) -> &'static str {
@@ -85,6 +88,7 @@ impl WidgetId {
             Self::NowPlaying => "now_playing",
             Self::System => "system",
             Self::Batteries => "batteries",
+            Self::Pomodoro => "pomodoro",
         }
     }
 
@@ -94,6 +98,7 @@ impl WidgetId {
             Self::NowPlaying => "Margin Now Playing",
             Self::System => "Margin System",
             Self::Batteries => "Margin Batteries",
+            Self::Pomodoro => "Margin Focus Timer",
         }
     }
 
@@ -103,12 +108,13 @@ impl WidgetId {
             Self::NowPlaying => (WIDGET_LOGICAL_WIDTH, DEFAULT_NOW_PLAYING_LOGICAL_HEIGHT),
             Self::System => (WIDGET_LOGICAL_WIDTH, DEFAULT_SYSTEM_LOGICAL_HEIGHT),
             Self::Batteries => (WIDGET_LOGICAL_WIDTH, DEFAULT_BATTERIES_LOGICAL_HEIGHT),
+            Self::Pomodoro => (WIDGET_LOGICAL_WIDTH, DEFAULT_POMODORO_LOGICAL_HEIGHT),
         }
     }
 
     pub const fn default_visible(self) -> bool {
         match self {
-            Self::Clock | Self::System | Self::Batteries => true,
+            Self::Clock | Self::System | Self::Batteries | Self::Pomodoro => true,
             Self::NowPlaying => false,
         }
     }
@@ -119,6 +125,7 @@ impl WidgetId {
             Self::NowPlaying => 1 << 1,
             Self::System => 1 << 2,
             Self::Batteries => 1 << 3,
+            Self::Pomodoro => 1 << 4,
         }
     }
 
@@ -128,6 +135,7 @@ impl WidgetId {
             Self::NowPlaying => 1,
             Self::System => 2,
             Self::Batteries => 3,
+            Self::Pomodoro => 4,
         }
     }
 
@@ -163,6 +171,7 @@ impl WidgetId {
             Self::NowPlaying => 2,
             Self::System => 3,
             Self::Batteries => 4,
+            Self::Pomodoro => 5,
         }
     }
 
@@ -172,6 +181,7 @@ impl WidgetId {
             2 => Some(Self::NowPlaying),
             3 => Some(Self::System),
             4 => Some(Self::Batteries),
+            5 => Some(Self::Pomodoro),
             _ => None,
         }
     }
@@ -2811,26 +2821,27 @@ mod tests {
             }
         );
 
-        // Third column for future widgets: 16px to the left of centre column, same top.
+        // Third column (Pomodoro): 16px to the left of centre column, same top.
         assert_eq!(default_column_offset(0), 0);
         assert_eq!(default_column_offset(1), 1);
         assert_eq!(default_column_offset(2), -1);
         assert_eq!(default_column_offset(3), 2);
         assert_eq!(default_column_offset(4), -2);
 
-        let future_left_top = compute_default_slot_rect(2, &[], &mon, 320.0, 140.0);
+        let pomodoro =
+            compute_default_widget_rect(WidgetId::Pomodoro, &mon, 320.0, 162.0, &[]);
         assert_eq!(
-            future_left_top,
+            pomodoro,
             RECT {
                 left: 464, // 800 - 16 - 320
-                top: 158,
+                top: 158,  // same top as Clock and System
                 right: 784, // 800 - 16
-                bottom: 298,
+                bottom: 320, // 158 + 162
             }
         );
-        let future_left_second = compute_default_slot_rect(2, &[140.0], &mon, 320.0, 120.0);
+        let future_left_second = compute_default_slot_rect(2, &[162.0], &mon, 320.0, 120.0);
         assert_eq!(future_left_second.left, 464);
-        assert_eq!(future_left_second.top, 298 + 16);
+        assert_eq!(future_left_second.top, 320 + 16);
 
         // Pairwise non-overlap across all 6 slots.
         let all_rects = [
@@ -2838,7 +2849,7 @@ mod tests {
             now_playing,
             system,
             batteries,
-            future_left_top,
+            pomodoro,
             future_left_second,
         ];
         for i in 0..all_rects.len() {
@@ -3410,7 +3421,8 @@ mod tests {
         let all_mask = WidgetId::Clock.bit()
             | WidgetId::NowPlaying.bit()
             | WidgetId::System.bit()
-            | WidgetId::Batteries.bit();
+            | WidgetId::Batteries.bit()
+            | WidgetId::Pomodoro.bit();
 
         let mut st = WorkerState::new(0);
         assert_eq!(
@@ -3537,10 +3549,12 @@ mod tests {
                 | WidgetId::NowPlaying.bit()
                 | WidgetId::System.bit()
                 | WidgetId::Batteries.bit()
+                | WidgetId::Pomodoro.bit()
         );
 
         cfg.system.enabled = false;
         cfg.batteries.enabled = false;
+        cfg.pomodoro.enabled = false;
         assert_eq!(
             active_mask_for_config(&cfg),
             WidgetId::Clock.bit() | WidgetId::NowPlaying.bit()

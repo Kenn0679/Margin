@@ -958,3 +958,112 @@ test("widget clock formats HH:mm, long English date without year, and minute-ali
   const endOfMinute = new Date(2026, 11, 11, 9, 5, 59, 999);
   assert.equal(msUntilNextMinute(endOfMinute), 51);
 });
+
+test("Island view priority: media (playing or paused) always wins over Focus timer, and timer uses exact 190x30 hit rect", () => {
+  // No media + timer active -> timer (both unhovered and hovered; never idle peek or media open).
+  assert.deepEqual(deriveIslandViewState("idle", false, false, true, true), {
+    kind: "timer",
+    status: "idle",
+  });
+  assert.deepEqual(deriveIslandViewState("idle", true, false, true, true), {
+    kind: "timer",
+    status: "idle",
+  });
+
+  // No media + timer inactive -> existing hidden / peek behavior unchanged.
+  assert.deepEqual(deriveIslandViewState("idle", false, false, true, false), {
+    kind: "hidden",
+    status: "idle",
+  });
+  assert.deepEqual(deriveIslandViewState("idle", true, false, true, false), {
+    kind: "peek",
+    status: "idle",
+  });
+
+  // Media playing or paused ALWAYS beats timer (compact, pill, and Hover open).
+  assert.deepEqual(deriveIslandViewState("playing", false, false, true, true), {
+    kind: "compact",
+    status: "playing",
+  });
+  assert.deepEqual(deriveIslandViewState("paused", false, false, true, true), {
+    kind: "compact",
+    status: "paused",
+  });
+  assert.deepEqual(deriveIslandViewState("playing", false, false, false, true), {
+    kind: "pill",
+    status: "playing",
+  });
+  assert.deepEqual(deriveIslandViewState("paused", false, false, false, true), {
+    kind: "pill",
+    status: "paused",
+  });
+  assert.deepEqual(deriveIslandViewState("playing", true, true, true, true), {
+    kind: "open",
+    status: "playing",
+  });
+  assert.deepEqual(deriveIslandViewState("paused", true, true, true, true), {
+    kind: "open",
+    status: "paused",
+  });
+
+  // Locked-open Hover stays open while pointer remains inside even after media disappears;
+  // leaving Hover reveals the active timer notch.
+  const trackA = makeTrackPayload({ title: "Song A", art_revision: 1 });
+  let s = createInitialIslandState(0);
+  s = reduceMediaPayload(s, trackA, 0);
+  s = reduceHoverChange(s, true, 100);
+  assert.deepEqual(selectIslandView(s, 100, true, true), {
+    kind: "open",
+    status: "playing",
+  });
+
+  // Media drops -> during 2s grace media still wins; after grace Hover stays open while hovered.
+  s = reduceMediaPayload(s, { ...IDLE_MEDIA_PAYLOAD, art_revision: 2 }, 500);
+  assert.deepEqual(selectIslandView(s, 500 + IDLE_GRACE_MS - 1, true, true), {
+    kind: "open",
+    status: "playing",
+  });
+  assert.deepEqual(selectIslandView(s, 500 + IDLE_GRACE_MS, true, true), {
+    kind: "open",
+    status: "idle",
+  });
+
+  // Pointer leaves Hover -> now timer takes over the Island.
+  s = reduceHoverChange(s, false, 500 + IDLE_GRACE_MS + 100);
+  assert.deepEqual(selectIslandView(s, 500 + IDLE_GRACE_MS + 100, true, true), {
+    kind: "timer",
+    status: "idle",
+  });
+
+  // Unhovered track-skip grace does not flicker to timer; real stop switches to timer after grace.
+  let u = createInitialIslandState(0);
+  u = reduceMediaPayload(u, trackA, 0);
+  assert.deepEqual(selectIslandView(u, 0, true, true), { kind: "compact", status: "playing" });
+  u = reduceMediaPayload(u, { ...IDLE_MEDIA_PAYLOAD, art_revision: 2 }, 1000);
+  assert.deepEqual(selectIslandView(u, 1000 + IDLE_GRACE_MS - 1, true, true), {
+    kind: "compact",
+    status: "playing",
+  });
+  assert.deepEqual(selectIslandView(u, 1000 + IDLE_GRACE_MS, true, true), {
+    kind: "timer",
+    status: "idle",
+  });
+
+  // Media starting (or paused) immediately preempts the timer notch.
+  u = reduceMediaPayload(u, makeTrackPayload({ status: "paused", title: "Paused Track" }), 4000);
+  assert.deepEqual(selectIslandView(u, 4000, true, true), {
+    kind: "compact",
+    status: "paused",
+  });
+
+  // Timer hit rect covers only the visible 190x30 rounded notch (click-through outside, no open lock).
+  assert.deepEqual(computeHitRectForView("timer", 480), {
+    x: 145,
+    y: 0,
+    width: 190,
+    height: 30,
+    radius: 15,
+    includeHotZone: false,
+    expandsToOpen: false,
+  });
+});

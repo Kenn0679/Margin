@@ -159,6 +159,72 @@ impl WidgetSlotConfig {
     }
 }
 
+pub const DEFAULT_POMODORO_FOCUS_MINUTES: u32 = 25;
+pub const DEFAULT_POMODORO_BREAK_MINUTES: u32 = 5;
+pub const DEFAULT_POMODORO_LONG_BREAK_MINUTES: u32 = 15;
+pub const MIN_POMODORO_MINUTES: u32 = 1;
+pub const MAX_POMODORO_MINUTES: u32 = 180;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PomodoroWidgetConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    pub focus_minutes: u32,
+    pub break_minutes: u32,
+    pub long_break_minutes: u32,
+    pub show_in_island: bool,
+}
+
+impl Default for PomodoroWidgetConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            monitor: None,
+            x: None,
+            y: None,
+            focus_minutes: DEFAULT_POMODORO_FOCUS_MINUTES,
+            break_minutes: DEFAULT_POMODORO_BREAK_MINUTES,
+            long_break_minutes: DEFAULT_POMODORO_LONG_BREAK_MINUTES,
+            show_in_island: true,
+        }
+    }
+}
+
+impl PomodoroWidgetConfig {
+    pub fn position(&self) -> Option<WidgetPosition> {
+        match (&self.monitor, self.x, self.y) {
+            (Some(monitor), Some(x), Some(y)) => Some(WidgetPosition {
+                monitor: monitor.clone(),
+                x,
+                y,
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn set_position(&mut self, pos: Option<WidgetPosition>) {
+        match pos {
+            Some(p) => {
+                self.monitor = Some(p.monitor);
+                self.x = Some(p.x);
+                self.y = Some(p.y);
+            }
+            None => {
+                self.monitor = None;
+                self.x = None;
+                self.y = None;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WidgetsConfig {
@@ -168,6 +234,7 @@ pub struct WidgetsConfig {
     pub now_playing: WidgetSlotConfig,
     pub system: WidgetSlotConfig,
     pub batteries: WidgetSlotConfig,
+    pub pomodoro: PomodoroWidgetConfig,
 }
 
 impl Default for WidgetsConfig {
@@ -179,6 +246,7 @@ impl Default for WidgetsConfig {
             now_playing: WidgetSlotConfig::default(),
             system: WidgetSlotConfig::default(),
             batteries: WidgetSlotConfig::default(),
+            pomodoro: PomodoroWidgetConfig::default(),
         }
     }
 }
@@ -205,6 +273,9 @@ impl WidgetsConfig {
     }
 
     pub fn is_widget_enabled(&self, key: &str) -> bool {
+        if key == "pomodoro" {
+            return self.pomodoro.enabled;
+        }
         self.slot(key).is_some_and(|slot| slot.enabled)
     }
 
@@ -213,10 +284,17 @@ impl WidgetsConfig {
     }
 
     pub fn position(&self, key: &str) -> Option<WidgetPosition> {
+        if key == "pomodoro" {
+            return self.pomodoro.position();
+        }
         self.slot(key).and_then(WidgetSlotConfig::position)
     }
 
     pub fn set_position(&mut self, key: &str, pos: Option<WidgetPosition>) -> bool {
+        if key == "pomodoro" {
+            self.pomodoro.set_position(pos);
+            return true;
+        }
         let Some(slot) = self.slot_mut(key) else {
             return false;
         };
@@ -569,12 +647,22 @@ pub fn parse_and_validate_with_warnings(
     ] {
         validate_widget_slot(name, slot)?;
     }
+    validate_pomodoro_widget(&cfg.widgets.pomodoro)?;
 
     Ok((cfg, removed))
 }
 
 fn validate_widget_slot(name: &str, slot: &WidgetSlotConfig) -> Result<(), String> {
-    match (&slot.monitor, slot.x, slot.y) {
+    validate_widget_slot_fields(name, &slot.monitor, slot.x, slot.y)
+}
+
+fn validate_widget_slot_fields(
+    name: &str,
+    monitor: &Option<String>,
+    x: Option<i32>,
+    y: Option<i32>,
+) -> Result<(), String> {
+    match (monitor, x, y) {
         (None, None, None) => Ok(()),
         (Some(monitor), Some(x), Some(y)) => validate_widget_position(
             name,
@@ -588,6 +676,22 @@ fn validate_widget_slot(name: &str, slot: &WidgetSlotConfig) -> Result<(), Strin
             "widgets.{name} must specify all of monitor, x, and y together, or none of them"
         )),
     }
+}
+
+fn validate_pomodoro_widget(pom: &PomodoroWidgetConfig) -> Result<(), String> {
+    validate_widget_slot_fields("pomodoro", &pom.monitor, pom.x, pom.y)?;
+    for (field, value) in [
+        ("focus_minutes", pom.focus_minutes),
+        ("break_minutes", pom.break_minutes),
+        ("long_break_minutes", pom.long_break_minutes),
+    ] {
+        if !(MIN_POMODORO_MINUTES..=MAX_POMODORO_MINUTES).contains(&value) {
+            return Err(format!(
+                "widgets.pomodoro.{field} must be in {MIN_POMODORO_MINUTES}..={MAX_POMODORO_MINUTES} (got {value})"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_widget_position(name: &str, pos: &WidgetPosition) -> Result<(), String> {
@@ -1041,6 +1145,7 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant, allow_supp
 
     if reload_ok {
         crate::autostart::apply(payload.config.general.autostart);
+        crate::pomodoro::apply_config(&payload.config.widgets);
         crate::widgets::apply_config(&payload.config.widgets);
     }
 
@@ -1759,7 +1864,7 @@ mod tests {
         // Defaults: locked = false, per-widget enabled = true, missing positions = None.
         let empty = parse_and_validate("").expect("empty config");
         assert!(!empty.widgets.locked);
-        for key in ["clock", "now_playing", "system", "batteries"] {
+        for key in ["clock", "now_playing", "system", "batteries", "pomodoro"] {
             assert!(empty.widgets.is_widget_enabled(key));
             assert!(empty.widgets.is_widget_active(key));
             assert!(empty.widgets.position(key).is_none());
@@ -2041,5 +2146,91 @@ mod tests {
             &no_css,
             now + SELF_WRITE_SUPPRESS_WINDOW + Duration::from_millis(1)
         ));
+    }
+
+    #[test]
+    fn pomodoro_config_defaults_validates_bounds_and_preserves_settings_on_patches() {
+        let empty = parse_and_validate("").expect("empty config");
+        assert!(empty.widgets.pomodoro.enabled);
+        assert_eq!(empty.widgets.pomodoro.focus_minutes, 25);
+        assert_eq!(empty.widgets.pomodoro.break_minutes, 5);
+        assert_eq!(empty.widgets.pomodoro.long_break_minutes, 15);
+        assert!(empty.widgets.pomodoro.show_in_island);
+        assert!(empty.widgets.pomodoro.position().is_none());
+
+        // Boundary values 1 and 180 and show_in_island = false are accepted.
+        let valid = parse_and_validate(
+            r#"
+            [widgets.pomodoro]
+            enabled = true
+            focus_minutes = 1
+            break_minutes = 180
+            long_break_minutes = 45
+            show_in_island = false
+            monitor = "DISPLAY1"
+            x = 464
+            y = 120
+            "#,
+        )
+        .expect("valid pomodoro config");
+        assert_eq!(valid.widgets.pomodoro.focus_minutes, 1);
+        assert_eq!(valid.widgets.pomodoro.break_minutes, 180);
+        assert_eq!(valid.widgets.pomodoro.long_break_minutes, 45);
+        assert!(!valid.widgets.pomodoro.show_in_island);
+        assert_eq!(
+            valid.widgets.pomodoro.position(),
+            Some(WidgetPosition {
+                monitor: "DISPLAY1".to_string(),
+                x: 464,
+                y: 120,
+            })
+        );
+
+        // Out-of-range durations, invalid types, partial position, and unknown keys are rejected.
+        for bad in [
+            "[widgets.pomodoro]\nfocus_minutes = 0\n",
+            "[widgets.pomodoro]\nfocus_minutes = 181\n",
+            "[widgets.pomodoro]\nbreak_minutes = 0\n",
+            "[widgets.pomodoro]\nbreak_minutes = 181\n",
+            "[widgets.pomodoro]\nlong_break_minutes = 0\n",
+            "[widgets.pomodoro]\nlong_break_minutes = 181\n",
+            "[widgets.pomodoro]\nfocus_minutes = -5\n",
+            "[widgets.pomodoro]\nfocus_minutes = 25.5\n",
+            "[widgets.pomodoro]\nfocus_minutes = \"25\"\n",
+            "[widgets.pomodoro]\nshow_in_island = \"true\"\n",
+            "[widgets.pomodoro]\nshow_in_island = 1\n",
+            "[widgets.pomodoro]\nmonitor = \"DISPLAY1\"\nx = 464\n",
+            "[widgets.pomodoro]\nrounds = 4\n",
+        ] {
+            assert!(
+                parse_and_validate(bad).is_err(),
+                "expected invalid pomodoro config to be rejected: {bad}"
+            );
+        }
+
+        // Saving position and toggling enabled preserve pomodoro duration/island settings and comments.
+        let initial = "# Header\n[widgets.pomodoro]\nfocus_minutes = 50 # deep work\nshow_in_island = false\n";
+        let pos = WidgetPosition {
+            monitor: "DISPLAY1".to_string(),
+            x: 464,
+            y: 120,
+        };
+        let with_pos = patch_widget_position_toml(initial, "pomodoro", &pos)
+            .expect("saving pomodoro position should succeed");
+        assert!(with_pos.contains("# deep work"));
+        let parsed = parse_and_validate(&with_pos).expect("valid");
+        assert_eq!(parsed.widgets.pomodoro.focus_minutes, 50);
+        assert!(!parsed.widgets.pomodoro.show_in_island);
+        assert_eq!(parsed.widgets.pomodoro.position(), Some(pos.clone()));
+
+        let disabled = patch_toml_value(&with_pos, "widgets.pomodoro", "enabled", false)
+            .expect("toggling pomodoro enabled should succeed");
+        assert!(disabled.contains("# deep work"));
+        let parsed2 = parse_and_validate(&disabled).expect("valid");
+        assert!(!parsed2.widgets.pomodoro.enabled);
+        assert!(!parsed2.widgets.is_widget_active("pomodoro"));
+        assert_eq!(parsed2.widgets.pomodoro.focus_minutes, 50);
+        assert!(!parsed2.widgets.pomodoro.show_in_island);
+        assert_eq!(parsed2.widgets.pomodoro.position(), Some(pos));
     }
 }

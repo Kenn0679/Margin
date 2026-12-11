@@ -11,6 +11,7 @@ mod island;
 mod logger;
 mod media;
 mod monitor;
+mod pomodoro;
 mod system_stats;
 mod tray;
 mod widgets;
@@ -92,6 +93,16 @@ fn get_batteries_state() -> batteries::BatteriesPayload {
     batteries::current_payload()
 }
 
+#[tauri::command]
+fn get_pomodoro_state() -> pomodoro::PomodoroPayload {
+    pomodoro::current_payload()
+}
+
+#[tauri::command]
+fn pomodoro_action(action: pomodoro::PomodoroAction) {
+    pomodoro::handle_action(action);
+}
+
 fn main() {
     logger::init("core.log");
     std::panic::set_hook(Box::new(|info| {
@@ -120,13 +131,16 @@ fn main() {
             set_widget_layout,
             start_widget_drag,
             get_system_stats,
-            get_batteries_state
+            get_batteries_state,
+            get_pomodoro_state,
+            pomodoro_action
         ])
         .setup(move |app| {
             active_window::init(app.handle().clone());
             media::init(app.handle().clone());
             system_stats::init(app.handle().clone());
             batteries::init(app.handle().clone());
+            pomodoro::init(app.handle().clone(), &initial_cfg.widgets);
 
             let island_hwnd = if let Some(island_window) = app.get_webview_window("island") {
                 match island_window.hwnd() {
@@ -175,6 +189,7 @@ fn main() {
         RunEvent::ExitRequested { .. } | RunEvent::Exit => {
             logger::info("App exiting; removing AppBars");
             widgets::shutdown();
+            pomodoro::shutdown();
             system_stats::shutdown();
             batteries::shutdown();
             media::shutdown();
