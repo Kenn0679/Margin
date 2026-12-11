@@ -1,10 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  COMPACT_DURATION_MS,
   CONTROL_GRACE_MS,
   IDLE_GRACE_MS,
   IDLE_MEDIA_PAYLOAD,
+  ISLAND_SHOW_TITLE,
   PILL_HEIGHT,
   PILL_RADIUS,
   PILL_WIDTH,
@@ -23,7 +23,6 @@ import {
   reduceHoverControl,
   reduceMediaPayload,
   sameMediaApp,
-  sameTrackIdentity,
   selectIslandView,
 } from "../src/modules/media.ts";
 
@@ -42,99 +41,108 @@ function makeTrackPayload(overrides = {}) {
       can_play_pause: true,
       can_next: true,
     },
-    reveal_seq: 1,
-    reveal_elapsed_ms: 0,
     art_revision: 1,
     cover_art: "data:image/png;base64,AAAA",
     ...overrides,
   };
 }
 
-test("deriveIslandViewState covers idle, playing, paused, hover, 3s compact->pill, and open lock", () => {
-  assert.deepEqual(deriveIslandViewState("idle", false, null), {
+test("deriveIslandViewState defaults to permanent compact notch, keeps pill reachable, and preserves open lock", () => {
+  assert.equal(ISLAND_SHOW_TITLE, true);
+
+  assert.deepEqual(deriveIslandViewState("idle", false), {
     kind: "hidden",
     status: "idle",
   });
-  assert.deepEqual(deriveIslandViewState("idle", true, null), {
+  assert.deepEqual(deriveIslandViewState("idle", true), {
     kind: "peek",
     status: "idle",
   });
-  assert.deepEqual(deriveIslandViewState("idle", true, null, true), {
+  assert.deepEqual(deriveIslandViewState("idle", true, true), {
     kind: "open",
     status: "idle",
   });
 
-  assert.deepEqual(deriveIslandViewState("playing", false, 0), {
+  // Default (ISLAND_SHOW_TITLE = true): permanently 190x30 compact notch when collapsed.
+  assert.deepEqual(deriveIslandViewState("playing", false), {
     kind: "compact",
     status: "playing",
   });
-  assert.deepEqual(
-    deriveIslandViewState("playing", false, COMPACT_DURATION_MS - 1),
-    {
-      kind: "compact",
-      status: "playing",
-    },
-  );
-  assert.deepEqual(
-    deriveIslandViewState("playing", false, COMPACT_DURATION_MS),
-    {
-      kind: "pill",
-      status: "playing",
-    },
-  );
-  assert.deepEqual(deriveIslandViewState("playing", false, null), {
+  assert.deepEqual(deriveIslandViewState("paused", false), {
+    kind: "compact",
+    status: "paused",
+  });
+  assert.deepEqual(deriveIslandViewState("playing", true), {
+    kind: "open",
+    status: "playing",
+  });
+  assert.deepEqual(deriveIslandViewState("paused", true), {
+    kind: "open",
+    status: "paused",
+  });
+
+  // Future setting off (showTitle = false): 64x18 equaliser-only pill when collapsed.
+  assert.deepEqual(deriveIslandViewState("playing", false, false, false), {
     kind: "pill",
     status: "playing",
   });
-  assert.deepEqual(deriveIslandViewState("playing", true, 5000), {
+  assert.deepEqual(deriveIslandViewState("paused", false, false, false), {
+    kind: "pill",
+    status: "paused",
+  });
+  assert.deepEqual(deriveIslandViewState("playing", true, false, false), {
     kind: "open",
     status: "playing",
   });
-
-  assert.deepEqual(deriveIslandViewState("paused", false, 1500), {
-    kind: "compact",
-    status: "paused",
-  });
-  assert.deepEqual(
-    deriveIslandViewState("paused", false, COMPACT_DURATION_MS),
-    {
-      kind: "pill",
-      status: "paused",
-    },
-  );
-  assert.deepEqual(deriveIslandViewState("paused", true, 5000), {
-    kind: "open",
-    status: "paused",
-  });
 });
 
-test("skipping in Hover across a ~1s idle gap stays Hover, updates in place, and skips 3s notch on leave", () => {
+test("collapsed Island stays compact permanently without a reveal timer and stays reachable as pill", () => {
+  const trackA = makeTrackPayload({ title: "Song A", art_revision: 1 });
+  let s = createInitialIslandState(0);
+  s = reduceMediaPayload(s, trackA, 0);
+
+  assert.deepEqual(selectIslandView(s, 0), { kind: "compact", status: "playing" });
+  assert.deepEqual(selectIslandView(s, 10_000), { kind: "compact", status: "playing" });
+  assert.equal(nextIslandDeadlineMs(s, 0), null);
+
+  // Future setting off yields pill for both playing and paused.
+  assert.deepEqual(selectIslandView(s, 10_000, false), {
+    kind: "pill",
+    status: "playing",
+  });
+
+  s = reduceMediaPayload(s, { ...trackA, status: "paused" }, 12_000);
+  assert.deepEqual(selectIslandView(s, 12_000), { kind: "compact", status: "paused" });
+  assert.deepEqual(selectIslandView(s, 30_000), { kind: "compact", status: "paused" });
+  assert.deepEqual(selectIslandView(s, 30_000, false), {
+    kind: "pill",
+    status: "paused",
+  });
+  assert.equal(nextIslandDeadlineMs(s, 12_000), null);
+});
+
+test("skipping in Hover across a ~1s idle gap stays Hover, updates in place, and collapses to compact on leave", () => {
   const trackA = makeTrackPayload({
     title: "Song A",
-    reveal_seq: 1,
-    reveal_elapsed_ms: 5000,
     art_revision: 1,
     cover_art: "data:image/png;base64,ART_A",
   });
   const idleGap = {
     ...IDLE_MEDIA_PAYLOAD,
-    reveal_seq: 1,
     art_revision: 2,
     cover_art: null,
   };
   const trackB = makeTrackPayload({
     title: "Song B",
     artist: "Artist B",
-    reveal_seq: 2,
-    reveal_elapsed_ms: 0,
     art_revision: 3,
     cover_art: "data:image/png;base64,ART_B",
   });
 
-  // Playing Song A in collapsed pill, then user hovers -> Hover opens.
+  // Playing Song A in collapsed compact notch, then user hovers -> Hover opens.
   let s = createInitialIslandState(0);
   s = reduceMediaPayload(s, trackA, 0);
-  assert.deepEqual(selectIslandView(s, 0), { kind: "pill", status: "playing" });
+  assert.deepEqual(selectIslandView(s, 0), { kind: "compact", status: "playing" });
 
   s = reduceHoverChange(s, true, 1000);
   assert.deepEqual(selectIslandView(s, 1000), { kind: "open", status: "playing" });
@@ -154,22 +162,20 @@ test("skipping in Hover across a ~1s idle gap stays Hover, updates in place, and
   assert.equal(s.displayCoverArt, "data:image/png;base64,ART_B");
   assert.equal(s.idleSinceMs, null);
 
-  // Pointer leaves Hover 500ms later -> Song B was already seen in Hover, so go straight to pill.
+  // Pointer leaves Hover 500ms later -> returns to collapsed compact notch (or pill if showTitle=false).
   s = reduceHoverChange(s, false, 2650);
-  assert.deepEqual(selectIslandView(s, 2650), { kind: "pill", status: "playing" });
+  assert.deepEqual(selectIslandView(s, 2650), { kind: "compact", status: "playing" });
+  assert.deepEqual(selectIslandView(s, 2650, false), { kind: "pill", status: "playing" });
 });
 
 test("real session loss past grace keeps Hover open with nothing playing and disabled buttons, no stale track", () => {
   const trackA = makeTrackPayload({
     title: "Song A",
-    reveal_seq: 1,
-    reveal_elapsed_ms: 5000,
     art_revision: 1,
     cover_art: "data:image/png;base64,ART_A",
   });
   const idlePayload = {
     ...IDLE_MEDIA_PAYLOAD,
-    reveal_seq: 1,
     art_revision: 2,
     cover_art: null,
   };
@@ -227,44 +233,34 @@ test("real session loss past grace keeps Hover open with nothing playing and dis
 test("short idle gap when NOT hovered keeps showing last track without flashing hidden or peek", () => {
   const trackA = makeTrackPayload({
     title: "Song A",
-    reveal_seq: 1,
-    reveal_elapsed_ms: 5000,
     art_revision: 1,
   });
   const trackB = makeTrackPayload({
     title: "Song B",
-    reveal_seq: 2,
-    reveal_elapsed_ms: 0,
     art_revision: 3,
     cover_art: "data:image/png;base64,BBBB",
   });
 
   let s = createInitialIslandState(0);
   s = reduceMediaPayload(s, trackA, 0);
-  assert.deepEqual(selectIslandView(s, 0), { kind: "pill", status: "playing" });
+  assert.deepEqual(selectIslandView(s, 0), { kind: "compact", status: "playing" });
 
-  // Brief idle gap (1s) while unhovered -> stays pill showing Track A.
+  // Brief idle gap (1s) while unhovered -> stays compact showing Track A.
   s = reduceMediaPayload(s, { ...IDLE_MEDIA_PAYLOAD, art_revision: 2 }, 1000);
-  assert.deepEqual(selectIslandView(s, 1000), { kind: "pill", status: "playing" });
-  assert.deepEqual(selectIslandView(s, 1900), { kind: "pill", status: "playing" });
+  assert.deepEqual(selectIslandView(s, 1000), { kind: "compact", status: "playing" });
+  assert.deepEqual(selectIslandView(s, 1900), { kind: "compact", status: "playing" });
   assert.equal(s.displayMedia.title, "Song A");
 
-  // New track arrives within grace -> triggers the 3s compact song notch, then shrinks to pill.
+  // New track arrives within grace -> updates title and art in place, stays compact permanently.
   s = reduceMediaPayload(s, trackB, 2000);
   assert.deepEqual(selectIslandView(s, 2000), { kind: "compact", status: "playing" });
-  assert.deepEqual(selectIslandView(s, 4999), { kind: "compact", status: "playing" });
-  s = advanceIslandTimers(s, 5000);
-  assert.deepEqual(selectIslandView(s, 5000), { kind: "pill", status: "playing" });
-
-  // Same track resuming after a brief glitch does NOT spuriously re-trigger compact.
-  s = reduceMediaPayload(s, { ...IDLE_MEDIA_PAYLOAD, art_revision: 4 }, 6000);
-  s = reduceMediaPayload(s, { ...trackB, reveal_seq: 3, reveal_elapsed_ms: 0 }, 6500);
-  assert.deepEqual(selectIslandView(s, 6500), { kind: "pill", status: "playing" });
+  assert.deepEqual(selectIslandView(s, 10_000), { kind: "compact", status: "playing" });
+  assert.equal(s.displayMedia.title, "Song B");
 
   // Real session loss when unhovered transitions cleanly to hidden after grace with no stale track.
   s = reduceMediaPayload(s, { ...IDLE_MEDIA_PAYLOAD, art_revision: 5 }, 7000);
   assert.deepEqual(selectIslandView(s, 7000 + IDLE_GRACE_MS - 1), {
-    kind: "pill",
+    kind: "compact",
     status: "playing",
   });
   s = advanceIslandTimers(s, 7000 + IDLE_GRACE_MS);
@@ -277,31 +273,29 @@ test("short idle gap when NOT hovered keeps showing last track without flashing 
 });
 
 test("hovering during idle grace, direct track change in Hover, and Peek upgrade all behave consistently", () => {
-  // 1. Direct track change while hovered (e.g. Spotify) does not trigger compact on leave,
-  //    but a subsequent track change after leaving DOES trigger compact.
-  const trackA = makeTrackPayload({ title: "Song A", reveal_seq: 1, reveal_elapsed_ms: 0 });
-  const trackB = makeTrackPayload({ title: "Song B", reveal_seq: 2, reveal_elapsed_ms: 0 });
-  const trackC = makeTrackPayload({ title: "Song C", reveal_seq: 3, reveal_elapsed_ms: 0 });
+  // 1. Direct track change while hovered (e.g. Spotify) updates in place and returns to compact on leave.
+  const trackA = makeTrackPayload({ title: "Song A" });
+  const trackB = makeTrackPayload({ title: "Song B" });
+  const trackC = makeTrackPayload({ title: "Song C" });
 
   let s = createInitialIslandState(0);
   s = reduceMediaPayload(s, trackA, 0);
   assert.deepEqual(selectIslandView(s, 0), { kind: "compact", status: "playing" });
 
-  // Hover during Song A's compact notch -> sees Song A, then Song B arrives in Hover.
   s = reduceHoverChange(s, true, 500);
   assert.deepEqual(selectIslandView(s, 500), { kind: "open", status: "playing" });
   s = reduceMediaPayload(s, trackB, 1000);
   assert.deepEqual(selectIslandView(s, 1000), { kind: "open", status: "playing" });
+  assert.equal(s.displayMedia.title, "Song B");
 
-  // Leave Hover -> straight to pill (Song B was seen in Hover).
   s = reduceHoverChange(s, false, 1200);
-  assert.deepEqual(selectIslandView(s, 1200), { kind: "pill", status: "playing" });
+  assert.deepEqual(selectIslandView(s, 1200), { kind: "compact", status: "playing" });
 
-  // Track C arrives after leaving -> shows 3s compact notch!
   s = reduceMediaPayload(s, trackC, 2000);
   assert.deepEqual(selectIslandView(s, 2000), { kind: "compact", status: "playing" });
+  assert.equal(s.displayMedia.title, "Song C");
 
-  // 2. Hovering pill during idle grace opens Hover with last track, then switches to
+  // 2. Hovering collapsed notch during idle grace opens Hover with last track, then switches to
   //    nothing playing in-place when grace expires.
   s = advanceIslandTimers(s, 6000);
   s = reduceMediaPayload(s, { ...IDLE_MEDIA_PAYLOAD, art_revision: 10 }, 6000);
@@ -315,16 +309,12 @@ test("hovering during idle grace, direct track change in Hover, and Peek upgrade
   });
   assert.equal(s.displayMedia.title, "");
 
-  // 3. New track starting while Hover shows nothing playing updates in place and skips compact on leave.
-  s = reduceMediaPayload(
-    s,
-    makeTrackPayload({ title: "Song D", reveal_seq: 4, reveal_elapsed_ms: 0 }),
-    9000,
-  );
+  // 3. New track starting while Hover shows nothing playing updates in place and returns to compact on leave.
+  s = reduceMediaPayload(s, makeTrackPayload({ title: "Song D" }), 9000);
   assert.deepEqual(selectIslandView(s, 9000), { kind: "open", status: "playing" });
   assert.equal(s.displayMedia.title, "Song D");
   s = reduceHoverChange(s, false, 9500);
-  assert.deepEqual(selectIslandView(s, 9500), { kind: "pill", status: "playing" });
+  assert.deepEqual(selectIslandView(s, 9500), { kind: "compact", status: "playing" });
 
   // 4. Peek while idle upgrades to Hover when media starts, and locks open past grace.
   let idleState = createInitialIslandState(0);
@@ -364,7 +354,6 @@ test("cover art resync triggers when a track without art recovers after an idle 
     s,
     makeTrackPayload({
       title: "Song B",
-      reveal_seq: 2,
       art_revision: 2,
       cover_art: undefined,
     }),
@@ -378,7 +367,6 @@ test("cover art resync triggers when a track without art recovers after an idle 
     s,
     makeTrackPayload({
       title: "Song B",
-      reveal_seq: 2,
       art_revision: 2,
       cover_art: null,
     }),
@@ -387,33 +375,6 @@ test("cover art resync triggers when a track without art recovers after an idle 
   );
   assert.equal(s.displayCoverArt, null);
   assert.equal(s.pendingResyncRevision, null);
-});
-
-test("sameTrackIdentity compares trimmed appName, title, and artist", () => {
-  const track = { appName: "Spotify", title: "Night Drive", artist: "Sample" };
-  assert.equal(sameTrackIdentity(null, null), true);
-  assert.equal(sameTrackIdentity(track, null), false);
-  assert.equal(sameTrackIdentity(null, track), false);
-  assert.equal(
-    sameTrackIdentity(track, {
-      appName: " Spotify ",
-      title: "Night Drive  ",
-      artist: " Sample",
-    }),
-    true,
-  );
-  assert.equal(
-    sameTrackIdentity(track, { ...track, title: "Day Drive" }),
-    false,
-  );
-  assert.equal(
-    sameTrackIdentity(track, { ...track, artist: "Other Artist" }),
-    false,
-  );
-  assert.equal(
-    sameTrackIdentity(track, { ...track, appName: "YouTube Music" }),
-    false,
-  );
 });
 
 test("formatMediaTime formats seconds, minutes, hours, and clamps invalid values", () => {
@@ -549,14 +510,11 @@ test("skipping in playing A across idle -> paused B fallback keeps showing A and
     artist: "Artist A",
     app_name: "YouTube Music",
     source_app_id: "MSEdge",
-    reveal_seq: 1,
-    reveal_elapsed_ms: 5000,
     art_revision: 1,
     cover_art: "data:image/png;base64,ART_A1",
   });
   const idleGap = {
     ...IDLE_MEDIA_PAYLOAD,
-    reveal_seq: 1,
     art_revision: 2,
     cover_art: null,
   };
@@ -566,8 +524,6 @@ test("skipping in playing A across idle -> paused B fallback keeps showing A and
     artist: "Artist B",
     app_name: "Spotify",
     source_app_id: "SpotifyAB.SpotifyMusic!Spotify",
-    reveal_seq: 2,
-    reveal_elapsed_ms: 0,
     art_revision: 3,
     cover_art: "data:image/png;base64,ART_B",
   });
@@ -576,8 +532,6 @@ test("skipping in playing A across idle -> paused B fallback keeps showing A and
     artist: "Artist A",
     app_name: "YouTube Music",
     source_app_id: "MSEdge",
-    reveal_seq: 3,
-    reveal_elapsed_ms: 0,
     art_revision: 4,
     cover_art: "data:image/png;base64,ART_A2",
   });
@@ -618,16 +572,16 @@ test("skipping in playing A across idle -> paused B fallback keeps showing A and
   assert.equal(s.idleSinceMs, null);
   assert.equal(canSendMediaControl(s, 1927), true);
 
-  // Leaving Hover skips 3s compact because A Song 2 was already seen in Hover.
+  // Leaving Hover collapses to compact notch showing A Song 2.
   s = reduceHoverChange(s, false, 2300);
-  assert.deepEqual(selectIslandView(s, 2300), { kind: "pill", status: "playing" });
+  assert.deepEqual(selectIslandView(s, 2300), { kind: "compact", status: "playing" });
 
   // Same trace when NOT hovered, and even if idle is coalesced directly into paused B.
   let u = createInitialIslandState(0);
   u = reduceMediaPayload(u, trackA1, 0);
-  assert.deepEqual(selectIslandView(u, 0), { kind: "pill", status: "playing" });
+  assert.deepEqual(selectIslandView(u, 0), { kind: "compact", status: "playing" });
   u = reduceMediaPayload(u, pausedB, 1000);
-  assert.deepEqual(selectIslandView(u, 1000), { kind: "pill", status: "playing" });
+  assert.deepEqual(selectIslandView(u, 1000), { kind: "compact", status: "playing" });
   assert.equal(u.displayMedia.title, "A Song 1");
   assert.equal(canSendMediaControl(u, 1500), false);
   u = reduceMediaPayload(u, trackA2, 1900);
@@ -640,14 +594,11 @@ test("when A does not return within grace, fallback B becomes the real current s
     title: "A Song",
     app_name: "YouTube Music",
     source_app_id: "MSEdge",
-    reveal_seq: 1,
-    reveal_elapsed_ms: 5000,
     art_revision: 1,
     cover_art: "data:image/png;base64,ART_A",
   });
   const idleGap = {
     ...IDLE_MEDIA_PAYLOAD,
-    reveal_seq: 1,
     art_revision: 2,
     cover_art: null,
   };
@@ -657,8 +608,6 @@ test("when A does not return within grace, fallback B becomes the real current s
     artist: "Artist B",
     app_name: "Spotify",
     source_app_id: "SpotifyAB.SpotifyMusic!Spotify",
-    reveal_seq: 2,
-    reveal_elapsed_ms: 0,
     art_revision: 3,
     cover_art: "data:image/png;base64,ART_B",
   });
@@ -687,9 +636,13 @@ test("when A does not return within grace, fallback B becomes the real current s
   assert.equal(s.idleSinceMs, null);
   assert.equal(canSendMediaControl(s, expiredAt), true);
 
-  // Leaving Hover goes straight to paused pill (B was seen in Hover).
+  // Leaving Hover goes to paused compact notch (and paused pill when showTitle=false).
   s = reduceHoverChange(s, false, expiredAt + 300);
-  assert.deepEqual(selectIslandView(s, expiredAt + 300), { kind: "pill", status: "paused" });
+  assert.deepEqual(selectIslandView(s, expiredAt + 300), { kind: "compact", status: "paused" });
+  assert.deepEqual(selectIslandView(s, expiredAt + 300, false), {
+    kind: "pill",
+    status: "paused",
+  });
 
   // If B also disappears (back to idle) before grace expires, expiry transitions to idle.
   let bothClosed = createInitialIslandState(0);
@@ -720,7 +673,6 @@ test("a different app that is actually playing takes over immediately", () => {
     title: "B Song",
     app_name: "Spotify",
     source_app_id: "SpotifyAB.SpotifyMusic!Spotify",
-    reveal_seq: 2,
     art_revision: 3,
     cover_art: "data:image/png;base64,ART_B",
   });
@@ -729,7 +681,6 @@ test("a different app that is actually playing takes over immediately", () => {
     title: "B Song",
     app_name: "Spotify",
     source_app_id: "SpotifyAB.SpotifyMusic!Spotify",
-    reveal_seq: 3,
     art_revision: 3,
     cover_art: undefined,
   });
@@ -777,8 +728,6 @@ test("paused session just controlled in Hover is also shielded from fallback B d
     title: "A Song 1",
     app_name: "YouTube Music",
     source_app_id: "MSEdge",
-    reveal_seq: 1,
-    reveal_elapsed_ms: 5000,
     art_revision: 1,
     cover_art: "data:image/png;base64,ART_A1",
   });
@@ -787,7 +736,6 @@ test("paused session just controlled in Hover is also shielded from fallback B d
     title: "B Song",
     app_name: "Spotify",
     source_app_id: "SpotifyAB.SpotifyMusic!Spotify",
-    reveal_seq: 2,
     art_revision: 3,
     cover_art: "data:image/png;base64,ART_B",
   });
@@ -796,7 +744,6 @@ test("paused session just controlled in Hover is also shielded from fallback B d
     title: "A Song 2",
     app_name: "YouTube Music",
     source_app_id: "MSEdge",
-    reveal_seq: 3,
     art_revision: 4,
     cover_art: "data:image/png;base64,ART_A2",
   });
@@ -842,8 +789,6 @@ test("pausing A or deliberately switching from uncontrolled paused A to paused B
     title: "A Song",
     app_name: "YouTube Music",
     source_app_id: "MSEdge",
-    reveal_seq: 1,
-    reveal_elapsed_ms: 5000,
     art_revision: 1,
     cover_art: "data:image/png;base64,ART_A",
   });
@@ -853,8 +798,6 @@ test("pausing A or deliberately switching from uncontrolled paused A to paused B
     title: "B Song",
     app_name: "Spotify",
     source_app_id: "SpotifyAB.SpotifyMusic!Spotify",
-    reveal_seq: 2,
-    reveal_elapsed_ms: 0,
     art_revision: 3,
     cover_art: "data:image/png;base64,ART_B",
   });

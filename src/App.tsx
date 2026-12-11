@@ -133,7 +133,7 @@ function IslandView() {
   const view = selectIslandView(effectiveIsland, nowMs);
   const nextDeadline = nextIslandDeadlineMs(island, nowMs);
 
-  // Drive idle-grace expiry and 3s compact -> pill transitions cleanly.
+  // Drive idle-grace expiry cleanly.
   useEffect(() => {
     if (nextDeadline === null) {
       return;
@@ -302,11 +302,12 @@ function IslandView() {
             <i />
             <i />
             <i />
+            <i />
           </span>
         </div>
 
         <div className="island-pill" aria-hidden="true">
-          <span className="island-pill-eq">
+          <span className="island-eq">
             <i />
             <i />
             <i />

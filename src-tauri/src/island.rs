@@ -548,6 +548,16 @@ mod tests {
         }
     }
 
+    fn compact_hit_rect() -> PillRect {
+        PillRect {
+            x: (ISLAND_LOGICAL_WIDTH - 190.0) / 2.0,
+            y: 0.0,
+            width: 190.0,
+            height: 30.0,
+            radius: 15.0,
+        }
+    }
+
     fn pill_hit_rect() -> PillRect {
         PillRect {
             x: (ISLAND_LOGICAL_WIDTH - 64.0) / 2.0,
@@ -646,6 +656,43 @@ mod tests {
         assert!(!point_in_notch(POINT { x: 1138, y: 131 }, wr, open, 1.0));
         // Bottom center is inside
         assert!(point_in_notch(POINT { x: 960, y: 131 }, wr, open, 1.0));
+
+        // 190x30 compact notch (x=145..335 -> screen x=865..1055, y=0..30, bottom radius 15)
+        let compact = compact_hit_rect();
+        assert!(point_in_island_hit_region(
+            POINT { x: 865, y: 0 },
+            wr,
+            compact,
+            1.0,
+            false,
+            false
+        ));
+        assert!(point_in_island_hit_region(
+            POINT { x: 960, y: 29 },
+            wr,
+            compact,
+            1.0,
+            false,
+            false
+        ));
+        // Outside rounded bottom-left corner of 190x30 notch
+        assert!(!point_in_island_hit_region(
+            POINT { x: 866, y: 29 },
+            wr,
+            compact,
+            1.0,
+            false,
+            false
+        ));
+        // Hot-zone wing outside 190x30 notch (x=855, y=2) is click-through
+        assert!(!point_in_island_hit_region(
+            POINT { x: 855, y: 2 },
+            wr,
+            compact,
+            1.0,
+            false,
+            false
+        ));
 
         // 64x18 equaliser pill (x=208..272 -> screen x=928..992, y=0..18, bottom radius 9)
         let pill = pill_hit_rect();

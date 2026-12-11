@@ -89,25 +89,6 @@ pub fn same_track(a: Option<&TrackIdentity>, b: Option<&TrackIdentity>) -> bool 
     }
 }
 
-/// Returns true when a transition should reveal the 3s compact notch (play start or track change).
-pub fn should_reveal_compact(
-    prev_status: PlaybackState,
-    prev_track: Option<&TrackIdentity>,
-    next_status: PlaybackState,
-    next_track: Option<&TrackIdentity>,
-) -> bool {
-    if next_status == PlaybackState::Idle {
-        return false;
-    }
-    if prev_status == PlaybackState::Idle {
-        return true;
-    }
-    if prev_status != PlaybackState::Playing && next_status == PlaybackState::Playing {
-        return true;
-    }
-    !same_track(prev_track, next_track)
-}
-
 /// Formats a media duration/position in milliseconds as `M:SS` or `H:MM:SS`.
 pub fn format_media_time(ms: u64) -> String {
     let total_secs = ms / 1000;
@@ -288,8 +269,6 @@ pub struct MediaPayload {
     pub duration_ms: u64,
     pub playback_rate: f64,
     pub controls: MediaControls,
-    pub reveal_seq: u64,
-    pub reveal_elapsed_ms: Option<u64>,
     pub art_revision: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cover_art: Option<Option<String>>,
@@ -304,8 +283,6 @@ struct StoredMediaState {
     duration_ms: u64,
     playback_rate: f64,
     controls: MediaControls,
-    reveal_seq: u64,
-    reveal_at: Option<Instant>,
     art_revision: u64,
     cover_art: Option<String>,
 }
@@ -321,8 +298,6 @@ impl Default for StoredMediaState {
             duration_ms: 0,
             playback_rate: 1.0,
             controls: MediaControls::default(),
-            reveal_seq: 0,
-            reveal_at: None,
             art_revision: 0,
             cover_art: None,
         }
@@ -369,10 +344,6 @@ impl StoredMediaState {
             duration_ms: self.duration_ms,
             playback_rate: self.playback_rate,
             controls: self.controls.clone(),
-            reveal_seq: self.reveal_seq,
-            reveal_elapsed_ms: self
-                .reveal_at
-                .map(|t| now.saturating_duration_since(t).as_millis() as u64),
             art_revision: self.art_revision,
             cover_art: if include_cover_art {
                 Some(self.cover_art.clone())
@@ -870,12 +841,6 @@ fn publish_state(app: &AppHandle, model: &WorkerModel, art_changed: bool) {
         let prev_status = guard.status;
         let prev_track = guard.track.clone();
         let track_changed = !same_track(prev_track.as_ref(), model.track.as_ref());
-        let reveal = should_reveal_compact(
-            prev_status,
-            prev_track.as_ref(),
-            model.status,
-            model.track.as_ref(),
-        );
 
         guard.status = model.status;
         guard.track = model.track.clone();
@@ -887,13 +852,6 @@ fn publish_state(app: &AppHandle, model: &WorkerModel, art_changed: bool) {
         guard.controls = model.controls.clone();
         guard.art_revision = model.art_revision;
         guard.cover_art = model.cover_art_uri.clone();
-
-        if model.status == PlaybackState::Idle {
-            guard.reveal_at = None;
-        } else if reveal {
-            guard.reveal_seq = guard.reveal_seq.wrapping_add(1);
-            guard.reveal_at = Some(now);
-        }
 
         let log_line = if prev_status != model.status || track_changed {
             match model.status {
@@ -1268,62 +1226,6 @@ mod tests {
     }
 
     #[test]
-    fn reveal_compact_triggers_only_on_play_start_or_track_change() {
-        let track_a = TrackIdentity::new("Spotify.exe", "Song A", "Artist");
-        let track_b = TrackIdentity::new("Spotify.exe", "Song B", "Artist");
-
-        // Idle -> Playing (play start)
-        assert!(should_reveal_compact(
-            PlaybackState::Idle,
-            None,
-            PlaybackState::Playing,
-            Some(&track_a)
-        ));
-        // Paused -> Playing (resume / play start)
-        assert!(should_reveal_compact(
-            PlaybackState::Paused,
-            Some(&track_a),
-            PlaybackState::Playing,
-            Some(&track_a)
-        ));
-        // Playing -> Playing, same track (property/timeline re-fire) -> NO reveal
-        assert!(!should_reveal_compact(
-            PlaybackState::Playing,
-            Some(&track_a),
-            PlaybackState::Playing,
-            Some(&track_a)
-        ));
-        // Playing -> Paused, same track -> NO reveal
-        assert!(!should_reveal_compact(
-            PlaybackState::Playing,
-            Some(&track_a),
-            PlaybackState::Paused,
-            Some(&track_a)
-        ));
-        // Playing -> Playing, track identity changed -> reveal
-        assert!(should_reveal_compact(
-            PlaybackState::Playing,
-            Some(&track_a),
-            PlaybackState::Playing,
-            Some(&track_b)
-        ));
-        // Paused -> Paused, track identity changed (e.g. skipped while paused) -> reveal
-        assert!(should_reveal_compact(
-            PlaybackState::Paused,
-            Some(&track_a),
-            PlaybackState::Paused,
-            Some(&track_b)
-        ));
-        // Anything -> Idle -> NO reveal
-        assert!(!should_reveal_compact(
-            PlaybackState::Playing,
-            Some(&track_a),
-            PlaybackState::Idle,
-            None
-        ));
-    }
-
-    #[test]
     fn format_media_time_formats_seconds_minutes_and_hours() {
         assert_eq!(format_media_time(0), "0:00");
         assert_eq!(format_media_time(999), "0:00");
@@ -1484,8 +1386,6 @@ mod tests {
                 can_play_pause: true,
                 can_next: true,
             },
-            reveal_seq: 1,
-            reveal_elapsed_ms: Some(500),
             art_revision: 2,
             cover_art: None,
         };

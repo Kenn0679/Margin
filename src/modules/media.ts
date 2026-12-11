@@ -18,8 +18,6 @@ export interface MediaPayload {
   duration_ms: number;
   playback_rate: number;
   controls: MediaControls;
-  reveal_seq: number;
-  reveal_elapsed_ms: number | null;
   art_revision: number;
   cover_art?: string | null;
 }
@@ -30,12 +28,6 @@ export interface PendingFallbackState {
   artRevision: number;
   positionSyncedAtMs: number;
   needsResync: boolean;
-}
-
-export interface TrackIdentity {
-  appName: string;
-  title: string;
-  artist: string;
 }
 
 export interface IslandViewState {
@@ -78,17 +70,18 @@ export interface IslandControllerState {
   pendingFallback: PendingFallbackState | null;
   /** Monotonic timestamp (ms) when the user last sent a control to displayMedia from Hover. */
   lastControlledAtMs: number | null;
-  /** Monotonic timestamp (ms) when the 3s compact song notch began; null if inactive/suppressed. */
-  compactRevealAtMs: number | null;
-  lastRevealSeq: number;
-  /** True when the current track/reveal has already been seen while Hover was open. */
-  seenInHover: boolean;
   /** Non-null when an omitted cover_art update had a newer art_revision and needs resync. */
   pendingResyncRevision: number | null;
   lastResyncedRevision: number | null;
 }
 
-export const COMPACT_DURATION_MS = 3000;
+/**
+ * Internal switch for the collapsed Island shape while playing or paused:
+ * - `true` (default): 190x30 notch (cover art, truncated title, four equaliser bars).
+ * - `false`: 64x18 equaliser-only pill (reachable for a future user setting).
+ */
+export const ISLAND_SHOW_TITLE = true;
+
 export const IDLE_GRACE_MS = 2000;
 export const CONTROL_GRACE_MS = IDLE_GRACE_MS;
 export const CLOSE_DELAY_MS = 300;
@@ -112,8 +105,6 @@ export const IDLE_MEDIA_PAYLOAD: MediaPayload = {
     can_play_pause: false,
     can_next: false,
   },
-  reveal_seq: 0,
-  reveal_elapsed_ms: null,
   art_revision: 0,
   cover_art: null,
 };
@@ -130,9 +121,6 @@ export function createInitialIslandState(nowMs = 0): IslandControllerState {
     graceProtectsFallback: false,
     pendingFallback: null,
     lastControlledAtMs: null,
-    compactRevealAtMs: null,
-    lastRevealSeq: 0,
-    seenInHover: false,
     pendingResyncRevision: null,
     lastResyncedRevision: null,
   };
@@ -191,7 +179,6 @@ function updatePendingFallback(
     return {
       media: {
         ...IDLE_MEDIA_PAYLOAD,
-        reveal_seq: payload.reveal_seq,
         art_revision: payload.art_revision,
       },
       coverArt: null,
@@ -224,27 +211,16 @@ function updatePendingFallback(
   };
 }
 
-function trackFromPayload(payload: MediaPayload): TrackIdentity | null {
-  if (payload.status === "idle") {
-    return null;
-  }
-  return {
-    appName: payload.app_name,
-    title: payload.title,
-    artist: payload.artist,
-  };
-}
-
 /**
  * Pure state machine for the island notch view given effective playback status, pointer hover,
- * milliseconds elapsed since the last unseen play start or track identity change, and whether
- * Hover (360x132) is currently locked open until the pointer leaves.
+ * whether Hover (360x132) is currently locked open until the pointer leaves, and whether the
+ * collapsed Island shows cover art and title (`compact`, 190x30) or only equaliser bars (`pill`, 64x18).
  */
 export function deriveIslandViewState(
   status: PlaybackState,
   hovered: boolean,
-  elapsedSinceChangeMs: number | null,
   hoverOpenLocked = false,
+  showTitle = ISLAND_SHOW_TITLE,
 ): IslandViewState {
   if (hovered && hoverOpenLocked) {
     return {
@@ -267,100 +243,68 @@ export function deriveIslandViewState(
     };
   }
 
-  if (
-    elapsedSinceChangeMs !== null &&
-    Number.isFinite(elapsedSinceChangeMs) &&
-    elapsedSinceChangeMs >= 0 &&
-    elapsedSinceChangeMs < COMPACT_DURATION_MS
-  ) {
-    return {
-      kind: "compact",
-      status,
-    };
-  }
-
   return {
-    kind: "pill",
+    kind: showTitle ? "compact" : "pill",
     status,
   };
 }
 
 /**
- * Advances timed transitions (idle grace expiry and 3s compact reveal expiry) at `nowMs`.
+ * Advances timed transitions (idle grace expiry) at `nowMs`.
  * Returns the original object reference if nothing expired.
  */
 export function advanceIslandTimers(
   state: IslandControllerState,
   nowMs: number,
 ): IslandControllerState {
-  let next = state;
-
-  if (next.idleSinceMs !== null && nowMs >= next.idleSinceMs + IDLE_GRACE_MS) {
-    const fb = next.pendingFallback;
-    if (fb === null || fb.media.status === "idle") {
-      const resolvedArtRevision = fb?.artRevision ?? next.displayArtRevision;
-      const resolvedRevealSeq = fb?.media.reveal_seq ?? next.lastRevealSeq;
-      next = {
-        ...next,
-        displayMedia: {
-          ...IDLE_MEDIA_PAYLOAD,
-          reveal_seq: resolvedRevealSeq,
-          art_revision: resolvedArtRevision,
-        },
-        displayCoverArt: null,
-        displayArtRevision: resolvedArtRevision,
-        positionSyncedAtMs: nowMs,
-        idleSinceMs: null,
-        graceProtectsFallback: false,
-        pendingFallback: null,
-        lastControlledAtMs: null,
-        compactRevealAtMs: null,
-        lastRevealSeq: resolvedRevealSeq,
-        seenInHover: false,
-        pendingResyncRevision: null,
-      };
-    } else {
-      const pendingResyncRevision =
-        fb.needsResync && next.lastResyncedRevision !== fb.media.art_revision
-          ? fb.media.art_revision
-          : null;
-      const hoverOpenLocked = next.hovered ? true : next.hoverOpenLocked;
-      next = {
-        ...next,
-        hoverOpenLocked,
-        displayMedia: fb.media,
-        displayCoverArt: fb.coverArt,
-        displayArtRevision: fb.artRevision,
-        positionSyncedAtMs: fb.positionSyncedAtMs,
-        idleSinceMs: null,
-        graceProtectsFallback: false,
-        pendingFallback: null,
-        lastControlledAtMs: null,
-        compactRevealAtMs: null,
-        lastRevealSeq: fb.media.reveal_seq,
-        seenInHover: next.hovered,
-        pendingResyncRevision,
-      };
-    }
+  if (state.idleSinceMs === null || nowMs < state.idleSinceMs + IDLE_GRACE_MS) {
+    return state;
   }
 
-  if (
-    next.compactRevealAtMs !== null &&
-    nowMs >= next.compactRevealAtMs + COMPACT_DURATION_MS
-  ) {
-    next = {
-      ...next,
-      compactRevealAtMs: null,
+  const fb = state.pendingFallback;
+  if (fb === null || fb.media.status === "idle") {
+    const resolvedArtRevision = fb?.artRevision ?? state.displayArtRevision;
+    return {
+      ...state,
+      displayMedia: {
+        ...IDLE_MEDIA_PAYLOAD,
+        art_revision: resolvedArtRevision,
+      },
+      displayCoverArt: null,
+      displayArtRevision: resolvedArtRevision,
+      positionSyncedAtMs: nowMs,
+      idleSinceMs: null,
+      graceProtectsFallback: false,
+      pendingFallback: null,
+      lastControlledAtMs: null,
+      pendingResyncRevision: null,
     };
   }
 
-  return next;
+  const pendingResyncRevision =
+    fb.needsResync && state.lastResyncedRevision !== fb.media.art_revision
+      ? fb.media.art_revision
+      : null;
+  const hoverOpenLocked = state.hovered ? true : state.hoverOpenLocked;
+  return {
+    ...state,
+    hoverOpenLocked,
+    displayMedia: fb.media,
+    displayCoverArt: fb.coverArt,
+    displayArtRevision: fb.artRevision,
+    positionSyncedAtMs: fb.positionSyncedAtMs,
+    idleSinceMs: null,
+    graceProtectsFallback: false,
+    pendingFallback: null,
+    lastControlledAtMs: null,
+    pendingResyncRevision,
+  };
 }
 
 /**
  * Applies an incoming media payload at `nowMs`.
  * - Short session losses (< IDLE_GRACE_MS) keep showing the last track and cover art.
- * - Track changes while Hover is open update in place and suppress the 3s compact notch on leave.
+ * - Track changes while Hover is open update in place.
  */
 export function reduceMediaPayload(
   prevState: IslandControllerState,
@@ -376,7 +320,6 @@ export function reduceMediaPayload(
         ...state,
         displayMedia: {
           ...IDLE_MEDIA_PAYLOAD,
-          reveal_seq: payload.reveal_seq,
           art_revision: payload.art_revision,
         },
         displayCoverArt: null,
@@ -386,9 +329,6 @@ export function reduceMediaPayload(
         graceProtectsFallback: false,
         pendingFallback: null,
         lastControlledAtMs: null,
-        compactRevealAtMs: null,
-        lastRevealSeq: payload.reveal_seq,
-        seenInHover: false,
         pendingResyncRevision: null,
       };
     }
@@ -431,8 +371,6 @@ export function reduceMediaPayload(
   }
 
   const prevStatus = state.displayMedia.status;
-  const prevTrack = trackFromPayload(state.displayMedia);
-  const nextTrack = trackFromPayload(payload);
 
   const reuseFallbackArt =
     payload.cover_art === undefined &&
@@ -467,42 +405,6 @@ export function reduceMediaPayload(
   const lastControlledAtMs =
     differentApp || prevStatus === "idle" ? null : state.lastControlledAtMs;
 
-  let compactRevealAtMs = state.compactRevealAtMs;
-  let seenInHover = state.seenInHover;
-
-  if (state.hovered) {
-    // Already visible in Hover: update in place and never trigger the 3s notch on leave.
-    compactRevealAtMs = null;
-    seenInHover = true;
-  } else if (wasInIdleGrace) {
-    // Recovered within the idle grace window: only reveal on genuine track change or play start.
-    const trackChanged = !sameTrackIdentity(prevTrack, nextTrack);
-    const playStarted = prevStatus !== "playing" && payload.status === "playing";
-    if (trackChanged || playStarted) {
-      const elapsed =
-        payload.reveal_elapsed_ms !== null &&
-        Number.isFinite(payload.reveal_elapsed_ms)
-          ? Math.max(0, payload.reveal_elapsed_ms)
-          : 0;
-      compactRevealAtMs =
-        elapsed < COMPACT_DURATION_MS ? nowMs - elapsed : null;
-      seenInHover = false;
-    }
-  } else {
-    const isNewReveal =
-      prevStatus === "idle" || payload.reveal_seq !== state.lastRevealSeq;
-    if (payload.reveal_elapsed_ms === null) {
-      compactRevealAtMs = null;
-    } else if (isNewReveal) {
-      const elapsed = Number.isFinite(payload.reveal_elapsed_ms)
-        ? Math.max(0, payload.reveal_elapsed_ms)
-        : 0;
-      compactRevealAtMs =
-        elapsed < COMPACT_DURATION_MS ? nowMs - elapsed : null;
-      seenInHover = false;
-    }
-  }
-
   return {
     ...state,
     hoverOpenLocked,
@@ -514,9 +416,6 @@ export function reduceMediaPayload(
     graceProtectsFallback: false,
     pendingFallback: null,
     lastControlledAtMs,
-    compactRevealAtMs,
-    lastRevealSeq: payload.reveal_seq,
-    seenInHover,
     pendingResyncRevision,
     lastResyncedRevision,
   };
@@ -538,8 +437,6 @@ export function reduceHoverChange(
         ...state,
         hovered: true,
         hoverOpenLocked: true,
-        compactRevealAtMs: null,
-        seenInHover: true,
       };
     }
     return {
@@ -599,63 +496,30 @@ export function reduceHoverControl(
 export function selectIslandView(
   state: IslandControllerState,
   nowMs: number,
+  showTitle = ISLAND_SHOW_TITLE,
 ): IslandViewState {
   const effective = advanceIslandTimers(state, nowMs);
-  const elapsedSinceReveal =
-    effective.compactRevealAtMs !== null
-      ? Math.max(0, nowMs - effective.compactRevealAtMs)
-      : null;
   return deriveIslandViewState(
     effective.displayMedia.status,
     effective.hovered,
-    elapsedSinceReveal,
     effective.hoverOpenLocked,
+    showTitle,
   );
 }
 
 /**
- * Returns the earliest monotonic timestamp (ms) when a timer should re-evaluate state
- * (idle grace expiry or 3s compact notch expiry), or null if no timer is pending.
+ * Returns the monotonic timestamp (ms) when the idle grace timer expires,
+ * or null if no timer is pending.
  */
 export function nextIslandDeadlineMs(
   state: IslandControllerState,
   nowMs: number,
 ): number | null {
-  let earliest: number | null = null;
-
-  if (state.idleSinceMs !== null) {
-    const idleDeadline = state.idleSinceMs + IDLE_GRACE_MS;
-    earliest = idleDeadline > nowMs ? idleDeadline : nowMs;
+  if (state.idleSinceMs === null) {
+    return null;
   }
-
-  if (
-    !state.hovered &&
-    state.displayMedia.status !== "idle" &&
-    state.compactRevealAtMs !== null
-  ) {
-    const compactDeadline = state.compactRevealAtMs + COMPACT_DURATION_MS;
-    const candidate = compactDeadline > nowMs ? compactDeadline : nowMs;
-    earliest = earliest === null ? candidate : Math.min(earliest, candidate);
-  }
-
-  return earliest;
-}
-
-/**
- * Compares two optional track identities using normalized (trimmed) fields so
- * repeated property or timeline events do not count as a track change.
- */
-export function sameTrackIdentity(
-  a: TrackIdentity | null,
-  b: TrackIdentity | null,
-): boolean {
-  if (a === null && b === null) return true;
-  if (a === null || b === null) return false;
-  return (
-    a.appName.trim() === b.appName.trim() &&
-    a.title.trim() === b.title.trim() &&
-    a.artist.trim() === b.artist.trim()
-  );
+  const idleDeadline = state.idleSinceMs + IDLE_GRACE_MS;
+  return idleDeadline > nowMs ? idleDeadline : nowMs;
 }
 
 /**

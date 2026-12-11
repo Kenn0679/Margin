@@ -481,22 +481,13 @@
 
   .island-eq {
     display: flex;
-    gap: 2px;
-    align-items: flex-end;
-    height: 12px;
-    flex: none;
-  }
-
-  .island-pill-eq {
-    display: flex;
     gap: 3px;
     align-items: flex-end;
     height: 10px;
     flex: none;
   }
 
-  .island-eq i,
-  .island-pill-eq i {
+  .island-eq i {
     display: block;
     width: 3px;
     height: 100%;
@@ -506,48 +497,45 @@
 
   @media (prefers-reduced-motion: no-preference) {
     .island-notch[data-view="compact"][data-status="playing"] .island-eq i,
-    .island-notch[data-view="pill"][data-status="playing"] .island-pill-eq i {
+    .island-notch[data-view="pill"][data-status="playing"] .island-eq i {
       animation: island-eq 0.9s ease-in-out infinite alternate;
     }
 
     .island-notch[data-view="compact"][data-status="playing"] .island-eq i:nth-child(2),
-    .island-notch[data-view="pill"][data-status="playing"] .island-pill-eq i:nth-child(2) {
+    .island-notch[data-view="pill"][data-status="playing"] .island-eq i:nth-child(2) {
       animation-delay: -0.5s;
     }
 
     .island-notch[data-view="compact"][data-status="playing"] .island-eq i:nth-child(3),
-    .island-notch[data-view="pill"][data-status="playing"] .island-pill-eq i:nth-child(3) {
+    .island-notch[data-view="pill"][data-status="playing"] .island-eq i:nth-child(3) {
       animation-delay: -0.2s;
     }
 
-    .island-notch[data-view="pill"][data-status="playing"] .island-pill-eq i:nth-child(4) {
+    .island-notch[data-view="compact"][data-status="playing"] .island-eq i:nth-child(4),
+    .island-notch[data-view="pill"][data-status="playing"] .island-eq i:nth-child(4) {
       animation-delay: -0.7s;
     }
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .island-notch[data-status="playing"] .island-eq i:nth-child(1),
-    .island-notch[data-status="playing"] .island-pill-eq i:nth-child(1) {
+    .island-notch[data-status="playing"] .island-eq i:nth-child(1) {
       transform: scaleY(0.55);
     }
 
-    .island-notch[data-status="playing"] .island-eq i:nth-child(2),
-    .island-notch[data-status="playing"] .island-pill-eq i:nth-child(2) {
+    .island-notch[data-status="playing"] .island-eq i:nth-child(2) {
       transform: scaleY(0.95);
     }
 
-    .island-notch[data-status="playing"] .island-eq i:nth-child(3),
-    .island-notch[data-status="playing"] .island-pill-eq i:nth-child(3) {
+    .island-notch[data-status="playing"] .island-eq i:nth-child(3) {
       transform: scaleY(0.45);
     }
 
-    .island-notch[data-status="playing"] .island-pill-eq i:nth-child(4) {
+    .island-notch[data-status="playing"] .island-eq i:nth-child(4) {
       transform: scaleY(0.75);
     }
   }
 
-  .island-notch[data-status="paused"] .island-eq i,
-  .island-notch[data-status="paused"] .island-pill-eq i {
+  .island-notch[data-status="paused"] .island-eq i {
     animation: none;
     transform: scaleY(0.3);
     background: var(--muted);
@@ -660,15 +648,13 @@
 
     .island-dot,
     .island-eq i,
-    .island-pill-eq i,
     .island-track span,
     .config-error-dot {
       background: Highlight;
       forced-color-adjust: none;
     }
 
-    .island-notch[data-status="paused"] .island-eq i,
-    .island-notch[data-status="paused"] .island-pill-eq i {
+    .island-notch[data-status="paused"] .island-eq i {
       background: GrayText;
       forced-color-adjust: none;
     }
