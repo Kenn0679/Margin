@@ -1,5 +1,5 @@
 use std::mem::size_of;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -9,10 +9,12 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 
+use crate::config::BarEdge;
 use crate::logger;
 
 pub const DEFAULT_BAR_LOGICAL_HEIGHT: u32 = 38;
 static BAR_LOGICAL_HEIGHT: AtomicU32 = AtomicU32::new(DEFAULT_BAR_LOGICAL_HEIGHT);
+static BAR_EDGE: AtomicU8 = AtomicU8::new(0);
 
 pub fn set_bar_logical_height(height: u32) {
     BAR_LOGICAL_HEIGHT.store(height, Ordering::SeqCst);
@@ -20,6 +22,25 @@ pub fn set_bar_logical_height(height: u32) {
 
 pub fn bar_logical_height() -> f64 {
     BAR_LOGICAL_HEIGHT.load(Ordering::SeqCst) as f64
+}
+
+pub fn set_bar_edge(edge: BarEdge) {
+    let raw = match edge {
+        BarEdge::Top => 0,
+        BarEdge::Bottom => 1,
+        BarEdge::Left => 2,
+        BarEdge::Right => 3,
+    };
+    BAR_EDGE.store(raw, Ordering::SeqCst);
+}
+
+pub fn bar_edge() -> BarEdge {
+    match BAR_EDGE.load(Ordering::SeqCst) {
+        1 => BarEdge::Bottom,
+        2 => BarEdge::Left,
+        3 => BarEdge::Right,
+        _ => BarEdge::Top,
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

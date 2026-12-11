@@ -48,7 +48,8 @@ preset = "paper"          # paper | frosted | mist | smoke | clear
 # border  = "auto"        # auto | none | "#RRGGBBAA" (auto = theme default)
 
 [bar]
-height = 38               # logical px, 24..64
+edge = "top"              # top | bottom | left | right
+height = 38               # logical px, 24..64 (bar thickness; width when edge is left/right)
 modules_left = ["active_window"]
 modules_center = []
 modules_right = ["clock"]
@@ -643,9 +644,31 @@ impl Default for GlassThemeConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BarEdge {
+    #[default]
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl BarEdge {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BarConfig {
+    pub edge: BarEdge,
     pub height: u32,
     pub modules_left: Vec<String>,
     pub modules_center: Vec<String>,
@@ -655,6 +678,7 @@ pub struct BarConfig {
 impl Default for BarConfig {
     fn default() -> Self {
         Self {
+            edge: BarEdge::Top,
             height: 38,
             modules_left: vec!["active_window".to_string()],
             modules_center: Vec::new(),
@@ -772,14 +796,16 @@ impl ConfigState {
     }
 
     /// Parses and validates `raw`, updating `current` on success or keeping the last good
-    /// config and recording `error` on failure. Returns `Ok(height_changed)` on success.
+    /// config and recording `error` on failure. Returns `Ok(bar_changed)` on success, where
+    /// `bar_changed` is true when `bar.height` or `bar.edge` changed.
     pub fn apply_toml(&mut self, raw: &str) -> Result<bool, String> {
         match parse_and_validate(raw) {
             Ok(next) => {
-                let height_changed = next.bar.height != self.current.bar.height;
+                let bar_changed =
+                    next.bar.height != self.current.bar.height || next.bar.edge != self.current.bar.edge;
                 self.current = next;
                 self.error = None;
-                Ok(height_changed)
+                Ok(bar_changed)
             }
             Err(err) => {
                 self.error = Some(err.clone());
@@ -1163,11 +1189,11 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
     let read_ms = read_start.elapsed().as_millis();
 
     let parse_start = Instant::now();
-    let (payload, height_changed, reload_ok, rev, auto_ink_log) = {
+    let (payload, bar_changed, reload_ok, rev, auto_ink_log) = {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         guard.apply_user_css(user_css);
 
-        let (height_changed, reload_ok) = match raw_toml {
+        let (bar_changed, reload_ok) = match raw_toml {
             Ok(raw) => match guard.apply_toml(&raw) {
                 Ok(changed) => (changed, true),
                 Err(err) => {
@@ -1197,7 +1223,7 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
             island_ack_ms: None,
         });
 
-        (guard.payload(), height_changed, reload_ok, rev, auto_ink_log)
+        (guard.payload(), bar_changed, reload_ok, rev, auto_ink_log)
     };
 
     if let Some(line) = auto_ink_log {
@@ -1215,8 +1241,8 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant) {
         island::set_glass_mode(cfg_for_main.general.theme == ThemeKind::Glass);
         theme::apply_window_effects(&app_for_main, &cfg_for_main);
         tray::sync_with_config(&cfg_for_main);
-        if height_changed {
-            appbar::update_bar_height(cfg_for_main.bar.height);
+        if bar_changed {
+            appbar::update_bar_layout(cfg_for_main.bar.edge, cfg_for_main.bar.height);
         }
     }) {
         logger::warn(format!("config reload: run_on_main_thread failed: {e}"));
@@ -1323,6 +1349,7 @@ mod tests {
         assert_eq!(cfg.theme.glass.surface, "#202020");
         assert_eq!(cfg.theme.glass.accent, "#0A84FF");
         assert_eq!(cfg.backdrop, BackdropConfig::default());
+        assert_eq!(cfg.bar.edge, BarEdge::Top);
         assert_eq!(cfg.bar.height, 38);
     }
 
@@ -2097,8 +2124,54 @@ autostart = true
         assert_eq!(cfg.general.theme, ThemeKind::Glass);
         assert_eq!(cfg.backdrop.preset, BackdropPreset::Paper);
         assert!(!cfg.general.autostart);
+        assert_eq!(cfg.bar.edge, BarEdge::Top);
         assert_eq!(cfg.bar.modules_left, vec!["active_window"]);
         assert_eq!(cfg.bar.modules_right, vec!["clock"]);
         assert_eq!(cfg.modules.clock.format, "%H:%M");
+    }
+
+    #[test]
+    fn bar_edge_parses_all_four_edges_and_rejects_invalid() {
+        for (raw, expected) in [
+            ("top", BarEdge::Top),
+            ("bottom", BarEdge::Bottom),
+            ("left", BarEdge::Left),
+            ("right", BarEdge::Right),
+        ] {
+            let cfg = parse_and_validate(&format!("[bar]\nedge = \"{raw}\"\n"))
+                .unwrap_or_else(|e| panic!("edge '{raw}' should parse: {e}"));
+            assert_eq!(cfg.bar.edge, expected);
+        }
+
+        let mut state = ConfigState::new();
+        assert_eq!(state.apply_toml("[bar]\nedge = \"left\"\n"), Ok(true));
+        assert_eq!(state.current.bar.edge, BarEdge::Left);
+        assert!(state.error.is_none());
+
+        for bad in ["\"center\"", "\"TOP\"", "\"\"", "42"] {
+            assert!(
+                state.apply_toml(&format!("[bar]\nedge = {bad}\n")).is_err(),
+                "edge = {bad} should be rejected"
+            );
+            assert_eq!(state.current.bar.edge, BarEdge::Left);
+            assert!(state.error.is_some());
+        }
+    }
+
+    #[test]
+    fn apply_toml_reports_edge_and_height_changes() {
+        let mut state = ConfigState::new();
+        assert_eq!(state.apply_toml("[bar]\nedge = \"top\"\nheight = 38\n"), Ok(false));
+        // Edge-only change
+        assert_eq!(state.apply_toml("[bar]\nedge = \"right\"\nheight = 38\n"), Ok(true));
+        assert_eq!(state.current.bar.edge, BarEdge::Right);
+        // No-op reload (only clock format changed)
+        assert_eq!(
+            state.apply_toml("[bar]\nedge = \"right\"\nheight = 38\n[modules.clock]\nformat = \"%H:%M:%S\"\n"),
+            Ok(false)
+        );
+        // Height-only change
+        assert_eq!(state.apply_toml("[bar]\nedge = \"right\"\nheight = 44\n"), Ok(true));
+        assert_eq!(state.current.bar.height, 44);
     }
 }

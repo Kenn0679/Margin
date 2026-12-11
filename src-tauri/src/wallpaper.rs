@@ -20,7 +20,7 @@ use windows::Win32::UI::Shell::{
     DesktopWallpaper, IDesktopWallpaper, DESKTOP_WALLPAPER_POSITION, DWPOS_FILL, DWPOS_SPAN,
 };
 
-use crate::config::{self, Rgb};
+use crate::config::{self, BarEdge, Rgb};
 use crate::{logger, monitor};
 
 // shortcut: bar ink follows the wallpaper, not windows dragged under the bar
@@ -108,7 +108,8 @@ fn compute_strip_rect(
     pos: DESKTOP_WALLPAPER_POSITION,
     mon_w: u32,
     mon_h: u32,
-    bar_h: u32,
+    bar_thickness: u32,
+    edge: BarEdge,
 ) -> WICRect {
     if img_w == 0 || img_h == 0 {
         return WICRect {
@@ -129,27 +130,101 @@ fn compute_strip_rect(
         let vis_h = (mh / scale).min(ih);
         let crop_x = ((iw - vis_w) * 0.5).max(0.0);
         let crop_y = ((ih - vis_h) * 0.5).max(0.0);
-        let strip_h = (vis_h * (bar_h as f64 / mh)).max(1.0);
 
-        let x = (crop_x.floor() as i32).clamp(0, img_w.saturating_sub(1) as i32);
-        let y = (crop_y.floor() as i32).clamp(0, img_h.saturating_sub(1) as i32);
-        let max_w = (img_w as i32 - x).max(1);
-        let max_h = (img_h as i32 - y).max(1);
-        let w = (vis_w.round() as i32).clamp(1, max_w);
-        let h = (strip_h.round() as i32).clamp(1, max_h);
-        WICRect {
-            X: x,
-            Y: y,
-            Width: w,
-            Height: h,
+        match edge {
+            BarEdge::Top => {
+                let strip_h = (vis_h * (bar_thickness as f64 / mh)).max(1.0);
+                let x = (crop_x.floor() as i32).clamp(0, img_w.saturating_sub(1) as i32);
+                let y = (crop_y.floor() as i32).clamp(0, img_h.saturating_sub(1) as i32);
+                let w = (vis_w.round() as i32).clamp(1, (img_w as i32 - x).max(1));
+                let h = (strip_h.round() as i32).clamp(1, (img_h as i32 - y).max(1));
+                WICRect {
+                    X: x,
+                    Y: y,
+                    Width: w,
+                    Height: h,
+                }
+            }
+            BarEdge::Bottom => {
+                let strip_h = (vis_h * (bar_thickness as f64 / mh)).max(1.0);
+                let x = (crop_x.floor() as i32).clamp(0, img_w.saturating_sub(1) as i32);
+                let w = (vis_w.round() as i32).clamp(1, (img_w as i32 - x).max(1));
+                let vis_bottom = ((crop_y + vis_h).round() as i32).clamp(1, img_h as i32);
+                let h = (strip_h.round() as i32).clamp(1, vis_bottom);
+                let y = (vis_bottom - h).clamp(0, img_h.saturating_sub(1) as i32);
+                WICRect {
+                    X: x,
+                    Y: y,
+                    Width: w,
+                    Height: h,
+                }
+            }
+            BarEdge::Left => {
+                let strip_w = (vis_w * (bar_thickness as f64 / mw)).max(1.0);
+                let x = (crop_x.floor() as i32).clamp(0, img_w.saturating_sub(1) as i32);
+                let y = (crop_y.floor() as i32).clamp(0, img_h.saturating_sub(1) as i32);
+                let w = (strip_w.round() as i32).clamp(1, (img_w as i32 - x).max(1));
+                let h = (vis_h.round() as i32).clamp(1, (img_h as i32 - y).max(1));
+                WICRect {
+                    X: x,
+                    Y: y,
+                    Width: w,
+                    Height: h,
+                }
+            }
+            BarEdge::Right => {
+                let strip_w = (vis_w * (bar_thickness as f64 / mw)).max(1.0);
+                let y = (crop_y.floor() as i32).clamp(0, img_h.saturating_sub(1) as i32);
+                let h = (vis_h.round() as i32).clamp(1, (img_h as i32 - y).max(1));
+                let vis_right = ((crop_x + vis_w).round() as i32).clamp(1, img_w as i32);
+                let w = (strip_w.round() as i32).clamp(1, vis_right);
+                let x = (vis_right - w).clamp(0, img_w.saturating_sub(1) as i32);
+                WICRect {
+                    X: x,
+                    Y: y,
+                    Width: w,
+                    Height: h,
+                }
+            }
         }
     } else {
-        let h = ((img_h as f64 * 0.05).round() as i32).clamp(1, img_h as i32);
-        WICRect {
-            X: 0,
-            Y: 0,
-            Width: img_w as i32,
-            Height: h,
+        match edge {
+            BarEdge::Top => {
+                let h = ((img_h as f64 * 0.05).round() as i32).clamp(1, img_h as i32);
+                WICRect {
+                    X: 0,
+                    Y: 0,
+                    Width: img_w as i32,
+                    Height: h,
+                }
+            }
+            BarEdge::Bottom => {
+                let h = ((img_h as f64 * 0.05).round() as i32).clamp(1, img_h as i32);
+                WICRect {
+                    X: 0,
+                    Y: img_h as i32 - h,
+                    Width: img_w as i32,
+                    Height: h,
+                }
+            }
+            BarEdge::Left => {
+                let w = ((img_w as f64 * 0.05).round() as i32).clamp(1, img_w as i32);
+                WICRect {
+                    X: 0,
+                    Y: 0,
+                    Width: w,
+                    Height: img_h as i32,
+                }
+            }
+            BarEdge::Right => {
+                let w = ((img_w as f64 * 0.05).round() as i32).clamp(1, img_w as i32);
+                WICRect {
+                    X: img_w as i32 - w,
+                    Y: 0,
+                    Width: w,
+                    Height: img_h as i32,
+                }
+            }
         }
     }
 }
@@ -159,7 +234,8 @@ pub fn sample_image_file(
     pos: DESKTOP_WALLPAPER_POSITION,
     mon_w: u32,
     mon_h: u32,
-    bar_h: u32,
+    bar_thickness: u32,
+    edge: BarEdge,
 ) -> Result<Rgb, String> {
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     wide.push(0);
@@ -190,7 +266,7 @@ pub fn sample_image_file(
             return Err("WIC image has zero dimensions".to_string());
         }
 
-        let rect = compute_strip_rect(img_w, img_h, pos, mon_w, mon_h, bar_h);
+        let rect = compute_strip_rect(img_w, img_h, pos, mon_w, mon_h, bar_thickness, edge);
         if rect.Width <= 0 || rect.Height <= 0 {
             return Err("computed wallpaper strip is empty".to_string());
         }
@@ -305,7 +381,8 @@ pub fn sample_primary_wallpaper() -> Result<WallpaperSample, String> {
         .map(|m| m.bar_height_px().max(1) as u32)
         .unwrap_or(monitor::bar_logical_height().round().max(1.0) as u32);
 
-    let rgb = sample_image_file(Path::new(&wp_path), pos, mon_w, mon_h, bar_h)?;
+    let edge = monitor::bar_edge();
+    let rgb = sample_image_file(Path::new(&wp_path), pos, mon_w, mon_h, bar_h, edge)?;
     let lum = config::relative_luminance(rgb);
     Ok(WallpaperSample {
         rgb,
@@ -360,15 +437,16 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    /// Writes a minimal uncompressed 24-bit top-down BMP image where rows `< split_y` have
-    /// `top_rgb` and remaining rows have `bottom_rgb`.
-    fn write_two_band_bmp(
+    /// Writes a minimal uncompressed 24-bit top-down BMP image where pixels along `edge`
+    /// within `thickness` px have `edge_rgb` and remaining pixels have `body_rgb`.
+    fn write_edge_band_bmp(
         path: &Path,
         width: u32,
         height: u32,
-        split_y: u32,
-        top_rgb: (u8, u8, u8),
-        bottom_rgb: (u8, u8, u8),
+        edge: BarEdge,
+        thickness: u32,
+        edge_rgb: (u8, u8, u8),
+        body_rgb: (u8, u8, u8),
     ) {
         let row_bytes = width * 3;
         let row_stride = (row_bytes + 3) & !3;
@@ -398,15 +476,19 @@ mod tests {
 
         let pad = (row_stride - row_bytes) as usize;
         for y in 0..height {
-            let (r, g, b) = if y < split_y { top_rgb } else { bottom_rgb };
-            for _ in 0..width {
+            for x in 0..width {
+                let in_strip = match edge {
+                    BarEdge::Top => y < thickness,
+                    BarEdge::Bottom => y >= height.saturating_sub(thickness),
+                    BarEdge::Left => x < thickness,
+                    BarEdge::Right => x >= width.saturating_sub(thickness),
+                };
+                let (r, g, b) = if in_strip { edge_rgb } else { body_rgb };
                 data.push(b);
                 data.push(g);
                 data.push(r);
             }
-            for _ in 0..pad {
-                data.push(0);
-            }
+            data.resize(data.len() + pad, 0);
         }
 
         fs::write(path, data).expect("write synthetic BMP");
@@ -417,39 +499,100 @@ mod tests {
     }
 
     #[test]
+    fn strip_rect_covers_all_four_edges_for_fill_and_fallback() {
+        use windows::Win32::UI::Shell::DWPOS_FIT;
+
+        // Exact aspect fit: 200x100 image on 200x100 monitor, 10px bar
+        assert_eq!(
+            compute_strip_rect(200, 100, DWPOS_FILL, 200, 100, 10, BarEdge::Top),
+            WICRect { X: 0, Y: 0, Width: 200, Height: 10 }
+        );
+        assert_eq!(
+            compute_strip_rect(200, 100, DWPOS_FILL, 200, 100, 10, BarEdge::Bottom),
+            WICRect { X: 0, Y: 90, Width: 200, Height: 10 }
+        );
+        assert_eq!(
+            compute_strip_rect(200, 100, DWPOS_FILL, 200, 100, 10, BarEdge::Left),
+            WICRect { X: 0, Y: 0, Width: 10, Height: 100 }
+        );
+        assert_eq!(
+            compute_strip_rect(200, 100, DWPOS_FILL, 200, 100, 10, BarEdge::Right),
+            WICRect { X: 190, Y: 0, Width: 10, Height: 100 }
+        );
+
+        // Tall image cropped vertically: 200x200 on 200x100 monitor -> visible y is 50..150
+        assert_eq!(
+            compute_strip_rect(200, 200, DWPOS_FILL, 200, 100, 10, BarEdge::Top),
+            WICRect { X: 0, Y: 50, Width: 200, Height: 10 }
+        );
+        assert_eq!(
+            compute_strip_rect(200, 200, DWPOS_FILL, 200, 100, 10, BarEdge::Bottom),
+            WICRect { X: 0, Y: 140, Width: 200, Height: 10 }
+        );
+
+        // Wide image cropped horizontally: 400x100 on 200x100 monitor -> visible x is 100..300
+        assert_eq!(
+            compute_strip_rect(400, 100, DWPOS_FILL, 200, 100, 10, BarEdge::Left),
+            WICRect { X: 100, Y: 0, Width: 10, Height: 100 }
+        );
+        assert_eq!(
+            compute_strip_rect(400, 100, DWPOS_FILL, 200, 100, 10, BarEdge::Right),
+            WICRect { X: 290, Y: 0, Width: 10, Height: 100 }
+        );
+
+        // Non-Fill fallback (5% strip along each edge of 200x100 image)
+        assert_eq!(
+            compute_strip_rect(200, 100, DWPOS_FIT, 1920, 1080, 38, BarEdge::Top),
+            WICRect { X: 0, Y: 0, Width: 200, Height: 5 }
+        );
+        assert_eq!(
+            compute_strip_rect(200, 100, DWPOS_FIT, 1920, 1080, 38, BarEdge::Bottom),
+            WICRect { X: 0, Y: 95, Width: 200, Height: 5 }
+        );
+        assert_eq!(
+            compute_strip_rect(200, 100, DWPOS_FIT, 1920, 1080, 38, BarEdge::Left),
+            WICRect { X: 0, Y: 0, Width: 10, Height: 100 }
+        );
+        assert_eq!(
+            compute_strip_rect(200, 100, DWPOS_FIT, 1920, 1080, 38, BarEdge::Right),
+            WICRect { X: 190, Y: 0, Width: 10, Height: 100 }
+        );
+    }
+
+    #[test]
     fn average_rgb_and_auto_ink_with_synthetic_white_and_black_strips() {
         let _com = ComGuard::init_sta();
 
-        // 200x100 image matching 200x100 monitor with a 10px bar at the top.
-        // Image 1: white top strip (10px) over black body -> must pick dark ink + light halo.
-        let white_path = temp_bmp_path("white_strip");
-        write_two_band_bmp(&white_path, 200, 100, 10, (255, 255, 255), (0, 0, 0));
-        let white_rgb = sample_image_file(&white_path, DWPOS_FILL, 200, 100, 10)
-            .expect("white strip BMP should decode");
-        let _ = fs::remove_file(&white_path);
+        // 200x100 image matching 200x100 monitor with a 10px bar at each edge.
+        for edge in [BarEdge::Top, BarEdge::Bottom, BarEdge::Left, BarEdge::Right] {
+            let white_path = temp_bmp_path(&format!("white_{}", edge.as_str()));
+            write_edge_band_bmp(&white_path, 200, 100, edge, 10, (255, 255, 255), (0, 0, 0));
+            let white_rgb = sample_image_file(&white_path, DWPOS_FILL, 200, 100, 10, edge)
+                .expect("white strip BMP should decode");
+            let _ = fs::remove_file(&white_path);
 
-        assert_eq!(white_rgb, Rgb::new(255, 255, 255));
-        let dark_ink = config::pick_ink(white_rgb);
-        assert_eq!(dark_ink, config::AutoInk::Dark);
-        assert_eq!(dark_ink.ink(), "#1D1D1F");
-        assert_eq!(dark_ink.ink_muted(), "#1D1D1FA6");
-        assert_eq!(dark_ink.text_halo(), "0 0 6px #FFFFFFB3");
+            assert_eq!(white_rgb, Rgb::new(255, 255, 255), "white edge={edge:?}");
+            let dark_ink = config::pick_ink(white_rgb);
+            assert_eq!(dark_ink, config::AutoInk::Dark);
+            assert_eq!(dark_ink.ink(), "#1D1D1F");
+            assert_eq!(dark_ink.ink_muted(), "#1D1D1FA6");
+            assert_eq!(dark_ink.text_halo(), "0 0 6px #FFFFFFB3");
 
-        // Image 2: black top strip (10px) over white body -> must pick white ink + dark halo.
-        let black_path = temp_bmp_path("black_strip");
-        write_two_band_bmp(&black_path, 200, 100, 10, (0, 0, 0), (255, 255, 255));
-        let black_rgb = sample_image_file(&black_path, DWPOS_FILL, 200, 100, 10)
-            .expect("black strip BMP should decode");
-        let _ = fs::remove_file(&black_path);
+            let black_path = temp_bmp_path(&format!("black_{}", edge.as_str()));
+            write_edge_band_bmp(&black_path, 200, 100, edge, 10, (0, 0, 0), (255, 255, 255));
+            let black_rgb = sample_image_file(&black_path, DWPOS_FILL, 200, 100, 10, edge)
+                .expect("black strip BMP should decode");
+            let _ = fs::remove_file(&black_path);
 
-        assert_eq!(black_rgb, Rgb::new(0, 0, 0));
-        let light_ink = config::pick_ink(black_rgb);
-        assert_eq!(light_ink, config::AutoInk::Light);
-        assert_eq!(light_ink.ink(), "#FFFFFF");
-        assert_eq!(light_ink.ink_muted(), "#FFFFFFA6");
-        assert_eq!(
-            light_ink.text_halo(),
-            "0 1px 3px #000000B3, 0 0 8px #00000066"
-        );
+            assert_eq!(black_rgb, Rgb::new(0, 0, 0), "black edge={edge:?}");
+            let light_ink = config::pick_ink(black_rgb);
+            assert_eq!(light_ink, config::AutoInk::Light);
+            assert_eq!(light_ink.ink(), "#FFFFFF");
+            assert_eq!(light_ink.ink_muted(), "#FFFFFFA6");
+            assert_eq!(
+                light_ink.text_halo(),
+                "0 1px 3px #000000B3, 0 0 8px #00000066"
+            );
+        }
     }
 }

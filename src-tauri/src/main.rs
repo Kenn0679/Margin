@@ -52,6 +52,7 @@ fn main() {
 
     let (initial_cfg, config_loaded) = config::init_and_load();
     monitor::set_bar_logical_height(initial_cfg.bar.height);
+    monitor::set_bar_edge(initial_cfg.bar.edge);
 
     let app = match tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|_app, argv, _cwd| {

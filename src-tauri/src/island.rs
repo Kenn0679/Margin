@@ -18,6 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
 };
 
+use crate::config::BarEdge;
 use crate::{appbar, focus, logger, monitor};
 
 const ISLAND_LOGICAL_WIDTH: f64 = 480.0;
@@ -78,7 +79,43 @@ static STATE: Mutex<IslandState> = Mutex::new(IslandState {
     hovered: false,
 });
 
-/// Physical rect of the Glass island window for a given bar rect.
+/// Anchor strip that the island sits directly below.
+/// For a top bar this is the bar itself (falling back to the top of the primary monitor before
+/// the first AppBar reposition). For other edges the island stays horizontally centred on the
+/// full monitor bounds at the top of the work area (so a top-docked taskbar is not covered).
+fn island_anchor(mon: monitor::PrimaryMonitorInfo, edge: BarEdge, last_bar: Option<RECT>) -> RECT {
+    match edge {
+        BarEdge::Top => last_bar.unwrap_or(RECT {
+            left: mon.bounds.left,
+            top: mon.bounds.top,
+            right: mon.bounds.right,
+            bottom: mon.bounds.top + mon.bar_height_px(),
+        }),
+        BarEdge::Bottom | BarEdge::Left | BarEdge::Right => RECT {
+            left: mon.bounds.left,
+            top: mon.work.top,
+            right: mon.bounds.right,
+            bottom: mon.work.top,
+        },
+    }
+}
+
+/// Physical rect of the Cozy island window for a given anchor strip.
+fn cozy_island_rect(anchor: RECT, mon: monitor::PrimaryMonitorInfo) -> RECT {
+    let width_px = mon.scale_logical(ISLAND_LOGICAL_WIDTH);
+    let height_px = mon.scale_logical(ISLAND_LOGICAL_HEIGHT);
+    let center_x = anchor.left + (anchor.right - anchor.left) / 2;
+    let left = center_x - width_px / 2;
+    let top = anchor.bottom;
+    RECT {
+        left,
+        top,
+        right: left + width_px,
+        bottom: top + height_px,
+    }
+}
+
+/// Physical rect of the Glass island window for a given anchor strip.
 fn glass_island_rect(bar: RECT, scale: f64, expanded: bool) -> RECT {
     let (lw, lh) = if expanded {
         (GLASS_EXPANDED_WIDTH, GLASS_EXPANDED_HEIGHT)
@@ -96,6 +133,21 @@ fn glass_island_rect(bar: RECT, scale: f64, expanded: bool) -> RECT {
         top,
         right: left + width,
         bottom: top + height,
+    }
+}
+
+fn compute_island_rect(
+    mon: monitor::PrimaryMonitorInfo,
+    edge: BarEdge,
+    last_bar: Option<RECT>,
+    glass: bool,
+    expanded: bool,
+) -> RECT {
+    let anchor = island_anchor(mon, edge, last_bar);
+    if glass {
+        glass_island_rect(anchor, mon.dpi as f64 / 96.0, expanded)
+    } else {
+        cozy_island_rect(anchor, mon)
     }
 }
 
@@ -152,6 +204,16 @@ pub fn init(app: AppHandle, hwnd: HWND) {
 }
 
 pub fn reposition() {
+    reposition_inner(true);
+}
+
+/// Repositions the island only when its computed rect or DPI changed (used after work-area
+/// notifications where the bar itself did not move).
+pub fn reposition_if_moved() {
+    reposition_inner(false);
+}
+
+fn reposition_inner(force: bool) {
     let raw = ISLAND_HWND.load(Ordering::SeqCst);
     if raw == 0 {
         return;
@@ -163,35 +225,21 @@ pub fn reposition() {
         return;
     };
 
-    let new_rect = if GLASS_MODE.load(Ordering::SeqCst) {
-        let expanded = STATE.lock().map(|g| g.expanded).unwrap_or(false);
-        let bar_rect = appbar::last_bar_rect().unwrap_or(RECT {
-            left: mon.bounds.left,
-            top: mon.bounds.top,
-            right: mon.bounds.right,
-            bottom: mon.bounds.top + mon.bar_height_px(),
-        });
-        glass_island_rect(bar_rect, mon.dpi as f64 / 96.0, expanded)
-    } else {
-        let width_px = mon.scale_logical(ISLAND_LOGICAL_WIDTH);
-        let height_px = mon.scale_logical(ISLAND_LOGICAL_HEIGHT);
-        let (x, y) = if let Some(bar_rect) = appbar::last_bar_rect() {
-            let bar_center_x = bar_rect.left + (bar_rect.right - bar_rect.left) / 2;
-            (bar_center_x - width_px / 2, bar_rect.bottom)
-        } else {
-            let mon_width = mon.bounds.right - mon.bounds.left;
-            (
-                mon.bounds.left + (mon_width - width_px) / 2,
-                mon.bounds.top + mon.bar_height_px(),
-            )
-        };
-        RECT {
-            left: x,
-            top: y,
-            right: x + width_px,
-            bottom: y + height_px,
-        }
-    };
+    let (expanded, prev_rect, prev_dpi) = STATE
+        .lock()
+        .map(|g| (g.expanded, g.window_rect, g.dpi))
+        .unwrap_or((false, RECT::default(), 0));
+    let new_rect = compute_island_rect(
+        mon,
+        monitor::bar_edge(),
+        appbar::last_bar_rect(),
+        GLASS_MODE.load(Ordering::SeqCst),
+        expanded,
+    );
+    if !force && new_rect == prev_rect && mon.dpi == prev_dpi {
+        return;
+    }
+
     let width_px = new_rect.right - new_rect.left;
     let height_px = new_rect.bottom - new_rect.top;
 
@@ -231,13 +279,7 @@ fn resize_glass(hwnd: HWND, expanded: bool) {
         return;
     };
 
-    let bar_rect = appbar::last_bar_rect().unwrap_or(RECT {
-        left: mon.bounds.left,
-        top: mon.bounds.top,
-        right: mon.bounds.right,
-        bottom: mon.bounds.top + mon.bar_height_px(),
-    });
-    let new_rect = glass_island_rect(bar_rect, mon.dpi as f64 / 96.0, expanded);
+    let new_rect = compute_island_rect(mon, monitor::bar_edge(), appbar::last_bar_rect(), true, expanded);
     let width_px = new_rect.right - new_rect.left;
     let height_px = new_rect.bottom - new_rect.top;
 
@@ -559,6 +601,97 @@ mod tests {
                 right: 1098,
                 bottom: 99,
             }
+        );
+    }
+
+    #[test]
+    fn island_top_edge_matches_bar_and_fallback() {
+        monitor::set_bar_logical_height(38);
+        let mon = monitor::PrimaryMonitorInfo {
+            bounds: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            work: RECT { left: 0, top: 38, right: 1920, bottom: 1032 },
+            dpi: 96,
+        };
+        let bar = RECT { left: 48, top: 0, right: 1920, bottom: 38 };
+
+        // With explicit bar rect (e.g. left taskbar pushes bar.left to 48)
+        assert_eq!(
+            compute_island_rect(mon, BarEdge::Top, Some(bar), false, false),
+            RECT { left: 744, top: 38, right: 1224, bottom: 238 }
+        );
+        assert_eq!(
+            compute_island_rect(mon, BarEdge::Top, Some(bar), true, false),
+            RECT { left: 874, top: 44, right: 1094, bottom: 78 }
+        );
+        assert_eq!(
+            compute_island_rect(mon, BarEdge::Top, Some(bar), true, true),
+            RECT { left: 764, top: 44, right: 1204, bottom: 214 }
+        );
+
+        // Fallback when last_bar is None
+        assert_eq!(
+            compute_island_rect(mon, BarEdge::Top, None, false, false),
+            RECT { left: 720, top: 38, right: 1200, bottom: 238 }
+        );
+        assert_eq!(
+            compute_island_rect(mon, BarEdge::Top, None, true, false),
+            RECT { left: 850, top: 44, right: 1070, bottom: 78 }
+        );
+    }
+
+    #[test]
+    fn island_non_top_edges_center_on_monitor_at_work_top() {
+        // Primary monitor with a 48px top-docked taskbar and a left bar shrinking work.left.
+        let mon = monitor::PrimaryMonitorInfo {
+            bounds: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            work: RECT { left: 38, top: 48, right: 1920, bottom: 1080 },
+            dpi: 96,
+        };
+        let bar_left = RECT { left: 0, top: 48, right: 38, bottom: 1080 };
+        let bar_right = RECT { left: 1882, top: 48, right: 1920, bottom: 1080 };
+        let bar_bottom = RECT { left: 0, top: 1042, right: 1920, bottom: 1080 };
+
+        for (edge, bar) in [
+            (BarEdge::Bottom, Some(bar_bottom)),
+            (BarEdge::Left, Some(bar_left)),
+            (BarEdge::Right, Some(bar_right)),
+            (BarEdge::Left, None),
+        ] {
+            // Cozy: centered on mon.bounds (center_x = 960), top at work.top (48)
+            assert_eq!(
+                compute_island_rect(mon, edge, bar, false, false),
+                RECT { left: 720, top: 48, right: 1200, bottom: 248 },
+                "cozy edge={edge:?}"
+            );
+            // Glass collapsed: centered on mon.bounds (960), top at work.top + 6 (54)
+            assert_eq!(
+                compute_island_rect(mon, edge, bar, true, false),
+                RECT { left: 850, top: 54, right: 1070, bottom: 88 },
+                "glass collapsed edge={edge:?}"
+            );
+            // Glass expanded: centered on mon.bounds (960), top at work.top + 6 (54)
+            assert_eq!(
+                compute_island_rect(mon, edge, bar, true, true),
+                RECT { left: 740, top: 54, right: 1180, bottom: 224 },
+                "glass expanded edge={edge:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn island_non_top_edge_with_negative_monitor_origin() {
+        let mon = monitor::PrimaryMonitorInfo {
+            bounds: RECT { left: -1920, top: -1080, right: 0, bottom: 0 },
+            work: RECT { left: -1920, top: -1080, right: -38, bottom: -48 },
+            dpi: 96,
+        };
+        assert_eq!(
+            compute_island_rect(mon, BarEdge::Right, None, false, false),
+            RECT { left: -1200, top: -1080, right: -720, bottom: -880 }
+        );
+        assert_eq!(
+            compute_island_rect(mon, BarEdge::Right, None, true, false),
+            RECT { left: -1070, top: -1074, right: -850, bottom: -1040 }
         );
     }
 }

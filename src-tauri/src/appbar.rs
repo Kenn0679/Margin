@@ -11,8 +11,9 @@ use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{
-    DefSubclassProc, RemoveWindowSubclass, SHAppBarMessage, SetWindowSubclass, ABE_TOP, ABM_NEW,
-    ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABN_FULLSCREENAPP, ABN_POSCHANGED, APPBARDATA,
+    DefSubclassProc, RemoveWindowSubclass, SHAppBarMessage, SetWindowSubclass, ABE_BOTTOM,
+    ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABN_FULLSCREENAPP,
+    ABN_POSCHANGED, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
@@ -25,6 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_TIMER, WS_CAPTION, WS_MAXIMIZE,
 };
 
+use crate::config::BarEdge;
 use crate::logger;
 use crate::monitor;
 
@@ -45,16 +47,81 @@ static LOCATION_RECHECK_PENDING: AtomicBool = AtomicBool::new(false);
 /// Last window seen covering the primary monitor.
 static FULLSCREEN_HWND: AtomicIsize = AtomicIsize::new(0);
 static LAST_RECT: Mutex<Option<RECT>> = Mutex::new(None);
+static REGISTERED_EDGE: Mutex<Option<BarEdge>> = Mutex::new(None);
 static NEAR_FULLSCREEN_LOGGED: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
 
-fn make_abd(hwnd: HWND) -> APPBARDATA {
+fn edge_to_abe(edge: BarEdge) -> u32 {
+    match edge {
+        BarEdge::Top => ABE_TOP,
+        BarEdge::Bottom => ABE_BOTTOM,
+        BarEdge::Left => ABE_LEFT,
+        BarEdge::Right => ABE_RIGHT,
+    }
+}
+
+fn make_abd(hwnd: HWND, edge: BarEdge) -> APPBARDATA {
     APPBARDATA {
         cbSize: size_of::<APPBARDATA>() as u32,
         hWnd: hwnd,
         uCallbackMessage: CALLBACK_MSG.load(Ordering::Relaxed),
-        uEdge: ABE_TOP,
+        uEdge: edge_to_abe(edge),
         rc: RECT::default(),
         lParam: LPARAM(0),
+    }
+}
+
+/// Builds the initial AppBar rectangle along `edge` of `bounds` with thickness `thickness_px`.
+fn propose_bar_rect(bounds: RECT, edge: BarEdge, thickness_px: i32) -> RECT {
+    let t = thickness_px.max(1);
+    match edge {
+        BarEdge::Top => RECT {
+            left: bounds.left,
+            top: bounds.top,
+            right: bounds.right,
+            bottom: bounds.top + t,
+        },
+        BarEdge::Bottom => RECT {
+            left: bounds.left,
+            top: bounds.bottom - t,
+            right: bounds.right,
+            bottom: bounds.bottom,
+        },
+        BarEdge::Left => RECT {
+            left: bounds.left,
+            top: bounds.top,
+            right: bounds.left + t,
+            bottom: bounds.bottom,
+        },
+        BarEdge::Right => RECT {
+            left: bounds.right - t,
+            top: bounds.top,
+            right: bounds.right,
+            bottom: bounds.bottom,
+        },
+    }
+}
+
+/// Clamps `queried` (returned by `ABM_QUERYPOS`) back to `thickness_px` along `edge`,
+/// falling back to `propose_bar_rect` if the resulting rect is degenerate.
+/// Returns `(rect, fell_back)`.
+fn finalize_bar_rect(
+    queried: RECT,
+    bounds: RECT,
+    edge: BarEdge,
+    thickness_px: i32,
+) -> (RECT, bool) {
+    let t = thickness_px.max(1);
+    let mut rc = queried;
+    match edge {
+        BarEdge::Top => rc.bottom = rc.top + t,
+        BarEdge::Bottom => rc.top = rc.bottom - t,
+        BarEdge::Left => rc.right = rc.left + t,
+        BarEdge::Right => rc.left = rc.right - t,
+    }
+    if rc.right <= rc.left || rc.bottom <= rc.top {
+        (propose_bar_rect(bounds, edge, t), true)
+    } else {
+        (rc, false)
     }
 }
 
@@ -97,7 +164,8 @@ pub fn bar_hwnd() -> Option<HWND> {
     }
 }
 
-pub fn update_bar_height(logical_height: u32) {
+pub fn update_bar_layout(edge: BarEdge, logical_height: u32) {
+    monitor::set_bar_edge(edge);
     monitor::set_bar_logical_height(logical_height);
     if let Some(hwnd) = bar_hwnd() {
         reposition(hwnd, true);
@@ -105,7 +173,7 @@ pub fn update_bar_height(logical_height: u32) {
 }
 
 fn register_abm_new(hwnd: HWND) {
-    let mut abd = make_abd(hwnd);
+    let mut abd = make_abd(hwnd, monitor::bar_edge());
     let ok = unsafe { SHAppBarMessage(ABM_NEW, &mut abd) } != 0;
     if ok {
         REGISTERED.store(true, Ordering::SeqCst);
@@ -142,40 +210,61 @@ fn reposition_inner(hwnd: HWND, force: bool) -> Result<(), String> {
         return Err("reposition: primary monitor unavailable".to_string());
     };
 
-    let height_px = mon.bar_height_px();
-    let mut abd = make_abd(hwnd);
-    abd.uEdge = ABE_TOP;
-    abd.rc = RECT {
-        left: mon.bounds.left,
-        top: mon.bounds.top,
-        right: mon.bounds.right,
-        bottom: mon.bounds.top + height_px,
-    };
+    let edge = monitor::bar_edge();
+    let prev_edge = REGISTERED_EDGE.lock().ok().and_then(|g| *g);
+    let edge_changed = prev_edge.is_some() && prev_edge != Some(edge);
+
+    if edge_changed && REGISTERED.load(Ordering::SeqCst) {
+        let old_edge = prev_edge.unwrap_or(edge);
+        let mut remove_abd = make_abd(hwnd, old_edge);
+        unsafe {
+            SHAppBarMessage(ABM_REMOVE, &mut remove_abd);
+        }
+        REGISTERED.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = LAST_RECT.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = REGISTERED_EDGE.lock() {
+            *guard = None;
+        }
+        logger::info(format!(
+            "AppBar edge changed {} -> {}; released old reservation and re-registering",
+            old_edge.as_str(),
+            edge.as_str()
+        ));
+        register_abm_new(hwnd);
+    }
+
+    let thickness_px = mon.bar_height_px();
+    let mut abd = make_abd(hwnd, edge);
+    abd.rc = propose_bar_rect(mon.bounds, edge, thickness_px);
 
     unsafe {
         SHAppBarMessage(ABM_QUERYPOS, &mut abd);
     }
-    abd.rc.bottom = abd.rc.top + height_px;
-
-    if abd.rc.right <= abd.rc.left || abd.rc.bottom <= abd.rc.top {
+    let queried = abd.rc;
+    let (final_rc, fell_back) = finalize_bar_rect(queried, mon.bounds, edge, thickness_px);
+    if fell_back {
         logger::warn(format!(
-            "ABM_QUERYPOS returned degenerate rect ({}, {}, {}, {}); falling back to primary bounds",
-            abd.rc.left, abd.rc.top, abd.rc.right, abd.rc.bottom
+            "ABM_QUERYPOS returned degenerate rect ({}, {}, {}, {}) for edge={}; falling back to primary bounds",
+            queried.left,
+            queried.top,
+            queried.right,
+            queried.bottom,
+            edge.as_str()
         ));
-        abd.rc = RECT {
-            left: mon.bounds.left,
-            top: mon.bounds.top,
-            right: mon.bounds.right,
-            bottom: mon.bounds.top + height_px,
-        };
     }
+    abd.rc = final_rc;
 
-    if !force {
+    if !force && !edge_changed {
         if let Ok(guard) = LAST_RECT.lock() {
             if let Some(prev) = *guard {
                 let mut cur = RECT::default();
                 let got_cur = unsafe { GetWindowRect(hwnd, &mut cur) }.is_ok();
                 if prev == abd.rc && got_cur && cur == abd.rc {
+                    // The work area may still have changed (e.g. async SPI_SETWORKAREA after an
+                    // edge switch or a taskbar move); let the island re-check its position.
+                    crate::island::reposition_if_moved();
                     return Ok(());
                 }
             }
@@ -184,6 +273,9 @@ fn reposition_inner(hwnd: HWND, force: bool) -> Result<(), String> {
 
     unsafe {
         SHAppBarMessage(ABM_SETPOS, &mut abd);
+    }
+    if let Ok(mut guard) = REGISTERED_EDGE.lock() {
+        *guard = Some(edge);
     }
 
     let width = (abd.rc.right - abd.rc.left).max(1);
@@ -212,12 +304,13 @@ fn reposition_inner(hwnd: HWND, force: bool) -> Result<(), String> {
     };
 
     crate::island::reposition();
-    if rect_changed {
+    if edge_changed || rect_changed {
         crate::wallpaper::refresh_async();
     }
 
     logger::info(format!(
-        "AppBar positioned: rect=({}, {}, {}, {}) size={}x{} dpi={} primary_bounds=({}, {}, {}, {})",
+        "AppBar positioned: edge={} rect=({}, {}, {}, {}) size={}x{} dpi={} primary_bounds=({}, {}, {}, {})",
+        edge.as_str(),
         abd.rc.left,
         abd.rc.top,
         abd.rc.right,
@@ -303,7 +396,15 @@ pub fn unregister() {
         return;
     }
     let hwnd = HWND(raw as *mut c_void);
-    let mut abd = make_abd(hwnd);
+    let edge = REGISTERED_EDGE
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        .unwrap_or_else(monitor::bar_edge);
+    if let Ok(mut guard) = LAST_RECT.lock() {
+        *guard = None;
+    }
+    let mut abd = make_abd(hwnd, edge);
     unsafe {
         SHAppBarMessage(ABM_REMOVE, &mut abd);
     }
@@ -697,6 +798,9 @@ unsafe extern "system" fn appbar_subclass_proc(
         if let Ok(mut guard) = LAST_RECT.lock() {
             *guard = None;
         }
+        if let Ok(mut guard) = REGISTERED_EDGE.lock() {
+            *guard = None;
+        }
         register_abm_new(hwnd);
         // A restarted shell will not send the matching "leaving fullscreen" notification.
         set_fullscreen(hwnd, false, "shell-restart", GetForegroundWindow());
@@ -752,9 +856,145 @@ unsafe extern "system" fn appbar_subclass_proc(
 #[cfg(test)]
 mod tests {
     use super::{
-        abn_should_show, is_capture_tool, is_foreground_window_move, is_ordinary_maximized,
-        next_fullscreen,
+        abn_should_show, finalize_bar_rect, is_capture_tool, is_foreground_window_move,
+        is_ordinary_maximized, next_fullscreen, propose_bar_rect,
     };
+    use crate::config::BarEdge;
+    use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn bar_rect_math_for_all_four_edges() {
+        let bounds = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let t = 38;
+
+        // Top
+        let proposed = propose_bar_rect(bounds, BarEdge::Top, t);
+        assert_eq!(proposed, RECT { left: 0, top: 0, right: 1920, bottom: 38 });
+        // Shifted down by a 40px top taskbar
+        let queried = RECT { left: 0, top: 40, right: 1920, bottom: 38 };
+        assert_eq!(
+            finalize_bar_rect(queried, bounds, BarEdge::Top, t),
+            (RECT { left: 0, top: 40, right: 1920, bottom: 78 }, false)
+        );
+        // Degenerate zero-width fallback
+        assert_eq!(
+            finalize_bar_rect(RECT::default(), bounds, BarEdge::Top, t),
+            (proposed, true)
+        );
+
+        // Bottom
+        let proposed = propose_bar_rect(bounds, BarEdge::Bottom, t);
+        assert_eq!(proposed, RECT { left: 0, top: 1042, right: 1920, bottom: 1080 });
+        // Shifted up by a 48px bottom taskbar
+        let queried = RECT { left: 0, top: 1042, right: 1920, bottom: 1032 };
+        assert_eq!(
+            finalize_bar_rect(queried, bounds, BarEdge::Bottom, t),
+            (RECT { left: 0, top: 994, right: 1920, bottom: 1032 }, false)
+        );
+        // Degenerate fallback
+        assert_eq!(
+            finalize_bar_rect(RECT::default(), bounds, BarEdge::Bottom, t),
+            (proposed, true)
+        );
+
+        // Left
+        let proposed = propose_bar_rect(bounds, BarEdge::Left, t);
+        assert_eq!(proposed, RECT { left: 0, top: 0, right: 38, bottom: 1080 });
+        // Trimmed at bottom by a 48px bottom taskbar and shifted right by a 60px left bar
+        let queried = RECT { left: 60, top: 0, right: 38, bottom: 1032 };
+        assert_eq!(
+            finalize_bar_rect(queried, bounds, BarEdge::Left, t),
+            (RECT { left: 60, top: 0, right: 98, bottom: 1032 }, false)
+        );
+        // Degenerate zero-height fallback
+        assert_eq!(
+            finalize_bar_rect(RECT::default(), bounds, BarEdge::Left, t),
+            (proposed, true)
+        );
+
+        // Right
+        let proposed = propose_bar_rect(bounds, BarEdge::Right, t);
+        assert_eq!(proposed, RECT { left: 1882, top: 0, right: 1920, bottom: 1080 });
+        // Trimmed at bottom by a 48px bottom taskbar and shifted left by a 60px right bar
+        let queried = RECT { left: 1882, top: 0, right: 1860, bottom: 1032 };
+        assert_eq!(
+            finalize_bar_rect(queried, bounds, BarEdge::Right, t),
+            (RECT { left: 1822, top: 0, right: 1860, bottom: 1032 }, false)
+        );
+        // Degenerate fallback
+        assert_eq!(
+            finalize_bar_rect(RECT::default(), bounds, BarEdge::Right, t),
+            (proposed, true)
+        );
+    }
+
+    #[test]
+    fn bar_rect_math_with_negative_monitor_origin() {
+        let bounds = RECT {
+            left: -1920,
+            top: -1080,
+            right: 0,
+            bottom: 0,
+        };
+        let t = 44;
+
+        let top = propose_bar_rect(bounds, BarEdge::Top, t);
+        assert_eq!(top, RECT { left: -1920, top: -1080, right: 0, bottom: -1036 });
+        assert_eq!(
+            finalize_bar_rect(
+                RECT { left: -1920, top: -1040, right: 0, bottom: -1036 },
+                bounds,
+                BarEdge::Top,
+                t,
+            ),
+            (RECT { left: -1920, top: -1040, right: 0, bottom: -996 }, false)
+        );
+        assert_eq!(finalize_bar_rect(RECT::default(), bounds, BarEdge::Top, t), (top, true));
+
+        let bottom = propose_bar_rect(bounds, BarEdge::Bottom, t);
+        assert_eq!(bottom, RECT { left: -1920, top: -44, right: 0, bottom: 0 });
+        assert_eq!(
+            finalize_bar_rect(
+                RECT { left: -1920, top: -44, right: 0, bottom: -48 },
+                bounds,
+                BarEdge::Bottom,
+                t,
+            ),
+            (RECT { left: -1920, top: -92, right: 0, bottom: -48 }, false)
+        );
+        assert_eq!(finalize_bar_rect(RECT::default(), bounds, BarEdge::Bottom, t), (bottom, true));
+
+        let left = propose_bar_rect(bounds, BarEdge::Left, t);
+        assert_eq!(left, RECT { left: -1920, top: -1080, right: -1876, bottom: 0 });
+        assert_eq!(
+            finalize_bar_rect(
+                RECT { left: -1860, top: -1080, right: -1876, bottom: -48 },
+                bounds,
+                BarEdge::Left,
+                t,
+            ),
+            (RECT { left: -1860, top: -1080, right: -1816, bottom: -48 }, false)
+        );
+        assert_eq!(finalize_bar_rect(RECT::default(), bounds, BarEdge::Left, t), (left, true));
+
+        let right = propose_bar_rect(bounds, BarEdge::Right, t);
+        assert_eq!(right, RECT { left: -44, top: -1080, right: 0, bottom: 0 });
+        assert_eq!(
+            finalize_bar_rect(
+                RECT { left: -44, top: -1080, right: -60, bottom: -48 },
+                bounds,
+                BarEdge::Right,
+                t,
+            ),
+            (RECT { left: -104, top: -1080, right: -60, bottom: -48 }, false)
+        );
+        assert_eq!(finalize_bar_rect(RECT::default(), bounds, BarEdge::Right, t), (right, true));
+    }
 
     #[test]
     fn fullscreen_follows_foreground_like_the_taskbar() {
