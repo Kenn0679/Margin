@@ -1,6 +1,6 @@
 # Margin native UI: handover report
 
-Branch `native-ui`. Nothing is pushed or merged. No build from this branch has been started on screen yet: live swaps wait until you say `test`.
+Branch `native-ui` (latest build is native except the Notes widget, which is still WebView2; release exe at `target/release/margin-core.exe`). Nothing is pushed or merged. No build from this branch has been started on screen yet: live swaps wait until you say `test`.
 
 ## Status
 
@@ -11,7 +11,7 @@ Branch `native-ui`. Nothing is pushed or merged. No build from this branch has b
 | N3-N4 | Native Island, remove bar and Island web views | done |
 | N5 | Native Clock, Weather, System, Batteries cards; tooltip delay and bar clock font | done |
 | N6 | Native Now Playing and Focus timer cards | done |
-| N7a | Notes with native EDIT control | in progress |
+| N7a | Notes with native EDIT control | blocked: Agy quota, resets in about 58 hours from 04:00 on 12 Dec; prompt ready (`n7a-notes.md`) |
 | N7b | Edit Widgets mode, resize, 8px grid, Alt+E, bar context menu | waiting |
 | N8a | Layout modes, Zen Rail chips, Settings window | waiting |
 | N8b | Remove WebView2 and Tauri completely | waiting |
@@ -74,4 +74,13 @@ Memory can only be measured with the app running, so native figures wait for `te
 
 ## Part 7: live test checklist
 
-Written when the last milestone is done.
+Written for what exists now (N2 to N6); extended when later milestones land. Close games and fullscreen apps first. The running (old) Margin must be stopped and `target/release/margin-core.exe` started.
+
+1. **Bar:** the clock (JetBrains Mono) at the end; the icon pill at the start. Switch between apps, including a Store app: icon, glow, red dot and a quick crossfade follow. Hover the pill for about a quarter second: "App Name · Window Title" opens below, closes at once when you leave. On the bare desktop the pill hides and hovering that spot does nothing.
+2. **Bar edges:** change `bar.edge` in config to left, right and bottom: the pill stands upright on the sides, the tooltip opens towards the screen.
+3. **Island:** idle shows the date; play music: cover, title, four bars; pause: bars still. Hover: controls open, stay open while you click previous, play and next, and across a track change. Flick the mouse to the very top edge: it still catches. Island sits at the top edge (not 38px low).
+4. **Fullscreen:** fullscreen a video: bar and Island hide; leave fullscreen: they return. Try with focus on the other monitor.
+5. **Cards:** Clock, Weather (city should already be Ho Chi Minh City), System, Batteries, Now Playing, Focus timer: compare against the design; try the buttons on Now Playing and Focus without the foreground app losing focus; Focus end sound.
+6. **Move cards:** drag, snap, "Lock widget positions" in the tray; locked cards let clicks through to desktop icons.
+7. **Edge cases:** Win+D, restart Explorer, unplug or change scaling of the second monitor.
+8. **Resources:** idle CPU in Task Manager (should be about 0) and private memory (WebView2 left only for Notes).
