@@ -265,7 +265,13 @@ pub fn format_source_app_fallback(aumid: &str) -> String {
             pkg_stem.rsplit('.').next().unwrap_or(pkg_stem)
         }
     } else {
-        trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed)
+        let file = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+        // Reverse-DNS ids ("com.riotgames.RiotClient"): the last part is the readable one.
+        if file.len() > 4 && file[..4].eq_ignore_ascii_case("com.") {
+            file.rsplit('.').next().unwrap_or(file)
+        } else {
+            file
+        }
     };
 
     let without_exe = if candidate.len() > 4 && candidate[candidate.len() - 4..].eq_ignore_ascii_case(".exe") {
@@ -285,6 +291,43 @@ pub fn format_source_app_fallback(aumid: &str) -> String {
     };
 
     sanitize_media_text(friendly)
+}
+
+/// True for text that is a package, AUMID or process id rather than something a person reads:
+/// starts with `com.`, contains `!`, is an exe or path, or equals the session's source app id or
+/// its process name. Players such as Riot Client put their id in the artist field.
+pub fn is_raw_app_id(text: &str, source_app_id: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("com.") || t.contains(['!', '\\']) || lower.ends_with(".exe") {
+        return true;
+    }
+    let src = source_app_id.trim();
+    let file = src.rsplit(['\\', '/']).next().unwrap_or(src);
+    let process = file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file);
+    !src.is_empty() && (t.eq_ignore_ascii_case(src) || t.eq_ignore_ascii_case(process))
+}
+
+/// A readable app name for the session: `app_name` unless it is itself an id, else a name
+/// derived from the id (never the raw id).
+pub fn friendly_app_name(app_name: &str, source_app_id: &str) -> String {
+    let name = app_name.trim();
+    let looks_raw = |t: &str| {
+        let l = t.to_ascii_lowercase();
+        l.starts_with("com.") || t.contains(['!', '\\']) || l.ends_with(".exe")
+    };
+    if !name.is_empty() && !looks_raw(name) {
+        return name.to_string();
+    }
+    let derived = format_source_app_fallback(if name.is_empty() { source_app_id } else { name });
+    if looks_raw(&derived) {
+        String::new()
+    } else {
+        derived
+    }
 }
 
 /// Computes `(effective_position_ms, duration_ms)` from Windows GSMTC 100ns timeline ticks.
@@ -425,11 +468,13 @@ impl StoredMediaState {
             Some(t) => (t.source_app_id.clone(), t.title.clone(), t.artist.clone()),
             None => (String::new(), String::new(), String::new()),
         };
+        // What the Island and the Now Playing card render: never a raw package or process id.
+        let readable = |s: String| if is_raw_app_id(&s, &source_app_id) { String::new() } else { s };
         MediaPayload {
             status: self.status,
-            title,
-            artist,
-            app_name: self.app_name.clone(),
+            title: readable(title),
+            artist: readable(artist),
+            app_name: friendly_app_name(&self.app_name, &source_app_id),
             source_app_id,
             position_ms: self.live_position_ms(now),
             duration_ms: self.duration_ms,
@@ -1401,6 +1446,36 @@ mod tests {
             "VLC"
         );
         assert_eq!(format_source_app_fallback("foobar2000.exe"), "foobar2000");
+    }
+
+    #[test]
+    fn raw_ids_never_reach_the_title_artist_or_app_name() {
+        let riot = "com.riotgames.RiotClient";
+        assert!(is_raw_app_id(riot, ""));
+        assert!(is_raw_app_id("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", ""));
+        assert!(is_raw_app_id("Spotify.exe", "x"));
+        assert!(is_raw_app_id("RiotClientServices", "RiotClientServices.exe"), "the process name");
+        assert!(is_raw_app_id("msedge", "MSEdge"), "the source app id");
+        assert!(!is_raw_app_id("Sample Artist", "Spotify.exe"));
+        assert!(!is_raw_app_id("Mr. Brightside", "Spotify.exe"));
+        assert!(!is_raw_app_id("AC/DC", "Spotify.exe"));
+        assert!(!is_raw_app_id("", riot));
+
+        assert_eq!(friendly_app_name("Riot Client", riot), "Riot Client");
+        assert_eq!(friendly_app_name("", riot), "RiotClient");
+        assert_eq!(friendly_app_name(riot, riot), "RiotClient");
+        assert_eq!(friendly_app_name("", "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"), "ZuneMusic");
+        assert_eq!(friendly_app_name("", ""), "");
+
+        let mut st = StoredMediaState { status: PlaybackState::Playing, app_name: "Riot Client".into(), ..Default::default() };
+        st.track = Some(TrackIdentity::new(riot, "Arcane Theme", riot));
+        let p = st.to_payload(Instant::now());
+        assert_eq!((p.title.as_str(), p.artist.as_str(), p.app_name.as_str()), ("Arcane Theme", "", "Riot Client"));
+        assert_eq!(p.source_app_id, riot, "controls still target the real session");
+        st.track = Some(TrackIdentity::new(riot, riot, ""));
+        st.app_name = riot.into();
+        let p = st.to_payload(Instant::now());
+        assert_eq!((p.title.as_str(), p.app_name.as_str()), ("", "RiotClient"));
     }
 
     #[test]

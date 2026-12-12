@@ -21,6 +21,7 @@ use std::sync::{Arc, Once};
 
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteObject, FillRect, InvalidateRect, SetBkColor, SetTextColor, HBRUSH,
     HDC, HFONT,
@@ -51,7 +52,8 @@ use crate::ui::draw::{Icon, Painter};
 use crate::ui::fonts::{TextOptions, VertAlign};
 use crate::ui::notes_card::{colorref, dip_rect_to_screen, make_edit_font, next_composing};
 use crate::ui::surface::{shared_graphics, ImageData};
-use crate::ui::tokens::{radii, spacing, FontWeight, Theme, TypeStyle};
+use crate::config::{ColorMode, Material};
+use crate::ui::tokens::{radii, spacing, FontWeight, Palette, Theme, TypeStyle};
 use crate::ui::window::{
     CursorKind, HitMap, LayeredWindow, PointerEvent, WindowConfig, WindowCtx, WindowHandler,
     WindowMode,
@@ -214,11 +216,22 @@ fn muted_line_style() -> TypeStyle {
     TypeStyle::inter(FontWeight::Regular, 13.0, 1.25)
 }
 
+/// Panel fill. Glass is raised to about 0.92 (dark) / 0.94 (light) for this panel only: at the
+/// token opacity the windows behind bleed through the result rows and tags (no blur; the layered
+/// window gets no DWM backdrop).
+pub fn launcher_fill(pal: &Palette) -> D2D1_COLOR_F {
+    match (pal.material, pal.mode) {
+        (Material::Glass, ColorMode::Dark) => D2D1_COLOR_F { a: 0.92, ..pal.glass },
+        (Material::Glass, ColorMode::Light) => D2D1_COLOR_F { a: 0.94, ..pal.glass },
+        (Material::Solid, _) => pal.surface,
+    }
+}
+
 /// Paints the whole panel at the origin (live window and gallery).
 pub fn paint_launcher_panel(p: &Painter<'_>, theme: &Theme, view: &PanelView<'_>) -> Result<()> {
     let pal = &theme.palette;
     let full = Rect::from_size(PANEL_W, view.height());
-    p.fill_rounded_rect(full, radii::LAUNCHER, pal.surface)?;
+    p.fill_rounded_rect(full, radii::LAUNCHER, launcher_fill(pal))?;
     // The search band is opaque so the EDIT popup over it matches exactly (glass has no blur
     // and a Win32 EDIT cannot be translucent).
     p.with_rounded_clip(full, radii::LAUNCHER, |p| {
@@ -1023,8 +1036,16 @@ mod tests {
     }
 
     #[test]
+    fn glass_fill_is_raised_for_the_launcher_only() {
+        let dg = Palette::new(ColorMode::Dark, Material::Glass);
+        assert_eq!(launcher_fill(&dg).a, 0.92);
+        assert_eq!((launcher_fill(&dg).r, dg.surface.a), (dg.glass.r, 0.72), "same colour; shared token untouched");
+        assert_eq!(launcher_fill(&Palette::new(ColorMode::Light, Material::Glass)).a, 0.94);
+        assert_eq!(launcher_fill(&Palette::new(ColorMode::Dark, Material::Solid)).a, 1.0);
+    }
+
+    #[test]
     fn model_keeps_the_selected_app_when_the_index_is_republished() {
-        use crate::config::{ColorMode, Material};
         use crate::launcher::Target;
         let mk = |names: &[&str]| -> Index {
             Arc::new(

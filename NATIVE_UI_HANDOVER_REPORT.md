@@ -178,10 +178,10 @@ Private working set of `margin-core`, the same counter as the WebView2 rows (`ma
 ### First live run, 12 Dec
 Seen working: startup with no errors, bar, Island, the enabled cards, dock over the desktop, Alt+E edit mode on and off, Alt+Space launcher on the active monitor, UniKey input with accent-free matching, Esc.
 
-Found:
-- Dock: unpinned running apps change order when focus changes (they follow Windows z-order).
-- Launcher: the glass result list has no blur, so text behind it shows through and makes rows harder to read.
-- Now Playing shows the raw app id as the artist when a player sends no artist (seen with Riot Client).
+Found, now fixed in code (not yet checked live):
+- Dock: unpinned running apps changed order when focus changed (they followed Windows z-order). Fixed: running apps keep their slots, new apps are added on the right, the row only closes up when an app quits; each app's windows stay in first-seen order (`dock::stable_running`, tested).
+- Launcher: the glass result list has no blur, so text behind it showed through. Fixed: in Glass the launcher panel alone fills at 0.92 alpha (dark) / 0.94 (light) instead of 0.72 / 0.78 (`launcher_panel::launcher_fill`); other surfaces keep the token. No DWM backdrop (the layered window cannot use one).
+- Now Playing showed the raw app id as the artist (Riot Client). Fixed in the shared media payload, so the Island and the card both get it: a title or artist that is a package, AUMID or process id (starts with `com.`, contains `!`, an exe or path, or equals the session's source id or process name) is dropped; the app name falls back to a readable name derived from the id, never the id itself; the "artist · app" line leaves out a part that repeats the title or the other part (`media::is_raw_app_id`, `media::friendly_app_name`, `island::format_media_subtitle`, tested).
 
 Everything else in Part 7 is still unchecked.
 

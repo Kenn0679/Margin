@@ -1287,7 +1287,7 @@ pub fn paint_now_playing_card(
     let subtitle = if is_idle {
         String::new()
     } else {
-        format_media_subtitle(&input.media.artist, &input.media.app_name)
+        format_media_subtitle(&title, &input.media.artist, &input.media.app_name)
     };
     if subtitle.is_empty() {
         painter.draw_text(
@@ -3442,11 +3442,11 @@ mod tests {
         assert_eq!(compute_progress_percent(10_000, 0), 0.0);
 
         assert_eq!(
-            format_media_subtitle("Sample Artist", "YouTube Music"),
+            format_media_subtitle("Song", "Sample Artist", "YouTube Music"),
             "Sample Artist · YouTube Music"
         );
-        assert_eq!(format_media_subtitle("Sample Artist", ""), "Sample Artist");
-        assert_eq!(format_media_subtitle("", "Spotify"), "Spotify");
+        assert_eq!(format_media_subtitle("Song", "Sample Artist", ""), "Sample Artist");
+        assert_eq!(format_media_subtitle("Song", "", "Spotify"), "Spotify");
         assert_eq!(format_media_title(&idle_media_payload()), "nothing playing");
         let app_only = make_media_payload(
             PlaybackState::Playing,

@@ -329,7 +329,7 @@ pub struct DockItem {
     pub icon: Option<Arc<ImageData>>,
     /// The launcher entry (pinned items; running items that the index knows).
     pub entry: Option<Arc<Entry>>,
-    /// Open windows, topmost first.
+    /// Open windows in first-seen order.
     pub windows: Vec<isize>,
 }
 
@@ -402,6 +402,24 @@ pub fn merge_items(
     (items, pinned_count)
 }
 
+/// Keeps the running apps of `prev` in their slots (dropping closed ones), appends newly seen
+/// apps on the right, and orders each app's windows first-seen. `fresh` comes in Z-order, which
+/// changes on every focus change, so without this the dock would shuffle.
+pub fn stable_running(prev: &[Running], mut fresh: Vec<Running>) -> Vec<Running> {
+    let mut out = Vec::with_capacity(fresh.len());
+    for old in prev {
+        if let Some(pos) = fresh.iter().position(|r| r.key == old.key) {
+            let mut r = fresh.remove(pos);
+            let mut windows: Vec<isize> = old.windows.iter().copied().filter(|h| r.windows.contains(h)).collect();
+            windows.extend(r.windows.iter().copied().filter(|h| !old.windows.contains(h)));
+            r.windows = windows;
+            out.push(r);
+        }
+    }
+    out.extend(fresh);
+    out
+}
+
 /// The pinned list after pinning or unpinning `name`.
 pub fn edit_pins(mut base: Vec<String>, name: &str, pin: bool) -> Vec<String> {
     base.retain(|n| !same_name(n, name));
@@ -472,6 +490,8 @@ struct WorkerState {
     keys: HashMap<String, String>,
     /// (entry id, px) -> icon at the dock's size.
     icons: HashMap<(String, u32), Option<Arc<ImageData>>>,
+    /// Last running list, in dock order ([`stable_running`]).
+    running: Vec<Running>,
 }
 
 fn worker_main(rx: Receiver<()>) {
@@ -480,6 +500,7 @@ fn worker_main(rx: Receiver<()>) {
         resolver: crate::active_window::AppResolver::new(),
         keys: HashMap::new(),
         icons: HashMap::new(),
+        running: Vec::new(),
     };
     while rx.recv().is_ok() {
         while rx.recv_timeout(REFRESH_DEBOUNCE).is_ok() {}
@@ -523,7 +544,9 @@ fn build_items(st: &mut WorkerState) -> (Vec<DockItem>, usize) {
         }
     }
 
-    let running = enumerate_running(&mut st.resolver, px);
+    let fresh = enumerate_running(&mut st.resolver, px);
+    st.running = stable_running(&st.running, fresh);
+    let running = st.running.clone();
     let wic = st.resolver.wic().cloned();
     let pinned: Vec<(Arc<Entry>, String, Option<Arc<ImageData>>)> = pinned
         .into_iter()
@@ -1443,6 +1466,26 @@ mod tests {
         assert_eq!(window_to_focus(&[3, 4], 3), Some(4), "already in front: the next window");
         assert_eq!(window_to_focus(&[3], 3), Some(3));
         assert_eq!(window_to_focus(&[], 3), None);
+    }
+
+    #[test]
+    fn running_apps_keep_their_slots_and_window_order_across_focus_changes() {
+        let run = |k: &str, w: &[isize]| Running { key: k.into(), name: k.into(), icon: None, windows: w.to_vec() };
+        let keys = |v: &[Running]| v.iter().map(|r| r.key.clone()).collect::<Vec<_>>();
+        let first = stable_running(&[], vec![run("a", &[1, 2]), run("b", &[3])]);
+        assert_eq!(keys(&first), ["a", "b"]);
+        // Focus moved to b's window and a's second window: Z-order flips, the dock does not.
+        let second = stable_running(&first, vec![run("b", &[3]), run("a", &[2, 1])]);
+        assert_eq!(keys(&second), ["a", "b"]);
+        assert_eq!(second[0].windows, [1, 2], "windows stay first-seen");
+        // A new app and a new window append on the right.
+        let third = stable_running(&second, vec![run("c", &[9]), run("b", &[4, 3]), run("a", &[2, 1])]);
+        assert_eq!(keys(&third), ["a", "b", "c"]);
+        assert_eq!(third[1].windows, [3, 4]);
+        // Closing compacts: a goes, b and c slide left; a closed window leaves the list.
+        let fourth = stable_running(&third, vec![run("c", &[9]), run("b", &[4])]);
+        assert_eq!(keys(&fourth), ["b", "c"]);
+        assert_eq!(fourth[0].windows, [4]);
     }
 
     #[test]

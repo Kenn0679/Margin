@@ -854,9 +854,13 @@ pub fn compute_progress_fraction(position_ms: u64, duration_ms: u64) -> f32 {
     (compute_progress_percent(position_ms, duration_ms) / 100.0) as f32
 }
 
-pub fn format_media_subtitle(artist: &str, app_name: &str) -> String {
-    let clean_artist = artist.trim();
-    let clean_app = app_name.trim();
+/// "artist · app" under `title`; a part that would repeat the title or the other part is left
+/// out (media.rs has already removed raw ids from all three).
+pub fn format_media_subtitle(title: &str, artist: &str, app_name: &str) -> String {
+    let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b.trim());
+    let title = title.trim();
+    let clean_artist = Some(artist.trim()).filter(|a| !same(a, title)).unwrap_or("");
+    let clean_app = Some(app_name.trim()).filter(|a| !same(a, title) && !same(a, clean_artist)).unwrap_or("");
     match (!clean_artist.is_empty(), !clean_app.is_empty()) {
         (true, true) => format!("{clean_artist} · {clean_app}"),
         (true, false) => clean_artist.to_string(),
@@ -1529,7 +1533,7 @@ fn paint_open_content(
     let subtitle = if is_idle {
         String::new()
     } else {
-        format_media_subtitle(&input.media.artist, &input.media.app_name)
+        format_media_subtitle(&title, &input.media.artist, &input.media.app_name)
     };
 
     if subtitle.is_empty() {
@@ -3544,10 +3548,13 @@ mod tests {
         assert_eq!(compute_progress_percent(60_000, 120_000), 50.0);
         assert_eq!(compute_progress_percent(10_000, 0), 0.0);
 
-        assert_eq!(format_media_subtitle("Sample Artist", "YouTube Music"), "Sample Artist · YouTube Music");
-        assert_eq!(format_media_subtitle("Sample Artist", ""), "Sample Artist");
-        assert_eq!(format_media_subtitle("", "Spotify"), "Spotify");
-        assert_eq!(format_media_subtitle("  ", "  "), "");
+        assert_eq!(format_media_subtitle("Song", "Sample Artist", "YouTube Music"), "Sample Artist · YouTube Music");
+        assert_eq!(format_media_subtitle("Song", "Sample Artist", ""), "Sample Artist");
+        assert_eq!(format_media_subtitle("Song", "", "Spotify"), "Spotify");
+        assert_eq!(format_media_subtitle("Song", "  ", "  "), "");
+        // Title fallback is the app name (no title, raw artist removed): no repeat underneath.
+        assert_eq!(format_media_subtitle("Riot Client", "", "Riot Client"), "");
+        assert_eq!(format_media_subtitle("Song", "Riot Client", "riot client"), "Riot Client");
 
         assert_eq!(next_progress_tick_delay_ms(1000, 60_000, 1.0), Some(1000));
         assert_eq!(next_progress_tick_delay_ms(1400, 60_000, 1.0), Some(616));
