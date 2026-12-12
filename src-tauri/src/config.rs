@@ -24,7 +24,7 @@ mode = "dark"             # dark | light
 [bar]
 edge = "top"              # top | bottom | left | right (default for all monitors)
 height = 38               # logical px, 24..64 (bar thickness; width when edge is left/right)
-modules_left = ["active_window"]
+modules_left = ["launcher", "active_window"]
 modules_center = []
 modules_right = ["clock"]
 
@@ -55,7 +55,8 @@ system = true
 batteries = true
 
 [launcher]
-# Reserved for the App Launcher (not built yet). Same format as edit_hotkey; Space is allowed.
+# Global hotkey that opens the App Launcher. Same format as edit_hotkey; Space is allowed.
+# The bar module "launcher" (in modules_left) adds a search button that opens it too.
 hotkey = "Alt+Space"
 
 # When city is empty and the Weather widget is enabled, Margin detects your city once via
@@ -157,7 +158,7 @@ impl RailConfig {
 
 pub const DEFAULT_LAUNCHER_HOTKEY: &str = "Alt+Space";
 
-/// `[launcher]`: reserved for the App Launcher (N9); only validated for now.
+/// `[launcher]`: the App Launcher's global hotkey.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LauncherConfig {
@@ -714,7 +715,7 @@ impl Default for BarConfig {
         Self {
             edge: BarEdge::Top,
             height: 38,
-            modules_left: vec!["active_window".to_string()],
+            modules_left: vec!["launcher".to_string(), "active_window".to_string()],
             modules_center: Vec::new(),
             modules_right: vec!["clock".to_string()],
             monitor: BTreeMap::new(),
@@ -937,7 +938,7 @@ pub fn parse_and_validate_with_warnings(
         ("bar.modules_right", &cfg.bar.modules_right),
     ] {
         for name in list {
-            if !matches!(name.as_str(), "active_window" | "clock") {
+            if !matches!(name.as_str(), "launcher" | "active_window" | "clock") {
                 return Err(format!("unknown module '{name}' in {slot}"));
             }
             if !seen_modules.insert(name.as_str()) {
@@ -1554,6 +1555,8 @@ fn reload_from_disk(dir: &Path, started_at: Instant, allow_suppress: bool) {
         crate::edit_mode::apply_config(&payload_for_main.config.widgets);
         crate::rail::apply_config(&payload_for_main.config.widgets);
         crate::settings::apply_config(&payload_for_main);
+        crate::launcher::apply_config(&payload_for_main.config.launcher);
+        crate::ui::launcher_panel::apply_config(&payload_for_main);
     }) {
         logger::warn(format!("config reload: run_on_main_thread failed: {e}"));
     }
@@ -1650,7 +1653,7 @@ mod tests {
         assert_eq!(cfg.appearance.mode, ColorMode::Dark);
         assert_eq!(cfg.bar.edge, BarEdge::Top);
         assert_eq!(cfg.bar.height, 38);
-        assert_eq!(cfg.bar.modules_left, vec!["active_window"]);
+        assert_eq!(cfg.bar.modules_left, vec!["launcher", "active_window"]);
         assert!(cfg.bar.modules_center.is_empty());
         assert_eq!(cfg.bar.modules_right, vec!["clock"]);
         assert_eq!(cfg.modules.clock.format, "%H:%M");
@@ -1902,7 +1905,7 @@ mod tests {
     #[test]
     fn default_config_has_modules() {
         let cfg = parse_and_validate("").expect("empty TOML should parse to defaults");
-        assert_eq!(cfg.bar.modules_left, vec!["active_window"]);
+        assert_eq!(cfg.bar.modules_left, vec!["launcher", "active_window"]);
         assert!(cfg.bar.modules_center.is_empty());
         assert_eq!(cfg.bar.modules_right, vec!["clock"]);
         assert_eq!(cfg.modules.clock.format, "%H:%M");

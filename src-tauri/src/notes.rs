@@ -160,7 +160,7 @@ fn parse_and_validate_notes_json(raw: &str) -> Result<Vec<NoteItem>, String> {
     Ok(validated)
 }
 
-fn read_bytes_with_retry(path: &Path) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_bytes_with_retry(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut last_err = None;
     for attempt in 0..4 {
         match fs::read(path) {
@@ -179,7 +179,7 @@ fn read_bytes_with_retry(path: &Path) -> std::io::Result<Vec<u8>> {
     Err(last_err.unwrap_or_else(|| std::io::Error::other("failed to read notes.json")))
 }
 
-fn format_io_error_safe(err: &std::io::Error) -> String {
+pub(crate) fn format_io_error_safe(err: &std::io::Error) -> String {
     match err.raw_os_error() {
         Some(code) => format!("kind={:?} os={code}", err.kind()),
         None => format!("kind={:?}", err.kind()),
@@ -203,6 +203,18 @@ fn next_temp_path(target: &Path) -> PathBuf {
 }
 
 fn write_notes_atomic(path: &Path, items: &[NoteItem]) -> Result<(), String> {
+    let payload = NotesFile {
+        version: NOTES_SCHEMA_VERSION,
+        items: items.to_vec(),
+    };
+    let bytes = serde_json::to_vec_pretty(&payload)
+        .map_err(|e| format!("serialize failed ({:?})", e.classify()))?;
+    write_bytes_atomic(path, &bytes)
+}
+
+/// Writes `bytes` to a fresh temp file beside `path`, syncs it and renames it over `path`.
+/// Errors never contain file contents. Also used by the launcher history.
+pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
@@ -210,20 +222,13 @@ fn write_notes_atomic(path: &Path, items: &[NoteItem]) -> Result<(), String> {
         }
     }
 
-    let payload = NotesFile {
-        version: NOTES_SCHEMA_VERSION,
-        items: items.to_vec(),
-    };
-    let bytes = serde_json::to_vec_pretty(&payload)
-        .map_err(|e| format!("serialize failed ({:?})", e.classify()))?;
-
     let tmp_path = next_temp_path(path);
     let write_res = (|| -> std::io::Result<()> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp_path)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         Ok(())
     })();

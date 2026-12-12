@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR, MONITORINFO,
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
     MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
@@ -166,6 +166,15 @@ pub fn resolve_primary_monitor(hwnd_fallback: HWND) -> Option<MonitorInfo> {
     } else {
         read_monitor_info(fallback, Some(hwnd_fallback))
     }
+}
+
+/// The monitor showing most of `hwnd` (the primary one for no window or the bare desktop).
+pub fn monitor_for_window(hwnd: HWND) -> Option<MonitorInfo> {
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY) };
+    if hmon.0.is_null() {
+        return resolve_primary_monitor(hwnd);
+    }
+    read_monitor_info(hmon, Some(hwnd))
 }
 
 #[cfg(test)]

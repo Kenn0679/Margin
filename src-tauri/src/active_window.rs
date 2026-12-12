@@ -1013,7 +1013,7 @@ fn extract_exe_icon(
     img
 }
 
-fn extract_shell_item_icon(
+pub(crate) fn extract_shell_item_icon(
     parsing_name: &str,
     target_px: u32,
     wic: &IWICImagingFactory,

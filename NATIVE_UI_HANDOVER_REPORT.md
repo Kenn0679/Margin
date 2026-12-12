@@ -15,7 +15,7 @@ Branch `native-ui` (every surface is native since N7a; since N8b the app is a pu
 | N7b | Edit Widgets mode, resize, 8px grid, Alt+E, bar context menu | done |
 | N8a | Layout modes, Zen Rail chips, Settings window | done |
 | N8b | Remove WebView2 and Tauri completely | done |
-| N9 | App Launcher (Alt+Space) | waiting |
+| N9 | App Launcher (Alt+Space) | done |
 | N10 | Floating App Dock; `wallpaper_mode` note in config comments only | waiting |
 
 ## Decisions I made that you should know
@@ -121,7 +121,27 @@ Branch `native-ui` (every surface is native since N7a; since N8b the app is a pu
 
 ## Part 5: launcher and Dock
 
-Pending.
+### N9 App Launcher
+- `src-tauri/src/launcher.rs` (index, fuzzy search, history, launching, hotkey) and `src-tauri/src/ui/launcher_panel.rs` (panel, search field, keys).
+- **Opening:** the global hotkey from `[launcher] hotkey` (default Alt+Space), the bar's search button, or the tray's new "App launcher" item. Pressing the hotkey again closes it. The hotkey does nothing while a Direct3D exclusive-fullscreen game runs (`SHQueryUserNotificationState`). A new key typed in Settings (or in config.toml) is registered at once. A bad or taken key logs a warning; the bar button and tray still work.
+- **Panel:** 540px, centred on the monitor of the active window, top at 22% of its height, radius 14, 1px line border, fill by Material and Mode. Search band 48px with the search icon and a 1px separator; rows 40px, up to 8 visible then scroll (wheel or keys); 24px icon, name 13px/600 with ellipsis, "App" / "Store" tag 11px muted; selected row has the line-colour fill (radius 8) and a 3px accent bar. "Indexing apps…" before the first index, "No apps match", and "Could not open <name>" after a failed launch (the panel stays open). No motion. Created on first open, then hidden and reused.
+- **Search field:** a real `EDIT` in a small borderless topmost popup owned by the panel (the Notes pattern), so UniKey, the Windows IME, selection and clipboard are native. Unlike widgets it takes foreground focus as soon as the panel opens; the panel itself never activates, so clicking a row keeps focus in the field.
+- **Keys:** typing filters at once. Up/Down, Ctrl+J/Ctrl+K, Ctrl+N/Ctrl+P move (PageUp/PageDown move 8); Enter launches the selected row; Esc closes and gives focus back to the window that had it. While an IME composes, Enter, Esc and the arrows go to the IME, so a half-composed query never launches. Pointer hover selects a row, a click launches it.
+- **Closing:** Esc, focus loss (click elsewhere, Alt+Tab), a successful launch, or the hotkey again.
+- **Index:** `.lnk` files under both Start Menu `Programs` folders plus packaged apps from `shell:AppsFolder` (AUMIDs with `!`, tag "Store"). Duplicates by clean name keep the shortcut. Uninstallers, help, readme, website, licence, release-notes and documentation shortcuts are dropped. Names are sanitised untrusted text. Built on a background thread (COM STA) at startup; rebuilt when the Start Menu folders change (`notify` watcher, debounced 1.5s) and when the launcher opens with an index older than 10 minutes (Store installs are not seen by the watcher). No polling. The list appears first, icons follow in a second pass; icons are 32px, cached across rebuilds and only for indexed apps (at most 2,000 apps).
+- **Search:** subsequence fuzzy match with bonuses for the name start, word starts (also camelCase) and consecutive letters; accents are folded on both sides (Vietnamese, Latin-1, Latin Extended-A, NFD input), so "tieng viet" finds "Tiếng Việt".
+- **Frequency:** `%USERPROFILE%\.margin\launcher.json` counts launches (atomic writes, at most 300 apps, never logged). Empty query: most launched, then most recent, then name. With a query: a bounded boost of up to 10 points (less than a word-start bonus), then recency, then the shorter name. A corrupt or unknown file is kept untouched and history only lives in memory for that session.
+- **Launching:** only indexed entries, by shortcut path or AUMID (`shell:AppsFolder\<aumid>`), with `ShellExecuteW` on a worker thread after `AllowSetForegroundWindow`. Typed text is never executed. A shortcut deleted since indexing fails cleanly and triggers a rebuild.
+- **Bar button:** bar module `"launcher"`, a 28px square with the search icon. The default `modules_left` is now `["launcher", "active_window"]`. Your config.toml does not set `modules_left`, so the button appears for you without a change. A config that sets its own `modules_left` without `"launcher"` is left alone and shows no button.
+- **Deviations:**
+  - The search band is drawn with the opaque solid fill, also in Glass: a Win32 `EDIT` cannot be translucent, and the field must match the pixels around it. In Glass the result list below stays glass.
+  - The field uses Segoe UI 15px regular (GDI cannot use the bundled Inter files, as in Notes). The "Search apps…" placeholder in the live field is the `EDIT` cue banner, drawn in Windows' own grey.
+  - No `[launcher] enabled` key (only the hotkey was asked for): remove the hotkey's effect by setting a key you never press, and drop `"launcher"` from `modules_left` to hide the button.
+  - If Windows refuses keyboard focus for the field, the panel closes again (logged) instead of staying open without keys.
+  - Clicking the bar button while the panel is open does nothing (the hotkey toggles).
+- **Memory:** no panel window or surface exists until the first open; afterwards it is hidden and reused. Expected cost: index and icons about 1-2 MB for 300 apps (4 KB per icon), panel surface about 1.5 MB at 125% (540x413 DIP, 32-bit). Measure in your `test`: in Task Manager, Details tab, add the "Memory (private working set)" column; note `margin-core.exe` 30 seconds after start, open and close the launcher, wait a few seconds and note it again. The difference is the launcher's hidden cost (budget 40 MB). `Get-Process margin-core | Select PrivateMemorySize64` gives private bytes the same way.
+- Checked: `cargo build --release`, `cargo test --release --workspace`, `cargo clippy --release --workspace --all-targets` (no warnings), off-screen renders `target/ui-gallery/launcher-100.png` and `launcher-125.png`. Tests cover accent folding, fuzzy ranking (prefix, word start, runs, accents, ties), frequency boost and its bound, history persistence across reloads, pruning, corrupt-file handling, non-app filtering, dedupe, the shortcut walk, key handling with IME composition, selection and scrolling, panel geometry and placement at 100% and 125%, keeping the selection across index rebuilds, and the bar button layout and hit area. Tests never read or write the real `%USERPROFILE%\.margin`.
+- Not checked live: everything in checklist item 14. The new exe has not been started.
 
 ## Part 6: resource benchmarks
 
@@ -131,12 +151,13 @@ Pending.
 | WebView2 after browser flags (on `main`) | 153 MB | 11 |
 | Direct2D prototype (clock card and Island only) | 12 MB | 1 |
 | Native Margin (N8b, no Tauri) | measured during your `test` | |
+| Native Margin (N9), launcher opened once then hidden | measured during your `test` (budget: at most 40 MB above the line before) | |
 
 Memory can only be measured with the app running, so native figures wait for `test`.
 
 ## Part 7: live test checklist
 
-Written for what exists now (N2 to N8b); extended when later milestones land. Close games and fullscreen apps first. The running (old) Margin must be stopped and `target/release/margin-core.exe` started.
+Written for what exists now (N2 to N9); extended when later milestones land. Close games and fullscreen apps first. The running (old) Margin must be stopped and `target/release/margin-core.exe` started.
 
 1. **Bar:** the clock (JetBrains Mono) at the end; the icon pill at the start. Switch between apps, including a Store app: icon, glow, red dot and a quick crossfade follow. Hover the pill for about a quarter second: "App Name · Window Title" opens below, closes at once when you leave. On the bare desktop the pill hides and hovering that spot does nothing.
 2. **Bar edges:** change `bar.edge` in config to left, right and bottom: the pill stands upright on the sides, the tooltip opens towards the screen.
@@ -185,4 +206,15 @@ Written for what exists now (N2 to N8b); extended when later milestones land. Cl
    - **Settings:** type a new city and click the X without pressing Enter or Tab. Reopen Settings: the city was saved. Type in a field and press Esc: nothing is saved.
    - **Zen Rail:** with a card open, the mouse and keyboard stay smooth everywhere. Outside clicks and Esc still close the card.
    - **Explorer:** right-click `margin-core.exe`, Properties, Details: description "Margin", version 0.1.0. The file shows the Margin icon.
-
+14. **N9 App Launcher:**
+   - Press Alt+Space over an app: the panel opens centred on that app's monitor at about a fifth of the height, and you can type at once. Try it on the 125% monitor: sharp text and icons, field exactly over the search band.
+   - "Indexing apps…" shows only right after start; then your Start Menu apps and Store apps (tag "Store") appear with icons. No uninstallers or help links. No duplicates (for example Calculator once).
+   - Type "tieng viet", "vscode" or "term": the expected app is first. Type with UniKey (Telex) and with the Windows Vietnamese keyboard; with the Windows IME, pressing Enter while a word is still underlined only commits the word.
+   - Up/Down, Ctrl+J/K, Ctrl+N/P and the wheel move and scroll; hovering a row selects it; Enter or a click launches it and the launched app gets focus.
+   - Esc closes and returns focus to the app you were in; clicking another app closes it; Alt+Space again closes it.
+   - Launch an app a few times, reopen with an empty field: it moves to the top. `%USERPROFILE%\.margin\launcher.json` exists and `core.log` has no app names or paths.
+   - Install or delete a Start Menu shortcut: the list follows within a few seconds.
+   - Settings: change "Launcher key" to `Ctrl+Space` and press Enter: the new key works at once, Alt+Space reaches apps again.
+   - The 28px search button sits first on the bar (also on left/right bars) and opens the launcher. The tray's "App launcher" item opens it too.
+   - Start a game in exclusive fullscreen and press Alt+Space: nothing opens.
+   - The panel and its field are not in Alt+Tab or the taskbar. Memory: see Part 5.

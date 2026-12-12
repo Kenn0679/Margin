@@ -2101,6 +2101,78 @@ fn draw_settings_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
     Ok(out_path)
 }
 
+fn draw_launcher_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
+    use crate::ui::launcher_panel::{paint_launcher_panel, PanelView, RowView, INDEXING, NO_MATCH, PANEL_W};
+    let out_path = gallery_dir().join(filename);
+    let icons = [
+        sample_app_icon(32, 0x3B, 0x82, 0xF6),
+        sample_app_icon(32, 0x22, 0xA0, 0x6B),
+        sample_app_icon(32, 0xE0, 0x40, 0x2F),
+        sample_app_icon(32, 0x8B, 0x5C, 0xF6),
+    ];
+    let names: [(&str, &str); 10] = [
+        ("Visual Studio Code", "App"),
+        ("Codex", "App"),
+        ("Bộ gõ Tiếng Việt – Cài đặt nâng cao cho UniKey và các kiểu gõ Telex, VNI", "App"),
+        ("Calculator", "Store"),
+        ("Command Prompt", "App"),
+        ("Control Panel", "App"),
+        ("Cortana", "Store"),
+        ("Clock", "Store"),
+        ("Color Picker", "App"),
+        ("Character Map", "App"),
+    ];
+    let rows = |n: usize, skip_icon: bool| -> Vec<RowView<'_>> {
+        names
+            .iter()
+            .take(n)
+            .enumerate()
+            .map(|(i, (name, tag))| RowView {
+                name,
+                tag,
+                icon: if skip_icon && i == 4 { None } else { Some(&*icons[i % icons.len()]) },
+            })
+            .collect()
+    };
+    let full = rows(8, true);
+    let three = rows(3, false);
+    let dark_glass = Theme::new(ColorMode::Dark, Material::Glass, 38);
+    let light_solid = Theme::new(ColorMode::Light, Material::Solid, 38);
+    let dark_solid = Theme::new(ColorMode::Dark, Material::Solid, 38);
+    let light_glass = Theme::new(ColorMode::Light, Material::Glass, 38);
+    let panels: [(f32, f32, &Theme, PanelView<'_>, &str); 5] = [
+        (16.0, 54.0, &dark_glass, PanelView { query: "co", rows: &full, selected_slot: Some(2), state: NO_MATCH, failed: None }, "DARK GLASS · QUERY \"co\" · ROW 3 SELECTED · 8 VISIBLE, MORE SCROLL · ICON MISSING ON ROW 5"),
+        (580.0, 54.0, &light_solid, PanelView { query: "", rows: &three, selected_slot: Some(0), state: NO_MATCH, failed: Some("Calculator") }, "LIGHT SOLID · EMPTY QUERY (MOST USED FIRST) · FAILED LAUNCH"),
+        (580.0, 54.0 + 213.0 + 34.0, &dark_solid, PanelView { query: "xyzzy", rows: &[], selected_slot: None, state: NO_MATCH, failed: None }, "DARK SOLID · NO MATCH"),
+        (580.0, 54.0 + 213.0 + 34.0 + 101.0 + 34.0, &light_glass, PanelView { query: "", rows: &[], selected_slot: None, state: INDEXING, failed: None }, "LIGHT GLASS · BEFORE THE FIRST INDEX"),
+        (16.0, 54.0 + 381.0 + 34.0, &dark_glass, PanelView { query: "tieng viet", rows: &three[2..], selected_slot: Some(0), state: NO_MATCH, failed: None }, "DARK GLASS · ACCENT-FREE QUERY MATCHES \"TIẾNG VIỆT\""),
+    ];
+    let sheet_w = 16.0 + PANEL_W + 24.0 + PANEL_W + 16.0;
+    let bar_y: f32 = 54.0 + 381.0 + 34.0 + 101.0 + 34.0;
+    let sheet_h = ((bar_y + 18.0 + 46.0 + 16.0) / 4.0).ceil() * 4.0;
+
+    DibSurface::render_to_png(gfx.clone(), sheet_w, sheet_h, dpi, rgb(0x2A, 0x2C, 0x30), &out_path, |p| {
+        let label = rgb(0xD4, 0xD4, 0xCE);
+        let mono = dark_glass.text.widget_mono_detail;
+        let heading = |p: &Painter<'_>, text: &str, x: f32, y: f32| {
+            p.draw_text(text, Rect::new(x, y, PANEL_W, 16.0), mono, label, TextOptions { ellipsis: true, ..TextOptions::single_line() })
+        };
+        heading(p, &format!("APP LAUNCHER · {}% ({dpi} DPI) · 540PX PANEL", dpi * 100 / 96), 16.0, 12.0)?;
+        for (x, y, theme, view, title) in &panels {
+            heading(p, title, *x, y - 18.0)?;
+            p.with_offset_scale(Point::new(*x, *y), 1.0, |p| paint_launcher_panel(p, theme, view))?;
+        }
+        heading(p, "BAR SEARCH BUTTON · TOP BAR (DARK GLASS), LEFT BAR (LIGHT SOLID)", 16.0, bar_y)?;
+        for (x, theme) in [(16.0f32, &dark_glass), (60.0, &light_solid)] {
+            p.with_offset_scale(Point::new(x, bar_y + 18.0), 1.0, |p| {
+                crate::bar::paint_launcher_button(p, theme, Rect::new(0.0, 0.0, 28.0, 28.0), 10.0)
+            })?;
+        }
+        Ok(())
+    })?;
+    Ok(out_path)
+}
+
 #[test]
 fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
     let gfx = Graphics::new().expect("Graphics::new failed");
@@ -2138,6 +2210,8 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         draw_settings_gallery(&gfx, 96, "settings-100.png").expect("100% settings PNG failed");
     let settings_125 =
         draw_settings_gallery(&gfx, 120, "settings-125.png").expect("125% settings PNG failed");
+    let launcher_100 = draw_launcher_gallery(&gfx, 96, "launcher-100.png").expect("100% launcher PNG failed");
+    let launcher_125 = draw_launcher_gallery(&gfx, 120, "launcher-125.png").expect("125% launcher PNG failed");
     let settings_sheet_h = {
         let bytes = std::fs::read(&settings_100).expect("settings PNG must exist");
         gfx.decode_image(&bytes).expect("decode settings PNG").height
@@ -2170,6 +2244,8 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         (&zen_125, 1100u32, 775u32),
         (&settings_100, 1008u32, settings_sheet_h),
         (&settings_125, 1260u32, settings_sheet_h * 5 / 4),
+        (&launcher_100, 1136u32, 684u32),
+        (&launcher_125, 1420u32, 855u32),
     ] {
         let bytes = std::fs::read(path).expect("sample sheet PNG must exist");
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "valid PNG signature");

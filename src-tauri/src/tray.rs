@@ -68,6 +68,7 @@ pub fn menu_model(cfg: &MarginConfig, editing: bool) -> Vec<MenuEntry> {
     let w = &cfg.widgets;
     vec![
         item("settings", "Settings…"),
+        item("launcher", "App launcher"),
         MenuEntry::Submenu {
             label: "Material",
             items: vec![
@@ -363,6 +364,7 @@ fn handle_menu_event(id: &str) {
         }
         "widgets_edit" => crate::edit_mode::request_toggle(),
         "settings" => crate::settings::request_open(),
+        "launcher" => crate::launcher::request_open(),
         "autostart" => {
             let next = !config::current_payload().config.general.autostart;
             apply_config_edit("general", "autostart", next);
@@ -420,8 +422,9 @@ mod tests {
         let model = menu_model(&cfg, true);
         let mut all = Vec::new();
         ids(&model, &mut all);
-        assert_eq!(all.len(), 22);
+        assert_eq!(all.len(), 23);
         assert_eq!(all[0], ("settings", None));
+        assert_eq!(all[1], ("launcher", None));
         assert_eq!(all.last(), Some(&("quit", None)));
         let get = |id: &str| all.iter().find(|(i, _)| *i == id).map(|(_, c)| *c);
         assert_eq!(get("material_glass"), Some(Some(false)));
@@ -436,7 +439,7 @@ mod tests {
             "material_glass", "material_solid", "mode_dark", "mode_light", "digits_inter",
             "digits_dot", "widgets_enabled", "widget_show_clock", "widget_show_now_playing",
             "widget_show_system", "widget_show_batteries", "widget_show_pomodoro",
-            "widget_show_notes", "widget_show_weather", "widgets_edit", "settings", "autostart",
+            "widget_show_notes", "widget_show_weather", "widgets_edit", "settings", "launcher", "autostart",
             "open_config", "open_user_css", "open_logs", "reload_config", "quit",
         ];
         for (id, _) in &all {

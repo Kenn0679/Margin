@@ -21,7 +21,7 @@ use crate::config::{BarEdge, ClockDigits, ColorMode, ConfigPayload, MarginConfig
 use crate::logger;
 use crate::monitor::MonitorInfo;
 use crate::rail::{self, ChipAnchor, ChipContent, RailChip};
-use crate::ui::draw::{is_dot_digits_compatible, measure_dot_digits, Painter};
+use crate::ui::draw::{is_dot_digits_compatible, measure_dot_digits, Icon, Painter};
 use crate::ui::fonts::{TextAlign, TextOptions, VertAlign};
 use crate::ui::surface::{Graphics, ImageData};
 use crate::ui::tokens::{radii, spacing, with_alpha, BarMetrics, Theme};
@@ -42,6 +42,8 @@ const HIT_ACTIVE_APP: u32 = 1;
 const HIT_CONFIG_ERROR: u32 = 2;
 /// Clock pill: takes clicks only so a right-click can open the bar menu (Edit widgets).
 const HIT_CLOCK: u32 = 3;
+/// Search button: opens the App Launcher.
+const HIT_LAUNCHER: u32 = 4;
 
 const SHORT_DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const SHORT_MONTHS: [&str; 12] = [
@@ -298,6 +300,8 @@ impl AppCrossfadeState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModuleKind {
+    /// The App Launcher's search button (28px square).
+    Launcher,
     ActiveApp,
     Clock,
     ConfigError,
@@ -361,7 +365,7 @@ pub fn layout_bar(input: &BarLayoutInput<'_>) -> BarLayout {
     let module_main_len = |kind: ModuleKind| -> f32 {
         match kind {
             ModuleKind::ActiveApp => spacing::APP_PILL_MAIN,
-            ModuleKind::ConfigError => m.module_thickness,
+            ModuleKind::ConfigError | ModuleKind::Launcher => m.module_thickness,
             ModuleKind::Chip(chip) => input
                 .chips
                 .iter()
@@ -398,6 +402,9 @@ pub fn layout_bar(input: &BarLayoutInput<'_>) -> BarLayout {
                 }
                 "clock" => {
                     out.push((ModuleKind::Clock, module_main_len(ModuleKind::Clock)));
+                }
+                "launcher" => {
+                    out.push((ModuleKind::Launcher, module_main_len(ModuleKind::Launcher)));
                 }
                 // Unknown modules or hidden active_window are harmlessly omitted.
                 _ => {}
@@ -781,6 +788,15 @@ pub fn paint_clock_pill(
     Ok(())
 }
 
+/// Paints the bar's App Launcher button: a square module with a 16px search icon.
+pub fn paint_launcher_button(painter: &Painter<'_>, theme: &Theme, rect: Rect, radius: f32) -> Result<()> {
+    let pal = &theme.palette;
+    painter.fill_and_stroke_rounded_rect(rect, radius, pal.surface, pal.line)?;
+    let s = 16.0f32.min(rect.width - 8.0).min(rect.height - 8.0).max(8.0);
+    let icon = Rect::new(rect.x + (rect.width - s) * 0.5, rect.y + (rect.height - s) * 0.5, s, s);
+    painter.draw_icon(Icon::Search, icon, pal.ink)
+}
+
 /// Paints the compact config-error indicator dot pill when `config.toml` has a validation error.
 pub fn paint_config_error_pill(
     painter: &Painter<'_>,
@@ -913,6 +929,12 @@ pub fn paint_bar_scene_with_chips(
                     if let Some(hit_map) = hits.as_deref_mut() {
                         hit_map.push_rounded(chip.hit_id(), item.rect, item.radius, CursorKind::Hand);
                     }
+                }
+            }
+            ModuleKind::Launcher => {
+                paint_launcher_button(painter, theme, item.rect, item.radius)?;
+                if let Some(hit_map) = hits.as_deref_mut() {
+                    hit_map.push_rounded(HIT_LAUNCHER, item.rect, item.radius, CursorKind::Hand);
                 }
             }
             ModuleKind::ConfigError => {
@@ -1297,6 +1319,11 @@ impl WindowHandler for BarWindowHandler {
                     st.tooltip_hover.on_hover_enter(id, has_target)
                 }
                 PointerEvent::HoverLeave { id } => st.tooltip_hover.on_hover_leave(id),
+                PointerEvent::Click { id: HIT_LAUNCHER, .. } => {
+                    drop(st);
+                    crate::launcher::request_open();
+                    return;
+                }
                 PointerEvent::Click { id, .. } => {
                     let Some(chip) = RailChip::from_hit(id) else {
                         return;
@@ -2178,9 +2205,51 @@ mod tests {
     }
 
     #[test]
-    fn bare_desktop_hides_active_app_pill_with_no_hit_area() {
+    fn launcher_button_is_a_square_module_first_in_the_start_zone_and_clickable() {
         let gfx = Graphics::new().expect("Graphics::new failed");
         let cfg = MarginConfig::default();
+        let theme = Theme::from_config(&cfg);
+        for (edge, size) in [(BarEdge::Top, Size::new(400.0, 38.0)), (BarEdge::Left, Size::new(38.0, 400.0))] {
+            let mut surf = crate::ui::surface::DibSurface::new(gfx.clone(), size.width, size.height, 96).unwrap();
+            let mut hits = HitMap::default();
+            let mut placed = None;
+            surf.render(crate::ui::tokens::TRANSPARENT, |p| {
+                let layout = paint_bar_scene(p, &theme, &cfg, edge, size, "14:28", None, false, Some(&mut hits))?;
+                placed = layout.find(ModuleKind::Launcher);
+                assert_eq!(layout.items.first().map(|m| m.kind), Some(ModuleKind::Launcher));
+                Ok(())
+            })
+            .unwrap();
+            let r = placed.expect("launcher button placed").rect;
+            assert_eq!((r.width, r.height), (theme.bar.module_thickness, theme.bar.module_thickness));
+            assert_eq!((r.x, r.y), (theme.bar.inset, theme.bar.inset));
+            let centre = Point::new(r.x + r.width * 0.5, r.y + r.height * 0.5);
+            assert_eq!(hits.hit_test_dip(centre, DpiScale::STANDARD).map(|h| h.id), Some(HIT_LAUNCHER));
+        }
+        // A user list without "launcher" shows no button.
+        let mut no_button = MarginConfig::default();
+        no_button.bar.modules_left = vec!["active_window".to_string()];
+        let layout = layout_bar(&BarLayoutInput {
+            edge: BarEdge::Top,
+            bar_size: Size::new(400.0, 38.0),
+            metrics: theme.bar,
+            modules_left: &no_button.bar.modules_left,
+            modules_center: &[],
+            modules_right: &[],
+            has_active_app: true,
+            has_config_error: false,
+            clock_content_size: Size::new(40.0, 14.0),
+            chips: &[],
+        });
+        assert!(layout.find(ModuleKind::Launcher).is_none());
+    }
+
+    #[test]
+    fn bare_desktop_hides_active_app_pill_with_no_hit_area() {
+        let gfx = Graphics::new().expect("Graphics::new failed");
+        let mut cfg = MarginConfig::default();
+        // The launcher button would sit where the pill was; see the launcher test below.
+        cfg.bar.modules_left.retain(|m| m != "launcher");
         let theme = Theme::from_config(&cfg);
         let mut surf = crate::ui::surface::DibSurface::new(gfx, 400.0, 38.0, 96).unwrap();
         let mut hits = HitMap::default();

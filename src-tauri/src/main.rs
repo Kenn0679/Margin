@@ -10,6 +10,7 @@ mod config;
 mod edit_mode;
 mod guard;
 mod island;
+mod launcher;
 mod logger;
 mod media;
 mod monitor;
@@ -71,6 +72,7 @@ fn main() {
     edit_mode::init(app, &initial_cfg.widgets);
     rail::init(app);
     settings::init(app);
+    launcher::init(app, &initial_cfg.launcher);
     // A broken config must not remove the user's autostart entry.
     if config_loaded {
         autostart::apply(initial_cfg.general.autostart);
@@ -101,6 +103,7 @@ fn on_exit() {
     island::destroy();
     rail::close();
     settings::close();
+    ui::launcher_panel::destroy();
     bar::destroy_all_bars();
     tray::remove();
 }

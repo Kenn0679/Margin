@@ -800,46 +800,11 @@ impl FieldShared {
     }
 
     fn apply_font(&self, dpi: u32) {
-        let height = -((13.0 * dpi.max(96) as f32 / 96.0).round() as i32);
-        // shortcut: GDI cannot load the bundled WOFF2 Inter subsets, so the EDIT uses Segoe UI
-        // (full Vietnamese coverage); switch if an Inter TTF is ever bundled.
-        let font = unsafe {
-            CreateFontW(
-                height,
-                0,
-                0,
-                0,
-                400,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                5,
-                0,
-                FIELD_FONT_FACE,
-            )
-        };
+        let (font, line) = make_edit_font(self.edit.get(), 13.0, dpi);
         let old = self.font.replace(font);
-        let edit = self.edit.get();
-        unsafe {
-            let hdc = GetDC(edit);
-            let prev = SelectObject(hdc, font);
-            let mut tm = TEXTMETRICW::default();
-            let line = if GetTextMetricsW(hdc, &mut tm).as_bool() {
-                tm.tmHeight
-            } else {
-                -height + 4
-            };
-            SelectObject(hdc, prev);
-            ReleaseDC(edit, hdc);
-            self.line_px.set(line.max(1));
-            SendMessageW(edit, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-            SendMessageW(edit, EM_SETMARGINS, WPARAM(EC_LEFTRIGHTMARGIN), LPARAM(0));
-            if !old.0.is_null() {
-                let _ = DeleteObject(old);
-            }
+        self.line_px.set(line);
+        if !old.0.is_null() {
+            let _ = unsafe { DeleteObject(old) };
         }
         self.dpi.set(dpi);
     }
@@ -1018,7 +983,31 @@ impl FieldShared {
     }
 }
 
-fn colorref(c: D2D1_COLOR_F) -> COLORREF {
+/// Creates the Segoe UI font for an `EDIT` field at `size_dip` and `dpi`, sets it on `edit`
+/// with no inner margins and returns it with its line height in pixels (the caller owns it).
+pub(crate) fn make_edit_font(edit: HWND, size_dip: f32, dpi: u32) -> (HFONT, i32) {
+    let height = -((size_dip * dpi.max(96) as f32 / 96.0).round() as i32);
+    // shortcut: GDI cannot load the bundled WOFF2 Inter subsets, so the EDIT uses Segoe UI
+    // (full Vietnamese coverage); switch if an Inter TTF is ever bundled.
+    unsafe {
+        let font = CreateFontW(height, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, FIELD_FONT_FACE);
+        let hdc = GetDC(edit);
+        let prev = SelectObject(hdc, font);
+        let mut tm = TEXTMETRICW::default();
+        let line = if GetTextMetricsW(hdc, &mut tm).as_bool() {
+            tm.tmHeight
+        } else {
+            -height + 4
+        };
+        SelectObject(hdc, prev);
+        ReleaseDC(edit, hdc);
+        SendMessageW(edit, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        SendMessageW(edit, EM_SETMARGINS, WPARAM(EC_LEFTRIGHTMARGIN), LPARAM(0));
+        (font, line.max(1))
+    }
+}
+
+pub(crate) fn colorref(c: D2D1_COLOR_F) -> COLORREF {
     let ch = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
     COLORREF(ch(c.r) | (ch(c.g) << 8) | (ch(c.b) << 16))
 }
