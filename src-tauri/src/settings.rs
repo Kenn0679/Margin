@@ -46,7 +46,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{
-    self, parse_hotkey, BarEdge, ColorMode, ConfigPayload, LayoutMode, MarginConfig, Material,
+    self, parse_hotkey, BarEdge, ColorMode, ConfigPayload, DockMonitor, DockVisibility, LayoutMode, MarginConfig,
+    Material,
     MAX_WEATHER_CITY_CHARS,
 };
 use crate::logger;
@@ -71,6 +72,8 @@ pub enum Ctl {
     Material(Material),
     Mode(ColorMode),
     Edge(BarEdge),
+    DockVisibility(DockVisibility),
+    DockMonitor(DockMonitor),
     EditHotkey,
     LauncherHotkey,
     City,
@@ -85,7 +88,7 @@ pub enum Kind {
     Text,
 }
 
-pub const CONTROLS: [(Ctl, &str); 27] = [
+pub const CONTROLS: [(Ctl, &str); 32] = [
     (Ctl::Layout(LayoutMode::Canvas), "Canvas"),
     (Ctl::Layout(LayoutMode::ZenRail), "Zen Rail"),
     (Ctl::EditWidgets, "Edit widgets"),
@@ -108,6 +111,11 @@ pub const CONTROLS: [(Ctl, &str); 27] = [
     (Ctl::Edge(BarEdge::Bottom), "Bottom"),
     (Ctl::Edge(BarEdge::Left), "Left"),
     (Ctl::Edge(BarEdge::Right), "Right"),
+    (Ctl::DockVisibility(DockVisibility::AlwaysShow), "Always show"),
+    (Ctl::DockVisibility(DockVisibility::SmartHide), "Smart hide"),
+    (Ctl::DockVisibility(DockVisibility::AutoHide), "Auto hide"),
+    (Ctl::DockMonitor(DockMonitor::Primary), "Primary"),
+    (Ctl::DockMonitor(DockMonitor::BottomMost), "Bottom-most"),
     (Ctl::EditHotkey, "Edit widgets key"),
     (Ctl::LauncherHotkey, "Launcher key"),
     (Ctl::City, "Weather city"),
@@ -122,7 +130,9 @@ pub fn controls() -> &'static [(Ctl, &'static str)] {
 
 pub const fn kind(ctl: Ctl) -> Kind {
     match ctl {
-        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) => Kind::Segment,
+        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) => {
+            Kind::Segment
+        }
         Ctl::EditWidgets => Kind::Button,
         Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::City => Kind::Text,
         Ctl::Rail(_) | Ctl::WidgetsMaster | Ctl::Widget(_) | Ctl::Autostart => Kind::Toggle,
@@ -160,6 +170,8 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::Material(m) => (cfg.appearance.material == m, true),
         Ctl::Mode(m) => (cfg.appearance.mode == m, true),
         Ctl::Edge(e) => (cfg.bar.edge == e, true),
+        Ctl::DockVisibility(v) => (cfg.dock.visibility == v, cfg.dock.enabled),
+        Ctl::DockMonitor(m) => (cfg.dock.monitor == m, cfg.dock.enabled),
         Ctl::Autostart => (cfg.general.autostart, true),
         Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::City => (false, true),
     };
@@ -170,8 +182,12 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
 pub fn accessible_name(ctl: Ctl, state: CtlState) -> String {
     let l = label(ctl);
     match ctl {
-        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) => {
-            let group = row_label(ctl);
+        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) => {
+            let group = match ctl {
+                Ctl::DockVisibility(_) => "Dock visibility",
+                Ctl::DockMonitor(_) => "Dock monitor",
+                _ => row_label(ctl),
+            };
             format!("{group}: {l}{}", if state.on { ", selected" } else { "" })
         }
         Ctl::Rail(_) => format!("{l} chip, {}", if state.on { "on" } else { "off" }),
@@ -213,11 +229,17 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
     }
     let s = |v: &str| EditValue::Str(v.to_string());
     match ctl {
-        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) if st.on => None,
+        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_)
+            if st.on =>
+        {
+            None
+        }
         Ctl::Layout(m) => edit("widgets", "layout_mode", s(m.as_str())),
         Ctl::Material(m) => edit("appearance", "material", s(m.as_str())),
         Ctl::Mode(m) => edit("appearance", "mode", s(m.as_str())),
         Ctl::Edge(e) => edit("bar", "edge", s(e.as_str())),
+        Ctl::DockVisibility(v) => edit("dock", "visibility", s(v.as_str())),
+        Ctl::DockMonitor(m) => edit("dock", "monitor", s(m.as_str())),
         Ctl::Rail(k) => edit("widgets.rail", k, EditValue::Bool(!st.on)),
         Ctl::WidgetsMaster => edit("widgets", "enabled", EditValue::Bool(!st.on)),
         Ctl::Widget(k) => edit(format!("widgets.{k}"), "enabled", EditValue::Bool(!st.on)),
@@ -275,8 +297,8 @@ pub const TITLE_H: f32 = 24.0;
 pub const STATUS_H: f32 = 18.0;
 pub const HEADING_H: f32 = 22.0;
 pub const ROW_H: f32 = 28.0;
-pub const ROW_GAP: f32 = 6.0;
-pub const SECTION_GAP: f32 = 18.0;
+pub const ROW_GAP: f32 = 4.0;
+pub const SECTION_GAP: f32 = 12.0;
 pub const LABEL_W: f32 = 136.0;
 /// Room around each control's visual for the 2px focus ring at 2px offset.
 pub const RING: f32 = 4.0;
@@ -309,6 +331,8 @@ pub fn row_label(ctl: Ctl) -> &'static str {
         Ctl::Material(_) => "Material",
         Ctl::Mode(_) => "Mode",
         Ctl::Edge(_) => "Bar edge",
+        Ctl::DockVisibility(_) => "Visibility",
+        Ctl::DockMonitor(_) => "Monitor",
         Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::City => label(ctl),
         _ => "",
     }
@@ -382,6 +406,19 @@ pub fn layout_settings() -> SettingsLayout {
         &mut y,
         &[Ctl::Edge(BarEdge::Top), Ctl::Edge(BarEdge::Bottom), Ctl::Edge(BarEdge::Left), Ctl::Edge(BarEdge::Right)],
     );
+    y += SECTION_GAP - ROW_GAP;
+
+    heading(&mut out, &mut y, "Dock");
+    row(
+        &mut out,
+        &mut y,
+        &[
+            Ctl::DockVisibility(DockVisibility::AlwaysShow),
+            Ctl::DockVisibility(DockVisibility::SmartHide),
+            Ctl::DockVisibility(DockVisibility::AutoHide),
+        ],
+    );
+    row(&mut out, &mut y, &[Ctl::DockMonitor(DockMonitor::Primary), Ctl::DockMonitor(DockMonitor::BottomMost)]);
     y += SECTION_GAP - ROW_GAP;
 
     heading(&mut out, &mut y, "Keys and places");
@@ -1163,14 +1200,14 @@ mod tests {
     #[test]
     fn every_control_has_a_unique_id_label_and_one_layout_slot() {
         let layout = layout_settings();
-        assert_eq!(controls().len(), 26);
+        assert_eq!(controls().len(), 31);
         for (ctl, l) in controls() {
             assert!(!l.is_empty());
             assert_eq!(ctl_from_id(ctl_id(*ctl)), Some(*ctl));
             assert_eq!(layout.controls.iter().filter(|(c, _)| c == ctl).count(), 1, "{ctl:?}");
         }
         assert_eq!(ctl_from_id(99), None);
-        assert_eq!(ctl_from_id(100 + 26), None);
+        assert_eq!(ctl_from_id(100 + 31), None);
         // Tab order follows the visual order top to bottom, left to right.
         let order: Vec<Ctl> = controls().iter().map(|(c, _)| *c).collect();
         let visual: Vec<Ctl> = layout.controls.iter().map(|(c, _)| *c).collect();
@@ -1180,8 +1217,9 @@ mod tests {
     #[test]
     fn layout_is_480_wide_fits_small_screens_and_never_overlaps() {
         let layout = layout_settings();
-        // 1080p at 125% leaves about 816 logical px under a taskbar; keep room for the caption.
-        assert!(layout.height <= 760.0, "height {}", layout.height);
+        // 1080p at 125% leaves about 816 logical px under a taskbar; keep room for the caption
+        // (about 32px with borders).
+        assert!(layout.height <= 780.0, "height {}", layout.height);
         let all: Vec<Rect> = layout
             .controls
             .iter()
@@ -1248,6 +1286,22 @@ mod tests {
         assert_eq!(click_edit(Ctl::Edge(BarEdge::Left), &cfg), edit("bar", "edge", EditValue::Str("left".into())));
         assert_eq!(click_edit(Ctl::Mode(ColorMode::Light), &cfg), edit("appearance", "mode", EditValue::Str("light".into())));
         assert_eq!(click_edit(Ctl::Autostart, &cfg), edit("general", "autostart", EditValue::Bool(true)));
+        assert_eq!(click_edit(Ctl::DockVisibility(DockVisibility::SmartHide), &cfg), None, "default");
+        assert_eq!(
+            click_edit(Ctl::DockVisibility(DockVisibility::AutoHide), &cfg),
+            edit("dock", "visibility", EditValue::Str("auto_hide".into()))
+        );
+        assert_eq!(
+            click_edit(Ctl::DockMonitor(DockMonitor::BottomMost), &cfg),
+            edit("dock", "monitor", EditValue::Str("bottom_most".into()))
+        );
+        let mut off = cfg.clone();
+        off.dock.enabled = false;
+        assert_eq!(click_edit(Ctl::DockMonitor(DockMonitor::BottomMost), &off), None, "dock off: greyed");
+        assert_eq!(
+            accessible_name(Ctl::DockVisibility(DockVisibility::SmartHide), ctl_state(Ctl::DockVisibility(DockVisibility::SmartHide), &cfg, false)),
+            "Dock visibility: Smart hide, selected"
+        );
         assert_eq!(click_edit(Ctl::EditWidgets, &cfg), None);
         cfg.widgets.enabled = false;
         assert_eq!(click_edit(Ctl::Widget("clock"), &cfg), None, "disabled toggles do nothing");

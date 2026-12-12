@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use crate::app::AppHandle;
 use windows::core::w;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
@@ -809,6 +809,7 @@ fn reconcile_bars(app: &AppHandle, reason: ReconcileReason) {
     });
 
     crate::widgets::on_display_or_workarea_changed();
+    crate::dock::on_display_changed();
 
     sync_guard_state(None);
 }
@@ -1343,6 +1344,7 @@ fn reposition_bar_inner(hwnd: HWND, force: bool) -> Result<(), String> {
         crate::island::reposition();
     }
     crate::widgets::on_display_or_workarea_changed();
+    crate::dock::on_display_changed();
 
     logger::info(format!(
         "AppBar positioned: monitor={} primary={} edge={} rect=({}, {}, {}, {}) size={}x{} dpi={} bounds=({}, {}, {}, {})",
@@ -2360,7 +2362,36 @@ fn snapshot_monitors_for_fullscreen() -> (Vec<MonitorFullscreenSnapshot>, HashSe
     (snaps, own)
 }
 
+/// Foreground change, a move or resize of the foreground window, or a window lifecycle event:
+/// the bars and the Dock re-check what covers them.
 fn evaluate_foreground(hint: HWND, via: &'static str) {
+    evaluate_foreground_bars(hint, via);
+    crate::dock::on_windows_changed();
+}
+
+/// Visible frame of the foreground app window (not Margin's own windows, the desktop, shell
+/// surfaces or overlays), for the Dock's overlap test.
+pub fn foreground_app_rect() -> Option<RECT> {
+    let fg = unsafe { GetForegroundWindow() };
+    let own_pid = unsafe { GetCurrentProcessId() };
+    let cand = inspect_window_candidate(fg, &HashSet::new(), own_pid)?;
+    if !is_real_app_window(&cand) {
+        return None;
+    }
+    let mut frame = RECT::default();
+    // The window rect includes invisible resize borders; the DWM frame is what the user sees.
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            fg,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut frame as *mut RECT as *mut c_void,
+            size_of::<RECT>() as u32,
+        )
+    };
+    Some(if ok.is_ok() && frame.right > frame.left && frame.bottom > frame.top { frame } else { cand.rect })
+}
+
+fn evaluate_foreground_bars(hint: HWND, via: &'static str) {
     let (monitors, own_hwnds) = snapshot_monitors_for_fullscreen();
 
     let fg = unsafe { GetForegroundWindow() };
@@ -2610,6 +2641,7 @@ fn handle_workarea_change() {
     }
     crate::island::reposition_if_moved();
     crate::widgets::on_display_or_workarea_changed();
+    crate::dock::on_display_changed();
 }
 
 /// Global broadcast message handler installed on the permanent host window (the island).

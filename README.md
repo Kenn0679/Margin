@@ -1,6 +1,6 @@
 # Margin
 
-A native Windows desktop shell layer: bar, Island, desktop widgets, Zen Rail and Settings. Pure Rust and Win32 (Direct2D/DirectWrite); no WebView2, Node or Tauri.
+A native Windows desktop shell layer: bar, Island, desktop widgets, Zen Rail, Settings, the App Launcher (Alt+Space) and a floating App Dock. Pure Rust and Win32 (Direct2D/DirectWrite); no WebView2, Node or Tauri.
 
 ## Build
 
@@ -19,3 +19,11 @@ Output: `target/release/margin-core.exe` and `target/release/margin-guard.exe`. 
 ## Data
 
 Unchanged from earlier builds: `config.toml` and `notes.json` in `%USERPROFILE%\.margin\`, logs in `%LOCALAPPDATA%\margin\logs\`. The tray menu opens the config file and the logs folder.
+
+## Dock
+
+`[dock]` in `config.toml`: `enabled` (default true), `visibility` = `always_show` | `smart_hide` (default) | `auto_hide`, `monitor` = `primary` (default) | `bottom_most`, and an optional `pinned` list of launcher app names (without it the 6 most-launched apps are pinned). Visibility and monitor are also in Settings. Right-click an icon to pin or unpin it.
+
+## Live test
+
+`NATIVE_UI_HANDOVER_REPORT.md`, Part 7: how to swap the new build in, roll back, measure RAM, processes and CPU, and the checklist.

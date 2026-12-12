@@ -558,6 +558,33 @@ fn worker_main() {
     }
 }
 
+/// Resolves top-level windows to apps (key, name, icon) for the Dock, with its own caches.
+/// Use from one worker thread that has initialised COM (STA).
+pub(crate) struct AppResolver {
+    wic: Option<IWICImagingFactory>,
+    icons: LruCache<IconCacheKey, CachedIcon>,
+    names: LruCache<String, String>,
+}
+
+impl AppResolver {
+    pub(crate) fn new() -> Self {
+        Self {
+            wic: unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok() },
+            icons: LruCache::new(ICON_CACHE_CAPACITY),
+            names: LruCache::new(NAME_CACHE_CAPACITY),
+        }
+    }
+
+    pub(crate) fn wic(&self) -> Option<&IWICImagingFactory> {
+        self.wic.as_ref()
+    }
+
+    /// Same identity as the active-app pill: `app_key` is `aumid:<id>` or `exe:<path>`, lowercase.
+    pub(crate) fn resolve(&mut self, hwnd: HWND, icon_px: u32) -> Option<ActiveAppSnapshot> {
+        resolve_active_app(hwnd, String::new(), icon_px, self.wic.as_ref(), &mut self.icons, &mut self.names)
+    }
+}
+
 fn resolve_active_app(
     top_hwnd: HWND,
     title: String,

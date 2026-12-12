@@ -630,7 +630,8 @@ pub fn compute_drag_frame(
     let area = effective_work_area(mon);
     let scale = mon.dpi.max(1) as f64 / 96.0;
     let work_w = ((area.right - area.left) as f64 / scale).max(0.0);
-    let work_h = ((area.bottom - area.top) as f64 / scale).max(0.0);
+    // Dropped cards keep their 12px margin from the Dock too.
+    let work_h = ((area.bottom - area.top) as f64 / scale - crate::dock::reserved_bottom_dip(&mon.name)).max(0.0);
 
     let raw_x = (pt.x - area.left) as f64 / scale - anchor_logical_x;
     let raw_y = (pt.y - area.top) as f64 / scale - anchor_logical_y;
@@ -692,7 +693,7 @@ pub fn compute_resize_frame(
     let x = ((origin.x - area.left) as f64 / scale).round().max(0.0);
     let y = ((origin.y - area.top) as f64 / scale).round().max(0.0);
     let work_w = (area.right - area.left) as f64 / scale;
-    let work_h = (area.bottom - area.top) as f64 / scale;
+    let work_h = (area.bottom - area.top) as f64 / scale - crate::dock::reserved_bottom_dip(&mon.name);
     let avail_w = work_w - EDIT_SAFE_MARGIN_LOGICAL - x;
     let avail_h = work_h - EDIT_SAFE_MARGIN_LOGICAL - y;
     let raw_w = start.start_w + (pt.x - start_cursor.x) as f64 / scale;

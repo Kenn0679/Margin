@@ -59,6 +59,19 @@ batteries = true
 # The bar module "launcher" (in modules_left) adds a search button that opens it too.
 hotkey = "Alt+Space"
 
+[dock]
+enabled = true            # floating App Dock at the bottom of a monitor, beside the taskbar
+# always_show: stays visible (hidden only by a fullscreen app on its monitor).
+# smart_hide: hides while the active window covers it; push the pointer to the bottom edge.
+# auto_hide: hidden until you push the pointer to the bottom edge.
+visibility = "smart_hide" # always_show | smart_hide | auto_hide
+monitor = "primary"       # primary | bottom_most
+# Pinned apps by their name in the App Launcher. Without this key the dock pins your most
+# launched apps. Right-click a dock icon to pin or unpin it (this list is then written here).
+# pinned = ["Firefox", "Visual Studio Code"]
+
+# Not built yet: a future `wallpaper_mode` setting (live wallpaper) will get its own section.
+
 # When city is empty and the Weather widget is enabled, Margin detects your city once via
 # Windows location (rounded to 2 decimals, reverse-geocoded via BigDataCloud) and writes it here.
 # Set a city explicitly to override and prevent auto-detection.
@@ -173,6 +186,67 @@ impl Default for LauncherConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockVisibility {
+    AlwaysShow,
+    #[default]
+    SmartHide,
+    AutoHide,
+}
+
+impl DockVisibility {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AlwaysShow => "always_show",
+            Self::SmartHide => "smart_hide",
+            Self::AutoHide => "auto_hide",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockMonitor {
+    #[default]
+    Primary,
+    BottomMost,
+}
+
+impl DockMonitor {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::BottomMost => "bottom_most",
+        }
+    }
+}
+
+pub const MAX_DOCK_PINNED: usize = 24;
+const MAX_DOCK_PIN_CHARS: usize = 120;
+
+/// `[dock]`: the floating App Dock.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DockConfig {
+    pub enabled: bool,
+    pub visibility: DockVisibility,
+    pub monitor: DockMonitor,
+    /// App Launcher names; `None` (key absent) pins the most launched apps instead.
+    pub pinned: Option<Vec<String>>,
+}
+
+impl Default for DockConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            visibility: DockVisibility::default(),
+            monitor: DockMonitor::default(),
+            pinned: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MarginConfig {
@@ -182,6 +256,7 @@ pub struct MarginConfig {
     pub modules: ModulesConfig,
     pub widgets: WidgetsConfig,
     pub launcher: LauncherConfig,
+    pub dock: DockConfig,
 }
 
 fn default_true() -> bool {
@@ -984,6 +1059,16 @@ pub fn parse_and_validate_with_warnings(
     validate_card_size("weather", cfg.widgets.weather.scale, None, None)?;
     parse_hotkey(&cfg.widgets.edit_hotkey).map_err(|e| format!("widgets.edit_hotkey: {e}"))?;
     parse_hotkey(&cfg.launcher.hotkey).map_err(|e| format!("launcher.hotkey: {e}"))?;
+    if let Some(pinned) = &cfg.dock.pinned {
+        if pinned.len() > MAX_DOCK_PINNED {
+            return Err(format!("dock.pinned has at most {MAX_DOCK_PINNED} apps"));
+        }
+        if pinned.iter().any(|n| {
+            n.trim().is_empty() || n.chars().count() > MAX_DOCK_PIN_CHARS || n.chars().any(char::is_control)
+        }) {
+            return Err(format!("dock.pinned names must be 1..={MAX_DOCK_PIN_CHARS} characters"));
+        }
+    }
 
     Ok((cfg, removed))
 }
@@ -1557,6 +1642,7 @@ fn reload_from_disk(dir: &Path, started_at: Instant, allow_suppress: bool) {
         crate::settings::apply_config(&payload_for_main);
         crate::launcher::apply_config(&payload_for_main.config.launcher);
         crate::ui::launcher_panel::apply_config(&payload_for_main);
+        crate::dock::apply_config(&payload_for_main);
     }) {
         logger::warn(format!("config reload: run_on_main_thread failed: {e}"));
     }
@@ -3017,6 +3103,47 @@ mod tests {
         let parsed = parse_and_validate(&with_pos).expect("parse");
         assert_eq!(parsed.widgets.clock.x, Some(40));
         assert_eq!(parsed.widgets.layout_mode.as_str(), "zen_rail");
+    }
+
+    #[test]
+    fn dock_config_defaults_validates_and_round_trips() {
+        let cfg = parse_and_validate(DEFAULT_CONFIG_TOML).expect("default valid");
+        assert_eq!(cfg.dock, DockConfig::default());
+        assert!(cfg.dock.enabled && cfg.dock.pinned.is_none());
+        assert_eq!(cfg.dock.visibility, DockVisibility::SmartHide);
+        assert_eq!(cfg.dock.monitor, DockMonitor::Primary);
+        assert!(DEFAULT_CONFIG_TOML.contains("wallpaper_mode"));
+        // Configs from before N10 load with the same defaults.
+        assert_eq!(parse_and_validate("[launcher]\nhotkey = \"Alt+Space\"\n").unwrap().dock, DockConfig::default());
+
+        let c = parse_and_validate(
+            "[dock]\nenabled = false\nvisibility = \"auto_hide\"\nmonitor = \"bottom_most\"\npinned = []\n",
+        )
+        .expect("dock config");
+        assert!(!c.dock.enabled);
+        assert_eq!((c.dock.visibility, c.dock.monitor), (DockVisibility::AutoHide, DockMonitor::BottomMost));
+        assert_eq!(c.dock.pinned, Some(vec![]));
+        for bad in [
+            "[dock]\nvisibility = \"smart\"\n",
+            "[dock]\nmonitor = \"secondary\"\n",
+            "[dock]\npinned = [\"\"]\n",
+            "[dock]\npinned = [\"a\\tb\"]\n",
+            "[dock]\nother = 1\n",
+        ] {
+            assert!(parse_and_validate(bad).is_err(), "should reject: {bad}");
+        }
+        let many = format!("[dock]\npinned = [{}]\n", vec!["\"x\""; MAX_DOCK_PINNED + 1].join(","));
+        assert!(parse_and_validate(&many).is_err());
+
+        let p = patch_toml_value(DEFAULT_CONFIG_TOML, "dock", "visibility", "always_show").expect("patch");
+        let p = patch_toml_value(&p, "dock", "monitor", "bottom_most").expect("patch");
+        let list: toml_edit::Array = ["Firefox", "Tiếng Việt"].into_iter().collect();
+        let p = patch_toml_value(&p, "dock", "pinned", list).expect("patch list");
+        assert!(p.contains("# always_show | smart_hide | auto_hide"));
+        let back = parse_and_validate(&p).expect("round trip");
+        assert_eq!(back.dock.visibility, DockVisibility::AlwaysShow);
+        assert_eq!(back.dock.monitor, DockMonitor::BottomMost);
+        assert_eq!(back.dock.pinned, Some(vec!["Firefox".to_string(), "Tiếng Việt".to_string()]));
     }
 
     #[test]

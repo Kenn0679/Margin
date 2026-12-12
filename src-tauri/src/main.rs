@@ -7,6 +7,7 @@ mod autostart;
 mod bar;
 mod batteries;
 mod config;
+mod dock;
 mod edit_mode;
 mod guard;
 mod island;
@@ -73,6 +74,7 @@ fn main() {
     rail::init(app);
     settings::init(app);
     launcher::init(app, &initial_cfg.launcher);
+    dock::init(&initial_cfg.dock);
     // A broken config must not remove the user's autostart entry.
     if config_loaded {
         autostart::apply(initial_cfg.general.autostart);
@@ -104,6 +106,7 @@ fn on_exit() {
     rail::close();
     settings::close();
     ui::launcher_panel::destroy();
+    dock::destroy();
     bar::destroy_all_bars();
     tray::remove();
 }

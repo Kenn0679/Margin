@@ -2173,6 +2173,57 @@ fn draw_launcher_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
     Ok(out_path)
 }
 
+fn draw_dock_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
+    use crate::dock::{layout_dock, paint_dock, ItemView, DOCK_H};
+    let out_path = gallery_dir().join(filename);
+    let icons = [
+        sample_app_icon(40, 0x3B, 0x82, 0xF6),
+        sample_app_icon(40, 0x22, 0xA0, 0x6B),
+        sample_app_icon(40, 0xE0, 0x40, 0x2F),
+        sample_app_icon(40, 0x8B, 0x5C, 0xF6),
+        sample_app_icon(40, 0xE8, 0x96, 0x2B),
+        sample_app_icon(40, 0x14, 0xB8, 0xA6),
+    ];
+    let items = |n: usize, active: Option<usize>, missing: Option<usize>| -> Vec<ItemView<'_>> {
+        (0..n)
+            .map(|i| ItemView { icon: if missing == Some(i) { None } else { Some(&*icons[i % icons.len()]) }, active: active == Some(i) })
+            .collect()
+    };
+    let dark_glass = Theme::new(ColorMode::Dark, Material::Glass, 38);
+    let light_solid = Theme::new(ColorMode::Light, Material::Solid, 38);
+    let dark_solid = Theme::new(ColorMode::Dark, Material::Solid, 38);
+    let light_glass = Theme::new(ColorMode::Light, Material::Glass, 38);
+    type DockRow<'a> = (&'a Theme, Vec<ItemView<'a>>, usize, Option<usize>, &'a str);
+    let rows: [DockRow<'_>; 5] = [
+        (&dark_glass, items(7, Some(4), None), 3, None, "DARK GLASS · 3 PINNED | 4 RUNNING · ACTIVE DOT UNDER ICON 5"),
+        (&light_solid, items(7, Some(1), None), 3, Some(5), "LIGHT SOLID · HOVER RAISES ICON 6 BY 2PX (TOOLTIP IS THE BAR TOOLTIP)"),
+        (&dark_solid, items(4, None, Some(2)), 4, None, "DARK SOLID · PINNED ONLY, NOTHING ACTIVE · ICON MISSING (PLACEHOLDER)"),
+        (&light_glass, items(3, Some(0), None), 0, None, "LIGHT GLASS · RUNNING ONLY (NO PINNED APPS, NO DIVIDER)"),
+        (&dark_glass, items(1, Some(0), None), 1, None, "DARK GLASS · ONE APP: 52 X 52"),
+    ];
+    let sheet_w = 640.0;
+    let row_h = 18.0 + DOCK_H + 26.0;
+    let sheet_h = ((44.0 + row_h * rows.len() as f32) / 4.0).ceil() * 4.0;
+    DibSurface::render_to_png(gfx.clone(), sheet_w, sheet_h, dpi, rgb(0x2A, 0x2C, 0x30), &out_path, |p| {
+        let label = rgb(0xD4, 0xD4, 0xCE);
+        let mono = dark_glass.text.widget_mono_detail;
+        let heading = |p: &Painter<'_>, text: &str, x: f32, y: f32| {
+            p.draw_text(text, Rect::new(x, y, sheet_w - 32.0, 16.0), mono, label, TextOptions { ellipsis: true, ..TextOptions::single_line() })
+        };
+        heading(p, &format!("APP DOCK · {}% ({dpi} DPI) · 52PX TALL, RADIUS 14, 32PX ICONS 6PX APART", dpi * 100 / 96), 16.0, 12.0)?;
+        for (i, (theme, views, pinned, hover, title)) in rows.iter().enumerate() {
+            let y = 44.0 + row_h * i as f32;
+            heading(p, title, 16.0, y)?;
+            let w = layout_dock(*pinned, views.len() - pinned).width;
+            p.with_offset_scale(Point::new(((sheet_w - w) / 2.0).round(), y + 18.0), 1.0, |p| {
+                paint_dock(p, theme, views, *pinned, *hover, true)
+            })?;
+        }
+        Ok(())
+    })?;
+    Ok(out_path)
+}
+
 #[test]
 fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
     let gfx = Graphics::new().expect("Graphics::new failed");
@@ -2212,6 +2263,8 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         draw_settings_gallery(&gfx, 120, "settings-125.png").expect("125% settings PNG failed");
     let launcher_100 = draw_launcher_gallery(&gfx, 96, "launcher-100.png").expect("100% launcher PNG failed");
     let launcher_125 = draw_launcher_gallery(&gfx, 120, "launcher-125.png").expect("125% launcher PNG failed");
+    let dock_100 = draw_dock_gallery(&gfx, 96, "dock-100.png").expect("100% dock PNG failed");
+    let dock_125 = draw_dock_gallery(&gfx, 120, "dock-125.png").expect("125% dock PNG failed");
     let settings_sheet_h = {
         let bytes = std::fs::read(&settings_100).expect("settings PNG must exist");
         gfx.decode_image(&bytes).expect("decode settings PNG").height
@@ -2246,6 +2299,8 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         (&settings_125, 1260u32, settings_sheet_h * 5 / 4),
         (&launcher_100, 1136u32, 684u32),
         (&launcher_125, 1420u32, 855u32),
+        (&dock_100, 640u32, 524u32),
+        (&dock_125, 800u32, 655u32),
     ] {
         let bytes = std::fs::read(path).expect("sample sheet PNG must exist");
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "valid PNG signature");

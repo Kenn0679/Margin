@@ -19,6 +19,8 @@ Approved preview: `.claude/design/margin-ink.html`. Visual reference: familiarde
 | Clock digits | inter, dot matrix | inter |
 | Desktop widgets | on, off | on |
 | Layout mode | canvas, zen_rail | canvas |
+| Dock visibility | always_show, smart_hide, auto_hide | smart_hide |
+| Dock monitor | primary, bottom_most | primary |
 
 ## Color tokens
 | Token | Dark | Light | Role |
@@ -78,9 +80,15 @@ Glass note: glass is a translucent fill without blur, at the opacities above. Re
   - Each card shows a 1px dashed accent border and a bottom-right resize handle (16px); a Done button (a 28px bar-style module) sits at the top centre of the work area.
   - Position and size snap to an 8px grid (Alt held: no snapping); cards keep a 12px margin from screen edges, the bar and the Dock. Positions saved before this rule stay until the card is moved.
   - Notes resizes freely from 240x160 to 520x440. Other cards resize in three steps, 100%, 125% and 150% of their size, scaling their content, so text never clips.
-- Settings window: pure native (Rust and Win32, no web view), an ordinary focusable window 480px wide in Ink, opened from the tray and the bar's context menu. Rows: Layout mode (Canvas / Zen Rail), Edit widgets (button), Zen Rail chips (three checkboxes), Material (glass / solid), Mode (dark / light). Controls are real Win32 controls, owner-drawn in Ink, so keyboard and screen readers work; 2px accent focus ring. Changes apply at once and are written to config.toml.
-- Dock: a floating pill centred at the bottom of the primary monitor, 8px above the screen edge (above a bottom bar), 52px tall, radius 14, 1px line border, fill follows Material and Mode. Pinned apps, a 1px divider, then running apps; 32px icons, 6px apart; a 4px accent dot under the active app. Hover: the icon rises 2px and shows its name in a tooltip. Click launches or activates; right-click pins or unpins. Alongside the Windows taskbar, never replacing it.
-  - Smart-hide: hidden while the active window overlaps the dock's area on that monitor or a fullscreen app is there; returns when uncovered, or when the pointer is pushed to the bottom edge. Slides in and out over 160ms. No window thumbnails, previews or magnification.
+- Settings window: pure native (Rust and Win32, no web view), an ordinary focusable window 480px wide in Ink, opened from the tray and the bar's context menu. Rows: Layout mode (Canvas / Zen Rail), Edit widgets (button), Zen Rail chips (three checkboxes), Material (glass / solid), Mode (dark / light), Dock visibility (always show / smart hide / auto hide), Dock monitor (primary / bottom-most). Controls are real Win32 controls, owner-drawn in Ink, so keyboard and screen readers work; 2px accent focus ring. Changes apply at once and are written to config.toml.
+- Dock: a floating pill centred at the bottom of the dock monitor's work area, 8px above it (so above the Windows taskbar or a bottom bar), 52px tall, radius 14, 1px line border, fill follows Material and Mode. Pinned apps, a 1px divider, then running apps; 32px icons, 6px apart; a 4px accent dot under the active app. Hover: the icon rises 2px and shows its name in a tooltip. Click launches or activates; right-click pins or unpins. Alongside the Windows taskbar, never replacing it. Slides in and out over 160ms. No window thumbnails, previews or magnification.
+  - Dock visibility (`dock_visibility`, default `smart_hide`):
+    - always_show: stays visible at the bottom of its monitor; normal or maximized windows do not hide it. It still hides while a true fullscreen app (video, game) is on that monitor. It renders cleanly above the bottom edge of the work area (no work-area reservation).
+    - smart_hide: hides smoothly while the active window overlaps the dock's area; returns when uncovered, or when the pointer is pushed to the bottom edge under it. Hidden while a fullscreen app is on that monitor.
+    - auto_hide: hidden unless the pointer is pushed to the bottom edge under it; hides again when the pointer leaves it. Hidden while a fullscreen app is on that monitor.
+  - Stacked monitors: when the dock's bottom edge is shared with a monitor below, smart_hide and auto_hide need about 150ms of pointer rest in the bottom trigger strip before the dock expands, so moving between the monitors never flickers it.
+  - Dock monitor (`dock_monitor`, default `primary`): primary, or bottom_most (the monitor reaching lowest on the desktop).
+  - Both are in the Settings window (Dock section) and apply at once.
 - Workspaces and system status appear in the preview as future modules; they are not part of the current scope.
 
 ## States and motion

@@ -99,7 +99,7 @@ impl Target {
     }
 
     /// Shell parsing name (icon extraction and launching).
-    fn parsing_name(&self) -> String {
+    pub(crate) fn parsing_name(&self) -> String {
         match self {
             Self::Shortcut(p) => p.to_string_lossy().into_owned(),
             Self::Store(aumid) => format!("shell:AppsFolder\\{aumid}"),
@@ -525,7 +525,10 @@ pub fn reindex_if_stale() {
 
 fn publish(entries: Vec<Arc<Entry>>, app: AppHandle) {
     *INDEX.lock().unwrap_or_else(|p| p.into_inner()) = Some((Arc::new(entries), Instant::now()));
-    let _ = app.run_on_main_thread(crate::ui::launcher_panel::index_updated);
+    let _ = app.run_on_main_thread(|| {
+        crate::ui::launcher_panel::index_updated();
+        crate::dock::index_updated();
+    });
 }
 
 fn start_menu_roots() -> Vec<PathBuf> {

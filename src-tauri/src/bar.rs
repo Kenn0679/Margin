@@ -1412,7 +1412,7 @@ fn shared_graphics() -> Option<Rc<Graphics>> {
     crate::ui::surface::shared_graphics()
 }
 
-fn show_tooltip_on_main_thread(
+pub(crate) fn show_tooltip_on_main_thread(
     owner_bar_hwnd: isize,
     pill_screen_rect: RECT,
     edge: BarEdge,
@@ -1490,7 +1490,7 @@ fn show_tooltip_on_main_thread(
     });
 }
 
-fn hide_tooltip_for_bar(owner_bar_hwnd: isize) {
+pub(crate) fn hide_tooltip_for_bar(owner_bar_hwnd: isize) {
     TOOLTIP_HOST.with(|slot| {
         if let Some(host) = slot.borrow_mut().as_mut() {
             if host.visible && (owner_bar_hwnd == 0 || host.owner_bar_hwnd == owner_bar_hwnd) {

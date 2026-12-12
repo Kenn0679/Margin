@@ -1,6 +1,6 @@
 # Margin native UI: handover report
 
-Branch `native-ui` (every surface is native since N7a; since N8b the app is a pure Rust/Win32 exe with no WebView2 or Tauri; release exe at `target/release/margin-core.exe`). Nothing is pushed or merged. No build from this branch has been started on screen yet: live swaps wait until you say `test`.
+Branch `native-ui` (every surface is native since N7a; since N8b the app is a pure Rust/Win32 exe with no WebView2 or Tauri; release exe at `target/release/margin-core.exe`). Nothing is pushed or merged. All milestones are done. No build from this branch has been started on screen yet: the whole migration is checked live in one sitting with Part 7.
 
 ## Status
 
@@ -16,7 +16,7 @@ Branch `native-ui` (every surface is native since N7a; since N8b the app is a pu
 | N8a | Layout modes, Zen Rail chips, Settings window | done |
 | N8b | Remove WebView2 and Tauri completely | done |
 | N9 | App Launcher (Alt+Space) | done |
-| N10 | Floating App Dock; `wallpaper_mode` note in config comments only | waiting |
+| N10 | Floating App Dock; `wallpaper_mode` note in config comments only | done |
 
 ## Decisions I made that you should know
 
@@ -143,6 +143,27 @@ Branch `native-ui` (every surface is native since N7a; since N8b the app is a pu
 - Checked: `cargo build --release`, `cargo test --release --workspace`, `cargo clippy --release --workspace --all-targets` (no warnings), off-screen renders `target/ui-gallery/launcher-100.png` and `launcher-125.png`. Tests cover accent folding, fuzzy ranking (prefix, word start, runs, accents, ties), frequency boost and its bound, history persistence across reloads, pruning, corrupt-file handling, non-app filtering, dedupe, the shortcut walk, key handling with IME composition, selection and scrolling, panel geometry and placement at 100% and 125%, keeping the selection across index rebuilds, and the bar button layout and hit area. Tests never read or write the real `%USERPROFILE%\.margin`.
 - Not checked live: everything in checklist item 14. The new exe has not been started.
 
+### N10 Floating App Dock
+- `src-tauri/src/dock.rs` (pure placement, hide logic and drawing, a worker thread for apps and icons, the window controller), the `[dock]` config section, two rows in Settings.
+- **Look:** the frozen design: a pill 52px tall, radius 14, 1px line border, Material and Mode fill, 8px above the bottom of the work area (so above the Windows taskbar), centred. Pinned apps, a 1px divider, then running apps that are not pinned; 32px icons 6px apart; a 4px accent dot under the active app; hover raises the icon 2px and shows the app name in the bar's tooltip. At most 24 icons (fewer on a narrow screen). Slides 160ms (instant when Windows animations are off).
+- **Click:** a running app comes to the front (restored if minimised; a second click on the active app cycles its windows). A pinned app that is not running starts through the launcher's safe launch (indexed entries only). **Right-click** pins or unpins.
+- **Pinned apps (my choice, the source was not specified):** `[dock] pinned = ["Firefox", ...]`, launcher app names, matched without case or accents. With no list, the 6 most-launched apps from the launcher history (`launcher.json`) are shown; with no history, only running apps. The first right-click writes the full list into config.toml.
+- **Running apps:** top-level taskbar windows (visible, not owned or owned-and-app-window, not tool windows, not cloaked), grouped by the same identity the bar's pill uses (AUMID or exe path). Pinned shortcuts are matched by their resolved `.lnk` target or AUMID.
+- **Visibility (`[dock] visibility`, the addendum's `dock_visibility`):** `always_show` stays up even over maximised windows; `smart_hide` (default) slides away while the active window overlaps the dock and returns when it is uncovered or the pointer touches the bottom edge under it; `auto_hide` only appears from that edge and leaves when the pointer leaves the dock. Every mode hides while a fullscreen app is on the dock's monitor (the bar's per-monitor fullscreen check). Once shown by the edge, the dock stays while the pointer is over it.
+- **Stacked monitors:** when another monitor touches the dock monitor's bottom edge, the trigger strip is 8px tall inside the bottom of the dock monitor and the pointer must rest there for 150ms; crossing to the lower monitor never opens it. A free bottom edge uses a 2px strip with no wait.
+- **Monitor (`[dock] monitor`, the addendum's `dock_monitor`):** `primary` (default) or `bottom_most` (the monitor reaching lowest; ties go to the primary, then the leftmost). It follows display and DPI changes.
+- **Settings:** a "Dock" section with Visibility (Always show / Smart hide / Auto hide) and Monitor (Primary / Bottom-most). Changes apply at once, from Settings or from a hand edit.
+- **Idle cost:** no polling while the dock is simply shown or the desktop is idle. Reactions come from the bar's existing WinEvent hooks (foreground, move/size, minimise) and a shell hook (windows created and destroyed). A 100ms cursor check runs only while the dock is hidden and could be revealed by the edge (smart_hide covered, auto_hide) or while it was revealed; 50ms only during the 150ms dwell. A low-level mouse hook was rejected: it adds input latency for every app and anti-cheat tools flag it.
+- **Desktop cards:** dropped or resized cards keep 12px clear of the dock band on its monitor in Edit Widgets mode.
+- **Deviations:**
+  - Config keys are `[dock] visibility` and `[dock] monitor` (the section already says dock), not `dock_visibility` / `dock_monitor`.
+  - `[dock] enabled = true` exists in config only. The design has no on/off option in Settings, so there is no switch there; when it is `false` the Dock rows in Settings are greyed.
+  - No work-area padding toggle for always_show: windows are not pushed up, the dock floats over the bottom of maximised windows.
+  - The 12px card clearance is a full-width band on the dock's monitor, not just the pill.
+  - Pinned matching of browser web apps (PWAs started through `chrome_proxy.exe`) and some Store apps may show the pinned icon and a separate running icon.
+- Checked: `cargo build --release`, `cargo test --release --workspace` (211 core and 6 guard tests pass), `cargo clippy --release --workspace --all-targets` with no warnings, off-screen renders `target/ui-gallery/dock-100.png` and `dock-125.png` and the Settings sheets with the new rows. Unit tests cover monitor selection (primary, bottom-most, ties), placement at 100% and 125%, the three modes with overlap and fullscreen on this or another monitor, the instant free-edge reveal, the 150ms dwell on a shared edge, staying open while hovered, layout metrics and fit, pinned source and fallback, merge order and active dot, pin edits and the taskbar-window rule.
+- Not checked live: everything in checklist item 15. The new exe has not been started.
+
 ## Part 6: resource benchmarks
 
 | Build | Private memory | Processes |
@@ -152,69 +173,73 @@ Branch `native-ui` (every surface is native since N7a; since N8b the app is a pu
 | Direct2D prototype (clock card and Island only) | 12 MB | 1 |
 | Native Margin (N8b, no Tauri) | measured during your `test` | |
 | Native Margin (N9), launcher opened once then hidden | measured during your `test` (budget: at most 40 MB above the line before) | |
+| Native Margin (N10), dock shown | measured during your `test` (expected a few MB: one surface about 1 MB at 125% and the dock's icons) | |
 
 Memory can only be measured with the app running, so native figures wait for `test`.
 
 ## Part 7: live test checklist
 
-Written for what exists now (N2 to N9); extended when later milestones land. Close games and fullscreen apps first. The running (old) Margin must be stopped and `target/release/margin-core.exe` started.
+One sitting, in this order. Close games and fullscreen apps first. Roughly 45 minutes.
 
-1. **Bar:** the clock (JetBrains Mono) at the end; the icon pill at the start. Switch between apps, including a Store app: icon, glow, red dot and a quick crossfade follow. Hover the pill for about a quarter second: "App Name · Window Title" opens below, closes at once when you leave. On the bare desktop the pill hides and hovering that spot does nothing.
-2. **Bar edges:** change `bar.edge` in config to left, right and bottom: the pill stands upright on the sides, the tooltip opens towards the screen.
-3. **Island:** idle shows the date; play music: cover, title, four bars; pause: bars still. Hover: controls open, stay open while you click previous, play and next, and across a track change. Flick the mouse to the very top edge: it still catches. Island sits at the top edge (not 38px low).
-4. **Fullscreen:** fullscreen a video: bar and Island hide; leave fullscreen: they return. Try with focus on the other monitor.
-5. **Cards:** Clock, Weather (city should already be Ho Chi Minh City), System, Batteries, Now Playing, Focus timer: compare against the design; try the buttons on Now Playing and Focus without the foreground app losing focus; Focus end sound.
-6. **Locked cards:** outside edit mode, clicking a card's background reaches the desktop icons behind it. Its buttons, and the Notes rows and field, still work.
-7. **Edge cases:** Win+D, restart Explorer, unplug or change scaling of the second monitor.
-8. **Resources:** idle CPU in Task Manager (should be about 0) and private memory. Task Manager shows one `Margin` process (plus `margin-guard`) and no `msedgewebview2.exe` children.
-9. **Notes:**
-   - Click "Add a task" and type Vietnamese with UniKey (Telex) and with the Windows Vietnamese keyboard. Press Enter: the task appears at the bottom, the field clears and keeps focus.
-   - Esc clears the field and returns focus to the app you were in. Clicking another app also ends input. The card never covers app windows, before or after typing.
-   - Select, cut, copy and paste in the field. Over 6 tasks the list scrolls with the wheel.
-   - Click a checkbox and the X on a hovered row: the foreground app keeps focus.
-   - In edit mode, move the card to the 125% monitor and back, then leave edit mode: the field stays exactly over its box and the text keeps its size.
-   - Disable and re-enable Notes in config: tasks survive.
-10. **Edit Widgets mode:**
-   - Alt+E turns it on: dashed borders, corner grips, and "Done" at the top centre of the main screen. Alt+E again, Esc or Done turns it off. Esc and Alt+E then reach other apps normally again, apart from Alt+E itself, which stays taken.
-   - Right-click the bar clock and choose "Edit widgets"; the menu closes on an outside click. The tray item's check mark follows the mode.
-   - Drag cards around: they snap to an 8px grid. Hold Alt: no snapping. Drop one past a screen edge: it lands 12-16px inside, clear of the bar and the taskbar.
-   - Drag the corner grip of the Clock, Weather or Focus card: it steps between 100%, 125% and 150%, with sharp text. Resize Notes: the field stays at the bottom and more or fewer rows show.
-   - Restart Margin: positions and sizes are kept. Check that `config.toml` has `scale` or `width`/`height` under each moved card.
-   - Resize and move a scaled card onto the 125% monitor and back: the size stays right with no blurry frame.
-   - Set `edit_hotkey = "Ctrl+Alt+W"` in config: the new hotkey works right away, and Alt+E reaches apps again.
-11. **Zen Rail:**
-   - In Settings choose Zen Rail: every card disappears, and three chips appear before the bar clock (weather, CPU · RAM, battery or plug). Values update every few seconds. Back to Canvas: the cards return where they were.
-   - Click each chip: its card opens beside the chip, inside the screen. Click the same chip, the desktop, another app, or press Esc: it closes, and Esc does not reach the app behind. Click a second chip while one card is open: only the new one is open.
-   - Move the bar to the left and right edges: chips stand upright with the icon over the value; the card opens towards the screen.
-   - Turn single chips off in Settings and turn a widget off: its chip goes. Fullscreen a video with a card open: the card closes with the bar.
-   - Right-click the bar clock in Zen Rail: "Edit widgets" is greyed and Alt+E does nothing.
-12. **Settings window:**
-   - Open it from the tray and from the bar's right-click menu; opening it again brings the same window forward. It is 480px wide (crisp at 100% and 125%), in dark or light Ink to match the mode.
-   - Without the mouse: Tab and Shift+Tab walk every control with a visible red ring (disabled ones are skipped), Space and Enter toggle, Esc closes.
-   - Each change applies at once and shows in `config.toml`: layout, chips, widgets, material, mode, bar edge, Start with Windows. Edit the file by hand while Settings is open: the window follows.
-   - Type a new Edit widgets key (e.g. `Ctrl+Alt+W`) and press Enter: it works right away. Type `E` alone: the window says it is not valid and nothing is saved. Type a Vietnamese city with UniKey and press Enter or Tab: the weather card follows.
-   - Narrator reads each control with its state (for example "Weather chip, on").
-13. **N8b, no Tauri:**
-   - **Tray:** the icon is in the notification area with the Margin icon; hover shows "Margin – glass / dark". Left click and right click both open the menu, in dark or light to match Windows. Every item works: Settings, Material, Mode, Clock digits, Desktop widgets, Widgets shown, Edit widgets, Start with Windows, Open config.toml, Open user.css, Open logs folder, Reload config. The check marks match config after each change. The menu closes on an outside click or Esc.
-   - **Explorer restart:** restart Explorer in Task Manager. The tray icon comes back, and the bar keeps its space.
-   - **Quit:** tray Quit Margin. The bar, Island, cards and tray icon all go, the taskbar space is returned, and the process is gone from Task Manager.
-   - **Hotkeys:** Alt+E (Edit widgets) and Esc while editing work as before.
-   - **Single instance:** start `margin-core.exe` a second time while it runs. Nothing new appears, and `core.log` has "second instance blocked; exiting". Also try it while an older Tauri build is running: still blocked.
-   - **Autostart:** turn on Start with Windows. The `Run` key has the quoted exe path. Sign out and back in: Margin starts once.
-   - **Crash restore:** end `margin-core.exe` in Task Manager (End task). `margin-guard` gives back the bar's space within a few seconds.
-   - **Sign out with Margin running:** sign back in. No stale reserved bar space is left.
-   - **Settings:** type a new city and click the X without pressing Enter or Tab. Reopen Settings: the city was saved. Type in a field and press Esc: nothing is saved.
-   - **Zen Rail:** with a card open, the mouse and keyboard stay smooth everywhere. Outside clicks and Esc still close the card.
-   - **Explorer:** right-click `margin-core.exe`, Properties, Details: description "Margin", version 0.1.0. The file shows the Margin icon.
-14. **N9 App Launcher:**
-   - Press Alt+Space over an app: the panel opens centred on that app's monitor at about a fifth of the height, and you can type at once. Try it on the 125% monitor: sharp text and icons, field exactly over the search band.
-   - "Indexing apps…" shows only right after start; then your Start Menu apps and Store apps (tag "Store") appear with icons. No uninstallers or help links. No duplicates (for example Calculator once).
-   - Type "tieng viet", "vscode" or "term": the expected app is first. Type with UniKey (Telex) and with the Windows Vietnamese keyboard; with the Windows IME, pressing Enter while a word is still underlined only commits the word.
-   - Up/Down, Ctrl+J/K, Ctrl+N/P and the wheel move and scroll; hovering a row selects it; Enter or a click launches it and the launched app gets focus.
-   - Esc closes and returns focus to the app you were in; clicking another app closes it; Alt+Space again closes it.
-   - Launch an app a few times, reopen with an empty field: it moves to the top. `%USERPROFILE%\.margin\launcher.json` exists and `core.log` has no app names or paths.
-   - Install or delete a Start Menu shortcut: the list follows within a few seconds.
-   - Settings: change "Launcher key" to `Ctrl+Space` and press Enter: the new key works at once, Alt+Space reaches apps again.
-   - The 28px search button sits first on the bar (also on left/right bars) and opens the launcher. The tray's "App launcher" item opens it too.
-   - Start a game in exclusive fullscreen and press Alt+Space: nothing opens.
-   - The panel and its field are not in Alt+Tab or the taskbar. Memory: see Part 5.
+### Swap in
+1. Note the old build's numbers first (see "Measuring" below) if you want a before/after.
+2. Tray icon, **Quit Margin**. Check Task Manager: no `margin-core.exe` left.
+3. Copy `target/release/margin-core.exe` and `target/release/margin-guard.exe` together to where you run Margin from (or run them from `target/release`). Keep them in the same folder. Start `margin-core.exe`.
+4. If autostart was on, Settings "Start with Windows" off and on again so the `Run` key points at the new path.
+
+### Roll back
+Tray **Quit Margin**, then start the previous exe (for example `target/release/margin-core.main-build.exe`, which this work never touched). `notes.json` and `launcher.json` are untouched by the old build. `config.toml` is read strictly: if the new build wrote a key the old build does not know (for example `[dock]`, `[launcher]` or the layout and Zen Rail settings, written when you change them or pin an app), the old build will not accept the file. Copy `config.toml` aside before the swap and put it back when rolling back.
+
+### Measuring
+- **RAM:** Task Manager, Details tab, right-click a column header, Select columns, add "Memory (private working set)". Read `margin-core.exe` 30 seconds after start and again after each step below that opens something. Or in PowerShell: `Get-Process margin-core | Select-Object Name, Id, @{n='PrivateMB';e={[math]::Round($_.PrivateMemorySize64/1MB,1)}}, @{n='WorkingSetMB';e={[math]::Round($_.WorkingSet64/1MB,1)}}`.
+- **Processes:** `Get-Process margin-core, margin-guard, msedgewebview2 -ErrorAction SilentlyContinue | Group-Object Name | Select Name, Count`. Expected: one `margin-core`, one `margin-guard`, no `msedgewebview2` started by Margin.
+- **CPU:** Task Manager, Details, the CPU column for `margin-core.exe` with the desktop idle for a minute: should read 0 almost all the time. For a number: `$p=Get-Process margin-core; $a=$p.TotalProcessorTime; Start-Sleep 60; $p.Refresh(); ($p.TotalProcessorTime-$a).TotalMilliseconds/600` gives the average CPU percent of one core over that minute (expect well under 0.1). Repeat once with an app maximised and the dock hidden in smart_hide (the 100ms pointer check runs then).
+- Write the figures into Part 6.
+
+### Checks
+1. **Start and resources:** one `margin-core` and one `margin-guard`, no web view processes; idle CPU about 0; note private memory (Part 6). Explorer, `margin-core.exe` Properties, Details: description "Margin", version 0.1.0, Margin icon.
+2. **Single instance:** start `margin-core.exe` again: nothing new appears, `core.log` has "second instance blocked; exiting".
+3. **Tray:** the icon has the Margin icon; hover shows "Margin – glass / dark". Left and right click open the menu in Windows' dark or light. Every item works and its check mark follows config: Settings, App launcher, Material, Mode, Clock digits, Desktop widgets, Widgets shown, Edit widgets, Start with Windows, Open config.toml, Open user.css, Open logs folder, Reload config. Outside click or Esc closes it.
+4. **Bar:** clock (JetBrains Mono) at the end; the 28px search button then the icon pill at the start. Switch between apps, including a Store app: icon, glow, red dot and a quick crossfade follow. Hover the pill about a quarter second: "App Name · Window Title" opens below and closes when you leave. On the bare desktop the pill hides and hovering that spot does nothing.
+5. **Island:** idle shows the date; play music: cover, title, four bars; pause: bars still. Hover: controls open and stay open while you click previous, play and next, also across a track change. Flick the mouse to the very top edge: it still catches. It sits at the top edge.
+6. **Cards:** Clock, Weather (Ho Chi Minh City), System, Batteries, Now Playing, Focus timer against the design. Buttons on Now Playing and Focus work without the foreground app losing focus; Focus end sound. Outside edit mode a click on a card's background reaches the desktop icons behind it.
+7. **Notes:**
+   - "Add a task", type Vietnamese with UniKey (Telex) and the Windows Vietnamese keyboard, Enter: the task appears at the bottom, the field clears and keeps focus.
+   - Esc clears and returns focus to your app; clicking another app also ends input. The card never covers app windows.
+   - Select, cut, copy, paste. Over 6 tasks the list scrolls with the wheel. Checkbox and the X on a hovered row: the foreground app keeps focus.
+8. **Edit Widgets mode:**
+   - Alt+E on: dashed borders, corner grips, "Done" at the top centre of the main screen. Alt+E, Esc or Done off; Esc then reaches apps again. Right-click the bar clock, "Edit widgets" works too; the tray check follows.
+   - Drag cards: 8px snapping, Alt for none. Drop one past a screen edge: it lands 12-16px inside, clear of the bar, the taskbar and the dock band.
+   - Corner grip of Clock, Weather or Focus: 100%, 125%, 150% with sharp text. Resize Notes: the field stays at the bottom.
+   - Move a card (Notes too) to the 125% monitor and back: sizes stay right, no blur, the Notes field stays over its box.
+9. **Zen Rail:**
+   - Settings, Zen Rail: cards go, three chips appear before the clock (weather, CPU · RAM, battery or plug). Back to Canvas: cards return where they were.
+   - Click a chip: its card opens beside it. The same chip, the desktop, another app or Esc closes it (Esc does not reach the app). A second chip swaps cards. The mouse and keyboard stay smooth with a card open.
+   - Right-click the clock: "Edit widgets" greyed, Alt+E does nothing.
+10. **Settings window:**
+    - Opens from the tray and the bar menu; again brings the same window forward. 480px wide, crisp at 100% and 125%, Ink dark or light.
+    - Tab and Shift+Tab walk every control with a red ring (disabled ones skipped), Space and Enter toggle, Esc closes. Narrator reads each control with its state (for example "Dock visibility: Smart hide, selected").
+    - Each change applies at once and shows in `config.toml`. Edit the file by hand while Settings is open: the window follows.
+    - Edit widgets key `Ctrl+Alt+W` + Enter: works at once, Alt+E reaches apps again. `E` alone: refused, nothing saved. City in Vietnamese with UniKey: the weather card follows. Type a city and click X without Enter: saved; type and Esc: not saved.
+11. **App Launcher:**
+    - Alt+Space over an app: the panel opens centred on that app's monitor, you can type at once; sharp on the 125% monitor, field exactly over the band.
+    - Start Menu and Store apps (tag "Store") with icons, no uninstallers, no duplicates. "tieng viet", "vscode", "term" find the expected app; UniKey and the Windows IME work (Enter while a word is underlined only commits it).
+    - Up/Down, Ctrl+J/K, Ctrl+N/P, wheel, hover; Enter or click launches with focus. Esc, clicking elsewhere or Alt+Space again closes and returns focus.
+    - Apps launched a few times rise to the top of the empty list. A new or deleted Start Menu shortcut shows up within seconds. The search button and the tray item open it. Not in Alt+Tab or the taskbar.
+    - Note memory after opening and closing it once (budget 40 MB).
+12. **Bar edges:** set the bar edge to left, right and bottom in Settings: the pill and chips stand upright on the sides, tooltips and chip cards open towards the screen. Back to top.
+13. **Fullscreen:** fullscreen a video on each monitor: bar, Island, any open chip card and the dock (if on that monitor) hide; leave fullscreen: they return. Start a game in exclusive fullscreen and press Alt+Space: nothing opens.
+14. **System events:** Win+D. Restart Explorer in Task Manager: the tray icon returns, the bar keeps its space, the dock comes back on its monitor. Change the scaling of the second monitor, unplug it and plug it back.
+15. **Dock** (stacked monitors, secondary below the primary):
+    - Default (smart hide, primary): the pill sits centred 8px above the taskbar on the primary monitor with pinned apps (your 6 most-launched if `[dock] pinned` is not set), a divider and running apps; a red dot under the active app. Sharp at 100% and 125%. Hover: the icon rises 2px, the name shows above it.
+    - Click a running app: it comes forward (restored if minimised); click the active app with two windows: it cycles them. Click a pinned app that is not running: it starts. Right-click an app: it pins or unpins and `config.toml` gets `[dock] pinned`. Open and close an app: its icon appears and goes within a moment.
+    - Smart hide: maximise a window on the primary: the dock slides away (160ms); restore or move the window off it: it slides back. With a maximised window, move the pointer slowly down from the primary into the secondary: the dock must not flicker. Rest the pointer at the bottom of the primary for a moment (about 150ms): it appears, stays while you are over it, and leaves when you move away.
+    - Settings, Auto hide: hidden over the desktop too, appears only from the bottom edge rest. Always show: stays over maximised windows (it does not push them up), hides only in fullscreen.
+    - Settings, Monitor, Bottom-most: the dock moves to the secondary. Its bottom edge is free, so touching the very bottom reveals it at once in smart and auto hide. Back to Primary.
+    - Fullscreen a video on the dock's monitor: it hides in every mode; fullscreen on the other monitor: it stays.
+    - Turn Windows animations off (Settings, Accessibility, Visual effects): the dock shows and hides without sliding.
+    - Not in Alt+Tab or the taskbar; never takes focus from your app.
+    - CPU: with an app maximised in smart hide, `margin-core` stays near 0 (see Measuring).
+16. **Autostart:** Start with Windows on: the `Run` key holds the quoted exe path. Sign out and in: Margin starts once, no stale bar space.
+17. **Crash restore:** End task on `margin-core.exe`: `margin-guard` gives back the bar's space within a few seconds. Start Margin again.
+18. **Quit:** tray Quit Margin: bar, Island, cards, dock and tray icon go, the taskbar space returns, no process left. Take the final memory figure before this step.
