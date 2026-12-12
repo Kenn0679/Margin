@@ -1,5 +1,5 @@
 //! Native Direct2D + DirectWrite desktop widget cards (Clock, Now Playing, System, Batteries,
-//! Focus timer, Weather).
+//! Focus timer, Weather, Notes).
 //!
 //! All live `LayeredWindow` instances live strictly on the main UI thread (`thread_local!`),
 //! so no cross-thread mutex is ever held across Win32 calls or main-thread dispatches.
@@ -30,6 +30,11 @@ use crate::island::{
     next_progress_tick_delay_ms, reduce_hover_control, reduce_media_payload, IslandControllerState,
 };
 use crate::logger;
+use crate::notes::NotesPayload;
+use crate::ui::notes_card::{
+    decode_notes_hit, paint_notes_card, populate_notes_hits, scroll_after_wheel, FieldShared,
+    NotesCardState, NotesFieldHost, NotesHit, NOTES_FIELD_TIMER_ID,
+};
 use crate::media::{MediaAction, MediaControls, MediaPayload, NativeMediaSnapshot, PlaybackState};
 use crate::pomodoro::{PomodoroAction, PomodoroPayload, PomodoroStatus};
 use crate::system_stats::SystemStatsPayload;
@@ -1521,6 +1526,7 @@ enum NativeWidgetContent {
     Batteries(BatteriesPayload),
     Pomodoro(PomodoroPayload),
     Weather(WeatherPayload),
+    Notes(Box<NotesCardState>),
 }
 
 impl NativeWidgetContent {
@@ -1532,6 +1538,7 @@ impl NativeWidgetContent {
             Self::Batteries(p) => batteries_card_height(p.devices.len()),
             Self::Pomodoro(_) => pomodoro_card_height(),
             Self::Weather(p) => weather_card_height(p),
+            Self::Notes(n) => n.logical_height(),
         };
         Size::new(CARD_WIDTH, h)
     }
@@ -1571,6 +1578,17 @@ fn is_button_hit(hit_id: u32) -> bool {
 }
 
 impl NativeWidgetState {
+    /// The Notes field popup and where it belongs (card DIPs, shown?), cloned out so callers can
+    /// move it after dropping every `RefCell` borrow.
+    fn notes_field(&self) -> Option<(Rc<FieldShared>, Rect, bool)> {
+        let NativeWidgetContent::Notes(ref notes) = self.content else {
+            return None;
+        };
+        let field = notes.field.as_ref()?;
+        let (rect, show) = notes.field_placement();
+        Some((field.shared.clone(), rect, show))
+    }
+
     fn hovered_media_button(&self) -> Option<MediaAction> {
         match self.hovered_hit {
             Some(HIT_MEDIA_PREV) => Some(MediaAction::Previous),
@@ -1730,6 +1748,12 @@ struct NativeWidgetHandler {
     state: Rc<RefCell<NativeWidgetState>>,
 }
 
+enum NotesClick {
+    Toggle(String),
+    Remove(String),
+    Field(Rc<FieldShared>, Rect),
+}
+
 impl WindowHandler for NativeWidgetHandler {
     fn paint(
         &mut self,
@@ -1817,6 +1841,18 @@ impl WindowHandler for NativeWidgetHandler {
                     );
                 }
             }
+            NativeWidgetContent::Notes(notes) => {
+                paint_notes_card(painter, &st.theme, Point::default(), &notes.view(st.hovered_hit))?;
+                populate_notes_hits(
+                    hits,
+                    Point::default(),
+                    &notes.payload,
+                    notes.scroll,
+                    notes.hint().is_some(),
+                    st.locked,
+                    HIT_WIDGET_CARD,
+                );
+            }
         }
         Ok(())
     }
@@ -1826,10 +1862,15 @@ impl WindowHandler for NativeWidgetHandler {
         let mut pomodoro_action_to_send: Option<PomodoroAction> = None;
         let mut start_drag: Option<(WidgetId, f64, f64)> = None;
         let mut step_drag_widget: Option<WidgetId> = None;
+        let mut notes_action: Option<NotesClick> = None;
 
         match event {
             PointerEvent::HoverEnter { id: hit_id, .. } => {
-                if is_button_hit(hit_id) {
+                let notes_row = matches!(
+                    decode_notes_hit(hit_id),
+                    Some(NotesHit::Toggle(_) | NotesHit::Remove(_))
+                ) && self.state.borrow().id == WidgetId::Notes;
+                if is_button_hit(hit_id) || notes_row {
                     let mut st = self.state.borrow_mut();
                     if st.hovered_hit != Some(hit_id) {
                         st.hovered_hit = Some(hit_id);
@@ -1857,6 +1898,20 @@ impl WindowHandler for NativeWidgetHandler {
                 let st = self.state.borrow();
                 if st.drag_timer_armed {
                     step_drag_widget = Some(st.id);
+                }
+            }
+            PointerEvent::Click { id: hit_id, .. } if self.state.borrow().id == WidgetId::Notes => {
+                let st = self.state.borrow();
+                if let NativeWidgetContent::Notes(ref notes) = st.content {
+                    let item_id = |i: usize| notes.payload.items.get(i).map(|it| it.id.clone());
+                    notes_action = match decode_notes_hit(hit_id) {
+                        Some(NotesHit::Toggle(i)) => item_id(i).map(NotesClick::Toggle),
+                        Some(NotesHit::Remove(i)) => item_id(i).map(NotesClick::Remove),
+                        Some(NotesHit::Field) => st
+                            .notes_field()
+                            .map(|(field, rect, _)| NotesClick::Field(field, rect)),
+                        None => None,
+                    };
                 }
             }
             PointerEvent::Click { id: hit_id, .. } => {
@@ -1925,6 +1980,37 @@ impl WindowHandler for NativeWidgetHandler {
         if let Some(action) = pomodoro_action_to_send {
             crate::pomodoro::handle_action(action);
         }
+        match notes_action {
+            // Store errors are already logged by `crate::notes` (without the note text).
+            Some(NotesClick::Toggle(id)) => {
+                let _ = crate::notes::toggle_item(id);
+            }
+            Some(NotesClick::Remove(id)) => {
+                let _ = crate::notes::remove_item(id);
+            }
+            Some(NotesClick::Field(field, rect)) => {
+                field.place_over_card(rect, true);
+                field.begin_input();
+            }
+            None => {}
+        }
+    }
+
+    fn on_wheel(&mut self, delta: i32, _hit: u32, ctx: &mut WindowCtx<'_>) {
+        let mut st = self.state.borrow_mut();
+        let paused = st.paused_for_fullscreen;
+        let NativeWidgetContent::Notes(ref mut notes) = st.content else {
+            return;
+        };
+        let next = scroll_after_wheel(notes.scroll, delta, notes.payload.items.len());
+        if (next - notes.scroll).abs() > 0.01 {
+            notes.scroll = next;
+            if paused {
+                st.dirty_while_paused = true;
+            } else {
+                ctx.request_redraw();
+            }
+        }
     }
 
     fn on_capture_changed(&mut self, ctx: &mut WindowCtx<'_>) {
@@ -1947,6 +2033,34 @@ impl WindowHandler for NativeWidgetHandler {
     }
 
     fn on_timer(&mut self, timer_id: usize, ctx: &mut WindowCtx<'_>) {
+        if timer_id == NOTES_FIELD_TIMER_ID {
+            // The field popup changed focus, emptiness or hint: repaint, resize for the hint line
+            // and show/hide/re-pin the popup.
+            unsafe {
+                let _ = KillTimer(ctx.hwnd, NOTES_FIELD_TIMER_ID);
+            }
+            let (height_change, field) = {
+                let st = self.state.borrow();
+                let h = st.content.logical_size().height;
+                let change = ((h - ctx.logical_size.height).abs() > 0.01).then_some(h);
+                (change, st.notes_field())
+            };
+            if let Some(h) = height_change {
+                widgets::update_widget_layout(
+                    WidgetId::Notes,
+                    CARD_WIDTH as f64,
+                    h as f64,
+                    CARD_RADIUS as f64,
+                    true,
+                );
+            } else {
+                ctx.request_redraw();
+            }
+            if let Some((field, rect, show)) = field {
+                field.place_over_card(rect, show);
+            }
+            return;
+        }
         if timer_id == CLOCK_MINUTE_TIMER_ID {
             let mut st = self.state.borrow_mut();
             if st.paused_for_fullscreen {
@@ -2066,6 +2180,7 @@ impl WindowHandler for NativeWidgetHandler {
             let _ = KillTimer(hwnd, NATIVE_DRAG_TIMER_ID);
             let _ = KillTimer(hwnd, NOW_PLAYING_GRACE_TIMER_ID);
             let _ = KillTimer(hwnd, NOW_PLAYING_PROGRESS_TIMER_ID);
+            let _ = KillTimer(hwnd, NOTES_FIELD_TIMER_ID);
         }
         let id = {
             let mut st = self.state.borrow_mut();
@@ -2201,7 +2316,9 @@ fn initial_content_for(id: WidgetId) -> NativeWidgetContent {
         WidgetId::Batteries => NativeWidgetContent::Batteries(crate::batteries::current_payload()),
         WidgetId::Pomodoro => NativeWidgetContent::Pomodoro(crate::pomodoro::current_payload()),
         WidgetId::Weather => NativeWidgetContent::Weather(crate::weather::current_payload()),
-        WidgetId::Notes => unreachable!("non-native widget id passed to native widget host"),
+        WidgetId::Notes => {
+            NativeWidgetContent::Notes(Box::new(NotesCardState::new(crate::notes::current_payload())))
+        }
     }
 }
 
@@ -2221,7 +2338,7 @@ pub fn create_native_widget_on_main_thread(
     cfg: &MarginConfig,
     paused_for_fullscreen: bool,
 ) -> Option<(HWND, isize, f64, f64, bool)> {
-    debug_assert!(id.is_native());
+    let theme = Theme::from_config(cfg);
     let gfx = shared_graphics()?;
 
     // Destroy any stale native instance for this widget outside the borrow.
@@ -2230,7 +2347,6 @@ pub fn create_native_widget_on_main_thread(
     let content = initial_content_for(id);
     let logical_size = content.logical_size();
     let initial_visible = content.is_visible();
-    let theme = Theme::from_config(cfg);
 
     let state = Rc::new(RefCell::new(NativeWidgetState {
         id,
@@ -2284,6 +2400,20 @@ pub fn create_native_widget_on_main_thread(
         WidgetId::NowPlaying => {
             let now_ms = monotonic_now_ms();
             state.borrow_mut().sync_now_playing_timers(hwnd, now_ms);
+        }
+        WidgetId::Notes => {
+            let field = NotesFieldHost::create(
+                hwnd,
+                &theme,
+                dpi,
+                Box::new(|text| crate::notes::add_item(text).map(|_| ())),
+            );
+            if field.is_none() {
+                logger::warn("ui::widgets: Notes field could not be created; the card is read-only");
+            }
+            if let NativeWidgetContent::Notes(ref mut notes) = state.borrow_mut().content {
+                notes.field = field;
+            }
         }
         _ => {}
     }
@@ -2347,10 +2477,10 @@ pub fn sync_native_widget_bounds_on_main_thread(
     show: bool,
     force_redraw: bool,
 ) -> bool {
-    NATIVE_WIDGETS.with(|slot| {
+    let (synced, field) = NATIVE_WIDGETS.with(|slot| {
         let map = slot.borrow();
         let Some(handle) = map.get(&id) else {
-            return false;
+            return (false, None);
         };
         let pos = POINT {
             x: rect.left,
@@ -2371,8 +2501,14 @@ pub fn sync_native_widget_bounds_on_main_thread(
                 );
             }
         }
-        true
-    })
+        let field = handle.state.borrow().notes_field();
+        (true, field)
+    });
+    // The Notes field popup follows the card on move, resize, DPI change and show.
+    if let Some((field, rect, show)) = field {
+        field.place_over_card(rect, show);
+    }
+    synced
 }
 
 /// Arms or disarms the 10ms drag timer strictly while a native widget is being dragged.
@@ -2415,6 +2551,13 @@ pub fn apply_config(payload: &ConfigPayload) {
                 let mut st = handle.state.borrow_mut();
                 let changed = st.theme != theme || st.locked != locked;
                 if changed {
+                    if st.theme != theme {
+                        if let NativeWidgetContent::Notes(ref notes) = st.content {
+                            if let Some(field) = notes.field.as_ref() {
+                                field.shared.set_theme(&theme);
+                            }
+                        }
+                    }
                     st.theme = theme;
                     st.locked = locked;
                     if !st.content.is_visible() {
@@ -2690,6 +2833,53 @@ pub fn notify_weather_updated(app: &AppHandle, payload: WeatherPayload) {
                 CARD_RADIUS as f64,
                 true,
             );
+        }
+    });
+}
+
+/// Pushes an updated notes list to the live native Notes card on the main UI thread, resizing
+/// the card when its row count (up to 6 visible rows) changes.
+pub fn notify_notes_updated(app: &AppHandle, payload: NotesPayload) {
+    let _ = app.run_on_main_thread(move || {
+        let (height_change, field) = NATIVE_WIDGETS
+            .with(|slot| {
+                let map = slot.borrow();
+                let handle = map.get(&WidgetId::Notes)?;
+                let (needs_redraw, height_change, field) = {
+                    let mut st = handle.state.borrow_mut();
+                    let prev_h = st.content.logical_size().height;
+                    let NativeWidgetContent::Notes(ref mut notes) = st.content else {
+                        return None;
+                    };
+                    notes.set_payload(payload);
+                    let next_h = st.content.logical_size().height;
+                    let h = ((prev_h - next_h).abs() > 0.01).then_some(next_h);
+                    st.hovered_hit = None;
+                    let redraw = if st.paused_for_fullscreen {
+                        st.dirty_while_paused = true;
+                        false
+                    } else {
+                        true
+                    };
+                    (redraw, h, st.notes_field())
+                };
+                if needs_redraw && height_change.is_none() {
+                    handle.window.request_redraw();
+                }
+                Some((height_change, field))
+            })
+            .unwrap_or((None, None));
+
+        if let Some(h) = height_change {
+            widgets::update_widget_layout(
+                WidgetId::Notes,
+                CARD_WIDTH as f64,
+                h as f64,
+                CARD_RADIUS as f64,
+                true,
+            );
+        } else if let Some((field, rect, show)) = field {
+            field.place_over_card(rect, show);
         }
     });
 }

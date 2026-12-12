@@ -18,6 +18,8 @@ use crate::island::{
     idle_media_payload, paint_island_scene, IslandPaintInput, IslandViewKind, IslandViewState,
     PillGeometry,
 };
+use crate::notes::{NoteItem, NotesPayload, MAX_NOTES_ITEMS, MAX_NOTE_TEXT_CHARS};
+use crate::ui::notes_card::{notes_card_height, paint_notes_card, NotesCardView, NotesHint, NotesHit};
 use crate::media::{MediaAction, MediaControls, MediaPayload, PlaybackState};
 use crate::pomodoro::{PomodoroPayload, PomodoroPhase, PomodoroStatus};
 use crate::system_stats::SystemStatsPayload;
@@ -1726,6 +1728,132 @@ fn draw_widgets2_states_gallery(
     Ok(out_path)
 }
 
+fn gallery_notes(items: &[(&str, bool)], available: bool, max_items: usize) -> NotesPayload {
+    let items: Vec<NoteItem> = items
+        .iter()
+        .enumerate()
+        .map(|(i, (text, done))| NoteItem {
+            id: format!("n{i}"),
+            text: (*text).to_string(),
+            done: *done,
+        })
+        .collect();
+    NotesPayload {
+        available,
+        open_count: items.iter().filter(|i| !i.done).count(),
+        items,
+        max_items,
+        max_text_chars: MAX_NOTE_TEXT_CHARS,
+    }
+}
+
+/// Notes card states: empty, few rows with done rows and a hovered remove button, a scrolled
+/// list past 6 rows, the focused field with a save hint, the limit placeholder and unavailable.
+fn draw_notes_states_gallery(
+    gfx: &std::rc::Rc<Graphics>,
+    dpi: u32,
+    filename: &str,
+) -> Result<PathBuf> {
+    let out_path = gallery_dir().join(filename);
+    let dark_glass = Theme::new(ColorMode::Dark, Material::Glass, 38);
+    let light_solid = Theme::new(ColorMode::Light, Material::Solid, 38);
+
+    let empty = gallery_notes(&[], true, MAX_NOTES_ITEMS);
+    let few = gallery_notes(
+        &[
+            ("Mua cà phê sữa đá", false),
+            ("Gửi báo cáo tuần cho anh Tuấn", true),
+            ("<img src=x onerror=alert(1)> stays plain text", false),
+        ],
+        true,
+        MAX_NOTES_ITEMS,
+    );
+    let many_texts = [
+        ("Đặt vé tàu Hà Nội – Huế", true),
+        ("Trả tiền điện tháng 12", true),
+        ("Gọi thợ sửa máy lạnh", false),
+        ("Đọc xong chương 4", false),
+        ("Review PR native Notes card", false),
+        ("Mua quà sinh nhật cho mẹ, nhớ gói giấy màu đỏ và viết thiệp thật dài", false),
+        ("Dọn dẹp thư mục Downloads", true),
+        ("Đi chợ: rau muống, cá, trứng", false),
+        ("Lên lịch họp nhóm thứ Hai", false),
+    ];
+    let many = gallery_notes(&many_texts, true, MAX_NOTES_ITEMS);
+    let focused = gallery_notes(&[("Học từ vựng tiếng Anh", false), ("Chạy bộ 5 km", true)], true, MAX_NOTES_ITEMS);
+    let at_limit = gallery_notes(&[("Một", false), ("Hai", true), ("Ba", false)], true, 3);
+    let unavailable = gallery_notes(&[], false, MAX_NOTES_ITEMS);
+
+    let view = |payload, scroll, hovered, field_focused, field_empty, hint| NotesCardView {
+        payload,
+        scroll,
+        hovered,
+        field_focused,
+        field_empty,
+        hint,
+    };
+    let left = [
+        ("EMPTY", view(&empty, 0.0, None, false, true, None)),
+        ("FEW ROWS · DONE · HOVER REMOVE", view(&few, 0.0, Some(NotesHit::Remove(2)), false, true, None)),
+        ("9 ROWS · SCROLLED 40PX", view(&many, 40.0, Some(NotesHit::Toggle(4)), false, true, None)),
+    ];
+    let right = [
+        ("FIELD FOCUSED · SAVE HINT", view(&focused, 0.0, None, true, true, Some(NotesHint::SaveFailed))),
+        ("AT LIMIT (3) · HOVER ROW", view(&at_limit, 0.0, Some(NotesHit::Toggle(1)), false, true, None)),
+        ("UNAVAILABLE", view(&unavailable, 0.0, None, false, true, None)),
+    ];
+    let column_h = |col: &[(&str, NotesCardView<'_>)]| -> f32 {
+        col.iter()
+            .map(|(_, v)| 18.0 + notes_card_height(v.payload, v.hint.is_some()) + 12.0)
+            .sum::<f32>()
+    };
+    let sheet_w = 736.0;
+    let sheet_h = 36.0 + 12.0 + column_h(&left).max(column_h(&right)) + 16.0;
+    // 125% PNG height must be a whole pixel count.
+    let sheet_h = (sheet_h / 4.0).ceil() * 4.0;
+
+    DibSurface::render_to_png(
+        gfx.clone(),
+        sheet_w,
+        sheet_h,
+        dpi,
+        rgb(0x1E, 0x20, 0x24),
+        &out_path,
+        |p| {
+            let label_style = dark_glass.text.widget_mono_detail;
+            let dark_label = rgb(0xD4, 0xD4, 0xCE);
+            let light_label = rgb(0x2B, 0x2B, 0x29);
+            p.draw_text(
+                &format!("NATIVE NOTES CARD GALLERY · {}% ({dpi} DPI)", dpi * 100 / 96),
+                Rect::new(16.0, 12.0, 704.0, 18.0),
+                label_style,
+                dark_label,
+                TextOptions::default(),
+            )?;
+            for (x, theme, bg, label_color, col) in [
+                (16.0f32, &dark_glass, rgb(0x2A, 0x2C, 0x30), dark_label, &left),
+                (376.0f32, &light_solid, rgb(0xCE, 0xD1, 0xD6), light_label, &right),
+            ] {
+                p.fill_rounded_rect(Rect::new(x, 36.0, 344.0, sheet_h - 52.0), 12.0, bg)?;
+                let mut y = 44.0;
+                for (heading, v) in col.iter() {
+                    p.draw_text(
+                        heading,
+                        Rect::new(x + 12.0, y, 320.0, 16.0),
+                        label_style,
+                        label_color,
+                        TextOptions::default(),
+                    )?;
+                    y += 18.0;
+                    y += paint_notes_card(p, theme, Point::new(x + 12.0, y), v)?.height + 12.0;
+                }
+            }
+            Ok(())
+        },
+    )?;
+    Ok(out_path)
+}
+
 #[test]
 fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
     let gfx = Graphics::new().expect("Graphics::new failed");
@@ -1749,6 +1877,14 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         .expect("100% widgets2 PNG failed");
     let widgets2_125 = draw_widgets2_states_gallery(&gfx, 120, "widgets2-states-125.png")
         .expect("125% widgets2 PNG failed");
+    let notes_100 =
+        draw_notes_states_gallery(&gfx, 96, "notes-states-100.png").expect("100% notes PNG failed");
+    let notes_125 =
+        draw_notes_states_gallery(&gfx, 120, "notes-states-125.png").expect("125% notes PNG failed");
+    let notes_sheet_h = {
+        let bytes = std::fs::read(&notes_100).expect("notes PNG must exist");
+        gfx.decode_image(&bytes).expect("decode notes PNG").height
+    };
 
     for (path, expected_w, expected_h) in [
         (&png_100, 800u32, 1096u32),
@@ -1761,6 +1897,8 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         (&widgets_125, 1335u32, 1343u32),
         (&widgets2_100, 736u32, 872u32),
         (&widgets2_125, 920u32, 1090u32),
+        (&notes_100, 736u32, notes_sheet_h),
+        (&notes_125, 920u32, notes_sheet_h * 5 / 4),
     ] {
         let bytes = std::fs::read(path).expect("sample sheet PNG must exist");
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "valid PNG signature");

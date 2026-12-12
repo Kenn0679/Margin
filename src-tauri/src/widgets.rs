@@ -14,13 +14,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, KillTimer,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_HWNDPARENT,
+    FindWindowExW, FindWindowW, GetCursorPos, GetSystemMetrics, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, KillTimer,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_HWNDPARENT,
     GWL_EXSTYLE, GW_OWNER, HWND_BOTTOM, MA_NOACTIVATE, PBT_APMRESUMEAUTOMATIC,
     PBT_APMRESUMESUSPEND, SET_WINDOW_POS_FLAGS, SM_SWAPBUTTON, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WA_INACTIVE, WINDOWPOS,
-    WM_ACTIVATE, WM_DPICHANGED, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_POWERBROADCAST, WM_TIMER,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WINDOWPOS,
+    WM_DPICHANGED, WM_NCDESTROY, WM_POWERBROADCAST, WM_TIMER,
     WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
@@ -89,19 +89,12 @@ impl WidgetId {
         WidgetId::Weather,
     ];
 
-    pub const NATIVE_ALL: [WidgetId; 6] = [
-        WidgetId::Clock,
-        WidgetId::NowPlaying,
-        WidgetId::System,
-        WidgetId::Batteries,
-        WidgetId::Pomodoro,
-        WidgetId::Weather,
-    ];
+    pub const NATIVE_ALL: [WidgetId; 7] = Self::ALL;
 
     /// Returns `true` for widgets hosted in native Direct2D layered windows (`src-tauri/src/ui/`).
-    /// Only Notes remains WebView2 until N7.
+    /// Every widget is native since N7a; the WebView2 host branches stay until N8b removes them.
     pub const fn is_native(self) -> bool {
-        !matches!(self, Self::Notes)
+        true
     }
 
     pub const fn key(self) -> &'static str {
@@ -1242,7 +1235,6 @@ struct WidgetsManagerState {
     instances: BTreeMap<WidgetId, WidgetInstance>,
     hwnd_to_id: HashMap<isize, WidgetId>,
     active_drag: Option<ActiveDrag>,
-    notes_prev_foreground: Option<isize>,
 }
 
 impl WidgetsManagerState {
@@ -1255,7 +1247,6 @@ impl WidgetsManagerState {
             instances,
             hwnd_to_id: HashMap::new(),
             active_drag: None,
-            notes_prev_foreground: None,
         }
     }
 
@@ -1290,11 +1281,6 @@ static LOCKED: AtomicBool = AtomicBool::new(false);
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static INITIAL_TRIGGERED: AtomicBool = AtomicBool::new(false);
 static LABEL_SEQ: AtomicU64 = AtomicU64::new(0);
-static NOTES_ALLOW_ACTIVATE: AtomicBool = AtomicBool::new(false);
-
-fn widget_allows_activate(id: WidgetId) -> bool {
-    id == WidgetId::Notes && NOTES_ALLOW_ACTIVATE.load(Ordering::SeqCst)
-}
 
 pub fn is_widget_active(id: WidgetId) -> bool {
     (ACTIVE_MASK.load(Ordering::SeqCst) & id.bit()) != 0
@@ -1564,9 +1550,6 @@ pub fn apply_config(cfg: &WidgetsConfig) {
         if (next_mask & WidgetId::Weather.bit()) == 0 {
             crate::weather::set_active(false);
         }
-        if (next_mask & WidgetId::Notes.bit()) == 0 && NOTES_ALLOW_ACTIVATE.load(Ordering::SeqCst) {
-            end_notes_input(false);
-        }
         send_cmd(WidgetCmd::SetActiveMask(next_mask));
         if next_mask != 0 && (positions_changed || drag_conflict_reason.is_some()) {
             send_cmd(WidgetCmd::Reposition {
@@ -1595,11 +1578,9 @@ pub fn trigger_initial_create() {
 
 pub fn shutdown() {
     SHUTTING_DOWN.store(true, Ordering::SeqCst);
-    NOTES_ALLOW_ACTIVATE.store(false, Ordering::SeqCst);
     {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         guard.active_drag = None;
-        guard.notes_prev_foreground = None;
     }
     crate::system_stats::set_active(false);
     crate::batteries::set_active(false);
@@ -1618,20 +1599,6 @@ pub fn window_labels_with_keys() -> Vec<(&'static str, String)> {
         .iter()
         .filter(|(&id, inst)| (mask & id.bit()) != 0 && inst.hwnd != 0)
         .filter_map(|(&id, inst)| inst.label.clone().map(|label| (id.key(), label)))
-        .collect()
-}
-
-pub fn window_labels_for(id: WidgetId) -> Vec<String> {
-    if !is_widget_active(id) {
-        return Vec::new();
-    }
-    let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-    guard
-        .instances
-        .get(&id)
-        .filter(|inst| inst.hwnd != 0)
-        .and_then(|inst| inst.label.clone())
-        .into_iter()
         .collect()
 }
 
@@ -1825,10 +1792,6 @@ pub fn start_drag(id: WidgetId, offset_x: f64, offset_y: f64) {
         return;
     };
 
-    if id == WidgetId::Notes && NOTES_ALLOW_ACTIVATE.load(Ordering::SeqCst) {
-        end_notes_input(false);
-    }
-
     if let Some(app) = APP_HANDLE.get() {
         let _ = app.run_on_main_thread(move || {
             if id.is_native() {
@@ -1978,163 +1941,6 @@ pub(crate) fn on_native_window_destroyed(id: WidgetId, raw: isize) {
     }
 }
 
-/// Temporarily switches the Notes widget window to allow keyboard activation so the user can
-/// type into the "Add a task" field while keeping the window pinned at `HWND_BOTTOM` (below
-/// app windows). Remembers the previously focused window so Escape can restore focus to it.
-///
-/// Uses raw Win32 to toggle only `WS_EX_NOACTIVATE` and `MA_NOACTIVATE` (never tao's
-/// `set_focusable` / `set_focus`, because tao's `apply_diff` overwrites our raw Win32 styles
-/// and hides widget windows that were built `visible(false)` and shown via `SetWindowPos`).
-pub fn begin_notes_input() -> bool {
-    if SHUTTING_DOWN.load(Ordering::SeqCst) || !is_widget_active(WidgetId::Notes) {
-        return false;
-    }
-    let Some(app) = APP_HANDLE.get() else {
-        return false;
-    };
-
-    run_on_main_thread_sync(app, move || {
-        let raw_hwnd = {
-            let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-            if guard
-                .active_drag
-                .as_ref()
-                .is_some_and(|d| d.widget == WidgetId::Notes)
-            {
-                return false;
-            }
-            let Some(inst) = guard.instances.get(&WidgetId::Notes) else {
-                return false;
-            };
-            if inst.hwnd == 0 || !inst.content_visible {
-                return false;
-            }
-            inst.hwnd
-        };
-
-        let hwnd = HWND(raw_hwnd as *mut c_void);
-        if !unsafe { IsWindow(hwnd).as_bool() } {
-            return false;
-        }
-
-        let current_fg = unsafe { GetForegroundWindow() };
-        if NOTES_ALLOW_ACTIVATE.load(Ordering::SeqCst) && current_fg == hwnd {
-            // Already active: keep existing previous-foreground record and caret position intact.
-            return true;
-        }
-
-        if !current_fg.0.is_null() && current_fg != hwnd {
-            let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-            guard.notes_prev_foreground = Some(current_fg.0 as isize);
-        }
-
-        NOTES_ALLOW_ACTIVATE.store(true, Ordering::SeqCst);
-        apply_widget_no_activate_style(hwnd, true, true);
-        if unsafe { GetForegroundWindow() } != hwnd {
-            let _ = unsafe { SetForegroundWindow(hwnd) };
-        }
-        let _ = unsafe {
-            SetWindowPos(
-                hwnd,
-                HWND_BOTTOM,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            )
-        };
-
-        let activated = unsafe { GetForegroundWindow() } == hwnd;
-        if !activated {
-            NOTES_ALLOW_ACTIVATE.store(false, Ordering::SeqCst);
-            {
-                let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-                guard.notes_prev_foreground = None;
-            }
-            apply_widget_no_activate_style(hwnd, false, true);
-            logger::warn("widgets: failed to activate notes window for input");
-            return false;
-        }
-
-        true
-    })
-    .unwrap_or(false)
-}
-
-/// Ends keyboard-input mode on the Notes widget, restoring non-activating styles. When
-/// `restore_previous` is true (Escape), returns focus to the window the user was previously in.
-pub fn end_notes_input(restore_previous: bool) {
-    let Some(app) = APP_HANDLE.get() else {
-        NOTES_ALLOW_ACTIVATE.store(false, Ordering::SeqCst);
-        return;
-    };
-
-    let _ = app.run_on_main_thread(move || {
-        end_notes_input_on_main_thread(restore_previous);
-    });
-}
-
-fn end_notes_input_on_main_thread(restore_previous: bool) {
-    let was_active = NOTES_ALLOW_ACTIVATE.swap(false, Ordering::SeqCst);
-    let (raw_hwnd, expected_owner, prev_raw) = {
-        let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-        let prev = guard.notes_prev_foreground.take();
-        let Some(inst) = guard.instances.get(&WidgetId::Notes) else {
-            return;
-        };
-        (inst.hwnd, inst.expected_owner, prev)
-    };
-
-    if raw_hwnd == 0 {
-        return;
-    }
-    let hwnd = HWND(raw_hwnd as *mut c_void);
-    if !unsafe { IsWindow(hwnd).as_bool() } {
-        return;
-    }
-
-    apply_widget_no_activate_style(hwnd, false, true);
-
-    if was_active || unsafe { GetForegroundWindow() } == hwnd {
-        let mut restored = false;
-        if restore_previous {
-            if let Some(prev_val) = prev_raw {
-                let prev = HWND(prev_val as *mut c_void);
-                if prev != hwnd
-                    && !prev.0.is_null()
-                    && unsafe {
-                        IsWindow(prev).as_bool()
-                            && IsWindowVisible(prev).as_bool()
-                            && !IsIconic(prev).as_bool()
-                    }
-                {
-                    restored = unsafe { SetForegroundWindow(prev).as_bool() };
-                }
-            }
-        }
-
-        if !restored && unsafe { GetForegroundWindow() } == hwnd && expected_owner != 0 {
-            let owner = HWND(expected_owner as *mut c_void);
-            if unsafe { IsWindow(owner).as_bool() } {
-                let _ = unsafe { SetForegroundWindow(owner) };
-            }
-        }
-
-        let _ = unsafe {
-            SetWindowPos(
-                hwnd,
-                HWND_BOTTOM,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            )
-        };
-    }
-}
-
 fn run_on_main_thread_sync<T, F>(app: &AppHandle, f: F) -> Option<T>
 where
     T: Send + 'static,
@@ -2182,27 +1988,6 @@ fn build_widget_window(
         .visible(false)
         .shadow(false)
         .build()
-}
-
-fn apply_widget_no_activate_style(hwnd: HWND, allow_activate: bool, frame_changed: bool) {
-    unsafe {
-        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let new_style = compute_no_activate_ex_style(ex_style, allow_activate);
-        if new_style != ex_style {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
-            if frame_changed {
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND::default(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                );
-            }
-        }
-    }
 }
 
 fn apply_widget_ex_style_for(
@@ -2775,7 +2560,7 @@ fn sync_cursor_click_through(hwnd: HWND, id: WidgetId) {
     }
 
     if let Some(enable_ct) = ct_change {
-        apply_widget_ex_style_for(hwnd, enable_ct, widget_allows_activate(id), false);
+        apply_widget_ex_style_for(hwnd, enable_ct, false, false);
     }
 }
 
@@ -2878,33 +2663,12 @@ unsafe extern "system" fn widget_subclass_proc(
     dwrefdata: usize,
 ) -> LRESULT {
     match msg {
-        WM_MOUSEACTIVATE => {
-            if WidgetId::from_ref_data(dwrefdata) == Some(WidgetId::Notes) {
-                if let Some(code) = notes_mouse_activate_override(widget_allows_activate(WidgetId::Notes)) {
-                    return LRESULT(code as isize);
-                }
-            }
-        }
-        WM_ACTIVATE => {
-            let active_state = (wparam.0 & 0xFFFF) as u32;
-            if active_state == WA_INACTIVE
-                && WidgetId::from_ref_data(dwrefdata) == Some(WidgetId::Notes)
-                && NOTES_ALLOW_ACTIVATE.swap(false, Ordering::SeqCst)
-            {
-                if let Ok(mut guard) = state_lock().lock() {
-                    guard.notes_prev_foreground = None;
-                }
-                apply_widget_no_activate_style(hwnd, false, false);
-            }
-        }
         WM_WINDOWPOSCHANGING => {
             let res = DefSubclassProc(hwnd, msg, wparam, lparam);
             if lparam.0 != 0 {
                 let wp = &mut *(lparam.0 as *mut WINDOWPOS);
-                let allow_activate = WidgetId::from_ref_data(dwrefdata)
-                    .is_some_and(widget_allows_activate);
                 let (flags, insert_after) =
-                    clamp_widget_windowpos_for(wp.flags, wp.hwndInsertAfter, allow_activate);
+                    clamp_widget_windowpos_for(wp.flags, wp.hwndInsertAfter, false);
                 wp.flags = flags;
                 wp.hwndInsertAfter = insert_after;
             }
@@ -2967,10 +2731,6 @@ unsafe extern "system" fn widget_subclass_proc(
                         if guard.active_drag.as_ref().is_some_and(|d| d.widget == id) {
                             guard.active_drag = None;
                         }
-                        if id == WidgetId::Notes {
-                            NOTES_ALLOW_ACTIVATE.store(false, Ordering::SeqCst);
-                            guard.notes_prev_foreground = None;
-                        }
                         if let Some(inst) = guard.instances.get_mut(&id) {
                             if inst.hwnd == raw {
                                 let lbl = inst.label.clone();
@@ -3030,10 +2790,6 @@ fn destroy_widget_window(app: &AppHandle, id: WidgetId, reason: &str, reset_visi
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         if guard.active_drag.as_ref().is_some_and(|d| d.widget == id) {
             guard.active_drag = None;
-        }
-        if id == WidgetId::Notes {
-            NOTES_ALLOW_ACTIVATE.store(false, Ordering::SeqCst);
-            guard.notes_prev_foreground = None;
         }
         let Some(inst) = guard.instances.get_mut(&id) else {
             return;
@@ -3137,7 +2893,7 @@ fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -
                 .ok()
                 .and_then(|g| g.instances.get(&id).map(|i| i.click_through))
                 .unwrap_or(true);
-            let allow_activate = widget_allows_activate(id);
+            let allow_activate = false;
             match action {
                 RecoveryAction::Healthy => {
                     if !id.is_native() {
@@ -4320,149 +4076,6 @@ mod tests {
     }
 
     #[test]
-    fn win32_notes_focus_toggle_preserves_visibility_toolwindow_owner_and_click_through() {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, SendMessageW, WINDOW_EX_STYLE, WS_POPUP,
-        };
-
-        struct HwndGuard(HWND);
-        impl Drop for HwndGuard {
-            fn drop(&mut self) {
-                NOTES_ALLOW_ACTIVATE.store(false, Ordering::SeqCst);
-                if !self.0.0.is_null() {
-                    let _ = unsafe { DestroyWindow(self.0) };
-                }
-            }
-        }
-
-        let owner = unsafe {
-            CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                w!("STATIC"),
-                w!("margin-notes-test-owner"),
-                WS_POPUP,
-                -32000,
-                -32000,
-                1,
-                1,
-                HWND::default(),
-                None,
-                None,
-                None,
-            )
-        }
-        .expect("create owner window");
-        let _owner_guard = HwndGuard(owner);
-
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(WS_EX_APPWINDOW.0 | WS_EX_NOACTIVATE.0),
-                w!("STATIC"),
-                w!("margin-notes-test-widget"),
-                WS_POPUP,
-                -32000,
-                -32000,
-                1,
-                1,
-                HWND::default(),
-                None,
-                None,
-                None,
-            )
-        }
-        .expect("create widget window");
-        let _hwnd_guard = HwndGuard(hwnd);
-
-        NOTES_ALLOW_ACTIVATE.store(false, Ordering::SeqCst);
-        apply_widget_ex_style_for(hwnd, true, false, true);
-        assert!(bind_owner_on_main_thread(hwnd, owner));
-        assert!(unsafe {
-            SetWindowSubclass(
-                hwnd,
-                Some(widget_subclass_proc),
-                WIDGET_SUBCLASS_ID,
-                WidgetId::Notes.to_ref_data(),
-            )
-            .as_bool()
-        });
-        assert!(unsafe {
-            SetWindowPos(
-                hwnd,
-                HWND_BOTTOM,
-                -32000,
-                -32000,
-                1,
-                1,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            )
-            .is_ok()
-        });
-
-        let read_ex = || unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
-        let mouse_activate =
-            || unsafe { SendMessageW(hwnd, WM_MOUSEACTIVATE, WPARAM(0), LPARAM(0)).0 as u32 };
-
-        // Baseline: visible, tool window, click-through, non-activating, owned.
-        assert!(unsafe { IsWindowVisible(hwnd).as_bool() });
-        assert_eq!(current_owner_raw(hwnd), owner.0 as isize);
-        let base_ex = read_ex();
-        assert_ne!(base_ex & WS_EX_TOOLWINDOW.0, 0);
-        assert_ne!(base_ex & WS_EX_NOACTIVATE.0, 0);
-        assert_ne!(base_ex & WS_EX_LAYERED.0, 0);
-        assert_ne!(base_ex & WS_EX_TRANSPARENT.0, 0);
-        assert_eq!(base_ex & WS_EX_APPWINDOW.0, 0);
-        assert_eq!(mouse_activate(), MA_NOACTIVATE);
-
-        // Cursor over card (click-through off), then enter Notes input mode.
-        apply_widget_ex_style_for(hwnd, false, false, false);
-        NOTES_ALLOW_ACTIVATE.store(true, Ordering::SeqCst);
-        apply_widget_no_activate_style(hwnd, true, true);
-        assert!(unsafe { IsWindowVisible(hwnd).as_bool() });
-        assert_eq!(current_owner_raw(hwnd), owner.0 as isize);
-        let typing_ex = read_ex();
-        assert_ne!(typing_ex & WS_EX_TOOLWINDOW.0, 0);
-        assert_eq!(typing_ex & WS_EX_NOACTIVATE.0, 0);
-        assert_eq!(typing_ex & WS_EX_APPWINDOW.0, 0);
-        assert_ne!(mouse_activate(), MA_NOACTIVATE);
-
-        // Escape / drag / disable exit: restores WS_EX_NOACTIVATE & MA_NOACTIVATE, stays visible.
-        NOTES_ALLOW_ACTIVATE.store(false, Ordering::SeqCst);
-        apply_widget_no_activate_style(hwnd, false, true);
-        assert!(unsafe { IsWindowVisible(hwnd).as_bool() });
-        assert_eq!(current_owner_raw(hwnd), owner.0 as isize);
-        let exited_ex = read_ex();
-        assert_ne!(exited_ex & WS_EX_TOOLWINDOW.0, 0);
-        assert_ne!(exited_ex & WS_EX_NOACTIVATE.0, 0);
-        assert_eq!(exited_ex & WS_EX_APPWINDOW.0, 0);
-        assert_eq!(mouse_activate(), MA_NOACTIVATE);
-
-        // Click-through can be re-enabled cleanly afterwards.
-        apply_widget_ex_style_for(hwnd, true, false, false);
-        let ct_ex = read_ex();
-        assert_ne!(ct_ex & WS_EX_LAYERED.0, 0);
-        assert_ne!(ct_ex & WS_EX_TRANSPARENT.0, 0);
-        assert_ne!(ct_ex & WS_EX_TOOLWINDOW.0, 0);
-        assert_ne!(ct_ex & WS_EX_NOACTIVATE.0, 0);
-        assert_eq!(ct_ex & WS_EX_APPWINDOW.0, 0);
-
-        // Click-elsewhere exit (WM_ACTIVATE WA_INACTIVE) while click-through is ON:
-        // restores WS_EX_NOACTIVATE without losing visibility, owner, toolwindow, or click-through.
-        NOTES_ALLOW_ACTIVATE.store(true, Ordering::SeqCst);
-        apply_widget_no_activate_style(hwnd, true, true);
-        let _ = unsafe { SendMessageW(hwnd, WM_ACTIVATE, WPARAM(WA_INACTIVE as usize), LPARAM(0)) };
-        assert!(!NOTES_ALLOW_ACTIVATE.load(Ordering::SeqCst));
-        assert!(unsafe { IsWindowVisible(hwnd).as_bool() });
-        assert_eq!(current_owner_raw(hwnd), owner.0 as isize);
-        let deact_ex = read_ex();
-        assert_ne!(deact_ex & WS_EX_TOOLWINDOW.0, 0);
-        assert_ne!(deact_ex & WS_EX_NOACTIVATE.0, 0);
-        assert_ne!(deact_ex & WS_EX_LAYERED.0, 0);
-        assert_ne!(deact_ex & WS_EX_TRANSPARENT.0, 0);
-        assert_eq!(deact_ex & WS_EX_APPWINDOW.0, 0);
-        assert_eq!(mouse_activate(), MA_NOACTIVATE);
-    }
-
-    #[test]
     fn decide_recovery_action_handles_both_reown_and_recreate_paths() {
         assert_eq!(
             decide_recovery_action(false, 0, 0, None),
@@ -4721,7 +4334,8 @@ mod tests {
         assert!(WidgetId::Batteries.is_native());
         assert!(WidgetId::Pomodoro.is_native());
         assert!(WidgetId::Weather.is_native());
-        assert!(!WidgetId::Notes.is_native());
+        assert!(WidgetId::Notes.is_native());
+        assert_eq!(WidgetId::NATIVE_ALL, WidgetId::ALL);
 
         let mut mgr = WidgetsManagerState::new(&WidgetsConfig::default());
         // Native Clock (no webview label, live hwnd) and WebView2 Notes (label + live hwnd)

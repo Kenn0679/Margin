@@ -15,6 +15,7 @@
 
 pub mod draw;
 pub mod fonts;
+pub mod notes_card;
 pub mod surface;
 pub mod tokens;
 pub mod widgets;

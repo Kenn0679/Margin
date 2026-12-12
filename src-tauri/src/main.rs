@@ -52,38 +52,6 @@ fn start_widget_drag(widget: widgets::WidgetId, offset_x: f64, offset_y: f64) {
     widgets::start_drag(widget, offset_x, offset_y);
 }
 
-#[tauri::command]
-fn get_notes_state() -> notes::NotesPayload {
-    notes::current_payload()
-}
-
-#[tauri::command]
-fn notes_add(text: String) -> Result<notes::NotesPayload, String> {
-    notes::add_item(text)
-}
-
-#[tauri::command]
-fn notes_toggle(id: String) -> Result<notes::NotesPayload, String> {
-    notes::toggle_item(id)
-}
-
-#[tauri::command]
-fn notes_remove(id: String) -> Result<notes::NotesPayload, String> {
-    notes::remove_item(id)
-}
-
-#[tauri::command]
-async fn notes_begin_input() -> bool {
-    tauri::async_runtime::spawn_blocking(widgets::begin_notes_input)
-        .await
-        .unwrap_or(false)
-}
-
-#[tauri::command]
-fn notes_end_input(restore_previous: bool) {
-    widgets::end_notes_input(restore_previous);
-}
-
 fn main() {
     logger::init("core.log");
     std::panic::set_hook(Box::new(|info| {
@@ -109,13 +77,7 @@ fn main() {
             get_config_state,
             ack_config_applied,
             set_widget_layout,
-            start_widget_drag,
-            get_notes_state,
-            notes_add,
-            notes_toggle,
-            notes_remove,
-            notes_begin_input,
-            notes_end_input
+            start_widget_drag
         ])
         .setup(move |app| {
             active_window::init(app.handle().clone());

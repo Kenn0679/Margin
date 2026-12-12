@@ -19,9 +19,8 @@ use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 
-use crate::widgets::WidgetId;
 use crate::{config, logger};
 
 pub const NOTES_SCHEMA_VERSION: u32 = 1;
@@ -496,11 +495,7 @@ fn emit_payload(payload: &NotesPayload) {
     let Some(app) = APP_HANDLE.get() else {
         return;
     };
-    for label in crate::widgets::window_labels_for(WidgetId::Notes) {
-        if let Err(e) = app.emit_to(&label, "notes-updated", payload) {
-            logger::warn(format!("notes: emit_to('{label}') failed: {e}"));
-        }
-    }
+    crate::ui::widgets::notify_notes_updated(app, payload.clone());
 }
 
 pub fn init(app: AppHandle) {

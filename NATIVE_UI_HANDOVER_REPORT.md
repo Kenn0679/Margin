@@ -1,6 +1,6 @@
 # Margin native UI: handover report
 
-Branch `native-ui` (latest build is native except the Notes widget, which is still WebView2; release exe at `target/release/margin-core.exe`). Nothing is pushed or merged. No build from this branch has been started on screen yet: live swaps wait until you say `test`.
+Branch `native-ui` (every surface is native since N7a; release exe at `target/release/margin-core.exe`). Nothing is pushed or merged. No build from this branch has been started on screen yet: live swaps wait until you say `test`.
 
 ## Status
 
@@ -11,7 +11,7 @@ Branch `native-ui` (latest build is native except the Notes widget, which is sti
 | N3-N4 | Native Island, remove bar and Island web views | done |
 | N5 | Native Clock, Weather, System, Batteries cards; tooltip delay and bar clock font | done |
 | N6 | Native Now Playing and Focus timer cards | done |
-| N7a | Notes with native EDIT control | blocked: Agy quota, resets in about 58 hours from 04:00 on 12 Dec; prompt ready (`n7a-notes.md`) |
+| N7a | Notes with native EDIT control | done |
 | N7b | Edit Widgets mode, resize, 8px grid, Alt+E, bar context menu | waiting |
 | N8a | Layout modes, Zen Rail chips, Settings window | waiting |
 | N8b | Remove WebView2 and Tauri completely | waiting |
@@ -57,6 +57,15 @@ Branch `native-ui` (latest build is native except the Notes widget, which is sti
 - Not checked live: clicking the buttons without stealing focus, real track skips and cover art, the timer's end sound, show/hide when playback starts and stops.
 - Cover art decodes at up to 128px, so it is lightly upscaled above 200% display scaling.
 
+### N7a Notes
+- Native Notes card (`src-tauri/src/ui/notes_card.rs`): label, open count, 28px rows, checkbox, struck-through done rows, remove button on hover, 6 rows then wheel scroll, "Limit reached" and "Could not save notes" hints, unavailable state. Same `notes.json`, limits and validation as before (`src-tauri/src/notes.rs`).
+- The "Add a task" field is a real `EDIT` control in a small borderless popup owned by the card and placed over the field the card draws. It follows the card on move, resize and DPI change and is destroyed with it. It is only shown while it has focus or holds text.
+- The field uses Segoe UI 13px: Windows' text control cannot use the Inter files bundled for Direct2D.
+- Clicking the field gives it keyboard focus. Enter adds the task and keeps focus. Enter on an empty field, Esc, or clicking elsewhere hands focus back to the window that had it. The card itself never activates and stays at the bottom.
+- Keyboard focus on rows is not possible (the card never takes focus), so the remove button appears on hover only.
+- The web front end is gone: `src/` and the JavaScript Notes test were removed (ported to Rust). `index.html` is a static stub until N8b.
+- Checked: Rust tests (IME and Telex key handling, a hidden real `EDIT` taking Vietnamese input), off-screen renders `target/ui-gallery/notes-states-*.png`. Not checked live: everything in checklist item 9.
+
 ## Part 5: launcher and Dock
 
 Pending.
@@ -74,7 +83,7 @@ Memory can only be measured with the app running, so native figures wait for `te
 
 ## Part 7: live test checklist
 
-Written for what exists now (N2 to N6); extended when later milestones land. Close games and fullscreen apps first. The running (old) Margin must be stopped and `target/release/margin-core.exe` started.
+Written for what exists now (N2 to N7a); extended when later milestones land. Close games and fullscreen apps first. The running (old) Margin must be stopped and `target/release/margin-core.exe` started.
 
 1. **Bar:** the clock (JetBrains Mono) at the end; the icon pill at the start. Switch between apps, including a Store app: icon, glow, red dot and a quick crossfade follow. Hover the pill for about a quarter second: "App Name · Window Title" opens below, closes at once when you leave. On the bare desktop the pill hides and hovering that spot does nothing.
 2. **Bar edges:** change `bar.edge` in config to left, right and bottom: the pill stands upright on the sides, the tooltip opens towards the screen.
@@ -83,4 +92,11 @@ Written for what exists now (N2 to N6); extended when later milestones land. Clo
 5. **Cards:** Clock, Weather (city should already be Ho Chi Minh City), System, Batteries, Now Playing, Focus timer: compare against the design; try the buttons on Now Playing and Focus without the foreground app losing focus; Focus end sound.
 6. **Move cards:** drag, snap, "Lock widget positions" in the tray; locked cards let clicks through to desktop icons.
 7. **Edge cases:** Win+D, restart Explorer, unplug or change scaling of the second monitor.
-8. **Resources:** idle CPU in Task Manager (should be about 0) and private memory (WebView2 left only for Notes).
+8. **Resources:** idle CPU in Task Manager (should be about 0) and private memory (no WebView2 surface is left; the runtime itself goes in N8b).
+9. **Notes:**
+   - Click "Add a task" and type Vietnamese with UniKey (Telex) and with the Windows Vietnamese keyboard. Press Enter: the task appears at the bottom, the field clears and keeps focus.
+   - Esc clears the field and returns focus to the app you were in. Clicking another app also ends input. The card never covers app windows, before or after typing.
+   - Select, cut, copy and paste in the field. Over 6 tasks the list scrolls with the wheel.
+   - Click a checkbox and the X on a hovered row: the foreground app keeps focus.
+   - Drag the card, lock it, move it to the 125% monitor and back: the field stays exactly over its box and the text keeps its size.
+   - Disable and re-enable Notes in config: tasks survive.

@@ -33,8 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
     SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
     WINDOWPOS, WINDOW_EX_STYLE, WM_APP, WM_CAPTURECHANGED, WM_DPICHANGED, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_POWERBROADCAST,
-    WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCHITTEST,
+    WM_POWERBROADCAST, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW,
     WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -440,6 +440,10 @@ pub trait WindowHandler {
     fn on_animations_changed(&mut self, _enabled: bool, _ctx: &mut WindowCtx<'_>) {}
 
     fn on_capture_changed(&mut self, _ctx: &mut WindowCtx<'_>) {}
+
+    /// Mouse wheel over a painted shape: `delta` in `WHEEL_DELTA` units (120 per notch,
+    /// positive = away from the user).
+    fn on_wheel(&mut self, _delta: i32, _hit: u32, _ctx: &mut WindowCtx<'_>) {}
 
     fn on_destroy(&mut self, _hwnd: HWND) {}
 }
@@ -991,6 +995,32 @@ unsafe extern "system" fn wnd_proc(
                 let mut events = Vec::with_capacity(2);
                 inner.pointer.on_up(hit, pos, &mut events);
                 inner.dispatch_pointer_events(hwnd, &events);
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL => {
+            if let Some(inner) = inner_mut(hwnd) {
+                let mut pt = lparam_point(lparam);
+                let hit = if ScreenToClient(hwnd, &mut pt).as_bool() {
+                    inner.hits.hit_test_px(pt, inner.dpi).map(|r| r.id)
+                } else {
+                    None
+                };
+                if let Some(id) = hit {
+                    let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                    let mut dirty = false;
+                    let mut ctx = WindowCtx {
+                        hwnd,
+                        dpi: inner.dpi,
+                        logical_size: inner.logical_size,
+                        animations: &mut inner.animations,
+                        dirty: &mut dirty,
+                    };
+                    inner.handler.on_wheel(delta, id, &mut ctx);
+                    if dirty {
+                        inner.schedule_redraw(hwnd);
+                    }
+                }
             }
             return LRESULT(0);
         }
