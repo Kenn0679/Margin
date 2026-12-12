@@ -171,11 +171,19 @@ Branch `native-ui` (every surface is native since N7a; since N8b the app is a pu
 | WebView2 before browser flags | 200 MB | 15 |
 | WebView2 after browser flags (on `main`) | 153 MB | 11 |
 | Direct2D prototype (clock card and Island only) | 12 MB | 1 |
-| Native Margin (N8b, no Tauri) | measured during your `test` | |
-| Native Margin (N9), launcher opened once then hidden | measured during your `test` (budget: at most 40 MB above the line before) | |
-| Native Margin (N10), dock shown | measured during your `test` (expected a few MB: one surface about 1 MB at 125% and the dock's icons) | |
+| Native Margin (N10, live on 12 Dec, idle, dock shown) | 23 MB (25 MB after opening the launcher and Edit Widgets) | 2 (core and guard) |
 
-Memory can only be measured with the app running, so native figures wait for `test`.
+Private working set of `margin-core`, the same counter as the WebView2 rows (`margin-guard` adds about 1 MB). Private bytes: 65 to 71 MB. Idle CPU over 60 s: 0.13% of one core.
+
+### First live run, 12 Dec
+Seen working: startup with no errors, bar, Island, the enabled cards, dock over the desktop, Alt+E edit mode on and off, Alt+Space launcher on the active monitor, UniKey input with accent-free matching, Esc.
+
+Found:
+- Dock: unpinned running apps change order when focus changes (they follow Windows z-order).
+- Launcher: the glass result list has no blur, so text behind it shows through and makes rows harder to read.
+- Now Playing shows the raw app id as the artist when a player sends no artist (seen with Riot Client).
+
+Everything else in Part 7 is still unchecked.
 
 ## Part 7: live test checklist
 
