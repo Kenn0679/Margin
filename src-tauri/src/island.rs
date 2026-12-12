@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use tauri::AppHandle;
+use crate::app::AppHandle;
 use windows::core::Result;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM};
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};

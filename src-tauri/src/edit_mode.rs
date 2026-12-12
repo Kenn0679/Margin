@@ -5,7 +5,7 @@
 //! Esc is registered as a hotkey too; either leaves the mode. The state is runtime-only: Margin
 //! always starts with cards locked.
 //!
-//! Everything here runs on the Tauri main thread. Win32 callbacks (hotkey, Done click, bar menu)
+//! Everything here runs on the main thread. Win32 callbacks (hotkey, Done click, bar menu)
 //! never act inline: they post the change through `run_on_main_thread`, so no `RefCell` borrow of a
 //! card, the bar or this module is held when the mode flips.
 
@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Once, OnceLock};
 
-use tauri::AppHandle;
+use crate::app::AppHandle;
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -149,7 +149,6 @@ pub fn set(on: bool) {
     });
     // Destroy the old Done window outside the borrow.
     drop(old_done);
-    crate::tray::set_edit_mode_checked(on);
     crate::settings::edit_mode_changed();
 }
 

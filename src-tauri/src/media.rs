@@ -6,10 +6,8 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-#[cfg(test)]
-use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use tauri::AppHandle;
+use crate::app::AppHandle;
 use windows::core::{HSTRING, PCWSTR};
 use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
 use windows::Media::Control::{
@@ -165,52 +163,6 @@ pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
         return Some("image/bmp");
     }
     None
-}
-
-/// Validates size & raster magic bytes and encodes cover art into a `data:` URI allowed by CSP.
-#[cfg(test)]
-pub fn encode_cover_art_data_uri(bytes: &[u8]) -> Option<String> {
-    if bytes.is_empty() || bytes.len() > MAX_COVER_ART_BYTES {
-        return None;
-    }
-    let mime = sniff_image_mime(bytes)?;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-    Some(format!("data:{mime};base64,{encoded}"))
-}
-
-/// Validates that a cover art URI is a safe inline raster `data:` URI
-/// (`png`, `jpeg`, `gif`, `webp`, or `bmp` base64 — never SVG, HTML, or network URLs).
-#[cfg(test)]
-pub fn is_safe_cover_art_uri(uri: Option<&str>) -> bool {
-    let Some(raw) = uri else {
-        return false;
-    };
-    let Some((prefix, body)) = raw.split_once(',') else {
-        return false;
-    };
-    let prefix_lower = prefix.to_ascii_lowercase();
-    let allowed_prefix = matches!(
-        prefix_lower.as_str(),
-        "data:image/png;base64"
-            | "data:image/jpeg;base64"
-            | "data:image/gif;base64"
-            | "data:image/webp;base64"
-            | "data:image/bmp;base64"
-    );
-    if !allowed_prefix || body.is_empty() {
-        return false;
-    }
-    let trimmed_pad = if let Some(s) = body.strip_suffix("==") {
-        s
-    } else if let Some(s) = body.strip_suffix('=') {
-        s
-    } else {
-        body
-    };
-    !trimmed_pad.is_empty()
-        && trimmed_pad
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
 }
 
 /// Computes bounded decoded dimensions for untrusted cover art, preserving aspect ratio while
@@ -1401,12 +1353,9 @@ mod tests {
     }
 
     #[test]
-    fn cover_art_sniffer_accepts_safe_rasters_and_rejects_svg_or_oversized() {
+    fn cover_art_sniffer_accepts_safe_rasters_and_rejects_svg() {
         let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
         assert_eq!(sniff_image_mime(png), Some("image/png"));
-        assert!(encode_cover_art_data_uri(png)
-            .unwrap()
-            .starts_with("data:image/png;base64,"));
 
         let jpeg = [0xFFu8, 0xD8, 0xFF, 0xE0];
         assert_eq!(sniff_image_mime(&jpeg), Some("image/jpeg"));
@@ -1422,38 +1371,6 @@ mod tests {
 
         let svg = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>";
         assert_eq!(sniff_image_mime(svg), None);
-        assert_eq!(encode_cover_art_data_uri(svg), None);
-        assert_eq!(encode_cover_art_data_uri(&[]), None);
-
-        let mut oversized = vec![0u8; MAX_COVER_ART_BYTES + 1];
-        oversized[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
-        assert_eq!(encode_cover_art_data_uri(&oversized), None);
-    }
-
-    #[test]
-    fn is_safe_cover_art_uri_accepts_only_safe_raster_base64_data_uris() {
-        // Ported from tests/media.test.mjs
-        assert!(is_safe_cover_art_uri(Some("data:image/png;base64,iVBORw0KGgo=")));
-        assert!(is_safe_cover_art_uri(Some("data:image/jpeg;base64,/9j/4AAQ")));
-        assert!(is_safe_cover_art_uri(Some("data:image/webp;base64,UklGRg==")));
-        assert!(is_safe_cover_art_uri(Some("data:image/gif;base64,R0lGODlh")));
-        assert!(is_safe_cover_art_uri(Some("data:image/bmp;base64,Qk0=")));
-        assert!(is_safe_cover_art_uri(Some("DATA:IMAGE/PNG;BASE64,AAAA")));
-
-        assert!(!is_safe_cover_art_uri(Some(
-            "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="
-        )));
-        assert!(!is_safe_cover_art_uri(Some(
-            "https://example.com/cover.png"
-        )));
-        assert!(!is_safe_cover_art_uri(None));
-        assert!(!is_safe_cover_art_uri(Some("")));
-        assert!(!is_safe_cover_art_uri(Some("data:image/png;base64,")));
-        assert!(!is_safe_cover_art_uri(Some("data:image/png;base64,===")));
-        assert!(!is_safe_cover_art_uri(Some(
-            "data:image/png;base64,AAA<script>"
-        )));
-        assert!(!is_safe_cover_art_uri(Some("javascript:alert(1)")));
     }
 
     #[test]

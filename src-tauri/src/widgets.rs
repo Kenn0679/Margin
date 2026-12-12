@@ -6,27 +6,22 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, WebviewUrl};
+use crate::app::AppHandle;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_LBUTTON, VK_MENU, VK_RBUTTON,
 };
-use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetCursorPos, GetSystemMetrics, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, KillTimer,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_HWNDPARENT,
-    GWL_EXSTYLE, GW_OWNER, HWND_BOTTOM, MA_NOACTIVATE, PBT_APMRESUMEAUTOMATIC,
-    PBT_APMRESUMESUSPEND, SET_WINDOW_POS_FLAGS, SM_SWAPBUTTON, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WINDOWPOS,
-    WM_DPICHANGED, WM_NCDESTROY, WM_POWERBROADCAST, WM_TIMER,
-    WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    FindWindowExW, FindWindowW, GetCursorPos, GetSystemMetrics, GetWindow, IsWindow,
+    IsWindowVisible, SetWindowLongPtrW, ShowWindow, GWLP_HWNDPARENT, GW_OWNER, HWND_BOTTOM,
+    MA_NOACTIVATE, SET_WINDOW_POS_FLAGS, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT,
 };
 
 use crate::config::{CardSize, WidgetPosition, WidgetsConfig};
-use crate::{config, focus, logger, monitor, webview_visibility};
+use crate::{config, logger, monitor};
 
 pub const WIDGET_LOGICAL_WIDTH: f64 = 320.0;
 pub const WIDGET_TOP_OFFSET_LOGICAL: f64 = 120.0;
@@ -52,19 +47,13 @@ const MAX_LOGICAL_WIDTH: f64 = 640.0;
 const MIN_LOGICAL_HEIGHT: f64 = 40.0;
 const MAX_LOGICAL_HEIGHT: f64 = 900.0;
 
-const NEAR_MARGIN_LOGICAL: f64 = 40.0;
 const POLL_DRAG_MS: u32 = 10;
-const POLL_NEAR_MS: u32 = 16;
-const POLL_FAR_MS: u32 = 250;
 
-const OWNER_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const SHELL_DEFVIEW_GRACE: Duration = Duration::from_secs(4);
 const RECOVERY_POLL_FAST: Duration = Duration::from_millis(200);
 const RECOVERY_POLL_SLOW: Duration = Duration::from_millis(1000);
 const RECOVERY_FAST_WINDOW: Duration = Duration::from_secs(5);
 
-const WIDGET_SUBCLASS_ID: usize = 5001;
-const WIDGET_TIMER_ID: usize = 5002;
 
 /// Registry of desktop widgets. Adding a new widget later only requires adding a variant here,
 /// a config slot in `WidgetsConfig`, and a card component in the frontend — all window lifecycle,
@@ -91,14 +80,6 @@ impl WidgetId {
         WidgetId::Notes,
         WidgetId::Weather,
     ];
-
-    pub const NATIVE_ALL: [WidgetId; 7] = Self::ALL;
-
-    /// Returns `true` for widgets hosted in native Direct2D layered windows (`src-tauri/src/ui/`).
-    /// Every widget is native since N7a; the WebView2 host branches stay until N8b removes them.
-    pub const fn is_native(self) -> bool {
-        true
-    }
 
     pub const fn key(self) -> &'static str {
         match self {
@@ -205,19 +186,6 @@ impl WidgetId {
             Self::Weather => 7,
         }
     }
-
-    const fn from_ref_data(data: usize) -> Option<Self> {
-        match data {
-            1 => Some(Self::Clock),
-            2 => Some(Self::NowPlaying),
-            3 => Some(Self::System),
-            4 => Some(Self::Batteries),
-            5 => Some(Self::Pomodoro),
-            6 => Some(Self::Notes),
-            7 => Some(Self::Weather),
-            _ => None,
-        }
-    }
 }
 
 pub fn active_mask_for_config(cfg: &WidgetsConfig) -> u8 {
@@ -232,15 +200,6 @@ pub fn active_mask_for_config(cfg: &WidgetsConfig) -> u8 {
         }
     }
     mask
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
-pub struct CardHitRect {
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
-    pub radius: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -768,88 +727,6 @@ pub fn compute_resize_frame(
     (rect, w, h, size, pos)
 }
 
-/// Tests whether physical screen point `pt` falls inside a rounded rectangle card (all four
-/// corners rounded with radius `card.radius`) inside window rectangle `wr`.
-pub fn point_in_rounded_rect(pt: POINT, wr: RECT, card: CardHitRect, scale: f64) -> bool {
-    if card.width <= 0.0 || card.height <= 0.0 || scale <= 0.0 {
-        return false;
-    }
-
-    let left = wr.left as f64 + card.x * scale;
-    let top = wr.top as f64 + card.y * scale;
-    let right = wr.left as f64 + (card.x + card.width) * scale;
-    let bottom = wr.top as f64 + (card.y + card.height) * scale;
-
-    if pt.x < left.floor() as i32
-        || pt.x >= right.ceil() as i32
-        || pt.y < top.floor() as i32
-        || pt.y >= bottom.ceil() as i32
-    {
-        return false;
-    }
-
-    let r = (card.radius * scale)
-        .min((right - left) * 0.5)
-        .min((bottom - top) * 0.5)
-        .max(0.0);
-    if r <= 0.0 {
-        return true;
-    }
-
-    let px = pt.x as f64 + 0.5;
-    let py = pt.y as f64 + 0.5;
-
-    let cx = if px < left + r {
-        left + r
-    } else if px > right - r {
-        right - r
-    } else {
-        return true;
-    };
-
-    let cy = if py < top + r {
-        top + r
-    } else if py > bottom - r {
-        bottom - r
-    } else {
-        return true;
-    };
-
-    let dx = px - cx;
-    let dy = py - cy;
-    dx * dx + dy * dy <= r * r
-}
-
-pub fn point_in_any_card(pt: POINT, wr: RECT, cards: &[CardHitRect], scale: f64) -> bool {
-    cards
-        .iter()
-        .any(|card| point_in_rounded_rect(pt, wr, *card, scale))
-}
-
-/// Decides `(in_card, click_through)` for the current cursor sample.
-/// Passes through transparent corners and does not intercept a desktop marquee drag
-/// that started outside the card.
-pub fn decide_click_through(
-    was_in_card: bool,
-    pt: POINT,
-    wr: RECT,
-    cards: &[CardHitRect],
-    scale: f64,
-    near: bool,
-    lbutton_down: bool,
-) -> (bool, bool) {
-    let raw_in_card = near && point_in_any_card(pt, wr, cards, scale);
-    let effective_in_card = if !was_in_card && raw_in_card && lbutton_down {
-        false
-    } else {
-        raw_in_card
-    };
-    (effective_in_card, !effective_in_card)
-}
-
-/// Toggles only `WS_EX_NOACTIVATE` in `ex_style` for Notes text-input focus mode,
-/// leaving every other extended style bit (including `WS_EX_TOOLWINDOW` and click-through
-/// `WS_EX_LAYERED | WS_EX_TRANSPARENT`) untouched.
 pub fn compute_no_activate_ex_style(ex_style: isize, allow_activate: bool) -> isize {
     let no_activate = WS_EX_NOACTIVATE.0 as isize;
     if allow_activate {
@@ -964,10 +841,6 @@ pub fn decide_recovery_action(
     RecoveryAction::ReownExisting
 }
 
-pub fn make_widget_label(id: WidgetId, seq: u64) -> String {
-    format!("widgets-{}-{seq}", id.key())
-}
-
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DesktopShellHost {
     pub(crate) hwnd: HWND,
@@ -1041,7 +914,6 @@ enum WidgetCmd {
     },
     ShellRestarted,
     WindowDestroyed(WidgetId),
-    CheckOwnership,
     Shutdown,
 }
 
@@ -1105,9 +977,7 @@ impl WorkerState {
                         force_reposition = false;
                     }
                 }
-                WidgetCmd::ShellRestarted
-                | WidgetCmd::WindowDestroyed(_)
-                | WidgetCmd::CheckOwnership => {
+                WidgetCmd::ShellRestarted | WidgetCmd::WindowDestroyed(_) => {
                     if self.active_mask != 0 && self.started {
                         run_recovery = true;
                     }
@@ -1259,7 +1129,6 @@ pub fn store_card_sizes(cfg: &WidgetsConfig) -> bool {
 
 #[derive(Debug, Clone)]
 struct WidgetInstance {
-    label: Option<String>,
     hwnd: isize,
     expected_owner: isize,
     window_rect: RECT,
@@ -1270,9 +1139,6 @@ struct WidgetInstance {
     radius: f64,
     content_visible: bool,
     saved_pos: Option<WidgetPosition>,
-    is_near: bool,
-    in_card: bool,
-    click_through: bool,
     last_owner_check: Instant,
 }
 
@@ -1280,7 +1146,6 @@ impl WidgetInstance {
     fn new(id: WidgetId, saved_pos: Option<WidgetPosition>) -> Self {
         let (w, h) = id.default_logical_size();
         Self {
-            label: None,
             hwnd: 0,
             expected_owner: 0,
             window_rect: RECT::default(),
@@ -1291,33 +1156,16 @@ impl WidgetInstance {
             radius: WIDGET_CARD_RADIUS_LOGICAL,
             content_visible: id.default_visible(),
             saved_pos,
-            is_near: false,
-            in_card: false,
-            click_through: true,
             last_owner_check: Instant::now(),
         }
     }
 
-    fn hit_card(&self) -> CardHitRect {
-        CardHitRect {
-            x: 0.0,
-            y: 0.0,
-            width: self.logical_w,
-            height: self.logical_h,
-            radius: self.radius,
-        }
-    }
-
     fn reset_window_runtime(&mut self, reset_visibility: bool) {
-        self.label = None;
         self.hwnd = 0;
         self.expected_owner = 0;
         self.window_rect = RECT::default();
         self.monitor_name.clear();
         self.dpi = 96;
-        self.is_near = false;
-        self.in_card = false;
-        self.click_through = true;
         if reset_visibility {
             self.content_visible = false;
         }
@@ -1365,7 +1213,6 @@ static ACTIVE_MASK: AtomicU8 = AtomicU8::new(0);
 static RAIL_MASK: AtomicU8 = AtomicU8::new(0);
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static INITIAL_TRIGGERED: AtomicBool = AtomicBool::new(false);
-static LABEL_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub fn is_widget_active(id: WidgetId) -> bool {
     (ACTIVE_MASK.load(Ordering::SeqCst) & id.bit()) != 0
@@ -1451,8 +1298,8 @@ fn sync_sampler_activity() {
                 .instances
                 .get(&WidgetId::Weather)
                 .is_some_and(|i| i.hwnd != 0);
-        let mut nat = Vec::with_capacity(WidgetId::NATIVE_ALL.len());
-        for id in WidgetId::NATIVE_ALL {
+        let mut nat = Vec::with_capacity(WidgetId::ALL.len());
+        for id in WidgetId::ALL {
             if let Some(inst) = guard.instances.get(&id) {
                 if inst.hwnd != 0 {
                     nat.push((id, inst.monitor_name.clone()));
@@ -1545,7 +1392,7 @@ fn send_cmd(cmd: WidgetCmd) {
 }
 
 pub fn init(app: AppHandle, initial_cfg: WidgetsConfig) {
-    let _ = APP_HANDLE.set(app.clone());
+    let _ = APP_HANDLE.set(app);
     let initial_mask = active_mask_for_config(&initial_cfg);
     ACTIVE_MASK.store(initial_mask, Ordering::SeqCst);
     RAIL_MASK.store(rail_mask_for_config(&initial_cfg), Ordering::SeqCst);
@@ -1574,9 +1421,6 @@ pub(crate) fn cancel_active_drag(reason: &str) -> Option<(WidgetId, isize, bool)
     let cancelled = {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         let drag = guard.active_drag.take()?;
-        if let Some(inst) = guard.instances.get_mut(&drag.widget) {
-            inst.is_near = false;
-        }
         (drag.widget, drag.hwnd, drag.phase == DragPhase::Dragging)
     };
 
@@ -1590,15 +1434,7 @@ pub(crate) fn cancel_active_drag(reason: &str) -> Option<(WidgetId, isize, bool)
     if raw_hwnd != 0 {
         if let Some(app) = APP_HANDLE.get() {
             let _ = app.run_on_main_thread(move || {
-                if id.is_native() {
-                    crate::ui::widgets::set_native_drag_timer_on_main_thread(id, false, 0);
-                } else {
-                    let hwnd = HWND(raw_hwnd as *mut c_void);
-                    if unsafe { IsWindow(hwnd).as_bool() } {
-                        let _ = unsafe { SetTimer(hwnd, WIDGET_TIMER_ID, POLL_NEAR_MS, None) };
-                        sync_cursor_click_through(hwnd, id);
-                    }
-                }
+                crate::ui::widgets::set_native_drag_timer_on_main_thread(id, false, 0);
             });
         }
     }
@@ -1705,20 +1541,6 @@ pub fn shutdown() {
     crate::batteries::set_active(false);
     crate::weather::set_active(false);
     send_cmd(WidgetCmd::Shutdown);
-}
-
-pub fn window_labels_with_keys() -> Vec<(&'static str, String)> {
-    let mask = ACTIVE_MASK.load(Ordering::SeqCst);
-    if mask == 0 {
-        return Vec::new();
-    }
-    let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-    guard
-        .instances
-        .iter()
-        .filter(|(&id, inst)| (mask & id.bit()) != 0 && inst.hwnd != 0)
-        .filter_map(|(&id, inst)| inst.label.clone().map(|label| (id.key(), label)))
-        .collect()
 }
 
 pub fn all_hwnds() -> Vec<isize> {
@@ -1883,9 +1705,6 @@ fn begin_drag_state(id: WidgetId, offset_x: f64, offset_y: f64, resize: bool) ->
     let start_dpi = inst.dpi;
     let logical_w = inst.logical_w;
     let logical_h = inst.logical_h;
-    inst.is_near = true;
-    inst.in_card = true;
-    inst.click_through = false;
 
     guard.active_drag = Some(ActiveDrag {
         widget: id,
@@ -2059,6 +1878,9 @@ where
     if SHUTTING_DOWN.load(Ordering::SeqCst) {
         return None;
     }
+    if crate::app::is_main_thread() {
+        return Some(f());
+    }
     let (tx, rx) = mpsc::sync_channel::<T>(1);
     if let Err(e) = app.run_on_main_thread(move || {
         let result = f();
@@ -2072,56 +1894,6 @@ where
         Err(e) => {
             logger::warn(format!("widgets: main thread dispatch did not complete: {e}"));
             None
-        }
-    }
-}
-
-fn build_widget_window(
-    app: &AppHandle,
-    id: WidgetId,
-    label: &str,
-    logical_w: f64,
-    logical_h: f64,
-) -> Result<tauri::WebviewWindow, tauri::Error> {
-    let url = format!("index.html?view=widgets&widget={}&label={label}", id.key());
-    crate::webview_config::window_builder(app, label, WebviewUrl::App(url.into()))
-        .title(id.title())
-        .inner_size(logical_w, logical_h)
-        .position(0.0, 0.0)
-        .decorations(false)
-        .resizable(false)
-        .skip_taskbar(true)
-        .always_on_top(false)
-        .focused(false)
-        .focusable(false)
-        .transparent(true)
-        .visible(false)
-        .shadow(false)
-        .build()
-}
-
-fn apply_widget_ex_style_for(
-    hwnd: HWND,
-    click_through: bool,
-    allow_activate: bool,
-    frame_changed: bool,
-) {
-    unsafe {
-        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let new_style = compute_widget_ex_style_for(ex_style, click_through, allow_activate);
-        if new_style != ex_style {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
-            if frame_changed {
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND::default(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                );
-            }
         }
     }
 }
@@ -2142,50 +1914,6 @@ pub(crate) fn bind_owner_on_main_thread(hwnd: HWND, host: HWND) -> bool {
         }
         current_owner_raw(hwnd) == host.0 as isize
     }
-}
-
-fn apply_window_rect(hwnd: HWND, rect: RECT, show: bool) -> bool {
-    let width_px = (rect.right - rect.left).max(1);
-    let height_px = (rect.bottom - rect.top).max(1);
-    let flags = if show {
-        SWP_NOACTIVATE | SWP_SHOWWINDOW
-    } else {
-        SWP_NOACTIVATE
-    };
-
-    if let Err(e) = unsafe {
-        SetWindowPos(
-            hwnd,
-            HWND_BOTTOM,
-            rect.left,
-            rect.top,
-            width_px,
-            height_px,
-            flags,
-        )
-    } {
-        logger::error(format!("widgets: SetWindowPos failed: {e}"));
-        return false;
-    }
-
-    // If crossing a DPI boundary triggered Wry's WM_DPICHANGED handler to nudge the window rect,
-    // lock in our exact target rect once more.
-    let mut actual = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut actual) }.is_ok() && actual != rect {
-        let _ = unsafe {
-            SetWindowPos(
-                hwnd,
-                HWND_BOTTOM,
-                rect.left,
-                rect.top,
-                width_px,
-                height_px,
-                SWP_NOACTIVATE,
-            )
-        };
-    }
-
-    true
 }
 
 fn reposition_widget_on_main_thread(id: WidgetId, force: bool) {
@@ -2213,7 +1941,6 @@ fn reposition_widget_on_main_thread(id: WidgetId, force: bool) {
             return;
         };
         (
-            inst.label.clone(),
             inst.hwnd,
             inst.window_rect,
             inst.dpi,
@@ -2226,7 +1953,6 @@ fn reposition_widget_on_main_thread(id: WidgetId, force: bool) {
     };
 
     let (
-        label,
         raw_hwnd,
         prev_rect,
         prev_dpi,
@@ -2258,91 +1984,9 @@ fn reposition_widget_on_main_thread(id: WidgetId, force: bool) {
 
     let currently_visible = unsafe { IsWindowVisible(hwnd).as_bool() };
 
-    if id.is_native() {
-        if !content_visible {
-            if currently_visible {
-                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-            }
-            let monitor_changed = {
-                let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(inst) = guard.instances.get_mut(&id) {
-                    let changed = inst.monitor_name != resolved.monitor_name;
-                    inst.window_rect = resolved.rect;
-                    inst.dpi = resolved.dpi;
-                    inst.monitor_name = resolved.monitor_name;
-                    changed
-                } else {
-                    false
-                }
-            };
-            if monitor_changed {
-                sync_sampler_activity();
-            }
-            return;
-        }
-
-        if !force && currently_visible && resolved.rect == prev_rect && resolved.dpi == prev_dpi {
-            return;
-        }
-
-        if !crate::ui::widgets::sync_native_widget_bounds_on_main_thread(
-            id,
-            resolved.rect,
-            logical_w,
-            logical_h,
-            resolved.dpi,
-            !currently_visible,
-            force || !currently_visible,
-        ) {
-            return;
-        }
-
-        let monitor_changed = {
-            let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(inst) = guard.instances.get_mut(&id) {
-                let changed = inst.monitor_name != resolved.monitor_name;
-                inst.window_rect = resolved.rect;
-                inst.dpi = resolved.dpi;
-                inst.monitor_name = resolved.monitor_name.clone();
-                changed
-            } else {
-                false
-            }
-        };
-
-        if monitor_changed {
-            sync_sampler_activity();
-        }
-
-        let width_px = resolved.rect.right - resolved.rect.left;
-        let height_px = resolved.rect.bottom - resolved.rect.top;
-        logger::info(format!(
-            "Native widget '{}' positioned: monitor={} fallback={} rect=({}, {}, {}, {}) size={}x{} dpi={}",
-            id.key(),
-            resolved.monitor_name,
-            resolved.used_fallback,
-            resolved.rect.left,
-            resolved.rect.top,
-            resolved.rect.right,
-            resolved.rect.bottom,
-            width_px,
-            height_px,
-            resolved.dpi
-        ));
-        return;
-    }
-
     if !content_visible {
-        if let (Some(app), Some(ref lbl)) = (APP_HANDLE.get(), &label) {
-            webview_visibility::hide_window(app, lbl, hwnd);
-        } else if currently_visible {
-            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-        }
         if currently_visible {
-            apply_widget_ex_style_for(hwnd, true, false, false);
-        }
-        if force || resolved.rect != prev_rect || resolved.dpi != prev_dpi {
-            let _ = apply_window_rect(hwnd, resolved.rect, false);
+            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
         }
         let monitor_changed = {
             let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
@@ -2351,35 +1995,31 @@ fn reposition_widget_on_main_thread(id: WidgetId, force: bool) {
                 inst.window_rect = resolved.rect;
                 inst.dpi = resolved.dpi;
                 inst.monitor_name = resolved.monitor_name;
-                inst.in_card = false;
-                inst.is_near = false;
-                inst.click_through = true;
                 changed
             } else {
                 false
             }
         };
-        if monitor_changed && matches!(id, WidgetId::System | WidgetId::Batteries) {
+        if monitor_changed {
             sync_sampler_activity();
         }
-        let _ = unsafe { SetTimer(hwnd, WIDGET_TIMER_ID, POLL_FAR_MS, None) };
         return;
     }
 
     if !force && currently_visible && resolved.rect == prev_rect && resolved.dpi == prev_dpi {
-        if let (Some(app), Some(ref lbl)) = (APP_HANDLE.get(), &label) {
-            webview_visibility::sync_visible(app, lbl, hwnd, true, false);
-        }
-        sync_cursor_click_through(hwnd, id);
         return;
     }
 
-    if !apply_window_rect(hwnd, resolved.rect, !currently_visible) {
+    if !crate::ui::widgets::sync_native_widget_bounds_on_main_thread(
+        id,
+        resolved.rect,
+        logical_w,
+        logical_h,
+        resolved.dpi,
+        !currently_visible,
+        force || !currently_visible,
+    ) {
         return;
-    }
-
-    if let (Some(app), Some(ref lbl)) = (APP_HANDLE.get(), &label) {
-        webview_visibility::sync_visible(app, lbl, hwnd, true, force || !currently_visible);
     }
 
     let monitor_changed = {
@@ -2395,16 +2035,14 @@ fn reposition_widget_on_main_thread(id: WidgetId, force: bool) {
         }
     };
 
-    if monitor_changed && matches!(id, WidgetId::System | WidgetId::Batteries) {
+    if monitor_changed {
         sync_sampler_activity();
     }
-
-    sync_cursor_click_through(hwnd, id);
 
     let width_px = resolved.rect.right - resolved.rect.left;
     let height_px = resolved.rect.bottom - resolved.rect.top;
     logger::info(format!(
-        "Widget '{}' positioned: monitor={} fallback={} rect=({}, {}, {}, {}) size={}x{} dpi={}",
+        "Native widget '{}' positioned: monitor={} fallback={} rect=({}, {}, {}, {}) size={}x{} dpi={}",
         id.key(),
         resolved.monitor_name,
         resolved.used_fallback,
@@ -2614,321 +2252,6 @@ fn step_drag_on_main_thread(hwnd: HWND, id: WidgetId) -> DragTickOutcome {
     }
 }
 
-fn sync_cursor_click_through(hwnd: HWND, id: WidgetId) {
-    let mut pt = POINT::default();
-    if unsafe { GetCursorPos(&mut pt) }.is_err() {
-        return;
-    }
-
-    let lbutton_down = is_primary_mouse_button_down();
-
-    let (timer_change, ct_change) = {
-        let Ok(mut guard) = state_lock().lock() else {
-            return;
-        };
-
-        let another_widget_dragging = guard
-            .active_drag
-            .as_ref()
-            .is_some_and(|d| d.widget != id);
-        let this_widget_dragging = guard
-            .active_drag
-            .as_ref()
-            .is_some_and(|d| d.widget == id);
-
-        let Some(state) = guard.instances.get_mut(&id) else {
-            return;
-        };
-
-        if !state.content_visible || another_widget_dragging {
-            let timer_change = if state.is_near {
-                state.is_near = false;
-                Some(POLL_FAR_MS)
-            } else {
-                None
-            };
-            state.in_card = false;
-            let ct_change = if !state.click_through {
-                state.click_through = true;
-                Some(true)
-            } else {
-                None
-            };
-            (timer_change, ct_change)
-        } else if this_widget_dragging {
-            let ct_change = if state.click_through {
-                state.click_through = false;
-                Some(false)
-            } else {
-                None
-            };
-            (None, ct_change)
-        } else {
-            let wr = state.window_rect;
-            if wr.right <= wr.left || wr.bottom <= wr.top {
-                return;
-            }
-
-            let scale = state.dpi.max(1) as f64 / 96.0;
-            let pad = (NEAR_MARGIN_LOGICAL * scale).round() as i32;
-
-            let near = pt.x >= wr.left - pad
-                && pt.x <= wr.right + pad
-                && pt.y >= wr.top - pad
-                && pt.y <= wr.bottom + pad;
-
-            let timer_change = if near != state.is_near {
-                state.is_near = near;
-                Some(if near { POLL_NEAR_MS } else { POLL_FAR_MS })
-            } else {
-                None
-            };
-
-            let card = state.hit_card();
-            let (in_card, want_click_through) = decide_click_through(
-                state.in_card,
-                pt,
-                wr,
-                &[card],
-                scale,
-                near,
-                lbutton_down,
-            );
-            state.in_card = in_card;
-
-            let ct_change = if want_click_through != state.click_through {
-                state.click_through = want_click_through;
-                Some(want_click_through)
-            } else {
-                None
-            };
-
-            (timer_change, ct_change)
-        }
-    };
-
-    if let Some(interval_ms) = timer_change {
-        let res = unsafe { SetTimer(hwnd, WIDGET_TIMER_ID, interval_ms, None) };
-        if res == 0 {
-            logger::warn(format!("widgets: SetTimer({interval_ms}ms) failed"));
-        }
-    }
-
-    if let Some(enable_ct) = ct_change {
-        apply_widget_ex_style_for(hwnd, enable_ct, false, false);
-    }
-}
-
-fn check_owner_health_if_due(hwnd: HWND, id: WidgetId) {
-    let (should_check, expected_owner) = {
-        let Ok(mut guard) = state_lock().lock() else {
-            return;
-        };
-        if guard.active_drag.is_some() {
-            return;
-        }
-        let Some(state) = guard.instances.get_mut(&id) else {
-            return;
-        };
-        if state.last_owner_check.elapsed() < OWNER_HEALTH_CHECK_INTERVAL {
-            (false, 0)
-        } else {
-            state.last_owner_check = Instant::now();
-            (true, state.expected_owner)
-        }
-    };
-
-    if !should_check {
-        return;
-    }
-
-    let owner = unsafe { GetWindow(hwnd, GW_OWNER) }.unwrap_or_default();
-    let owner_valid = !owner.0.is_null() && unsafe { IsWindow(owner).as_bool() };
-    let owner_matches = expected_owner == 0 || owner.0 as isize == expected_owner;
-
-    if !owner_valid || !owner_matches {
-        logger::info(format!(
-            "widgets({}): owner health check detected drift (owner={:#x}, valid={owner_valid}, expected={:#x}); scheduling recovery",
-            id.key(),
-            owner.0 as usize,
-            expected_owner as usize
-        ));
-        send_cmd(WidgetCmd::CheckOwnership);
-    }
-}
-
-fn on_timer_tick(hwnd: HWND, id: WidgetId) {
-    let is_active_hwnd = {
-        let Ok(guard) = state_lock().lock() else {
-            return;
-        };
-        guard
-            .instances
-            .get(&id)
-            .is_some_and(|inst| inst.hwnd == hwnd.0 as isize)
-    };
-
-    if SHUTTING_DOWN.load(Ordering::SeqCst) || !is_widget_active(id) || !is_active_hwnd {
-        let _ = unsafe { KillTimer(hwnd, WIDGET_TIMER_ID) };
-        return;
-    }
-
-    match step_drag_on_main_thread(hwnd, id) {
-        DragTickOutcome::NotDraggingThisWidget => {
-            sync_cursor_click_through(hwnd, id);
-            check_owner_health_if_due(hwnd, id);
-        }
-        DragTickOutcome::KeepWaiting | DragTickOutcome::NoOp => {}
-        DragTickOutcome::CancelNoMove => {
-            let _ = unsafe { SetTimer(hwnd, WIDGET_TIMER_ID, POLL_NEAR_MS, None) };
-            sync_cursor_click_through(hwnd, id);
-        }
-        DragTickOutcome::CancelAndReposition => {
-            let _ = unsafe { SetTimer(hwnd, WIDGET_TIMER_ID, POLL_NEAR_MS, None) };
-            reposition_widget_on_main_thread(id, true);
-        }
-        DragTickOutcome::Move { rect, .. } => {
-            let _ = apply_window_rect(hwnd, rect, false);
-        }
-        DragTickOutcome::Commit { rect, pos, .. } => {
-            let _ = apply_window_rect(hwnd, rect, false);
-            let _ = unsafe { SetTimer(hwnd, WIDGET_TIMER_ID, POLL_NEAR_MS, None) };
-            sync_cursor_click_through(hwnd, id);
-            if matches!(id, WidgetId::System | WidgetId::Batteries) {
-                sync_sampler_activity();
-            }
-            logger::info(format!(
-                "Widget '{}' dropped: monitor={} logical=({}, {})",
-                id.key(),
-                pos.monitor,
-                pos.x,
-                pos.y
-            ));
-            send_cmd(WidgetCmd::SavePosition {
-                id,
-                pos,
-                size: None,
-            });
-        }
-    }
-}
-
-unsafe extern "system" fn widget_subclass_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    uidsubclass: usize,
-    dwrefdata: usize,
-) -> LRESULT {
-    match msg {
-        WM_WINDOWPOSCHANGING => {
-            let res = DefSubclassProc(hwnd, msg, wparam, lparam);
-            if lparam.0 != 0 {
-                let wp = &mut *(lparam.0 as *mut WINDOWPOS);
-                let (flags, insert_after) =
-                    clamp_widget_windowpos_for(wp.flags, wp.hwndInsertAfter, false);
-                wp.flags = flags;
-                wp.hwndInsertAfter = insert_after;
-            }
-            return res;
-        }
-        WM_DPICHANGED => {
-            let res = DefSubclassProc(hwnd, msg, wparam, lparam);
-            if let Some(id) = WidgetId::from_ref_data(dwrefdata) {
-                let dragged = {
-                    if let Ok(mut guard) = state_lock().lock() {
-                        if let Some(ref mut drag) = guard.active_drag {
-                            if drag.widget == id {
-                                drag.dpi_dirty = true;
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                };
-                if !dragged {
-                    logger::info(format!(
-                        "WM_DPICHANGED received for widget '{}' HWND {:#x}; scheduling reposition",
-                        id.key(),
-                        hwnd.0 as usize
-                    ));
-                    request_reposition(Some(id));
-                }
-            }
-            return res;
-        }
-        WM_TIMER if wparam.0 == WIDGET_TIMER_ID => {
-            if let Some(id) = WidgetId::from_ref_data(dwrefdata) {
-                on_timer_tick(hwnd, id);
-            }
-            return LRESULT(0);
-        }
-        WM_POWERBROADCAST => {
-            let ev = wparam.0 as u32;
-            if WidgetId::from_ref_data(dwrefdata) == Some(WidgetId::Weather)
-                && (ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND)
-            {
-                crate::weather::on_system_resume();
-            }
-        }
-        WM_NCDESTROY => {
-            let _ = KillTimer(hwnd, WIDGET_TIMER_ID);
-            let _ = RemoveWindowSubclass(hwnd, Some(widget_subclass_proc), uidsubclass);
-            let raw = hwnd.0 as isize;
-            let destroyed_id = WidgetId::from_ref_data(dwrefdata);
-            let (was_active, destroyed_label) = {
-                if let Ok(mut guard) = state_lock().lock() {
-                    let id = destroyed_id.or_else(|| guard.hwnd_to_id.get(&raw).copied());
-                    if let Some(id) = id {
-                        guard.hwnd_to_id.remove(&raw);
-                        if guard.active_drag.as_ref().is_some_and(|d| d.widget == id) {
-                            guard.active_drag = None;
-                        }
-                        if let Some(inst) = guard.instances.get_mut(&id) {
-                            if inst.hwnd == raw {
-                                let lbl = inst.label.clone();
-                                inst.reset_window_runtime(false);
-                                (Some(id), lbl)
-                            } else {
-                                (None, None)
-                            }
-                        } else {
-                            (None, None)
-                        }
-                    } else {
-                        (None, None)
-                    }
-                } else {
-                    (None, None)
-                }
-            };
-            if let Some(ref lbl) = destroyed_label {
-                webview_visibility::forget(lbl);
-            }
-            if let Some(id) = was_active {
-                sync_sampler_activity();
-                if !SHUTTING_DOWN.load(Ordering::SeqCst) && is_widget_active(id) {
-                    logger::info(format!(
-                        "widgets: '{}' HWND {:#x} destroyed (likely Explorer restart); scheduling recreation",
-                        id.key(),
-                        raw as usize
-                    ));
-                    send_cmd(WidgetCmd::WindowDestroyed(id));
-                }
-            }
-        }
-        _ => {}
-    }
-
-    DefSubclassProc(hwnd, msg, wparam, lparam)
-}
-
 fn existing_window_mask() -> u8 {
     let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
     let mut mask = 0u8;
@@ -2936,7 +2259,7 @@ fn existing_window_mask() -> u8 {
         if guard
             .instances
             .get(&id)
-            .is_some_and(|inst| inst.hwnd != 0 || inst.label.is_some())
+            .is_some_and(|inst| inst.hwnd != 0)
         {
             mask |= id.bit();
         }
@@ -2945,7 +2268,7 @@ fn existing_window_mask() -> u8 {
 }
 
 fn destroy_widget_window(app: &AppHandle, id: WidgetId, reason: &str, reset_visibility: bool) {
-    let (old_hwnd, old_label) = {
+    let old_hwnd = {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         if guard.active_drag.as_ref().is_some_and(|d| d.widget == id) {
             guard.active_drag = None;
@@ -2954,7 +2277,6 @@ fn destroy_widget_window(app: &AppHandle, id: WidgetId, reason: &str, reset_visi
             return;
         };
         let old_hwnd = inst.hwnd;
-        let old_label = inst.label.clone();
         inst.reset_window_runtime(reset_visibility);
         if reset_visibility {
             let (dw, dh) = id.default_logical_size();
@@ -2965,53 +2287,20 @@ fn destroy_widget_window(app: &AppHandle, id: WidgetId, reason: &str, reset_visi
         if old_hwnd != 0 {
             guard.hwnd_to_id.remove(&old_hwnd);
         }
-        (old_hwnd, old_label)
+        old_hwnd
     };
 
     sync_sampler_activity();
 
-    if id.is_native() {
-        if old_hwnd != 0 {
-            logger::info(format!(
-                "widgets: destroying native '{}' window (hwnd={:#x}, reason={reason})",
-                id.key(),
-                old_hwnd as usize
-            ));
-            let _ = run_on_main_thread_sync(app, move || {
-                crate::ui::widgets::destroy_native_widget_on_main_thread(id);
-            });
-        }
-        return;
-    }
-
     if old_hwnd != 0 {
-        let app_for_hide = app.clone();
-        let label_for_hide = old_label.clone();
+        logger::info(format!(
+            "widgets: destroying native '{}' window (hwnd={:#x}, reason={reason})",
+            id.key(),
+            old_hwnd as usize
+        ));
         let _ = run_on_main_thread_sync(app, move || {
-            let hwnd = HWND(old_hwnd as *mut c_void);
-            if unsafe { IsWindow(hwnd).as_bool() } {
-                let _ = unsafe { KillTimer(hwnd, WIDGET_TIMER_ID) };
-                if let Some(ref lbl) = label_for_hide {
-                    webview_visibility::hide_window(&app_for_hide, lbl, hwnd);
-                } else {
-                    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-                }
-            }
+            crate::ui::widgets::destroy_native_widget_on_main_thread(id);
         });
-    }
-
-    if let Some(label) = old_label {
-        if let Some(win) = app.get_webview_window(&label) {
-            logger::info(format!(
-                "widgets: destroying '{}' window '{label}' (hwnd={:#x}, reason={reason})",
-                id.key(),
-                old_hwnd as usize
-            ));
-            if let Err(e) = win.destroy() {
-                logger::warn(format!("widgets: failed to destroy '{label}': {e}"));
-            }
-        }
-        webview_visibility::forget(&label);
     }
 }
 
@@ -3030,12 +2319,12 @@ fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -
         return true;
     }
 
-    let (existing_raw, logical_w, logical_h) = {
+    let existing_raw = {
         let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         let Some(inst) = guard.instances.get(&id) else {
             return true;
         };
-        (inst.hwnd, inst.logical_w, inst.logical_h)
+        inst.hwnd
     };
 
     let window_alive = existing_raw != 0
@@ -3047,17 +2336,8 @@ fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -
             let hwnd = HWND(existing_raw as *mut c_void);
             let owner_before = current_owner_raw(hwnd);
             let action = decide_recovery_action(true, owner_before, host_raw, None);
-            let click_through = state_lock()
-                .lock()
-                .ok()
-                .and_then(|g| g.instances.get(&id).map(|i| i.click_through))
-                .unwrap_or(true);
-            let allow_activate = false;
             match action {
                 RecoveryAction::Healthy => {
-                    if !id.is_native() {
-                        apply_widget_ex_style_for(hwnd, click_through, allow_activate, true);
-                    }
                     reposition_widget_on_main_thread(id, true);
                     (true, owner_before)
                 }
@@ -3065,9 +2345,6 @@ fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -
                     let ok = bind_owner_on_main_thread(hwnd, HWND(host_raw as *mut c_void));
                     let owner_after = current_owner_raw(hwnd);
                     if ok {
-                        if !id.is_native() {
-                            apply_widget_ex_style_for(hwnd, click_through, allow_activate, true);
-                        }
                         reposition_widget_on_main_thread(id, true);
                     }
                     (ok, owner_after)
@@ -3116,221 +2393,96 @@ fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -
         return true;
     }
 
-    if id.is_native() {
-        let host_raw = host.hwnd.0 as isize;
-        let create_res = run_on_main_thread_sync(app, move || {
-            if SHUTTING_DOWN.load(Ordering::SeqCst) || !is_widget_active(id) {
-                return Some((0isize, 0isize, false, true, false));
-            }
-            let monitors = monitor::enumerate_monitors();
-            if monitors.is_empty() {
-                return None;
-            }
-            let (curr_w, curr_h) = crate::ui::widgets::current_logical_size_for(id);
-            let (saved_pos, preceding_heights, height_differs) = {
-                let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-                let preceding = guard.preceding_logical_heights(id);
-                let saved = guard.instances.get(&id).and_then(|i| i.saved_pos.clone());
-                let prev_h = guard
-                    .instances
-                    .get(&id)
-                    .map_or(id.default_logical_size().1, |i| i.logical_h);
-                if let Some(inst) = guard.instances.get_mut(&id) {
-                    inst.logical_w = curr_w;
-                    inst.logical_h = curr_h;
-                }
-                (saved, preceding, (prev_h - curr_h).abs() > 0.01)
-            };
-
-            let resolved = resolve_widget_placement(
-                id,
-                saved_pos.as_ref(),
-                curr_w,
-                curr_h,
-                &preceding_heights,
-                &monitors,
-            )?;
-            let paused = !resolved.monitor_name.is_empty()
-                && crate::appbar::is_monitor_fullscreen(&resolved.monitor_name);
-            let cfg = config::current_payload().config;
-            let (hwnd, effective_owner, actual_w, actual_h, actual_visible) =
-                crate::ui::widgets::create_native_widget_on_main_thread(
-                    id,
-                    HWND(host_raw as *mut c_void),
-                    resolved.rect,
-                    resolved.dpi,
-                    &cfg,
-                    paused,
-                )?;
-            let raw_hwnd = hwnd.0 as isize;
-            let owned = effective_owner == host_raw;
-
-            {
-                let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-                guard.hwnd_to_id.insert(raw_hwnd, id);
-                if let Some(inst) = guard.instances.get_mut(&id) {
-                    inst.label = None;
-                    inst.hwnd = raw_hwnd;
-                    inst.expected_owner = effective_owner;
-                    inst.window_rect = resolved.rect;
-                    inst.monitor_name = resolved.monitor_name;
-                    inst.dpi = resolved.dpi;
-                    inst.logical_w = actual_w;
-                    inst.logical_h = actual_h;
-                    inst.radius = WIDGET_CARD_RADIUS_LOGICAL;
-                    inst.content_visible = actual_visible;
-                    inst.is_near = false;
-                    inst.in_card = false;
-                    inst.click_through = true;
-                    inst.last_owner_check = Instant::now();
-                }
-            }
-
-            Some((raw_hwnd, effective_owner, owned, false, height_differs))
-        });
-
-        return match create_res.flatten() {
-            Some((_, _, _, true, _)) => {
-                sync_sampler_activity();
-                true
-            }
-            Some((raw_hwnd, effective_owner, owned, false, height_differs)) => {
-                sync_sampler_activity();
-                if height_differs && id.has_default_column_dependents() {
-                    request_reposition(None);
-                }
-                if owned {
-                    logger::info(format!(
-                        "widgets: created native '{}' HWND {:#x}, owned by {:#x} ({})",
-                        id.key(),
-                        raw_hwnd as usize,
-                        effective_owner as usize,
-                        host.desc
-                    ));
-                } else {
-                    logger::warn(format!(
-                        "widgets: created native '{}' HWND {:#x}, requested owner {:#x} but effective GW_OWNER={:#x}",
-                        id.key(),
-                        raw_hwnd as usize,
-                        host_raw as usize,
-                        effective_owner as usize
-                    ));
-                }
-                owned
-            }
-            None => {
-                sync_sampler_activity();
-                false
-            }
-        };
-    }
-
-    // Create a fresh widget window on the worker thread (never inside a Win32 message handler
-    // and never holding any lock).
-    let seq = LABEL_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-    let label = make_widget_label(id, seq);
-
-    let win = match build_widget_window(app, id, &label, logical_w, logical_h) {
-        Ok(w) => w,
-        Err(e) => {
-            logger::error(format!("widgets: failed to build window '{label}': {e}"));
-            return false;
-        }
-    };
-
-    if SHUTTING_DOWN.load(Ordering::SeqCst) || !is_widget_active(id) {
-        let _ = win.destroy();
-        return true;
-    }
-
-    let raw_hwnd = match win.hwnd() {
-        Ok(h) => h.0 as isize,
-        Err(e) => {
-            logger::error(format!("widgets: failed to get HWND for '{label}': {e}"));
-            let _ = win.destroy();
-            return false;
-        }
-    };
-
     let host_raw = host.hwnd.0 as isize;
-    let label_for_main = label.clone();
-    let setup_res = run_on_main_thread_sync(app, move || {
+    let create_res = run_on_main_thread_sync(app, move || {
         if SHUTTING_DOWN.load(Ordering::SeqCst) || !is_widget_active(id) {
-            return (false, 0, true);
+            return Some((0isize, 0isize, false, true, false));
         }
-
-        let hwnd = HWND(raw_hwnd as *mut c_void);
-        let host_hwnd = HWND(host_raw as *mut c_void);
-
-        if id != WidgetId::Notes {
-            focus::apply_no_activate(hwnd);
+        let monitors = monitor::enumerate_monitors();
+        if monitors.is_empty() {
+            return None;
         }
-        apply_widget_ex_style_for(hwnd, true, false, true);
-
-        let owned = bind_owner_on_main_thread(hwnd, host_hwnd);
-        let effective_owner = current_owner_raw(hwnd);
-
-        let installed = unsafe {
-            SetWindowSubclass(
-                hwnd,
-                Some(widget_subclass_proc),
-                WIDGET_SUBCLASS_ID,
-                id.to_ref_data(),
-            )
-            .as_bool()
+        let (curr_w, curr_h) = crate::ui::widgets::current_logical_size_for(id);
+        let (saved_pos, preceding_heights, height_differs) = {
+            let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+            let preceding = guard.preceding_logical_heights(id);
+            let saved = guard.instances.get(&id).and_then(|i| i.saved_pos.clone());
+            let prev_h = guard
+                .instances
+                .get(&id)
+                .map_or(id.default_logical_size().1, |i| i.logical_h);
+            if let Some(inst) = guard.instances.get_mut(&id) {
+                inst.logical_w = curr_w;
+                inst.logical_h = curr_h;
+            }
+            (saved, preceding, (prev_h - curr_h).abs() > 0.01)
         };
-        if !installed {
-            logger::error(format!(
-                "widgets: SetWindowSubclass failed on '{label_for_main}' HWND {:#x}",
-                raw_hwnd as usize
-            ));
-        }
 
-        let timer_res = unsafe { SetTimer(hwnd, WIDGET_TIMER_ID, POLL_FAR_MS, None) };
-        if timer_res == 0 {
-            logger::warn(format!(
-                "widgets: SetTimer failed on '{label_for_main}' HWND {:#x}",
-                raw_hwnd as usize
-            ));
-        }
+        let resolved = resolve_widget_placement(
+            id,
+            saved_pos.as_ref(),
+            curr_w,
+            curr_h,
+            &preceding_heights,
+            &monitors,
+        )?;
+        let paused = !resolved.monitor_name.is_empty()
+            && crate::appbar::is_monitor_fullscreen(&resolved.monitor_name);
+        let cfg = config::current_payload().config;
+        let (hwnd, effective_owner, actual_w, actual_h, actual_visible) =
+            crate::ui::widgets::create_native_widget_on_main_thread(
+                id,
+                HWND(host_raw as *mut c_void),
+                resolved.rect,
+                resolved.dpi,
+                &cfg,
+                paused,
+            )?;
+        let raw_hwnd = hwnd.0 as isize;
+        let owned = effective_owner == host_raw;
 
         {
             let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
             guard.hwnd_to_id.insert(raw_hwnd, id);
             if let Some(inst) = guard.instances.get_mut(&id) {
-                inst.label = Some(label_for_main.clone());
                 inst.hwnd = raw_hwnd;
                 inst.expected_owner = effective_owner;
-                inst.is_near = false;
-                inst.in_card = false;
-                inst.click_through = true;
+                inst.window_rect = resolved.rect;
+                inst.monitor_name = resolved.monitor_name;
+                inst.dpi = resolved.dpi;
+                inst.logical_w = actual_w;
+                inst.logical_h = actual_h;
+                inst.radius = WIDGET_CARD_RADIUS_LOGICAL;
+                inst.content_visible = actual_visible;
                 inst.last_owner_check = Instant::now();
             }
         }
 
-        reposition_widget_on_main_thread(id, true);
-        (owned, effective_owner, false)
+        Some((raw_hwnd, effective_owner, owned, false, height_differs))
     });
 
-    match setup_res {
-        Some((_, _, true)) => {
-            let _ = win.destroy();
-            webview_visibility::forget(&label);
+    match create_res.flatten() {
+        Some((_, _, _, true, _)) => {
             sync_sampler_activity();
             true
         }
-        Some((owned, effective_owner, false)) => {
+        Some((raw_hwnd, effective_owner, owned, false, height_differs)) => {
             sync_sampler_activity();
+            if height_differs && id.has_default_column_dependents() {
+                request_reposition(None);
+            }
             if owned {
                 logger::info(format!(
-                    "widgets: created '{label}' HWND {:#x}, owned by {:#x} ({})",
+                    "widgets: created native '{}' HWND {:#x}, owned by {:#x} ({})",
+                    id.key(),
                     raw_hwnd as usize,
                     effective_owner as usize,
                     host.desc
                 ));
             } else {
                 logger::warn(format!(
-                    "widgets: created '{label}' HWND {:#x}, requested owner {:#x} but effective GW_OWNER={:#x}",
+                    "widgets: created native '{}' HWND {:#x}, requested owner {:#x} but effective GW_OWNER={:#x}",
+                    id.key(),
                     raw_hwnd as usize,
                     host_raw as usize,
                     effective_owner as usize
@@ -3339,8 +2491,6 @@ fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -
             owned
         }
         None => {
-            let _ = win.destroy();
-            webview_visibility::forget(&label);
             sync_sampler_activity();
             false
         }
@@ -3954,58 +3104,6 @@ mod tests {
     }
 
     #[test]
-    fn rounded_card_hit_test_passes_through_corners() {
-        let wr = RECT {
-            left: 800,
-            top: 158,
-            right: 1120,
-            bottom: 294,
-        };
-        let cards = [CardHitRect {
-            x: 0.0,
-            y: 0.0,
-            width: 320.0,
-            height: 136.0,
-            radius: 20.0,
-        }];
-
-        assert!(point_in_any_card(POINT { x: 960, y: 226 }, wr, &cards, 1.0));
-        assert!(!point_in_any_card(POINT { x: 801, y: 159 }, wr, &cards, 1.0));
-        assert!(!point_in_any_card(POINT { x: 1118, y: 292 }, wr, &cards, 1.0));
-    }
-
-    #[test]
-    fn decide_click_through_does_not_steal_desktop_drag_entering_card() {
-        let wr = RECT {
-            left: 800,
-            top: 158,
-            right: 1120,
-            bottom: 294,
-        };
-        let cards = [CardHitRect {
-            x: 0.0,
-            y: 0.0,
-            width: 320.0,
-            height: 136.0,
-            radius: 20.0,
-        }];
-        let inside = POINT { x: 960, y: 200 };
-
-        assert_eq!(
-            decide_click_through(false, inside, wr, &cards, 1.0, true, true),
-            (false, true)
-        );
-        assert_eq!(
-            decide_click_through(false, inside, wr, &cards, 1.0, true, false),
-            (true, false)
-        );
-        assert_eq!(
-            decide_click_through(true, inside, wr, &cards, 1.0, true, true),
-            (true, false)
-        );
-    }
-
-    #[test]
     fn widget_ex_style_sets_toolwindow_noactivate_and_never_appwindow_or_topmost() {
         let initial = (WS_EX_APPWINDOW.0 | WS_EX_TOPMOST.0) as isize;
 
@@ -4171,7 +3269,6 @@ mod tests {
                         target: None,
                         force: true
                     },
-                    WidgetCmd::CheckOwnership,
                 ],
                 0
             ),
@@ -4369,18 +3466,6 @@ mod tests {
                 paused: false,
             }
         );
-    }
-
-    #[test]
-    fn every_widget_is_native() {
-        assert!(WidgetId::Clock.is_native());
-        assert!(WidgetId::NowPlaying.is_native());
-        assert!(WidgetId::System.is_native());
-        assert!(WidgetId::Batteries.is_native());
-        assert!(WidgetId::Pomodoro.is_native());
-        assert!(WidgetId::Weather.is_native());
-        assert!(WidgetId::Notes.is_native());
-        assert_eq!(WidgetId::NATIVE_ALL, WidgetId::ALL);
     }
 
     #[test]

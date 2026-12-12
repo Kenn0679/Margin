@@ -23,7 +23,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tauri::AppHandle;
+use crate::app::AppHandle;
 use windows::core::{w, PCWSTR};
 use windows::Devices::Geolocation::{GeolocationAccessStatus, Geolocator, PositionAccuracy};
 use windows::Foundation::{AsyncOperationCompletedHandler, AsyncStatus, IAsyncOperation, TimeSpan};
@@ -832,7 +832,7 @@ impl WeatherConfigSnapshot {
 }
 
 /// Pure worker state machine so payload transitions and cache invalidation are unit-testable
-/// without Tauri or WinHTTP.
+/// without WinHTTP.
 #[derive(Debug, Clone)]
 struct WeatherEngine {
     active: bool,

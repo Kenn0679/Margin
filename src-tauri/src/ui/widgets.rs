@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use tauri::AppHandle;
+use crate::app::AppHandle;
 use windows::core::Result;
 use windows::Win32::Foundation::{HWND, POINT, RECT, SYSTEMTIME};
 use windows::Win32::System::SystemInformation::GetTickCount64;

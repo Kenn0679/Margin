@@ -6,22 +6,26 @@
 //! anywhere outside the card or pressing Esc closes it. The outside-click and Esc hooks are
 //! low-level input hooks installed only while a card is open.
 //!
-//! Everything runs on the main thread. The hooks never act inline: they post the close through
-//! `run_on_main_thread` with the generation of the card they saw, so a stale close never shuts a
-//! card that was opened after it.
+//! The card itself lives on the main thread. The hooks run on their own small thread with its own
+//! message loop, so a busy main thread can never delay the system's mouse and keyboard input.
+//! They never act inline: they post the close through `run_on_main_thread` with the generation
+//! of the card they saw, so a stale close never shuts a card that was opened after it.
 
-use std::cell::{Cell, RefCell};
-use std::sync::OnceLock;
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
 
-use tauri::AppHandle;
+use crate::app::AppHandle;
 use windows::core::Result;
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
-    MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-    WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_XBUTTONDOWN,
+    CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW,
+    SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
+    PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_USER, WM_XBUTTONDOWN,
 };
 
 use crate::batteries::BatteriesPayload;
@@ -353,29 +357,35 @@ struct Open {
     chip: RailChip,
     anchor: ChipAnchor,
     window: LayeredWindow,
-    mouse_hook: HHOOK,
-    key_hook: HHOOK,
+    /// Thread id of the hook thread; 0 when the hooks could not be installed.
+    hook_thread: u32,
 }
 
 impl Drop for Open {
     fn drop(&mut self) {
-        unsafe {
-            if !self.mouse_hook.is_invalid() {
-                let _ = UnhookWindowsHookEx(self.mouse_hook);
-            }
-            if !self.key_hook.is_invalid() {
-                let _ = UnhookWindowsHookEx(self.key_hook);
-            }
+        if self.hook_thread != 0 {
+            // The hook thread unhooks and exits; never joined, so closing never waits on it.
+            let _ = unsafe { PostThreadMessageW(self.hook_thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
         }
     }
 }
 
 thread_local! {
     static OPEN: RefCell<Option<Open>> = const { RefCell::new(None) };
-    static GENERATION: Cell<u64> = const { Cell::new(0) };
-    // Read by the hooks (same thread) without touching `OPEN`.
-    static CARD_RECT: Cell<RECT> = const { Cell::new(RECT { left: 0, top: 0, right: 0, bottom: 0 }) };
-    static CHIP_RECT: Cell<RECT> = const { Cell::new(RECT { left: 0, top: 0, right: 0, bottom: 0 }) };
+}
+
+/// Bumped on every open; the hook thread reads it to tag its close requests.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+const NO_RECT: RECT = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+/// Card and chip rects for the hook thread (written by the main thread).
+static HOOK_RECTS: Mutex<(RECT, RECT)> = Mutex::new((NO_RECT, NO_RECT));
+
+fn set_hook_rects(card: RECT, chip: RECT) {
+    *HOOK_RECTS.lock().unwrap_or_else(|p| p.into_inner()) = (card, chip);
+}
+
+fn set_card_rect(card: RECT) {
+    HOOK_RECTS.lock().unwrap_or_else(|p| p.into_inner()).0 = card;
 }
 
 pub fn init(app: AppHandle) {
@@ -434,16 +444,10 @@ pub fn toggle(chip: RailChip, anchor: ChipAnchor, theme: Theme) {
             return;
         }
     };
-    CARD_RECT.with(|c| c.set(rect));
-    CHIP_RECT.with(|c| c.set(anchor.chip_rect));
-    GENERATION.with(|g| g.set(g.get() + 1));
-    let (mouse_hook, key_hook) = unsafe {
-        let hinst = GetModuleHandleW(None).map(|h| HINSTANCE(h.0)).unwrap_or_default();
-        let m = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), hinst, 0).unwrap_or_default();
-        let k = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_hook_proc), hinst, 0).unwrap_or_default();
-        (m, k)
-    };
-    if mouse_hook.is_invalid() || key_hook.is_invalid() {
+    set_hook_rects(rect, anchor.chip_rect);
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+    let hook_thread = spawn_hook_thread();
+    if hook_thread == 0 {
         logger::warn("rail: input hooks unavailable; click the chip again to close its card");
     }
     OPEN.with(|o| {
@@ -451,8 +455,7 @@ pub fn toggle(chip: RailChip, anchor: ChipAnchor, theme: Theme) {
             chip,
             anchor,
             window,
-            mouse_hook,
-            key_hook,
+            hook_thread,
         })
     });
 }
@@ -461,8 +464,7 @@ pub fn toggle(chip: RailChip, anchor: ChipAnchor, theme: Theme) {
 pub fn close() {
     let old = OPEN.with(|o| o.borrow_mut().take());
     if old.is_some() {
-        CARD_RECT.with(|c| c.set(RECT::default()));
-        CHIP_RECT.with(|c| c.set(RECT::default()));
+        set_hook_rects(NO_RECT, NO_RECT);
     }
     drop(old);
 }
@@ -475,7 +477,7 @@ pub fn open_chip() -> Option<RailChip> {
 fn post_close(generation: u64) {
     if let Some(app) = APP.get() {
         let _ = app.run_on_main_thread(move || {
-            if GENERATION.with(Cell::get) == generation {
+            if GENERATION.load(Ordering::SeqCst) == generation {
                 close();
             }
         });
@@ -494,7 +496,7 @@ pub fn on_data_changed() {
         Some(rect)
     });
     if let Some(rect) = resized {
-        CARD_RECT.with(|c| c.set(rect));
+        set_card_rect(rect);
     }
 }
 
@@ -507,6 +509,43 @@ pub fn apply_config(cfg: &WidgetsConfig) {
     }
 }
 
+/// Starts a thread that installs both low-level hooks and pumps messages until `WM_QUIT`.
+/// Returns its thread id once the hooks are in, or 0 when they could not be installed.
+fn spawn_hook_thread() -> u32 {
+    let (tx, rx) = mpsc::channel::<u32>();
+    let spawned = std::thread::Builder::new()
+        .name("margin-rail-hooks".to_string())
+        .spawn(move || unsafe {
+            let mut msg = MSG::default();
+            // Create this thread's message queue before anyone can post WM_QUIT to it.
+            let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
+            let hinst = GetModuleHandleW(None).map(|h| HINSTANCE(h.0)).unwrap_or_default();
+            let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), hinst, 0);
+            let key = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_hook_proc), hinst, 0);
+            let (mouse, key) = match (mouse, key) {
+                (Ok(m), Ok(k)) => (m, k),
+                (m, k) => {
+                    for h in [m, k].into_iter().flatten() {
+                        let _ = UnhookWindowsHookEx(h);
+                    }
+                    let _ = tx.send(0);
+                    return;
+                }
+            };
+            let _ = tx.send(GetCurrentThreadId());
+            // Low-level hooks are called through this loop; it ends on WM_QUIT.
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                DispatchMessageW(&msg);
+            }
+            let _ = UnhookWindowsHookEx(mouse);
+            let _ = UnhookWindowsHookEx(key);
+        });
+    if spawned.is_err() {
+        return 0;
+    }
+    rx.recv().unwrap_or(0)
+}
+
 unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0
         && matches!(
@@ -515,10 +554,9 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
         )
     {
         if let Some(info) = (lparam.0 as *const MSLLHOOKSTRUCT).as_ref() {
-            let card = CARD_RECT.with(Cell::get);
-            let chip = CHIP_RECT.with(Cell::get);
+            let (card, chip) = *HOOK_RECTS.lock().unwrap_or_else(|p| p.into_inner());
             if press_dismisses(info.pt, card, chip) {
-                post_close(GENERATION.with(Cell::get));
+                post_close(GENERATION.load(Ordering::SeqCst));
             }
         }
     }
@@ -529,7 +567,7 @@ unsafe extern "system" fn key_hook_proc(code: i32, wparam: WPARAM, lparam: LPARA
     if code >= 0 && matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
         if let Some(info) = (lparam.0 as *const KBDLLHOOKSTRUCT).as_ref() {
             if info.vkCode == VK_ESCAPE.0 as u32 {
-                post_close(GENERATION.with(Cell::get));
+                post_close(GENERATION.load(Ordering::SeqCst));
                 // Esc closes the card and goes no further, like Esc in Edit Widgets mode.
                 return LRESULT(1);
             }

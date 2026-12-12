@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering}
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 
-use tauri::AppHandle;
+use crate::app::AppHandle;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     BOOL, CloseHandle, HWND, LPARAM, RPC_E_CHANGED_MODE, SIZE, WPARAM,
@@ -229,7 +229,7 @@ pub(crate) enum ForegroundAction {
 }
 
 /// Pure foreground classification:
-/// - Own windows (bar, tooltip, island, widgets, and their WebView2-owned popups) are ignored so
+/// - Own windows (bar, tooltip, island, widgets, and the popups they own) are ignored so
 ///   Margin never becomes the active app.
 /// - Transient shell/menu overlays are ignored so they do not flicker or overwrite the active app.
 /// - Null foreground and bare desktop/taskbar surfaces clear the active app so the pill hides with
@@ -286,7 +286,7 @@ fn is_own_window(hwnd: HWND) -> bool {
         return true;
     }
 
-    // Walk GW_OWNER to catch WebView2 (`msedgewebview2.exe`) popups owned by our widget HWNDs.
+    // Walk GW_OWNER to catch popups owned by our widget HWNDs (e.g. the Notes field host).
     let mut cur = hwnd;
     for _ in 0..8 {
         match unsafe { GetWindow(cur, GW_OWNER) } {

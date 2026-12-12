@@ -17,7 +17,7 @@ use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauri::AppHandle;
+use crate::app::AppHandle;
 use windows::core::w;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 
@@ -475,7 +475,7 @@ fn emit_payload(app: &AppHandle, payload: &PomodoroPayload, notify_island: bool)
 }
 
 pub fn init(app: AppHandle, initial_widgets: &WidgetsConfig) {
-    let _ = APP_HANDLE.set(app.clone());
+    let _ = APP_HANDLE.set(app);
     let engine = PomodoroEngine::from_widgets_config(initial_widgets);
     if RUNTIME
         .set(PomodoroRuntime {

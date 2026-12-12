@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use tauri::AppHandle;
+use crate::app::AppHandle;
 use windows::core::w;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -397,7 +397,7 @@ fn finalize_bar_rect(
 }
 
 pub fn init(app: AppHandle, host_hwnd: HWND) {
-    let _ = APP_HANDLE.set(app.clone());
+    let _ = APP_HANDLE.set(app);
     HOST_HWND.store(host_hwnd.0 as isize, Ordering::SeqCst);
 
     let cb_msg = unsafe { RegisterWindowMessageW(w!("MarginAppBarCallback")) };
@@ -514,6 +514,10 @@ where
 {
     if SHUTTING_DOWN.load(Ordering::SeqCst) {
         return false;
+    }
+    if crate::app::is_main_thread() {
+        f();
+        return true;
     }
     let (tx, rx) = mpsc::sync_channel::<()>(1);
     if let Err(e) = app.run_on_main_thread(move || {
@@ -1011,7 +1015,7 @@ fn place_bar_below_island(bar_hwnd: HWND, island_hwnd: HWND) {
 }
 
 /// Keeps a Margin bar below the island during `WM_WINDOWPOSCHANGING` without extra `SetWindowPos`
-/// calls, preventing any bar raise (from our code, Explorer, WebView2, or user interaction) from
+/// calls, preventing any bar raise (from our code, Explorer, or user interaction) from
 /// covering the island.
 fn clamp_bar_windowpos_changing(bar_hwnd: HWND, lparam: LPARAM) {
     if lparam.0 == 0 {
@@ -2772,7 +2776,7 @@ unsafe extern "system" fn bar_subclass_proc(
             return res;
         }
         WM_DPICHANGED => {
-            // Let tao/WebView2 update its internal scale factor first, then enforce our AppBar rect.
+            // Let the window update its own scale factor first, then enforce our AppBar rect.
             let res = DefSubclassProc(hwnd, msg, wparam, lparam);
             logger::info(format!(
                 "WM_DPICHANGED received for HWND {:#x}; repositioning bar for updated DPI",

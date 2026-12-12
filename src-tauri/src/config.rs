@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use notify::{Config as NotifyConfig, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
 
 use crate::{appbar, logger, tray};
 
@@ -754,18 +753,6 @@ pub struct ConfigPayload {
     pub primary_edge: BarEdge,
 }
 
-struct PendingAck {
-    revision: u64,
-    started_at: Instant,
-    read_ms: u128,
-    parse_ms: u128,
-    emit_started_at: Instant,
-    emit_ms: Option<u128>,
-    expected_windows: HashSet<String>,
-    acked_windows: HashSet<String>,
-    widgets_ack_ms: Option<u128>,
-}
-
 const SELF_WRITE_SUPPRESS_WINDOW: Duration = Duration::from_secs(3);
 
 struct SelfWriteRecord {
@@ -780,7 +767,6 @@ pub struct ConfigState {
     pub revision: u64,
     pub primary_monitor: Option<String>,
     last_warned_removed: Vec<&'static str>,
-    pending_ack: Option<PendingAck>,
     last_self_write: Option<SelfWriteRecord>,
 }
 
@@ -793,7 +779,6 @@ impl ConfigState {
             revision: 1,
             primary_monitor: None,
             last_warned_removed: Vec::new(),
-            pending_ack: None,
             last_self_write: None,
         }
     }
@@ -1196,9 +1181,9 @@ pub fn set_primary_monitor(name: Option<&str>) -> Option<ConfigPayload> {
     }
 }
 
-pub fn reload_now(app: &AppHandle) {
+pub fn reload_now() {
     let dir = config_dir();
-    reload_from_disk(app, &dir, Instant::now(), false);
+    reload_from_disk(&dir, Instant::now(), false);
 }
 
 fn set_table_value_preserving_decor(
@@ -1494,41 +1479,6 @@ pub fn save_weather_city_if_unset(city: &str) -> Result<SaveWeatherCityOutcome, 
     Ok(SaveWeatherCityOutcome::Written)
 }
 
-pub fn ack_applied(window: &str, revision: u64) {
-    let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-    let Some(pending) = guard.pending_ack.as_mut() else {
-        return;
-    };
-    if pending.revision != revision || !pending.expected_windows.contains(window) {
-        return;
-    }
-
-    let ack_ms = pending.started_at.elapsed().as_millis();
-    pending.acked_windows.insert(window.to_string());
-    if window == "widgets" || window.starts_with("widgets-") {
-        pending.widgets_ack_ms = Some(pending.widgets_ack_ms.map_or(ack_ms, |m| m.max(ack_ms)));
-    }
-
-    if pending.acked_windows.len() >= pending.expected_windows.len() {
-        let elapsed_ms = pending.started_at.elapsed().as_millis();
-        if elapsed_ms > 300 {
-            let emit_ms = pending
-                .emit_ms
-                .unwrap_or_else(|| pending.emit_started_at.elapsed().as_millis());
-            let widgets_ms = pending.widgets_ack_ms.unwrap_or(0);
-            logger::info(format!(
-                "config applied in {elapsed_ms} ms (rev={revision}; read={} ms, parse={} ms, emit={emit_ms} ms, widgets ack={widgets_ms} ms)",
-                pending.read_ms, pending.parse_ms
-            ));
-        } else {
-            logger::info(format!(
-                "config applied in {elapsed_ms} ms (rev={revision})"
-            ));
-        }
-        guard.pending_ack = None;
-    }
-}
-
 fn is_relevant_event(event: &Event) -> bool {
     if matches!(event.kind, EventKind::Access(_)) {
         return false;
@@ -1547,15 +1497,13 @@ fn is_relevant_event(event: &Event) -> bool {
     })
 }
 
-fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant, allow_suppress: bool) {
-    let read_start = Instant::now();
+fn reload_from_disk(dir: &Path, started_at: Instant, allow_suppress: bool) {
     let config_path = dir.join("config.toml");
     let raw_toml = match read_file_with_retry(&config_path) {
         Ok(s) => Ok(s),
         Err(e) => Err(format!("Failed to read config.toml: {e}")),
     };
     let user_css = read_file_with_retry(&dir.join("user.css"));
-    let read_ms = read_start.elapsed().as_millis();
 
     if allow_suppress {
         if let Ok(ref raw) = raw_toml {
@@ -1566,10 +1514,7 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant, allow_supp
         }
     }
 
-    let widgets_labels_before = crate::widgets::window_labels_with_keys();
-
-    let parse_start = Instant::now();
-    let (payload, bar_changed, reload_ok, rev, emit_widgets_labels) = {
+    let (payload, bar_changed, reload_ok, rev) = {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         guard.apply_user_css(user_css);
 
@@ -1588,36 +1533,9 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant, allow_supp
             }
         };
 
-        let emit_widgets_labels: Vec<String> = widgets_labels_before
-            .into_iter()
-            .filter(|(key, _)| guard.current.widgets.is_widget_active(key))
-            .map(|(_, label)| label)
-            .collect();
-        let mut expected_windows: HashSet<String> = HashSet::new();
-        for label in &emit_widgets_labels {
-            expected_windows.insert(label.clone());
-        }
-
-        let parse_ms = parse_start.elapsed().as_millis();
         guard.revision += 1;
         let rev = guard.revision;
-        guard.pending_ack = if expected_windows.is_empty() {
-            None
-        } else {
-            Some(PendingAck {
-                revision: rev,
-                started_at,
-                read_ms,
-                parse_ms,
-                emit_started_at: Instant::now(),
-                emit_ms: None,
-                expected_windows,
-                acked_windows: HashSet::new(),
-                widgets_ack_ms: None,
-            })
-        };
-
-        (guard.payload(), bar_changed, reload_ok, rev, emit_widgets_labels)
+        (guard.payload(), bar_changed, reload_ok, rev)
     };
 
     if reload_ok {
@@ -1627,9 +1545,8 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant, allow_supp
         crate::widgets::apply_config(&payload.config.widgets);
     }
 
-    let emit_start = Instant::now();
     let payload_for_main = payload.clone();
-    if let Err(e) = app.run_on_main_thread(move || {
+    if let Err(e) = crate::app::AppHandle.run_on_main_thread(move || {
         tray::sync_with_config(&payload_for_main.config);
         crate::bar::apply_config_to_all_bars(&payload_for_main);
         crate::island::apply_config(&payload_for_main);
@@ -1646,28 +1563,13 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant, allow_supp
         appbar::request_reconcile(appbar::ReconcileReason::ConfigChanged);
     }
 
-    for label in &emit_widgets_labels {
-        if let Err(e) = app.emit_to(label, "config-updated", &payload) {
-            logger::warn(format!("config reload: emit_to('{label}') failed: {e}"));
-        }
-    }
-    let emit_ms = emit_start.elapsed().as_millis();
-    if emit_widgets_labels.is_empty() {
-        logger::info(format!(
-            "config applied in {} ms (rev={rev})",
-            started_at.elapsed().as_millis()
-        ));
-    } else {
-        let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(pending) = guard.pending_ack.as_mut() {
-            if pending.revision == rev {
-                pending.emit_ms = Some(emit_ms);
-            }
-        }
-    }
+    logger::info(format!(
+        "config applied in {} ms (rev={rev})",
+        started_at.elapsed().as_millis()
+    ));
 }
 
-pub fn start_watcher(app: AppHandle) {
+pub fn start_watcher() {
     let dir = config_dir();
     let _ = fs::create_dir_all(&dir);
 
@@ -1728,7 +1630,7 @@ pub fn start_watcher(app: AppHandle) {
                     }
                 }
 
-                reload_from_disk(&app, &dir, first, true);
+                reload_from_disk(&dir, first, true);
             }
         })
         .ok();

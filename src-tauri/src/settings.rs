@@ -17,7 +17,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::{Once, OnceLock};
 
-use tauri::AppHandle;
+use crate::app::AppHandle;
 use windows::core::{w, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
@@ -648,7 +648,7 @@ fn create() -> Result<()> {
                 hInstance: hinst.into(),
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 lpszClassName: CLASS,
-                hIcon: windows::Win32::UI::WindowsAndMessaging::LoadIconW(hinst, PCWSTR(32512 as *const u16))
+                hIcon: windows::Win32::UI::WindowsAndMessaging::LoadIconW(hinst, PCWSTR(crate::tray::APP_ICON_ID as usize as *const u16))
                     .unwrap_or_default(),
                 ..Default::default()
             };
@@ -720,12 +720,26 @@ fn create() -> Result<()> {
     Ok(())
 }
 
-/// Closes the window (main thread; also used at exit).
+/// Closes the window (main thread; also used at exit). An unsaved field is saved first.
 pub fn close() {
     if let Some(hwnd) = with_win(|w| w.hwnd) {
+        commit_focused_field();
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
+    }
+}
+
+/// Saves the text field that has focus. Destroying the window would otherwise drop it: the
+/// field's EN_KILLFOCUS arrives after WM_DESTROY has already cleared the window state.
+fn commit_focused_field() {
+    let field = with_win(|w| {
+        let ctl = w.focused_field?;
+        w.children.iter().find(|(c, _)| *c == ctl).map(|(c, h)| (*c, *h))
+    })
+    .flatten();
+    if let Some((ctl, hwnd)) = field {
+        commit_text(ctl, hwnd);
     }
 }
 
@@ -1066,6 +1080,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return LRESULT(0);
         }
         WM_CLOSE => {
+            // The X button, Alt+F4 and Esc all land here. Esc in a field has already put the
+            // saved value back, so this commit is then a no-op.
+            commit_focused_field();
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }

@@ -1,13 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod active_window;
+mod app;
 mod appbar;
 mod autostart;
 mod bar;
 mod batteries;
 mod config;
 mod edit_mode;
-mod focus;
 mod guard;
 mod island;
 mod logger;
@@ -22,22 +22,10 @@ mod tray;
 #[allow(dead_code)]
 mod ui;
 mod weather;
-mod webview_config;
-mod webview_visibility;
 mod widgets;
 
-use tauri::RunEvent;
+use app::AppHandle;
 use windows::Win32::Foundation::HWND;
-
-#[tauri::command]
-fn get_config_state() -> config::ConfigPayload {
-    config::current_payload()
-}
-
-#[tauri::command]
-fn ack_config_applied(window: String, revision: u64) {
-    config::ack_applied(&window, revision);
-}
 
 fn main() {
     logger::init("core.log");
@@ -47,88 +35,72 @@ fn main() {
     }));
     logger::info(format!("margin-core starting (pid={})", std::process::id()));
 
+    if !app::acquire_single_instance() {
+        logger::info("second instance blocked; exiting");
+        return;
+    }
+
     let (initial_cfg, config_loaded) = config::init_and_load();
     monitor::set_bar_logical_height(initial_cfg.bar.height);
     if let Some(primary) = monitor::resolve_primary_monitor(HWND::default()) {
         let _ = config::set_primary_monitor(Some(&primary.name));
     }
 
-    let mut context = tauri::generate_context!();
-    webview_config::apply_to_config(context.config_mut());
-
-    let app = match tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|_app, argv, _cwd| {
-            logger::info(format!("second instance blocked (argc={})", argv.len()));
-        }))
-        .invoke_handler(tauri::generate_handler![
-            get_config_state,
-            ack_config_applied
-        ])
-        .setup(move |app| {
-            active_window::init(app.handle().clone());
-            media::init(app.handle().clone());
-            system_stats::init(app.handle().clone());
-            batteries::init(app.handle().clone());
-            pomodoro::init(app.handle().clone(), &initial_cfg.widgets);
-            notes::init(app.handle().clone());
-            weather::init(app.handle().clone(), &initial_cfg.widgets, config_loaded);
-
-            let initial_payload = config::current_payload();
-            let island_hwnd = island::init(app.handle().clone(), &initial_payload);
-
-            guard::spawn();
-            appbar::init(app.handle().clone(), island_hwnd);
-            widgets::init(app.handle().clone(), initial_cfg.widgets.clone());
-
-            tray::init(app.handle(), &initial_cfg);
-            edit_mode::init(app.handle().clone(), &initial_cfg.widgets);
-            rail::init(app.handle().clone());
-            settings::init(app.handle().clone());
-            // A broken config must not remove the user's autostart entry.
-            if config_loaded {
-                autostart::apply(initial_cfg.general.autostart);
-            }
-            config::start_watcher(app.handle().clone());
-
-            Ok(())
-        })
-        .build(context)
-    {
-        Ok(app) => app,
-        Err(e) => {
-            logger::error(format!("Failed to build Tauri app: {e}"));
-            return;
-        }
+    let Some(dispatcher) = app::init(on_exit) else {
+        logger::error("Failed to create the main thread dispatcher; exiting");
+        return;
     };
+    let app = AppHandle;
 
-    app.run(|_app_handle, event| match event {
-        RunEvent::Ready => {
-            appbar::trigger_initial_reconcile();
-            widgets::trigger_initial_create();
-        }
-        RunEvent::ExitRequested { code, api, .. } => {
-            // Closing all desktop widget WebView2 windows (e.g. toggling Desktop widgets off)
-            // must not exit Margin while the tray, native bar, and native Island are running.
-            if code.is_none() {
-                api.prevent_exit();
-            }
-        }
-        RunEvent::Exit => {
-            logger::info("App exiting; removing AppBars");
-            active_window::shutdown();
-            widgets::shutdown();
-            ui::widgets::destroy_all_native_widgets();
-            weather::shutdown();
-            pomodoro::shutdown();
-            system_stats::shutdown();
-            batteries::shutdown();
-            media::shutdown();
-            appbar::unregister_all();
-            island::destroy();
-            rail::close();
-            settings::close();
-            bar::destroy_all_bars();
-        }
-        _ => {}
-    });
+    active_window::init(app);
+    media::init(app);
+    system_stats::init(app);
+    batteries::init(app);
+    pomodoro::init(app, &initial_cfg.widgets);
+    notes::init(app);
+    weather::init(app, &initial_cfg.widgets, config_loaded);
+
+    let initial_payload = config::current_payload();
+    let island_hwnd = island::init(app, &initial_payload);
+
+    guard::spawn();
+    appbar::init(app, island_hwnd);
+    widgets::init(app, initial_cfg.widgets.clone());
+
+    tray::init(dispatcher, &initial_cfg);
+    edit_mode::init(app, &initial_cfg.widgets);
+    rail::init(app);
+    settings::init(app);
+    // A broken config must not remove the user's autostart entry.
+    if config_loaded {
+        autostart::apply(initial_cfg.general.autostart);
+    }
+    config::start_watcher();
+
+    // The loop is about to run: the reconcilers may now wait on the main thread.
+    appbar::trigger_initial_reconcile();
+    widgets::trigger_initial_create();
+
+    let code = app::run_message_loop();
+    on_exit();
+    std::process::exit(code);
+}
+
+/// Exit cleanup: after the message loop ends, and when Windows ends the session.
+fn on_exit() {
+    logger::info("App exiting; removing AppBars");
+    active_window::shutdown();
+    widgets::shutdown();
+    ui::widgets::destroy_all_native_widgets();
+    weather::shutdown();
+    pomodoro::shutdown();
+    system_stats::shutdown();
+    batteries::shutdown();
+    media::shutdown();
+    appbar::unregister_all();
+    island::destroy();
+    rail::close();
+    settings::close();
+    bar::destroy_all_bars();
+    tray::remove();
 }

@@ -19,7 +19,7 @@ use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauri::AppHandle;
+use crate::app::AppHandle;
 
 use crate::{config, logger};
 
