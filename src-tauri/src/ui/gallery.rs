@@ -2186,7 +2186,13 @@ fn draw_dock_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> R
     ];
     let items = |n: usize, active: Option<usize>, missing: Option<usize>| -> Vec<ItemView<'_>> {
         (0..n)
-            .map(|i| ItemView { icon: if missing == Some(i) { None } else { Some(&*icons[i % icons.len()]) }, active: active == Some(i) })
+            .map(|i| ItemView {
+                icon: if missing == Some(i) { None } else { Some(&*icons[i % icons.len()]) },
+                // Not running, one window, or 2-3 windows (dots); the active one is always running.
+                windows: if active == Some(i) { 2 } else { [0, 1, 0, 1, 3, 1, 2][i % 7] },
+                active: active == Some(i),
+                glow: Some(crate::active_window::extract_dominant_color(&icons[i % icons.len()])),
+            })
             .collect()
     };
     let dark_glass = Theme::new(ColorMode::Dark, Material::Glass, 38);
@@ -2195,7 +2201,7 @@ fn draw_dock_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> R
     let light_glass = Theme::new(ColorMode::Light, Material::Glass, 38);
     type DockRow<'a> = (&'a Theme, Vec<ItemView<'a>>, usize, Option<usize>, &'a str);
     let rows: [DockRow<'_>; 5] = [
-        (&dark_glass, items(7, Some(4), None), 3, None, "DARK GLASS · 3 PINNED | 4 RUNNING · ACTIVE DOT UNDER ICON 5"),
+        (&dark_glass, items(7, Some(4), None), 3, None, "DARK GLASS · 3 PINNED | 4 RUNNING · ACTIVE: ACCENT DOTS + GLOW (ICON 5)"),
         (&light_solid, items(7, Some(1), None), 3, Some(5), "LIGHT SOLID · HOVER RAISES ICON 6 BY 2PX (TOOLTIP IS THE BAR TOOLTIP)"),
         (&dark_solid, items(4, None, Some(2)), 4, None, "DARK SOLID · PINNED ONLY, NOTHING ACTIVE · ICON MISSING (PLACEHOLDER)"),
         (&light_glass, items(3, Some(0), None), 0, None, "LIGHT GLASS · RUNNING ONLY (NO PINNED APPS, NO DIVIDER)"),

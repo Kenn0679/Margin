@@ -571,18 +571,19 @@ const ODS_FOCUS: u32 = 0x0010;
 const DWMWA_USE_IMMERSIVE_DARK_MODE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(20);
 const STATUS_IDLE: &str = "Changes are saved to config.toml right away.";
 
-/// `DRAWITEMSTRUCT` (kept local so the crate needs no extra `windows` feature).
+/// `DRAWITEMSTRUCT` (kept local so the crate needs no extra `windows` feature; the dock's
+/// owner-drawn menu uses it too).
 #[repr(C)]
-struct DrawItem {
-    ctl_type: u32,
-    ctl_id: u32,
-    item_id: u32,
-    item_action: u32,
-    item_state: u32,
-    hwnd_item: HWND,
-    hdc: HDC,
-    rc_item: RECT,
-    item_data: usize,
+pub(crate) struct DrawItem {
+    pub(crate) ctl_type: u32,
+    pub(crate) ctl_id: u32,
+    pub(crate) item_id: u32,
+    pub(crate) item_action: u32,
+    pub(crate) item_state: u32,
+    pub(crate) hwnd_item: HWND,
+    pub(crate) hdc: HDC,
+    pub(crate) rc_item: RECT,
+    pub(crate) item_data: usize,
 }
 
 struct Win {

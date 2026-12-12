@@ -2,13 +2,15 @@
 //!
 //! A 52px pill centred at the bottom of one monitor's work area, 8px above it (so above the
 //! Windows taskbar or a bottom bar): pinned apps, a 1px divider, then running apps; 32px icons,
-//! 6px apart; a 4px accent dot under the active app. Hover raises the icon 2px and shows its
-//! name in the bar's tooltip. Click launches or activates; right-click pins or unpins.
+//! 6px apart; 4px dots 4px under running apps (muted; accent plus an icon-tinted glow for the
+//! active app; one per window up to three). Hover raises the icon 2px and shows its
+//! name in the bar's tooltip. Click follows the Windows taskbar ([`click_action`]); right-click
+//! opens an owner-drawn Ink menu (window list, New window, Pin/Unpin, Close).
 //!
 //! - **Pinned apps:** `[dock] pinned` names App Launcher entries. Without the key the dock pins
-//!   the most launched apps from the launcher history. A right-click writes the list.
+//!   the most launched apps from the launcher history. Pin/Unpin in the menu writes the list.
 //! - **Running apps:** taskbar-style top-level windows, one icon per app (same identity as the
-//!   active-app pill: AUMID or exe path). Kept current by the shell hook
+//!   active-app pill and the taskbar: window AUMID, package AUMID or exe path). Kept current by the shell hook
 //!   (`RegisterShellHookWindow`: window created, destroyed, replaced); no polling.
 //! - **Visibility** (`[dock] visibility`): `always_show`, `smart_hide` (hidden while the active
 //!   window overlaps it) or `auto_hide`. Every mode hides while a fullscreen app is on the dock's
@@ -36,18 +38,23 @@ use std::time::{Duration, Instant};
 
 use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, ScreenToClient};
 use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
+use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DeregisterShellHookWindow, DestroyWindow, EnumWindows,
-    GetAncestor, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer, RegisterClassExW,
-    RegisterShellHookWindow, RegisterWindowMessageW, SetForegroundWindow, SetTimer, ShowWindow,
-    GA_ROOTOWNER, GWL_EXSTYLE, GW_OWNER, SW_RESTORE, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DeregisterShellHookWindow,
+    DestroyMenu, DestroyWindow, EnumWindows, GetAncestor, GetCursorPos, GetForegroundWindow, GetWindow,
+    GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow,
+    IsWindowVisible, KillTimer, PostMessageW, RegisterClassExW, RegisterShellHookWindow, RegisterWindowMessageW,
+    SetForegroundWindow, SetMenuInfo, SetTimer, ShowWindow, TrackPopupMenuEx, GA_ROOTOWNER, GWL_EXSTYLE,
+    GW_OWNER, MENUINFO, MF_OWNERDRAW, MF_SEPARATOR, MIM_BACKGROUND, SW_MINIMIZE, SW_RESTORE, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CLOSE, WM_DRAWITEM, WM_MEASUREITEM, WM_NULL, WM_TIMER,
+    WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::app::AppHandle;
@@ -56,7 +63,9 @@ use crate::launcher::{self, Entry, History, Target};
 use crate::logger;
 use crate::monitor;
 use crate::ui::draw::Painter;
-use crate::ui::surface::{shared_graphics, ImageData};
+use crate::ui::fonts::{TextOptions, VertAlign};
+use crate::ui::notes_card::colorref;
+use crate::ui::surface::{shared_graphics, DibSurface, ImageData};
 use crate::ui::tokens::{spacing, Theme};
 use crate::ui::window::{CursorKind, HitMap, LayeredWindow, PointerEvent, WindowConfig, WindowCtx, WindowHandler, WindowMode};
 use crate::ui::{DpiScale, Point, Rect, Size};
@@ -74,6 +83,10 @@ pub const ICON_GAP: f32 = 6.0;
 pub const PAD_X: f32 = (DOCK_H - ICON) / 2.0;
 const DIVIDER_W: f32 = 1.0;
 const DOT: f32 = 4.0;
+/// Gap between the icon and its indicator dots, and between dots.
+const DOT_TOP_GAP: f32 = 4.0;
+const DOT_GAP: f32 = 2.0;
+const MAX_DOTS: usize = 3;
 const RISE: f32 = 2.0;
 pub const SLIDE: Duration = Duration::from_millis(160);
 pub const DWELL: Duration = Duration::from_millis(150);
@@ -291,7 +304,33 @@ pub fn fit_count(width_dip: f32) -> usize {
 
 pub struct ItemView<'a> {
     pub icon: Option<&'a ImageData>,
+    /// Open windows (0 = not running).
+    pub windows: usize,
     pub active: bool,
+    /// Icon-tinted glow colour behind the active icon (the bar pill's glow).
+    pub glow: Option<D2D1_COLOR_F>,
+}
+
+/// Indicator dot centres under `slot`: none when not running, one per window up to three.
+pub fn indicator_dots(slot: Rect, windows: usize) -> Vec<Point> {
+    let n = windows.min(MAX_DOTS);
+    let span = n as f32 * DOT + n.saturating_sub(1) as f32 * DOT_GAP;
+    let cy = slot.bottom() + DOT_TOP_GAP + DOT / 2.0;
+    let x0 = slot.x + (ICON - span) / 2.0 + DOT / 2.0;
+    (0..n).map(|k| Point::new(x0 + k as f32 * (DOT + DOT_GAP), cy)).collect()
+}
+
+/// The icon slot under a point (DIPs, pill origin): the slot plus half the gap on each side,
+/// the full pill height (the same area as its hit region).
+pub fn slot_at(layout: &DockLayout, pt: Point) -> Option<usize> {
+    layout.slots.iter().position(|s| {
+        let r = slot_hit_rect(*s);
+        pt.x >= r.x && pt.x < r.right() && pt.y >= r.y && pt.y < r.bottom()
+    })
+}
+
+fn slot_hit_rect(slot: Rect) -> Rect {
+    slot.inset(-ICON_GAP / 2.0, -(DOCK_H - ICON) / 2.0)
 }
 
 /// Paints the pill at the origin (live window and gallery). `hover` raises that icon by 2px
@@ -307,13 +346,18 @@ pub fn paint_dock(p: &Painter<'_>, theme: &Theme, items: &[ItemView<'_>], pinned
     for (i, (item, slot)) in items.iter().zip(&layout.slots).enumerate() {
         let lift = if rise && hover == Some(i) { RISE } else { 0.0 };
         let r = Rect::new(slot.x, slot.y - lift, slot.width, slot.height);
+        if item.active {
+            let glow = item.glow.unwrap_or(crate::active_window::FALLBACK_GLOW_COLOR);
+            let centre = Point::new(r.x + ICON / 2.0, r.y + ICON / 2.0);
+            p.draw_radial_glow(pill, DOCK_RADIUS, centre, ICON * 1.1, glow, crate::bar::app_glow_peak(pal))?;
+        }
         match item.icon {
             Some(img) => p.draw_image(img, r, 0.0)?,
             None => p.fill_rounded_rect(r.inset(3.0, 3.0), 7.0, pal.line)?,
         }
-        if item.active {
-            let cy = slot.bottom() + (DOCK_H - slot.bottom()) / 2.0;
-            p.fill_circle(Point::new(slot.x + ICON / 2.0, cy), DOT / 2.0, pal.accent)?;
+        let dot = if item.active { pal.accent } else { pal.muted };
+        for c in indicator_dots(*slot, item.windows) {
+            p.fill_circle(c, DOT / 2.0, dot)?;
         }
     }
     p.stroke_rounded_rect(pill, DOCK_RADIUS, spacing::BORDER_WIDTH, pal.line)
@@ -325,12 +369,16 @@ pub fn paint_dock(p: &Painter<'_>, theme: &Theme, items: &[ItemView<'_>], pinned
 
 #[derive(Debug, Clone)]
 pub struct DockItem {
+    /// Stable identity (app key, or `pin:<entry id>` for a pin without one): menus and clicks
+    /// address the app by this, not by its slot, so a refresh in between cannot retarget them.
+    pub key: String,
     pub name: String,
     pub icon: Option<Arc<ImageData>>,
     /// The launcher entry (pinned items; running items that the index knows).
     pub entry: Option<Arc<Entry>>,
     /// Open windows in first-seen order.
     pub windows: Vec<isize>,
+    pub glow: Option<D2D1_COLOR_F>,
 }
 
 #[derive(Debug, Clone)]
@@ -378,7 +426,8 @@ pub fn merge_items(
 ) -> (Vec<DockItem>, usize) {
     let mut items: Vec<DockItem> = Vec::new();
     for (entry, key, icon) in pinned.into_iter().take(max) {
-        let mut item = DockItem { name: entry.name.clone(), icon, entry: Some(entry), windows: Vec::new() };
+        let item_key = if key.is_empty() { format!("pin:{}", entry.id) } else { key.clone() };
+        let mut item = DockItem { key: item_key, name: entry.name.clone(), icon, entry: Some(entry), windows: Vec::new(), glow: None };
         if !key.is_empty() {
             if let Some(pos) = running.iter().position(|r| r.key == key) {
                 let r = running.remove(pos);
@@ -394,9 +443,11 @@ pub fn merge_items(
     for r in running.into_iter().take(max - pinned_count) {
         items.push(DockItem {
             entry: index_by_key.get(&r.key).cloned(),
+            key: r.key,
             name: r.name,
             icon: r.icon,
             windows: r.windows,
+            glow: None,
         });
     }
     (items, pinned_count)
@@ -450,13 +501,75 @@ pub fn active_index(items: &[DockItem], fg: isize, root: isize) -> Option<usize>
     items.iter().position(|it| it.windows.iter().any(|&h| h == fg || h == root))
 }
 
-/// The window to focus on a click: the next one when the app's window is already in front.
-pub fn window_to_focus(windows: &[isize], fg: isize) -> Option<isize> {
-    let pos = windows.iter().position(|&h| h == fg);
-    match pos {
-        Some(i) if windows.len() > 1 => Some(windows[(i + 1) % windows.len()]),
-        _ => windows.first().copied(),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClickAction {
+    Launch,
+    /// Restore if minimised, then bring to the front.
+    Focus(isize),
+    Minimize(isize),
+    Nothing,
+}
+
+/// Windows taskbar left click. `windows` in dock order; `fg` / `fg_root` the foreground window
+/// and its root owner (pass 0 when there is none or it is minimised); `recent` the app's window
+/// highest in Z-order. Not running: launch (pinned). In the background or minimised: focus its
+/// most recent window. In front with one window: minimise. In front with more: the next one.
+pub fn click_action(windows: &[isize], fg: isize, fg_root: isize, recent: Option<isize>, launchable: bool) -> ClickAction {
+    let front = if fg == 0 { None } else { windows.iter().position(|&h| h == fg || h == fg_root) };
+    match front {
+        Some(i) if windows.len() == 1 => ClickAction::Minimize(windows[i]),
+        Some(i) => ClickAction::Focus(windows[(i + 1) % windows.len()]),
+        None => match recent.filter(|h| windows.contains(h)).or(windows.first().copied()) {
+            Some(h) => ClickAction::Focus(h),
+            None if launchable => ClickAction::Launch,
+            None => ClickAction::Nothing,
+        },
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MenuCmd {
+    Focus(isize),
+    NewWindow,
+    Pin,
+    Unpin,
+    Close(isize),
+    CloseAll,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MenuRow {
+    Item(String, MenuCmd),
+    Separator,
+}
+
+/// Right-click menu rows: open window titles, New window (Open when not running), Pin/Unpin,
+/// Close window (`target`: the app's active window, else its most recent) and Close all windows.
+pub fn menu_rows(windows: &[(isize, String)], target: Option<isize>, pinned: bool, launchable: bool) -> Vec<MenuRow> {
+    let mut rows: Vec<MenuRow> = windows.iter().map(|(h, t)| MenuRow::Item(t.clone(), MenuCmd::Focus(*h))).collect();
+    let mut middle = Vec::new();
+    if launchable {
+        let label = if windows.is_empty() { "Open" } else { "New window" };
+        middle.push(MenuRow::Item(label.into(), MenuCmd::NewWindow));
+    }
+    if pinned {
+        middle.push(MenuRow::Item("Unpin from Dock".into(), MenuCmd::Unpin));
+    } else if launchable {
+        middle.push(MenuRow::Item("Pin to Dock".into(), MenuCmd::Pin));
+    }
+    if !rows.is_empty() && !middle.is_empty() {
+        rows.push(MenuRow::Separator);
+    }
+    rows.extend(middle);
+    if let Some(first) = windows.first() {
+        rows.push(MenuRow::Separator);
+        let h = target.filter(|t| windows.iter().any(|(w, _)| w == t)).unwrap_or(first.0);
+        rows.push(MenuRow::Item("Close window".into(), MenuCmd::Close(h)));
+        if windows.len() > 1 {
+            rows.push(MenuRow::Item("Close all windows".into(), MenuCmd::CloseAll));
+        }
+    }
+    rows
 }
 
 // ---------------------------------------------------------------------------
@@ -566,30 +679,58 @@ fn build_items(st: &mut WorkerState) -> (Vec<DockItem>, usize) {
         })
         .collect();
     st.icons.retain(|(id, size), _| *size == px && pinned.iter().any(|(e, ..)| &e.id == id));
-    merge_items(pinned, running, &index_by_key, MAX_ITEMS)
+    let (mut items, pinned) = merge_items(pinned, running, &index_by_key, MAX_ITEMS);
+    for it in &mut items {
+        it.glow = it.icon.as_deref().map(crate::active_window::extract_dominant_color);
+    }
+    (items, pinned)
 }
 
-/// `aumid:<id>` for Store apps, `exe:<path>` for shortcuts to an exe (lowercase), else empty.
+/// `aumid:<id>` for Store apps and shortcuts that carry an AppUserModelID, `exe:<path>` for
+/// other shortcuts to an exe (lowercase), else empty.
 fn entry_key(target: &Target) -> String {
     match target {
         Target::Store(aumid) => format!("aumid:{}", aumid.to_ascii_lowercase()),
-        Target::Shortcut(path) => shortcut_target(path)
-            .filter(|t| t.to_ascii_lowercase().ends_with(".exe"))
-            .map(|t| format!("exe:{}", t.to_ascii_lowercase()))
-            .unwrap_or_default(),
+        Target::Shortcut(path) => {
+            let (exe, aumid) = read_shortcut(path);
+            link_key(exe.as_deref(), aumid.as_deref())
+        }
     }
 }
 
-fn shortcut_target(path: &Path) -> Option<String> {
+/// A shortcut's identity, as the taskbar groups it: its `System.AppUserModel.ID` when set (a
+/// browser web app's shortcut points at `chrome_proxy.exe --app-id=...` and carries the id its
+/// windows use), else the exe it targets.
+pub fn link_key(target: Option<&str>, aumid: Option<&str>) -> String {
+    if let Some(id) = aumid.map(str::trim).filter(|id| !id.is_empty()) {
+        return format!("aumid:{}", id.to_ascii_lowercase());
+    }
+    target
+        .filter(|t| t.to_ascii_lowercase().ends_with(".exe"))
+        .map(|t| format!("exe:{}", t.to_ascii_lowercase()))
+        .unwrap_or_default()
+}
+
+/// (target path, AppUserModelID) of a `.lnk`.
+fn read_shortcut(path: &Path) -> (Option<String>, Option<String>) {
     unsafe {
-        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-        let file: IPersistFile = link.cast().ok()?;
+        let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) else {
+            return (None, None);
+        };
+        let Ok(file) = link.cast::<IPersistFile>() else {
+            return (None, None);
+        };
         let wide: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
-        file.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+        if file.Load(PCWSTR(wide.as_ptr()), STGM_READ).is_err() {
+            return (None, None);
+        }
         let mut buf = [0u16; 520];
-        link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
-        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        (n > 0).then(|| String::from_utf16_lossy(&buf[..n]))
+        let target = link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok().and_then(|_| {
+            let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            (n > 0).then(|| String::from_utf16_lossy(&buf[..n]))
+        });
+        let aumid = link.cast::<IPropertyStore>().ok().and_then(|st| crate::active_window::store_app_id(&st));
+        (target, aumid)
     }
 }
 
@@ -690,7 +831,12 @@ impl WindowHandler for DockHandler {
             .items
             .iter()
             .enumerate()
-            .map(|(i, it)| ItemView { icon: it.icon.as_deref(), active: m.active == Some(i) })
+            .map(|(i, it)| ItemView {
+                icon: it.icon.as_deref(),
+                windows: it.windows.len(),
+                active: m.active == Some(i),
+                glow: it.glow,
+            })
             .collect();
         let rise = ctx.animations.animations_enabled();
         p.with_offset_scale(Point::new(0.0, dy), 1.0, |p| paint_dock(p, &m.theme, &views, m.pinned, m.hover, rise))?;
@@ -698,7 +844,7 @@ impl WindowHandler for DockHandler {
             let layout = m.layout();
             hits.push_rounded(HIT_PILL, Rect::new(0.0, 0.0, layout.width, DOCK_H), DOCK_RADIUS, CursorKind::Arrow);
             for (i, slot) in layout.slots.iter().enumerate() {
-                hits.push_rect(HIT_ITEM_BASE + i as u32, slot.inset(-ICON_GAP / 2.0, -(DOCK_H - ICON) / 2.0), CursorKind::Hand);
+                hits.push_rect(HIT_ITEM_BASE + i as u32, slot_hit_rect(*slot), CursorKind::Hand);
             }
         }
         Ok(())
@@ -726,17 +872,25 @@ impl WindowHandler for DockHandler {
                 post(|| show_tooltip(None));
             }
             PointerEvent::Click { id, .. } => {
-                if let Some(i) = item(id) {
-                    post(move || activate(i));
+                if let Some(key) = item(id).and_then(|i| self.model.borrow().items.get(i).map(|it| it.key.clone())) {
+                    post(move || activate(&key));
                 }
             }
             _ => {}
         }
     }
 
-    fn on_context_menu(&mut self, _screen_pt: POINT, _ctx: &mut WindowCtx<'_>) {
-        if let Some(i) = self.model.borrow().hover {
-            post(move || toggle_pin(i));
+    // Resolved from the click point, not `hover`: a worker refresh (`set_items`) clears hover,
+    // and a right-click without a mouse move after it used to do nothing.
+    fn on_context_menu(&mut self, screen_pt: POINT, ctx: &mut WindowCtx<'_>) {
+        let mut pt = screen_pt;
+        if !unsafe { ScreenToClient(ctx.hwnd, &mut pt) }.as_bool() {
+            return;
+        }
+        let dip = Point::new(ctx.dpi.px_to_dip(pt.x), ctx.dpi.px_to_dip(pt.y));
+        let m = self.model.borrow();
+        if let Some(key) = slot_at(&m.layout(), dip).and_then(|i| m.items.get(i)).map(|it| it.key.clone()) {
+            post(move || show_menu(key, screen_pt));
         }
     }
 
@@ -783,6 +937,8 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static EVAL_PENDING: AtomicBool = AtomicBool::new(false);
 static PLACE_PENDING: AtomicBool = AtomicBool::new(false);
 static SHELLHOOK_MSG: AtomicU32 = AtomicU32::new(0);
+/// The right-click menu is open: the dock stays shown and keeps its active dot.
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 /// Monitor that has the dock (widgets keep their margin from it while editing).
 static RESERVED: Mutex<Option<String>> = Mutex::new(None);
 const HOST_CLASS: PCWSTR = w!("MarginDockHost");
@@ -1001,10 +1157,12 @@ fn evaluate() {
         let mut guard = d.borrow_mut();
         let dock = guard.as_mut()?;
         let p = dock.placement.clone()?;
+        let menu_open = MENU_OPEN.load(Ordering::SeqCst);
         let empty = {
             let mut m = dock.model.borrow_mut();
             let active = active_index(&m.items, fg.0 as isize, root.0 as isize);
-            if m.active != active {
+            // While the menu is open its owner (the host) is in front; keep the app's dot.
+            if !menu_open && m.active != active {
                 m.active = active;
                 dock.window.request_redraw();
             }
@@ -1023,6 +1181,8 @@ fn evaluate() {
         let mut decision = dock.autohide.update(&sample, Instant::now());
         if empty {
             decision = Decision { shown: false, poll_ms: None };
+        } else if menu_open {
+            decision.shown = true;
         }
         if decision.poll_ms != dock.poll_ms {
             unsafe {
@@ -1124,60 +1284,325 @@ fn show_tooltip(idx: Option<usize>) {
     }
 }
 
-/// Click: activates the app's window (the next one when it is already in front) or launches it.
-fn activate(idx: usize) {
-    let item = DOCK.with(|d| d.borrow().as_ref().and_then(|d| d.model.borrow().items.get(idx).cloned()));
-    let Some(item) = item else {
-        return;
-    };
+fn item_by_key(key: &str) -> Option<(DockItem, bool)> {
+    DOCK.with(|d| {
+        let guard = d.borrow();
+        let m = guard.as_ref()?.model.borrow();
+        let i = m.items.iter().position(|it| it.key == key)?;
+        Some((m.items[i].clone(), i < m.pinned))
+    })
+}
+
+/// The foreground window and its root owner, or zeros when there is none or it is minimised
+/// (a minimised window can stay foreground; clicking its app must restore it).
+fn foreground_pair() -> (isize, isize) {
     let fg = unsafe { GetForegroundWindow() };
-    if let Some(h) = window_to_focus(&item.windows, fg.0 as isize) {
-        let hwnd = HWND(h as *mut c_void);
-        unsafe {
-            if IsWindow(hwnd).as_bool() {
-                if IsIconic(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                }
-                let _ = SetForegroundWindow(hwnd);
-                return;
-            }
-        }
+    if fg.0.is_null() || unsafe { IsIconic(fg) }.as_bool() {
+        return (0, 0);
     }
-    match item.entry {
-        Some(entry) => launcher::launch(entry, |ok| {
-            if !ok {
-                logger::warn("dock: launch failed");
-            }
-        }),
-        None => request_refresh(),
+    (fg.0 as isize, unsafe { GetAncestor(fg, GA_ROOTOWNER) }.0 as isize)
+}
+
+/// The window of `windows` highest in Z-order (the app's most recently used one).
+fn most_recent(windows: &[isize]) -> Option<isize> {
+    unsafe extern "system" fn find(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let (set, found) = &mut *(lparam.0 as *mut (&[isize], Option<isize>));
+        if set.contains(&(hwnd.0 as isize)) {
+            *found = Some(hwnd.0 as isize);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut state: (&[isize], Option<isize>) = (windows, None);
+    unsafe {
+        let _ = EnumWindows(Some(find), LPARAM(&mut state as *mut _ as isize));
+    }
+    state.1
+}
+
+/// Brings `h` to the front from the never-activating dock: restore if minimised, then attach
+/// to the foreground thread's input for the call so the foreground lock lets it through.
+fn focus_window(h: isize) -> bool {
+    let hwnd = HWND(h as *mut c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() || IsHungAppWindow(hwnd).as_bool() {
+            return false;
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let fg = GetForegroundWindow();
+        let me = GetCurrentThreadId();
+        let fg_thread = if fg.0.is_null() || IsHungAppWindow(fg).as_bool() { 0 } else { GetWindowThreadProcessId(fg, None) };
+        let attached = fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let ok = SetForegroundWindow(hwnd).as_bool();
+        if attached {
+            let _ = AttachThreadInput(me, fg_thread, false);
+        }
+        ok
     }
 }
 
-/// Right-click: unpins a pinned app, pins a running app the launcher knows.
-fn toggle_pin(idx: usize) {
+fn launch_entry(entry: Arc<Entry>) {
+    launcher::launch(entry, |ok| {
+        if !ok {
+            logger::warn("dock: launch failed");
+        }
+    });
+}
+
+/// Left click ([`click_action`]).
+fn activate(key: &str) {
+    let Some((item, _)) = item_by_key(key) else {
+        return;
+    };
+    let (fg, root) = foreground_pair();
+    match click_action(&item.windows, fg, root, most_recent(&item.windows), item.entry.is_some()) {
+        ClickAction::Focus(h) => {
+            if !focus_window(h) {
+                request_refresh();
+            }
+        }
+        ClickAction::Minimize(h) => unsafe {
+            let hwnd = HWND(h as *mut c_void);
+            if IsWindow(hwnd).as_bool() && !IsHungAppWindow(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+        },
+        ClickAction::Launch => {
+            if let Some(entry) = item.entry {
+                launch_entry(entry);
+            }
+        }
+        ClickAction::Nothing => request_refresh(),
+    }
+}
+
+/// Pins or unpins the app `key` (writes `[dock] pinned`).
+fn set_pin(key: &str, pin: bool) {
     let info = DOCK.with(|d| {
         let guard = d.borrow();
         let dock = guard.as_ref()?;
         let m = dock.model.borrow();
-        let item = m.items.get(idx)?;
+        let item = m.items.iter().find(|it| it.key == key)?;
         let current: Vec<String> = match &dock.cfg.pinned {
             Some(list) => list.clone(),
             None => m.items[..m.pinned].iter().map(|it| it.name.clone()).collect(),
         };
-        Some((item.entry.clone(), idx < m.pinned, current))
+        Some((item.entry.clone(), current))
     });
-    let Some((entry, is_pinned, current)) = info else {
+    let Some((entry, current)) = info else {
         return;
     };
     let Some(entry) = entry else {
         logger::info("dock: this app is not in the App Launcher index, so it cannot be pinned");
         return;
     };
-    let list = edit_pins(current, &entry.name, !is_pinned);
+    let list = edit_pins(current, &entry.name, pin);
     let array: toml_edit::Array = list.iter().map(String::as_str).collect();
     if let Err(e) = config::update_config_key("dock", "pinned", array) {
         logger::warn(format!("dock: could not save pinned apps: {e}"));
     }
+}
+
+fn window_title(h: isize) -> String {
+    let mut buf = [0u16; 256];
+    // GetWindowTextW reads another process's caption without sending it a message.
+    let n = unsafe { GetWindowTextW(HWND(h as *mut c_void), &mut buf) }.max(0) as usize;
+    let t = crate::active_window::sanitize_untrusted_text(&String::from_utf16_lossy(&buf[..n]), 80);
+    if t.is_empty() {
+        "Window".to_string()
+    } else {
+        t
+    }
+}
+
+/// Paint state of the open menu (main thread; read by the host's owner-draw messages).
+struct MenuPaint {
+    rows: Vec<MenuRow>,
+    dpi: u32,
+    theme: Theme,
+}
+
+thread_local! {
+    static MENU_PAINT: RefCell<Option<MenuPaint>> = const { RefCell::new(None) };
+}
+
+const MENU_ROW_H: f32 = 28.0;
+const MENU_SEP_H: f32 = 9.0;
+const MENU_PAD_X: f32 = 11.0;
+const MENU_MIN_W: f32 = 168.0;
+const MENU_MAX_W: f32 = 320.0;
+
+/// Right-click: the app's menu, run modally here with no `RefCell` borrow held; the result is
+/// applied to the app by key, so items changing while it is open are harmless.
+fn show_menu(key: String, pt: POINT) {
+    let Some((item, pinned)) = item_by_key(&key) else {
+        return;
+    };
+    let Some((host, dpi, theme)) =
+        DOCK.with(|d| d.borrow().as_ref().map(|d| (d.host, d.placement.as_ref().map_or(96, |p| p.dpi), d.model.borrow().theme)))
+    else {
+        return;
+    };
+    if host.0.is_null() {
+        return;
+    }
+    let prev_fg = unsafe { GetForegroundWindow() };
+    let (fg, root) = foreground_pair();
+    let front = item.windows.iter().copied().find(|&h| fg != 0 && (h == fg || h == root));
+    let target = front.or_else(|| most_recent(&item.windows));
+    let titles: Vec<(isize, String)> = item.windows.iter().map(|&h| (h, window_title(h))).collect();
+    let rows = menu_rows(&titles, target, pinned, item.entry.is_some());
+    if rows.is_empty() {
+        return;
+    }
+    MENU_OPEN.store(true, Ordering::SeqCst);
+    show_tooltip(None);
+    let picked = run_menu(host, dpi, theme, &rows, pt);
+    MENU_OPEN.store(false, Ordering::SeqCst);
+    let cmd = picked.and_then(|i| match rows.get(i) {
+        Some(MenuRow::Item(_, c)) => Some(c.clone()),
+        _ => None,
+    });
+    // The host took the foreground for the menu; unless the pick brings a window up anyway
+    // (or an outside click already moved focus), give it back to the app that had it.
+    let brings_window = matches!(cmd, Some(MenuCmd::Focus(_) | MenuCmd::NewWindow));
+    if !brings_window && unsafe { GetForegroundWindow() } == host && !prev_fg.0.is_null() {
+        focus_window(prev_fg.0 as isize);
+    }
+    match cmd {
+        Some(MenuCmd::Focus(h)) => {
+            if !focus_window(h) {
+                request_refresh();
+            }
+        }
+        // Single-instance apps (most Store apps, Spotify, Teams...) only bring their window up.
+        Some(MenuCmd::NewWindow) => {
+            if let Some(entry) = item.entry {
+                launch_entry(entry);
+            }
+        }
+        Some(MenuCmd::Pin) => set_pin(&key, true),
+        Some(MenuCmd::Unpin) => set_pin(&key, false),
+        Some(MenuCmd::Close(h)) => close_window(h),
+        Some(MenuCmd::CloseAll) => item.windows.iter().for_each(|&h| close_window(h)),
+        None => {}
+    }
+    evaluate();
+}
+
+fn close_window(h: isize) {
+    let hwnd = HWND(h as *mut c_void);
+    unsafe {
+        if IsWindow(hwnd).as_bool() {
+            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Owner-drawn popup menu in Ink above `pt`; returns the picked row index. Windows supplies the
+/// modal loop, keyboard (arrows, Enter, Esc) and outside-click dismissal.
+fn run_menu(host: HWND, dpi: u32, theme: Theme, rows: &[MenuRow], pt: POINT) -> Option<usize> {
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        let brush = CreateSolidBrush(colorref(theme.palette.solid));
+        let info = MENUINFO {
+            cbSize: std::mem::size_of::<MENUINFO>() as u32,
+            fMask: MIM_BACKGROUND,
+            hbrBack: brush,
+            ..Default::default()
+        };
+        let _ = SetMenuInfo(menu, &info);
+        for (i, row) in rows.iter().enumerate() {
+            let flags = match row {
+                MenuRow::Item(..) => MF_OWNERDRAW,
+                MenuRow::Separator => MF_OWNERDRAW | MF_SEPARATOR,
+            };
+            // Owner-drawn: the "string" is the item data, here the row index.
+            let _ = AppendMenuW(menu, flags, i + 1, PCWSTR(i as *const u16));
+        }
+        MENU_PAINT.with(|m| *m.borrow_mut() = Some(MenuPaint { rows: rows.to_vec(), dpi, theme }));
+        // Without the foreground the menu would not close on an outside click.
+        let _ = SetForegroundWindow(host);
+        let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN).0, pt.x, pt.y, host, None);
+        let _ = PostMessageW(host, WM_NULL, WPARAM(0), LPARAM(0));
+        MENU_PAINT.with(|m| *m.borrow_mut() = None);
+        let _ = DestroyMenu(menu);
+        let _ = DeleteObject(brush);
+        (cmd.0 as usize).checked_sub(1)
+    }
+}
+
+/// `MEASUREITEMSTRUCT`.
+#[repr(C)]
+struct MeasureItem {
+    ctl_type: u32,
+    ctl_id: u32,
+    item_id: u32,
+    item_width: u32,
+    item_height: u32,
+    item_data: usize,
+}
+
+const ODT_MENU: u32 = 1;
+
+fn measure_menu_item(mi: &mut MeasureItem) {
+    MENU_PAINT.with(|m| {
+        let guard = m.borrow();
+        let Some(st) = guard.as_ref() else {
+            return;
+        };
+        let s = DpiScale::from_dpi(st.dpi);
+        let (w, h) = match st.rows.get(mi.item_data) {
+            Some(MenuRow::Item(label, _)) => {
+                let tw = shared_graphics()
+                    .and_then(|g| g.fonts.measure(label, st.theme.text.bar_module, TextOptions::single_line(), MENU_MAX_W, 32.0).ok())
+                    .map_or(MENU_MIN_W, |(w, _)| w.ceil() + MENU_PAD_X * 2.0);
+                (tw.clamp(MENU_MIN_W, MENU_MAX_W), MENU_ROW_H)
+            }
+            _ => (MENU_MIN_W, MENU_SEP_H),
+        };
+        // Windows adds room for a check mark to owner-drawn items; leave it out of the width.
+        mi.item_width = s.dip_to_px(w).max(1) as u32;
+        mi.item_height = s.dip_to_px(h).max(1) as u32;
+    });
+}
+
+fn draw_menu_item(di: &crate::settings::DrawItem) {
+    const ODS_SELECTED: u32 = 0x0001;
+    let Some(gfx) = shared_graphics() else {
+        return;
+    };
+    MENU_PAINT.with(|m| {
+        let guard = m.borrow();
+        let Some(st) = guard.as_ref() else {
+            return;
+        };
+        let pal = &st.theme.palette;
+        let (w, h) = (di.rc_item.right - di.rc_item.left, di.rc_item.bottom - di.rc_item.top);
+        let s = DpiScale::from_dpi(st.dpi);
+        let (wd, hd) = (s.px_to_dip(w), s.px_to_dip(h));
+        let Ok(mut surf) = DibSurface::new_px(gfx, w.max(1), h.max(1), st.dpi) else {
+            return;
+        };
+        let row = st.rows.get(di.item_data).cloned();
+        let selected = di.item_state & ODS_SELECTED != 0;
+        let ok = surf.render(pal.solid, |p| match &row {
+            Some(MenuRow::Item(label, _)) => {
+                if selected {
+                    p.fill_rounded_rect(Rect::new(4.0, 1.0, wd - 8.0, hd - 2.0), 8.0, pal.line)?;
+                }
+                let opts = TextOptions { valign: VertAlign::Center, ellipsis: true, ..TextOptions::single_line() };
+                p.draw_text(label, Rect::new(MENU_PAD_X, 0.0, wd - MENU_PAD_X * 2.0, hd), st.theme.text.bar_module, pal.ink, opts)
+            }
+            _ => p.draw_line(Point::new(MENU_PAD_X, (hd / 2.0).floor() + 0.5), Point::new(wd - MENU_PAD_X, (hd / 2.0).floor() + 0.5), 1.0, pal.line),
+        });
+        if ok.is_ok() {
+            let _ = surf.blit_to(di.hdc, di.rc_item.left, di.rc_item.top);
+        }
+    });
 }
 
 fn create_host() -> Option<HWND> {
@@ -1221,6 +1646,18 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
     if msg == WM_TIMER && wparam.0 == POLL_TIMER {
         post(evaluate);
         return LRESULT(0);
+    }
+    if msg == WM_MEASUREITEM {
+        if let Some(mi) = (lparam.0 as *mut MeasureItem).as_mut().filter(|mi| mi.ctl_type == ODT_MENU) {
+            measure_menu_item(mi);
+            return LRESULT(1);
+        }
+    }
+    if msg == WM_DRAWITEM {
+        if let Some(di) = (lparam.0 as *const crate::settings::DrawItem).as_ref().filter(|di| di.ctl_type == ODT_MENU) {
+            draw_menu_item(di);
+            return LRESULT(1);
+        }
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
@@ -1462,10 +1899,60 @@ mod tests {
         assert_eq!(active_index(&items, 7, 7), Some(1));
         assert_eq!(active_index(&items, 55, 7), Some(1), "an owned popup counts for its owner");
         assert_eq!(active_index(&items, 0, 0), None);
-        assert_eq!(window_to_focus(&[3, 4], 0), Some(3));
-        assert_eq!(window_to_focus(&[3, 4], 3), Some(4), "already in front: the next window");
-        assert_eq!(window_to_focus(&[3], 3), Some(3));
-        assert_eq!(window_to_focus(&[], 3), None);
+        assert_eq!(items[0].key, key(&a), "pinned items keep the app key");
+        assert_eq!(items[1].key, "exe:c:\\x.exe");
+    }
+
+    #[test]
+    fn left_click_follows_the_taskbar() {
+        use ClickAction::*;
+        assert_eq!(click_action(&[], 0, 0, None, true), Launch, "pinned, not running");
+        assert_eq!(click_action(&[], 0, 0, None, false), Nothing);
+        assert_eq!(click_action(&[3, 4], 9, 9, Some(4), true), Focus(4), "background: its most recent window");
+        assert_eq!(click_action(&[3, 4], 0, 0, None, true), Focus(3), "minimised (fg passed as 0)");
+        assert_eq!(click_action(&[3, 4], 9, 9, Some(77), true), Focus(3), "a stale recent window is ignored");
+        assert_eq!(click_action(&[3], 3, 3, Some(3), true), Minimize(3), "in front with one window");
+        assert_eq!(click_action(&[3], 55, 3, Some(3), true), Minimize(3), "its dialog in front counts");
+        assert_eq!(click_action(&[3, 4, 5], 4, 4, Some(4), true), Focus(5), "in front with more: the next");
+        assert_eq!(click_action(&[3, 4, 5], 5, 5, Some(5), true), Focus(3), "and around");
+    }
+
+    #[test]
+    fn menu_rows_list_windows_then_actions() {
+        let item = |r: &MenuRow| match r {
+            MenuRow::Item(l, c) => (l.clone(), Some(c.clone())),
+            MenuRow::Separator => ("-".to_string(), None),
+        };
+        let labels = |rows: Vec<MenuRow>| rows.iter().map(|r| item(r).0).collect::<Vec<_>>();
+        let two = vec![(3, "Doc A".to_string()), (4, "Doc B".to_string())];
+        let rows = menu_rows(&two, Some(4), true, true);
+        assert_eq!(labels(rows.clone()), ["Doc A", "Doc B", "-", "New window", "Unpin from Dock", "-", "Close window", "Close all windows"]);
+        assert_eq!(item(&rows[0]).1, Some(MenuCmd::Focus(3)));
+        assert_eq!(item(&rows[6]).1, Some(MenuCmd::Close(4)), "closes the active window");
+        let one = vec![(7, "Only".to_string())];
+        let rows = menu_rows(&one, None, false, true);
+        assert_eq!(labels(rows.clone()), ["Only", "-", "New window", "Pin to Dock", "-", "Close window"]);
+        assert_eq!(item(&rows[5]).1, Some(MenuCmd::Close(7)));
+        assert_eq!(labels(menu_rows(&[], None, true, true)), ["Open", "Unpin from Dock"], "pinned, not running");
+        assert_eq!(labels(menu_rows(&one, None, false, false)), ["Only", "-", "Close window"], "unknown to the launcher: no pin");
+    }
+
+    #[test]
+    fn indicators_and_slot_lookup() {
+        let l = layout_dock(1, 1);
+        let s = l.slots[0];
+        assert!(indicator_dots(s, 0).is_empty(), "not running: no dot");
+        let one = indicator_dots(s, 1);
+        assert_eq!(one, [Point::new(s.x + 16.0, s.bottom() + 4.0 + 2.0)], "4px dot 4px below the icon, centred");
+        let three = indicator_dots(s, 7);
+        assert_eq!(three.len(), 3, "at most three");
+        assert_eq!(three[1].x, s.x + 16.0);
+        assert_eq!(three[2].x - three[1].x, 6.0, "4px dots 2px apart");
+        assert!(three[2].y + 2.0 <= DOCK_H, "inside the pill");
+        assert_eq!(slot_at(&l, Point::new(s.x + 1.0, 1.0)), Some(0));
+        assert_eq!(slot_at(&l, Point::new(l.slots[1].x + 16.0, 50.0)), Some(1));
+        assert_eq!(slot_at(&l, Point::new(2.0, 26.0)), None, "the pill's side padding is no app");
+        assert_eq!(slot_at(&l, Point::new(s.x, DOCK_H + 2.0)), None, "the gap under the pill");
     }
 
     #[test]
@@ -1509,5 +1996,34 @@ mod tests {
         assert!(!is_taskbar_window(true, false, false, WS_EX_NOACTIVATE.0, true));
         assert_eq!(entry_key(&Target::Store("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into())), "aumid:microsoft.windowscalculator_8wekyb3d8bbwe!app");
         assert_eq!(entry_key(&Target::Shortcut("C:\\nope\\missing.lnk".into())), "", "unreadable shortcut: no key");
+    }
+
+    #[test]
+    fn web_apps_and_store_apps_group_with_their_pin() {
+        // A Chrome web app shortcut targets chrome_proxy.exe and carries the id its windows use.
+        let proxy = "C:\\Program Files\\Google\\Chrome\\Application\\chrome_proxy.exe";
+        let pwa = link_key(Some(proxy), Some("Chrome._crx_abcdef"));
+        assert_eq!(pwa, "aumid:chrome._crx_abcdef");
+        let plain = link_key(Some("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"), None);
+        assert_eq!(plain, "exe:c:\\program files\\google\\chrome\\application\\chrome.exe");
+        assert_eq!(link_key(Some("C:\\x\\readme.txt"), Some("  ")), "", "no exe and a blank id: no key");
+        let (p_entry, b_entry, s_entry) = (entry("Web App"), entry("Chrome"), entry("Calculator"));
+        let store = key(&s_entry);
+        let run = |k: &str, w: &[isize]| Running { key: k.into(), name: k.into(), icon: None, windows: w.to_vec() };
+        // Window keys as the resolver gives them: the PWA window's AUMID, plain browser windows by
+        // exe, a Store app's frame by its AUMID.
+        let running = vec![run(&plain, &[1]), run(&pwa, &[2]), run(&store, &[3])];
+        let (items, pinned) = merge_items(
+            vec![(b_entry.clone(), plain.clone(), None), (p_entry.clone(), pwa.clone(), None), (s_entry.clone(), store.clone(), None)],
+            running,
+            &HashMap::new(),
+            24,
+        );
+        assert_eq!((items.len(), pinned), (3, 3), "no duplicate running icons");
+        assert_eq!((items[0].windows.as_slice(), items[1].windows.as_slice(), items[2].windows.as_slice()), (&[1][..], &[2][..], &[3][..]));
+        // Only the browser pinned: the web app window stays its own running icon.
+        let (items, pinned) = merge_items(vec![(b_entry, plain.clone(), None)], vec![run(&plain, &[1]), run(&pwa, &[2])], &HashMap::new(), 24);
+        assert_eq!((items.len(), pinned), (2, 1));
+        assert_eq!(items[0].windows, [1], "the browser pin does not swallow the web app");
     }
 }

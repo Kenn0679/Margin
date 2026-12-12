@@ -30,6 +30,8 @@ use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY};
 use windows::Win32::UI::Shell::{
     IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY,
     SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
@@ -629,7 +631,13 @@ fn resolve_active_app(
             (top_hwnd, top_pid, top_exe, top_stem, false)
         };
 
-    let aumid = query_process_aumid(real_pid);
+    let process_aumid = query_process_aumid(real_pid);
+    // Taskbar identity: the window's own AppUserModelID (browser web apps, Store frames whose
+    // app window is detached while minimised), then the package's, then the exe.
+    let window_aumid = window_app_id(top_hwnd);
+    // Names and icons only follow the window id for Store frames, so Win32 windows with an id
+    // that Start does not list do not pay for failed AppsFolder lookups on every refresh.
+    let aumid = process_aumid.clone().or_else(|| window_aumid.clone().filter(|_| is_uwp_host));
 
     // Resolve human-readable app name (Store display name for UWP, FileDescription for Win32).
     let app_name = resolve_app_name(aumid.as_deref(), &real_exe, &real_stem, name_cache);
@@ -646,7 +654,7 @@ fn resolve_active_app(
         icon_cache,
     );
 
-    let app_key = if let Some(ref id) = aumid {
+    let app_key = if let Some(id) = window_aumid.as_ref().or(process_aumid.as_ref()) {
         format!("aumid:{}", id.to_ascii_lowercase())
     } else if !real_exe.is_empty() {
         format!("exe:{}", real_exe.to_ascii_lowercase())
@@ -706,6 +714,29 @@ fn find_uwp_core_window(frame_hwnd: HWND, frame_pid: u32) -> Option<(HWND, u32)>
         )
     };
     search.core_match.or(search.any_other_pid)
+}
+
+/// `System.AppUserModel.ID` (PKEY_AppUserModel_ID).
+const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    pid: 5,
+};
+
+/// The AppUserModelID in a property store (a window's or a shortcut's), trimmed, if set.
+pub(crate) fn store_app_id(store: &IPropertyStore) -> Option<String> {
+    unsafe {
+        let value = store.GetValue(&PKEY_APP_USER_MODEL_ID).ok()?;
+        let text = PropVariantToStringAlloc(&value).ok()?;
+        let s = text.to_string().ok();
+        CoTaskMemFree(Some(text.0.cast()));
+        s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    }
+}
+
+/// The AppUserModelID set on a top-level window (reads window properties; sends no message).
+fn window_app_id(hwnd: HWND) -> Option<String> {
+    let store: IPropertyStore = unsafe { SHGetPropertyStoreForWindow(hwnd) }.ok()?;
+    store_app_id(&store)
 }
 
 fn query_process_aumid(pid: u32) -> Option<String> {

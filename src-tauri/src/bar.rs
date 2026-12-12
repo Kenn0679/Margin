@@ -629,6 +629,14 @@ pub fn measure_clock_content(
     }
 }
 
+/// Peak opacity of the icon-tinted glow behind an active app icon (bar pill and dock).
+pub fn app_glow_peak(pal: &crate::ui::tokens::Palette) -> f32 {
+    match pal.mode {
+        ColorMode::Dark => 0.30,
+        ColorMode::Light => 0.24,
+    }
+}
+
 /// Paints the active-app pill (`46x28` or `28x46`) with soft dominant-colour radial glow,
 /// crisp monitor-DPI app icon, optional 120ms crossfade + scale-in, 4px accent dot, and 1px border.
 pub fn paint_app_pill(
@@ -641,10 +649,7 @@ pub fn paint_app_pill(
 ) -> Result<()> {
     let pal = &theme.palette;
     let geom = active_app_pill_geometry(pill, edge);
-    let glow_peak = match pal.mode {
-        ColorMode::Dark => 0.30,
-        ColorMode::Light => 0.24,
-    };
+    let glow_peak = app_glow_peak(pal);
 
     // 1. Pill surface fill
     painter.fill_rounded_rect(pill, radius, pal.surface)?;
