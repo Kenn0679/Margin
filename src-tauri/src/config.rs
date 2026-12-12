@@ -45,6 +45,19 @@ locked = false            # unused since Edit Widgets mode: cards only move whil
 # Modifiers: Alt, Ctrl, Shift, Win; key: A-Z, 0-9 or F1-F24. While Margin runs, this
 # combination no longer reaches other apps (Alt+E often opens an app's Edit menu).
 edit_hotkey = "Alt+E"
+# canvas: desktop cards placed where you put them. zen_rail: no desktop cards; compact chips
+# for Weather, CPU/RAM and Battery sit in the bar before the clock (click one to open its card).
+# Saved card positions and sizes are kept while in zen_rail.
+layout_mode = "canvas"     # canvas | zen_rail
+
+[widgets.rail]
+weather = true            # Zen Rail chips (only shown when layout_mode = "zen_rail")
+system = true
+batteries = true
+
+[launcher]
+# Reserved for the App Launcher (not built yet). Same format as edit_hotkey; Space is allowed.
+hotkey = "Alt+Space"
 
 # When city is empty and the Weather widget is enabled, Margin detects your city once via
 # Windows location (rounded to 2 decimals, reverse-geocoded via BigDataCloud) and writes it here.
@@ -96,6 +109,70 @@ pub enum ClockDigits {
     Dot,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutMode {
+    #[default]
+    Canvas,
+    ZenRail,
+}
+
+impl LayoutMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Canvas => "canvas",
+            Self::ZenRail => "zen_rail",
+        }
+    }
+}
+
+/// `[widgets.rail]`: which Zen Rail chips are shown in the bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RailConfig {
+    pub weather: bool,
+    pub system: bool,
+    pub batteries: bool,
+}
+
+impl Default for RailConfig {
+    fn default() -> Self {
+        Self {
+            weather: true,
+            system: true,
+            batteries: true,
+        }
+    }
+}
+
+impl RailConfig {
+    pub fn chip_on(&self, key: &str) -> bool {
+        match key {
+            "weather" => self.weather,
+            "system" => self.system,
+            "batteries" => self.batteries,
+            _ => false,
+        }
+    }
+}
+
+pub const DEFAULT_LAUNCHER_HOTKEY: &str = "Alt+Space";
+
+/// `[launcher]`: reserved for the App Launcher (N9); only validated for now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LauncherConfig {
+    pub hotkey: String,
+}
+
+impl Default for LauncherConfig {
+    fn default() -> Self {
+        Self {
+            hotkey: DEFAULT_LAUNCHER_HOTKEY.to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MarginConfig {
@@ -104,6 +181,7 @@ pub struct MarginConfig {
     pub bar: BarConfig,
     pub modules: ModulesConfig,
     pub widgets: WidgetsConfig,
+    pub launcher: LauncherConfig,
 }
 
 fn default_true() -> bool {
@@ -166,9 +244,9 @@ pub const NOTES_MAX_SIZE: (u32, u32) = (520, 440);
 pub const DEFAULT_EDIT_HOTKEY: &str = "Alt+E";
 
 /// Parses a hotkey such as `"Alt+E"` into `RegisterHotKey` `(modifiers, virtual key)`.
-/// Needs at least one modifier (Alt, Ctrl, Shift, Win) and one key (A-Z, 0-9, F1-F24).
+/// Needs at least one modifier (Alt, Ctrl, Shift, Win) and one key (A-Z, 0-9, F1-F24, Space).
 pub fn parse_hotkey(spec: &str) -> Result<(u32, u32), String> {
-    let invalid = || format!("widgets.edit_hotkey must look like \"Alt+E\" (got '{spec}')");
+    let invalid = || format!("hotkey must look like \"Alt+E\" (got '{spec}')");
     let mut mods = 0u32;
     let mut key = None;
     for part in spec.split('+').map(str::trim) {
@@ -186,6 +264,7 @@ pub fn parse_hotkey(spec: &str) -> Result<(u32, u32), String> {
         }
         let vk = match lower.as_bytes() {
             [c @ (b'a'..=b'z' | b'0'..=b'9')] => Some(c.to_ascii_uppercase() as u32),
+            b"space" => Some(0x20),
             [b'f', rest @ ..] => std::str::from_utf8(rest)
                 .ok()
                 .and_then(|n| n.parse::<u32>().ok())
@@ -432,6 +511,8 @@ pub struct WidgetsConfig {
     /// Kept so older config files still load; cards are locked unless Edit Widgets mode is on.
     pub locked: bool,
     pub edit_hotkey: String,
+    pub layout_mode: LayoutMode,
+    pub rail: RailConfig,
     pub clock: WidgetSlotConfig,
     pub now_playing: WidgetSlotConfig,
     pub system: WidgetSlotConfig,
@@ -447,6 +528,8 @@ impl Default for WidgetsConfig {
             enabled: true,
             locked: false,
             edit_hotkey: DEFAULT_EDIT_HOTKEY.to_string(),
+            layout_mode: LayoutMode::Canvas,
+            rail: RailConfig::default(),
             clock: WidgetSlotConfig::default(),
             now_playing: WidgetSlotConfig::default(),
             system: WidgetSlotConfig::default(),
@@ -491,6 +574,17 @@ impl WidgetsConfig {
 
     pub fn is_widget_active(&self, key: &str) -> bool {
         self.enabled && self.is_widget_enabled(key)
+    }
+
+    /// True when desktop cards are shown at all (Canvas layout and the master switch on).
+    pub fn cards_shown(&self) -> bool {
+        self.enabled && self.layout_mode == LayoutMode::Canvas
+    }
+
+    /// True when the Zen Rail chip for `key` ("weather", "system", "batteries") is in the bar:
+    /// Zen Rail layout, the chip switched on, and the widget itself enabled.
+    pub fn rail_chip_active(&self, key: &str) -> bool {
+        self.layout_mode == LayoutMode::ZenRail && self.rail.chip_on(key) && self.is_widget_active(key)
     }
 
     pub fn position(&self, key: &str) -> Option<WidgetPosition> {
@@ -902,7 +996,8 @@ pub fn parse_and_validate_with_warnings(
     validate_weather_widget(&cfg.widgets.weather)?;
     validate_card_size("pomodoro", cfg.widgets.pomodoro.scale, None, None)?;
     validate_card_size("weather", cfg.widgets.weather.scale, None, None)?;
-    parse_hotkey(&cfg.widgets.edit_hotkey)?;
+    parse_hotkey(&cfg.widgets.edit_hotkey).map_err(|e| format!("widgets.edit_hotkey: {e}"))?;
+    parse_hotkey(&cfg.launcher.hotkey).map_err(|e| format!("launcher.hotkey: {e}"))?;
 
     Ok((cfg, removed))
 }
@@ -1540,6 +1635,8 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant, allow_supp
         crate::island::apply_config(&payload_for_main);
         crate::ui::widgets::apply_config(&payload_for_main);
         crate::edit_mode::apply_config(&payload_for_main.config.widgets);
+        crate::rail::apply_config(&payload_for_main.config.widgets);
+        crate::settings::apply_config(&payload_for_main);
     }) {
         logger::warn(format!("config reload: run_on_main_thread failed: {e}"));
     }
@@ -2958,5 +3055,82 @@ mod tests {
         w.set_card_size("pomodoro", CardSize::Scale(125));
         assert_eq!(w.card_size("notes"), Some(CardSize::Free { width: 300, height: 200 }));
         assert_eq!(w.card_size("pomodoro"), Some(CardSize::Scale(125)));
+    }
+
+    #[test]
+    fn layout_mode_rail_and_launcher_parse_validate_and_round_trip() {
+        let cfg = parse_and_validate(DEFAULT_CONFIG_TOML).expect("default valid");
+        assert_eq!(cfg.widgets.layout_mode, LayoutMode::Canvas);
+        assert_eq!(cfg.widgets.rail, RailConfig::default());
+        assert_eq!(cfg.launcher.hotkey, DEFAULT_LAUNCHER_HOTKEY);
+        // Older configs without the new keys still load with the same defaults.
+        let old = parse_and_validate("[widgets]\nenabled = true\n").expect("old config");
+        assert_eq!(old.widgets.layout_mode, LayoutMode::Canvas);
+        assert_eq!(old.launcher, LauncherConfig::default());
+
+        let zen = parse_and_validate(
+            "[widgets]\nlayout_mode = \"zen_rail\"\n[widgets.rail]\nsystem = false\n[launcher]\nhotkey = \"Ctrl+Space\"\n",
+        )
+        .expect("zen config");
+        assert_eq!(zen.widgets.layout_mode, LayoutMode::ZenRail);
+        assert!(zen.widgets.rail.weather && !zen.widgets.rail.system && zen.widgets.rail.batteries);
+        assert_eq!(parse_hotkey("Ctrl+Space"), Ok((0x2, 0x20)));
+
+        for bad in [
+            "[widgets]\nlayout_mode = \"rail\"\n",
+            "[widgets]\nlayout_mode = \"ZEN_RAIL\"\n",
+            "[widgets.rail]\nclock = true\n",
+            "[launcher]\nhotkey = \"Space\"\n",
+            "[launcher]\nhotkey = \"Alt+Spacebar\"\n",
+            "[launcher]\nother = 1\n",
+        ] {
+            assert!(parse_and_validate(bad).is_err(), "should reject: {bad}");
+        }
+        let err = parse_and_validate("[launcher]\nhotkey = \"Q\"\n").unwrap_err();
+        assert!(err.starts_with("launcher.hotkey"), "{err}");
+
+        // Settings writes go through patch_toml_value; comments survive and the value round-trips.
+        let patched = patch_toml_value(DEFAULT_CONFIG_TOML, "widgets", "layout_mode", "zen_rail")
+            .expect("patch layout");
+        assert!(patched.contains("# canvas | zen_rail"));
+        let patched = patch_toml_value(&patched, "widgets.rail", "weather", false).expect("patch rail");
+        let patched = patch_toml_value(&patched, "launcher", "hotkey", "Win+Space").expect("patch hk");
+        let back = parse_and_validate(&patched).expect("round trip");
+        assert_eq!(back.widgets.layout_mode, LayoutMode::ZenRail);
+        assert!(!back.widgets.rail.weather);
+        assert_eq!(back.launcher.hotkey, "Win+Space");
+        assert!(patch_toml_value(&patched, "widgets", "layout_mode", "grid").is_err());
+        assert!(patch_toml_value(&patched, "launcher", "hotkey", "Space").is_err());
+        // Saved card positions are untouched by switching layouts.
+        let with_pos = patch_toml_value(
+            "[widgets.clock]\nmonitor = \"DISPLAY1\"\nx = 40\ny = 80\n",
+            "widgets",
+            "layout_mode",
+            "zen_rail",
+        )
+        .expect("patch");
+        let parsed = parse_and_validate(&with_pos).expect("parse");
+        assert_eq!(parsed.widgets.clock.x, Some(40));
+        assert_eq!(parsed.widgets.layout_mode.as_str(), "zen_rail");
+    }
+
+    #[test]
+    fn rail_chip_activity_follows_layout_chip_and_widget_switches() {
+        let mut w = WidgetsConfig::default();
+        assert!(w.cards_shown());
+        assert!(!w.rail_chip_active("weather"), "canvas shows no chips");
+        w.layout_mode = LayoutMode::ZenRail;
+        assert!(!w.cards_shown());
+        for key in ["weather", "system", "batteries"] {
+            assert!(w.rail_chip_active(key));
+        }
+        assert!(!w.rail_chip_active("clock"));
+        w.rail.system = false;
+        assert!(!w.rail_chip_active("system"));
+        w.weather.enabled = false;
+        assert!(!w.rail_chip_active("weather"));
+        w.enabled = false;
+        assert!(!w.rail_chip_active("batteries"));
+        assert!(!w.cards_shown());
     }
 }

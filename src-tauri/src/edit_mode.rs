@@ -22,7 +22,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, PostMessageW,
-    RegisterClassExW, SetForegroundWindow, TrackPopupMenu, HWND_MESSAGE, MF_CHECKED, MF_STRING,
+    RegisterClassExW, SetForegroundWindow, TrackPopupMenu, HWND_MESSAGE, MF_CHECKED, MF_GRAYED, MF_STRING,
     MF_UNCHECKED, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_HOTKEY, WM_NULL, WNDCLASSEXW,
 };
@@ -48,6 +48,7 @@ const HOTKEY_CLASS: PCWSTR = w!("MarginEditModeHotkeys");
 const HOTKEY_TOGGLE: i32 = 1;
 const HOTKEY_ESC: i32 = 2;
 const MENU_EDIT_WIDGETS: usize = 1;
+const MENU_SETTINGS: usize = 2;
 
 const DONE_SIZE: Size = Size::new(64.0, 28.0);
 const DONE_RADIUS: f32 = 10.0;
@@ -92,6 +93,9 @@ pub fn init(app: AppHandle, cfg: &WidgetsConfig) {
 
 /// Re-registers the toggle hotkey after `[widgets] edit_hotkey` changed (main thread).
 pub fn apply_config(cfg: &WidgetsConfig) {
+    if !cfg.cards_shown() && is_active() {
+        set(false);
+    }
     let wanted = config::parse_hotkey(&cfg.edit_hotkey).ok();
     STATE.with(|s| {
         let mut guard = s.borrow_mut();
@@ -110,6 +114,10 @@ pub fn apply_config(cfg: &WidgetsConfig) {
 
 /// Turns Edit Widgets mode on or off (main thread only).
 pub fn set(on: bool) {
+    // Zen Rail (or widgets off) has no desktop cards to edit.
+    if on && !config::current_payload().config.widgets.cards_shown() {
+        return;
+    }
     if ACTIVE.swap(on, Ordering::SeqCst) == on {
         return;
     }
@@ -142,6 +150,7 @@ pub fn set(on: bool) {
     // Destroy the old Done window outside the borrow.
     drop(old_done);
     crate::tray::set_edit_mode_checked(on);
+    crate::settings::edit_mode_changed();
 }
 
 /// Posts `set(on)` to the main thread (any thread, and safe inside Win32 callbacks).
@@ -172,7 +181,14 @@ pub fn show_bar_menu(bar_hwnd: HWND, screen_pt: POINT) {
                 return;
             };
             let check = if is_active() { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = AppendMenuW(menu, MF_STRING | check, MENU_EDIT_WIDGETS, w!("Edit widgets"));
+            // Edit widgets moves Canvas cards; Zen Rail has none to move.
+            let flags = if crate::config::current_payload().config.widgets.cards_shown() {
+                MF_STRING | check
+            } else {
+                MF_STRING | MF_GRAYED
+            };
+            let _ = AppendMenuW(menu, flags, MENU_EDIT_WIDGETS, w!("Edit widgets"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings…"));
             // Without the foreground the menu would not close on an outside click.
             let _ = SetForegroundWindow(hwnd);
             let cmd = TrackPopupMenu(
@@ -188,8 +204,10 @@ pub fn show_bar_menu(bar_hwnd: HWND, screen_pt: POINT) {
             let _ = DestroyMenu(menu);
             cmd.0 as usize
         };
-        if cmd == MENU_EDIT_WIDGETS {
-            set(!is_active());
+        match cmd {
+            MENU_EDIT_WIDGETS => set(!is_active()),
+            MENU_SETTINGS => crate::settings::request_open(),
+            _ => {}
         }
     });
 }

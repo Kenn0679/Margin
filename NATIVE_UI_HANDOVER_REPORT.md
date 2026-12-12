@@ -13,7 +13,7 @@ Branch `native-ui` (every surface is native since N7a; release exe at `target/re
 | N6 | Native Now Playing and Focus timer cards | done |
 | N7a | Notes with native EDIT control | done |
 | N7b | Edit Widgets mode, resize, 8px grid, Alt+E, bar context menu | done |
-| N8a | Layout modes, Zen Rail chips, Settings window | waiting |
+| N8a | Layout modes, Zen Rail chips, Settings window | done |
 | N8b | Remove WebView2 and Tauri completely | waiting |
 | N9 | App Launcher (Alt+Space) | waiting |
 | N10 | Floating App Dock; `wallpaper_mode` note in config comments only | waiting |
@@ -84,6 +84,22 @@ Branch `native-ui` (every surface is native since N7a; release exe at `target/re
   - Off-screen renders `target/ui-gallery/edit-mode-100.png` and `edit-mode-125.png`.
 - Not checked live: everything in checklist item 10.
 
+### N8a Layout modes, Zen Rail and Settings
+- `[widgets] layout_mode = "canvas" | "zen_rail"` (default `canvas`). Canvas is unchanged. Zen Rail hides every desktop card; saved positions and sizes stay in config untouched.
+- Zen Rail chips (`src-tauri/src/rail.rs`) sit in the bar's end zone before the clock: weather icon and temperature, "CPU 12% · RAM 41%", battery icon and percent (a plug alone on a PC without a battery). JetBrains Mono 11.5px; on left and right bars the icon stands over the value (CPU and RAM as two lines). Each chip has its own switch under `[widgets.rail]`, and a chip also needs its widget enabled (`widgets.enabled` and `[widgets.<card>] enabled`).
+- Click a chip to open that widget's card in a small topmost window beside the chip (placed like the app tooltip). Only one card is open at a time. Clicking the chip again, clicking anywhere outside, or Esc closes it. Outside clicks and Esc are caught with low-level input hooks that exist only while a card is open. Esc is swallowed then, like in Edit Widgets mode.
+- Samplers run for the chips that are shown (CPU/RAM and battery stop again when the primary monitor has a fullscreen app, as for cards).
+- Settings window (`src-tauri/src/settings.rs`): an ordinary 480px Ink window, pure Win32 (no web view). It opens from the tray ("Settings…") and the bar's right-click menu ("Settings…"). Controls are real Win32 buttons and edit fields, owner-drawn with the Direct2D painter and shown with a 2px accent focus ring:
+  - Layout mode (Canvas / Zen Rail), the Edit widgets button (Canvas only), the three Zen Rail chips, the desktop widgets switch and the seven widgets, material, mode, bar edge, the Edit widgets key, the launcher key, weather city, and Start with Windows.
+  - Each change is written to config.toml at once through the existing config writer; the config watcher then applies it everywhere, including back into the window.
+  - Keys: Tab and Shift+Tab move between controls; Space or Enter presses a button; Enter in a field saves it (so does leaving the field); Esc closes the window (in a field it drops the unsaved text first). A bad hotkey or city shows a line under the title and is not saved.
+- `[launcher] hotkey = "Alt+Space"` is new and only validated: nothing listens to it until N9. Hotkeys now accept `Space` as a key.
+- Edit Widgets mode cannot turn on in Zen Rail (nothing to move); switching to Zen Rail turns it off. The bar menu's "Edit widgets" is greyed there.
+- Checked:
+  - Rust tests for the new config keys (defaults, old configs, bad values, round trip through the config writer, positions kept), chip activity, the sampler and card masks, chip content and length math, bar placement of chips on every edge, outside-click detection, and the Settings model (control ids, layout, state, accessible names, every edit accepted by the config writer, text-field validation).
+  - Off-screen renders `target/ui-gallery/zen-rail-100.png`, `zen-rail-125.png`, `settings-100.png` and `settings-125.png`.
+- Not checked live: everything in checklist items 11 and 12.
+
 ## Part 5: launcher and Dock
 
 Pending.
@@ -126,3 +142,15 @@ Written for what exists now (N2 to N7b); extended when later milestones land. Cl
    - Restart Margin: positions and sizes are kept. Check that `config.toml` has `scale` or `width`/`height` under each moved card.
    - Resize and move a scaled card onto the 125% monitor and back: the size stays right with no blurry frame.
    - Set `edit_hotkey = "Ctrl+Alt+W"` in config: the new hotkey works right away, and Alt+E reaches apps again.
+11. **Zen Rail:**
+   - In Settings choose Zen Rail: every card disappears, and three chips appear before the bar clock (weather, CPU · RAM, battery or plug). Values update every few seconds. Back to Canvas: the cards return where they were.
+   - Click each chip: its card opens beside the chip, inside the screen. Click the same chip, the desktop, another app, or press Esc: it closes, and Esc does not reach the app behind. Click a second chip while one card is open: only the new one is open.
+   - Move the bar to the left and right edges: chips stand upright with the icon over the value; the card opens towards the screen.
+   - Turn single chips off in Settings and turn a widget off: its chip goes. Fullscreen a video with a card open: the card closes with the bar.
+   - Right-click the bar clock in Zen Rail: "Edit widgets" is greyed and Alt+E does nothing.
+12. **Settings window:**
+   - Open it from the tray and from the bar's right-click menu; opening it again brings the same window forward. It is 480px wide (crisp at 100% and 125%), in dark or light Ink to match the mode.
+   - Without the mouse: Tab and Shift+Tab walk every control with a visible red ring (disabled ones are skipped), Space and Enter toggle, Esc closes.
+   - Each change applies at once and shows in `config.toml`: layout, chips, widgets, material, mode, bar edge, Start with Windows. Edit the file by hand while Settings is open: the window follows.
+   - Type a new Edit widgets key (e.g. `Ctrl+Alt+W`) and press Enter: it works right away. Type `E` alone: the window says it is not valid and nothing is saved. Type a Vietnamese city with UniKey and press Enter or Tab: the weather card follows.
+   - Narrator reads each control with its state (for example "Weather chip, on").

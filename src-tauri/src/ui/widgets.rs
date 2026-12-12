@@ -2815,6 +2815,7 @@ pub fn notify_pomodoro_updated(app: &AppHandle, payload: PomodoroPayload) {
 /// Pushes updated CPU/RAM stats to the live native System widget on the main UI thread.
 pub fn notify_system_stats_updated(app: &AppHandle, payload: SystemStatsPayload) {
     let _ = app.run_on_main_thread(move || {
+        crate::rail::on_data_changed();
         NATIVE_WIDGETS.with(|slot| {
             let map = slot.borrow();
             let Some(handle) = map.get(&WidgetId::System) else {
@@ -2849,6 +2850,7 @@ pub fn notify_system_stats_updated(app: &AppHandle, payload: SystemStatsPayload)
 /// updating window height whenever row count changes (e.g. crossing 4 devices).
 pub fn notify_batteries_updated(app: &AppHandle, payload: BatteriesPayload) {
     let _ = app.run_on_main_thread(move || {
+        crate::rail::on_data_changed();
         let new_height_opt = NATIVE_WIDGETS.with(|slot| {
             let map = slot.borrow();
             let handle = map.get(&WidgetId::Batteries)?;
@@ -2897,6 +2899,7 @@ pub fn notify_batteries_updated(app: &AppHandle, payload: BatteriesPayload) {
 /// updating window height whenever state transitions change card height.
 pub fn notify_weather_updated(app: &AppHandle, payload: WeatherPayload) {
     let _ = app.run_on_main_thread(move || {
+        crate::rail::on_data_changed();
         let new_height_opt = NATIVE_WIDGETS.with(|slot| {
             let map = slot.borrow();
             let handle = map.get(&WidgetId::Weather)?;

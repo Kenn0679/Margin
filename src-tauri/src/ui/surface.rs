@@ -28,7 +28,7 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
+    BitBlt, CreateCompatibleDC, SRCCOPY, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
     AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
     HDC, HGDIOBJ,
 };
@@ -477,6 +477,24 @@ impl DibSurface {
                 COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
+            )
+        }
+    }
+
+    /// Copies the rendered surface onto an ordinary (opaque) window DC at `(x, y)`.
+    /// Only meant for frames cleared to an opaque colour; alpha is ignored.
+    pub fn blit_to(&self, hdc: HDC, x: i32, y: i32) -> Result<()> {
+        unsafe {
+            BitBlt(
+                hdc,
+                x,
+                y,
+                self.width_px,
+                self.height_px,
+                self.mem_dc,
+                0,
+                0,
+                SRCCOPY,
             )
         }
     }

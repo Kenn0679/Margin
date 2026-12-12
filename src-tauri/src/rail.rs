@@ -1,0 +1,664 @@
+//! Zen Rail layout: compact bar chips for Weather, CPU/RAM and Battery, and the card a chip opens.
+//!
+//! In `layout_mode = "zen_rail"` no desktop cards are shown. The bar puts one chip per enabled
+//! entry in its end zone, before the clock. Clicking a chip opens that widget's card as a small
+//! topmost popup next to the chip; only one is open at a time. Clicking the chip again, clicking
+//! anywhere outside the card or pressing Esc closes it. The outside-click and Esc hooks are
+//! low-level input hooks installed only while a card is open.
+//!
+//! Everything runs on the main thread. The hooks never act inline: they post the close through
+//! `run_on_main_thread` with the generation of the card they saw, so a stale close never shuts a
+//! card that was opened after it.
+
+use std::cell::{Cell, RefCell};
+use std::sync::OnceLock;
+
+use tauri::AppHandle;
+use windows::core::Result;
+use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
+    MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_XBUTTONDOWN,
+};
+
+use crate::batteries::BatteriesPayload;
+use crate::config::{BarEdge, WidgetsConfig};
+use crate::logger;
+use crate::system_stats::SystemStatsPayload;
+use crate::ui::draw::{Icon, Painter};
+use crate::ui::fonts::{TextAlign, TextOptions, VertAlign};
+use crate::ui::tokens::{BarMetrics, Theme};
+use crate::ui::widgets::{
+    batteries_card_height, format_cpu_percent, format_temperature, paint_batteries_card,
+    paint_system_card, paint_weather_card, system_card_height, weather_card_height,
+    weather_icon_glyph, CARD_RADIUS, CARD_WIDTH,
+};
+use crate::ui::window::{
+    CursorKind, HitMap, LayeredWindow, WindowConfig, WindowCtx, WindowHandler, WindowMode,
+};
+use crate::ui::{DpiScale, Point, Rect, Size};
+use crate::weather::WeatherPayload;
+
+/// Icon size inside a chip and the gap between icon and value.
+pub const CHIP_ICON: f32 = 14.0;
+pub const CHIP_ICON_GAP: f32 = 6.0;
+/// Line height of one stacked value line on a left/right bar.
+pub const CHIP_SIDE_LINE: f32 = 14.0;
+const HIT_POPUP_CARD: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RailChip {
+    Weather,
+    System,
+    Batteries,
+}
+
+impl RailChip {
+    pub const ALL: [RailChip; 3] = [RailChip::Weather, RailChip::System, RailChip::Batteries];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Weather => "weather",
+            Self::System => "system",
+            Self::Batteries => "batteries",
+        }
+    }
+
+    /// Bar hit-map id of this chip (the bar's own ids are 1..=3).
+    pub const fn hit_id(self) -> u32 {
+        match self {
+            Self::Weather => 10,
+            Self::System => 11,
+            Self::Batteries => 12,
+        }
+    }
+
+    pub fn from_hit(id: u32) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.hit_id() == id)
+    }
+}
+
+/// Chips shown in the bar for this config, in their fixed order.
+pub fn active_chips(cfg: &WidgetsConfig) -> Vec<RailChip> {
+    RailChip::ALL
+        .into_iter()
+        .filter(|c| cfg.rail_chip_active(c.key()))
+        .collect()
+}
+
+/// What a chip shows: an optional icon, the one-line value (top/bottom bars) and the stacked
+/// value lines (left/right bars).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChipContent {
+    pub icon: Option<Icon>,
+    pub text: String,
+    pub stacked: Vec<String>,
+}
+
+pub fn chip_content(
+    chip: RailChip,
+    weather: &WeatherPayload,
+    stats: &SystemStatsPayload,
+    batteries: &BatteriesPayload,
+) -> ChipContent {
+    match chip {
+        RailChip::Weather => {
+            let reading = weather.reading.as_ref();
+            let text = format_temperature(reading.map(|r| r.temperature));
+            ChipContent {
+                icon: Some(reading.map_or(Icon::WeatherCloudy, |r| weather_icon_glyph(r.icon))),
+                stacked: vec![text.clone()],
+                text,
+            }
+        }
+        RailChip::System => {
+            let cpu = format_cpu_percent(stats.cpu_percent);
+            let ram = if stats.ram_total_bytes == 0 {
+                "--%".to_string()
+            } else {
+                format!("{}%", stats.ram_percent.min(100))
+            };
+            ChipContent {
+                icon: None,
+                text: format!("CPU {cpu} · RAM {ram}"),
+                stacked: vec![cpu, ram],
+            }
+        }
+        RailChip::Batteries => match batteries.devices.first().and_then(|d| d.percent) {
+            Some(p) => {
+                let text = format!("{}%", p.min(100));
+                ChipContent {
+                    icon: Some(Icon::Battery),
+                    stacked: vec![text.clone()],
+                    text,
+                }
+            }
+            None => ChipContent {
+                icon: Some(Icon::Plug),
+                text: String::new(),
+                stacked: Vec::new(),
+            },
+        },
+    }
+}
+
+/// Chip contents from the live samplers (main thread).
+pub fn live_chip_contents(cfg: &WidgetsConfig) -> Vec<(RailChip, ChipContent)> {
+    let chips = active_chips(cfg);
+    if chips.is_empty() {
+        return Vec::new();
+    }
+    let weather = crate::weather::current_payload();
+    let stats = crate::system_stats::current_payload();
+    let batteries = crate::batteries::current_payload();
+    chips
+        .into_iter()
+        .map(|c| (c, chip_content(c, &weather, &stats, &batteries)))
+        .collect()
+}
+
+/// Length of a chip along the bar. `text_extent` is the value's width on a top/bottom bar; on a
+/// left/right bar the height comes from the number of stacked lines instead.
+pub fn chip_main_len(side: bool, m: &BarMetrics, content: &ChipContent, text_extent: f32) -> f32 {
+    let icon = if content.icon.is_some() { CHIP_ICON } else { 0.0 };
+    let len = if side {
+        let lines = content.stacked.len() as f32 * CHIP_SIDE_LINE;
+        let gap = if icon > 0.0 && lines > 0.0 { CHIP_ICON_GAP } else { 0.0 };
+        icon + gap + lines + m.module_pad_y * 2.0
+    } else {
+        let has_text = !content.text.is_empty();
+        let gap = if icon > 0.0 && has_text { CHIP_ICON_GAP } else { 0.0 };
+        icon + gap + if has_text { text_extent } else { 0.0 } + m.module_pad_x * 2.0
+    };
+    len.ceil().max(m.module_thickness)
+}
+
+/// Measures and returns each chip's main-axis length for [`crate::bar::layout_bar`].
+pub fn measure_chips(
+    painter: &Painter<'_>,
+    theme: &Theme,
+    side: bool,
+    chips: &[(RailChip, ChipContent)],
+) -> Vec<(RailChip, f32)> {
+    chips
+        .iter()
+        .map(|(chip, content)| {
+            let w = if side || content.text.is_empty() {
+                0.0
+            } else {
+                painter
+                    .measure_text(
+                        &content.text,
+                        theme.text.widget_mono_stat,
+                        TextOptions::single_line(),
+                        400.0,
+                        theme.bar.module_thickness,
+                    )
+                    .map(|(w, _)| w)
+                    .unwrap_or(content.text.chars().count() as f32 * 7.0)
+            };
+            (*chip, chip_main_len(side, &theme.bar, content, w))
+        })
+        .collect()
+}
+
+/// Paints one chip: a bar module with the icon and the value in JetBrains Mono 11.5px; icon over
+/// value on a left/right bar.
+pub fn paint_chip(
+    painter: &Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    radius: f32,
+    side: bool,
+    content: &ChipContent,
+) -> Result<()> {
+    let pal = &theme.palette;
+    painter.fill_and_stroke_rounded_rect(rect, radius, pal.surface, pal.line)?;
+    let style = theme.text.widget_mono_stat;
+    let centered = TextOptions {
+        align: TextAlign::Center,
+        valign: VertAlign::Center,
+        ..TextOptions::single_line()
+    };
+    if side {
+        let icon = if content.icon.is_some() { CHIP_ICON } else { 0.0 };
+        let lines = content.stacked.len() as f32 * CHIP_SIDE_LINE;
+        let gap = if icon > 0.0 && lines > 0.0 { CHIP_ICON_GAP } else { 0.0 };
+        let mut y = rect.y + (rect.height - icon - gap - lines) * 0.5;
+        if let Some(i) = content.icon {
+            let x = rect.x + (rect.width - CHIP_ICON) * 0.5;
+            painter.draw_icon(i, Rect::new(x, y, CHIP_ICON, CHIP_ICON), pal.ink)?;
+            y += CHIP_ICON + gap;
+        }
+        for line in &content.stacked {
+            painter.draw_text(line, Rect::new(rect.x, y, rect.width, CHIP_SIDE_LINE), style, pal.ink, centered)?;
+            y += CHIP_SIDE_LINE;
+        }
+        return Ok(());
+    }
+    let icon = if content.icon.is_some() { CHIP_ICON } else { 0.0 };
+    let gap = if icon > 0.0 && !content.text.is_empty() { CHIP_ICON_GAP } else { 0.0 };
+    let mut x = rect.x + theme.bar.module_pad_x;
+    if content.text.is_empty() {
+        x = rect.x + (rect.width - icon) * 0.5;
+    }
+    if let Some(i) = content.icon {
+        let y = rect.y + (rect.height - CHIP_ICON) * 0.5;
+        painter.draw_icon(i, Rect::new(x, y, CHIP_ICON, CHIP_ICON), pal.ink)?;
+        x += CHIP_ICON + gap;
+    }
+    if !content.text.is_empty() {
+        let w = (rect.right() - theme.bar.module_pad_x - x).max(0.0);
+        painter.draw_text(
+            &content.text,
+            Rect::new(x, rect.y, w, rect.height),
+            style,
+            pal.ink,
+            TextOptions {
+                valign: VertAlign::Center,
+                ..TextOptions::single_line()
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Logical size of the card a chip opens.
+pub fn card_size(
+    chip: RailChip,
+    weather: &WeatherPayload,
+    batteries: &BatteriesPayload,
+) -> Size {
+    let h = match chip {
+        RailChip::Weather => weather_card_height(weather),
+        RailChip::System => system_card_height(),
+        RailChip::Batteries => batteries_card_height(batteries.devices.len()),
+    };
+    Size::new(CARD_WIDTH, h)
+}
+
+/// Paints the card a chip opens (the same card Canvas shows on the desktop).
+pub fn paint_card(
+    painter: &Painter<'_>,
+    theme: &Theme,
+    chip: RailChip,
+    weather: &WeatherPayload,
+    stats: &SystemStatsPayload,
+    batteries: &BatteriesPayload,
+) -> Result<Size> {
+    match chip {
+        RailChip::Weather => paint_weather_card(painter, theme, Point::default(), weather),
+        RailChip::System => paint_system_card(painter, theme, Point::default(), stats),
+        RailChip::Batteries => paint_batteries_card(painter, theme, Point::default(), batteries),
+    }
+}
+
+/// True when a press at `pt` should close the open card: outside both the card and its chip
+/// (a press on the chip itself is left to the chip's click, which toggles the card).
+pub fn press_dismisses(pt: POINT, card: RECT, chip: RECT) -> bool {
+    let inside = |r: RECT| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
+    !inside(card) && !inside(chip)
+}
+
+// ---------------------------------------------------------------------------
+// Live popup (main thread only)
+// ---------------------------------------------------------------------------
+
+static APP: OnceLock<AppHandle> = OnceLock::new();
+
+struct PopupHandler {
+    chip: RailChip,
+    theme: Theme,
+}
+
+impl WindowHandler for PopupHandler {
+    fn paint(
+        &mut self,
+        painter: &mut Painter<'_>,
+        hits: &mut HitMap,
+        _ctx: &mut WindowCtx<'_>,
+    ) -> Result<()> {
+        let size = paint_card(
+            painter,
+            &self.theme,
+            self.chip,
+            &crate::weather::current_payload(),
+            &crate::system_stats::current_payload(),
+            &crate::batteries::current_payload(),
+        )?;
+        // The card swallows its own clicks so they never reach the window below.
+        hits.push_rounded(
+            HIT_POPUP_CARD,
+            Rect::from_size(size.width, size.height),
+            CARD_RADIUS,
+            CursorKind::Arrow,
+        );
+        Ok(())
+    }
+}
+
+/// Where a chip sits on screen, so the card can be placed and re-placed beside it.
+#[derive(Debug, Clone, Copy)]
+pub struct ChipAnchor {
+    pub chip_rect: RECT,
+    pub edge: BarEdge,
+    pub monitor_bounds: RECT,
+    pub dpi: u32,
+}
+
+struct Open {
+    chip: RailChip,
+    anchor: ChipAnchor,
+    window: LayeredWindow,
+    mouse_hook: HHOOK,
+    key_hook: HHOOK,
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.mouse_hook.is_invalid() {
+                let _ = UnhookWindowsHookEx(self.mouse_hook);
+            }
+            if !self.key_hook.is_invalid() {
+                let _ = UnhookWindowsHookEx(self.key_hook);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static OPEN: RefCell<Option<Open>> = const { RefCell::new(None) };
+    static GENERATION: Cell<u64> = const { Cell::new(0) };
+    // Read by the hooks (same thread) without touching `OPEN`.
+    static CARD_RECT: Cell<RECT> = const { Cell::new(RECT { left: 0, top: 0, right: 0, bottom: 0 }) };
+    static CHIP_RECT: Cell<RECT> = const { Cell::new(RECT { left: 0, top: 0, right: 0, bottom: 0 }) };
+}
+
+pub fn init(app: AppHandle) {
+    let _ = APP.set(app);
+}
+
+fn place(chip: RailChip, anchor: &ChipAnchor) -> (POINT, Size, RECT) {
+    let scale = DpiScale::from_dpi(anchor.dpi);
+    let size = card_size(
+        chip,
+        &crate::weather::current_payload(),
+        &crate::batteries::current_payload(),
+    );
+    let size_px = (scale.dip_to_px(size.width), scale.dip_to_px(size.height));
+    let rect = crate::bar::compute_tooltip_rect(
+        anchor.chip_rect,
+        anchor.edge,
+        size_px,
+        anchor.monitor_bounds,
+        scale,
+    );
+    (POINT { x: rect.left, y: rect.top }, size, rect)
+}
+
+/// Posts [`toggle`] to the main thread, so the card window is never created inside the bar's
+/// own pointer callback.
+pub fn request_toggle(chip: RailChip, anchor: ChipAnchor, theme: Theme) {
+    if let Some(app) = APP.get() {
+        let _ = app.run_on_main_thread(move || toggle(chip, anchor, theme));
+    }
+}
+
+/// Opens `chip`'s card beside the chip, or closes it when it is already open.
+pub fn toggle(chip: RailChip, anchor: ChipAnchor, theme: Theme) {
+    let was_open = OPEN.with(|o| o.borrow().as_ref().map(|op| op.chip));
+    close();
+    if was_open == Some(chip) {
+        return;
+    }
+    let Some(gfx) = crate::ui::surface::shared_graphics() else {
+        return;
+    };
+    let (pos, size, rect) = place(chip, &anchor);
+    let cfg = WindowConfig {
+        title: "Margin Zen Rail card".to_string(),
+        mode: WindowMode::Topmost,
+        position_px: pos,
+        logical_size: size,
+        dpi: anchor.dpi,
+        visible: true,
+    };
+    let window = match LayeredWindow::create(gfx, cfg, PopupHandler { chip, theme }) {
+        Ok(w) => w,
+        Err(e) => {
+            logger::warn(format!("rail: card popup failed: {e}"));
+            return;
+        }
+    };
+    CARD_RECT.with(|c| c.set(rect));
+    CHIP_RECT.with(|c| c.set(anchor.chip_rect));
+    GENERATION.with(|g| g.set(g.get() + 1));
+    let (mouse_hook, key_hook) = unsafe {
+        let hinst = GetModuleHandleW(None).map(|h| HINSTANCE(h.0)).unwrap_or_default();
+        let m = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), hinst, 0).unwrap_or_default();
+        let k = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_hook_proc), hinst, 0).unwrap_or_default();
+        (m, k)
+    };
+    if mouse_hook.is_invalid() || key_hook.is_invalid() {
+        logger::warn("rail: input hooks unavailable; click the chip again to close its card");
+    }
+    OPEN.with(|o| {
+        *o.borrow_mut() = Some(Open {
+            chip,
+            anchor,
+            window,
+            mouse_hook,
+            key_hook,
+        })
+    });
+}
+
+/// Closes the open card, if any (main thread).
+pub fn close() {
+    let old = OPEN.with(|o| o.borrow_mut().take());
+    if old.is_some() {
+        CARD_RECT.with(|c| c.set(RECT::default()));
+        CHIP_RECT.with(|c| c.set(RECT::default()));
+    }
+    drop(old);
+}
+
+/// The chip whose card is open, for the bar's pressed look and tests.
+pub fn open_chip() -> Option<RailChip> {
+    OPEN.with(|o| o.borrow().as_ref().map(|op| op.chip))
+}
+
+fn post_close(generation: u64) {
+    if let Some(app) = APP.get() {
+        let _ = app.run_on_main_thread(move || {
+            if GENERATION.with(Cell::get) == generation {
+                close();
+            }
+        });
+    }
+}
+
+/// Sampler data changed: repaint the bars' chips and the open card, re-placing it when its
+/// height changed (main thread).
+pub fn on_data_changed() {
+    crate::bar::redraw_rail_chips();
+    let resized = OPEN.with(|o| {
+        let guard = o.borrow();
+        let op = guard.as_ref()?;
+        let (pos, size, rect) = place(op.chip, &op.anchor);
+        op.window.sync_bounds_dip(pos, size, op.anchor.dpi, true);
+        Some(rect)
+    });
+    if let Some(rect) = resized {
+        CARD_RECT.with(|c| c.set(rect));
+    }
+}
+
+/// Config reloaded: close the card when its chip is gone (Canvas, chip or widget off) (main thread).
+pub fn apply_config(cfg: &WidgetsConfig) {
+    if let Some(chip) = open_chip() {
+        if !cfg.rail_chip_active(chip.key()) {
+            close();
+        }
+    }
+}
+
+unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0
+        && matches!(
+            wparam.0 as u32,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+        )
+    {
+        if let Some(info) = (lparam.0 as *const MSLLHOOKSTRUCT).as_ref() {
+            let card = CARD_RECT.with(Cell::get);
+            let chip = CHIP_RECT.with(Cell::get);
+            if press_dismisses(info.pt, card, chip) {
+                post_close(GENERATION.with(Cell::get));
+            }
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+unsafe extern "system" fn key_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        if let Some(info) = (lparam.0 as *const KBDLLHOOKSTRUCT).as_ref() {
+            if info.vkCode == VK_ESCAPE.0 as u32 {
+                post_close(GENERATION.with(Cell::get));
+                // Esc closes the card and goes no further, like Esc in Edit Widgets mode.
+                return LRESULT(1);
+            }
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::batteries::{BatteryDeviceKind, BatteryEntry};
+    use crate::config::LayoutMode;
+    use crate::weather::{WeatherIcon, WeatherReading, WeatherStatus};
+
+    fn weather(temp: Option<i32>) -> WeatherPayload {
+        WeatherPayload {
+            status: if temp.is_some() { WeatherStatus::Ready } else { WeatherStatus::Loading },
+            reading: temp.map(|t| WeatherReading {
+                city: "Ho Chi Minh City".into(),
+                temperature: t,
+                high: None,
+                low: None,
+                units: crate::config::WeatherUnits::Celsius,
+                weather_code: 2,
+                condition: "Partly cloudy".into(),
+                icon: WeatherIcon::PartlyCloudyDay,
+                updated_at: "14:00".into(),
+            }),
+            ..WeatherPayload::default()
+        }
+    }
+
+    fn batteries(percent: Option<u8>) -> BatteriesPayload {
+        BatteriesPayload {
+            devices: vec![BatteryEntry {
+                id: "pc".into(),
+                name: "This PC".into(),
+                kind: BatteryDeviceKind::Pc,
+                percent,
+                charging: false,
+            }],
+        }
+    }
+
+    fn stats(cpu: Option<u8>, ram: u8, total: u64) -> SystemStatsPayload {
+        SystemStatsPayload {
+            cpu_percent: cpu,
+            ram_used_bytes: total / 2,
+            ram_total_bytes: total,
+            ram_percent: ram,
+        }
+    }
+
+    #[test]
+    fn chips_follow_layout_mode_and_switches_in_fixed_order() {
+        let mut cfg = WidgetsConfig::default();
+        assert!(active_chips(&cfg).is_empty());
+        cfg.layout_mode = LayoutMode::ZenRail;
+        assert_eq!(active_chips(&cfg), RailChip::ALL.to_vec());
+        cfg.rail.weather = false;
+        assert_eq!(active_chips(&cfg), vec![RailChip::System, RailChip::Batteries]);
+        for c in RailChip::ALL {
+            assert_eq!(RailChip::from_hit(c.hit_id()), Some(c));
+            assert!(c.hit_id() > 3, "must not collide with bar hit ids");
+        }
+        assert_eq!(RailChip::from_hit(3), None);
+    }
+
+    #[test]
+    fn chip_values_match_design_and_degrade_safely() {
+        let w = chip_content(RailChip::Weather, &weather(Some(31)), &stats(None, 0, 0), &batteries(None));
+        assert_eq!(w.text, "31°");
+        assert_eq!(w.icon, Some(Icon::WeatherPartlyCloudyDay));
+        let w0 = chip_content(RailChip::Weather, &weather(None), &stats(None, 0, 0), &batteries(None));
+        assert_eq!(w0.text, "--°");
+
+        let s = chip_content(RailChip::System, &weather(None), &stats(Some(12), 41, 16 << 30), &batteries(None));
+        assert_eq!(s.text, "CPU 12% · RAM 41%");
+        assert_eq!(s.icon, None);
+        assert_eq!(s.stacked, vec!["12%", "41%"]);
+        let s0 = chip_content(RailChip::System, &weather(None), &stats(None, 0, 0), &batteries(None));
+        assert_eq!(s0.text, "CPU --% · RAM --%");
+
+        let b = chip_content(RailChip::Batteries, &weather(None), &stats(None, 0, 0), &batteries(Some(84)));
+        assert_eq!((b.icon, b.text.as_str()), (Some(Icon::Battery), "84%"));
+        let plug = chip_content(RailChip::Batteries, &weather(None), &stats(None, 0, 0), &batteries(None));
+        assert_eq!((plug.icon, plug.text.as_str()), (Some(Icon::Plug), ""));
+        assert!(plug.stacked.is_empty());
+    }
+
+    #[test]
+    fn chip_length_math_on_horizontal_and_side_bars() {
+        let m = BarMetrics::from_bar_height(38);
+        let w = ChipContent { icon: Some(Icon::WeatherCloudy), text: "31°".into(), stacked: vec!["31°".into()] };
+        // pad 11 + icon 14 + gap 6 + text 20 + pad 11 = 62
+        assert_eq!(chip_main_len(false, &m, &w, 20.0), 62.0);
+        let sys = ChipContent { icon: None, text: "CPU 12% · RAM 41%".into(), stacked: vec!["12%".into(), "41%".into()] };
+        assert_eq!(chip_main_len(false, &m, &sys, 100.4), 123.0);
+        // Side: pad_y*2 + two 14px lines, no icon.
+        assert_eq!(chip_main_len(true, &m, &sys, 0.0), (28.0 + m.module_pad_y * 2.0).ceil().max(28.0));
+        // Side: icon over one line.
+        assert_eq!(chip_main_len(true, &m, &w, 0.0), (14.0 + 6.0 + 14.0 + m.module_pad_y * 2.0).ceil());
+        // A plug alone is never thinner than a square module.
+        let plug = ChipContent { icon: Some(Icon::Plug), text: String::new(), stacked: vec![] };
+        assert_eq!(chip_main_len(false, &m, &plug, 0.0), 36.0);
+        assert_eq!(chip_main_len(true, &m, &plug, 0.0), m.module_thickness.max((14.0 + m.module_pad_y * 2.0).ceil()));
+    }
+
+    #[test]
+    fn outside_press_dismisses_but_card_and_chip_presses_do_not() {
+        let card = RECT { left: 100, top: 40, right: 420, bottom: 200 };
+        let chip = RECT { left: 300, top: 5, right: 360, bottom: 33 };
+        assert!(!press_dismisses(POINT { x: 150, y: 100 }, card, chip));
+        assert!(!press_dismisses(POINT { x: 310, y: 10 }, card, chip));
+        assert!(press_dismisses(POINT { x: 10, y: 10 }, card, chip));
+        assert!(press_dismisses(POINT { x: 420, y: 100 }, card, chip), "right edge is outside");
+    }
+
+    #[test]
+    fn card_sizes_match_the_canvas_cards() {
+        assert_eq!(card_size(RailChip::System, &weather(None), &batteries(None)).width, 320.0);
+        assert_eq!(
+            card_size(RailChip::Weather, &weather(Some(30)), &batteries(None)).height,
+            weather_card_height(&weather(Some(30)))
+        );
+        assert_eq!(
+            card_size(RailChip::Batteries, &weather(None), &batteries(Some(50))).height,
+            batteries_card_height(1)
+        );
+    }
+}

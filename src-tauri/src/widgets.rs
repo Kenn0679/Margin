@@ -221,7 +221,8 @@ impl WidgetId {
 }
 
 pub fn active_mask_for_config(cfg: &WidgetsConfig) -> u8 {
-    if !cfg.enabled {
+    // Zen Rail shows no desktop cards; saved positions stay in config for Canvas.
+    if !cfg.cards_shown() {
         return 0;
     }
     let mut mask = 0u8;
@@ -1360,12 +1361,25 @@ static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 static CMD_TX: OnceLock<mpsc::Sender<WidgetCmd>> = OnceLock::new();
 static STATE: OnceLock<Mutex<WidgetsManagerState>> = OnceLock::new();
 static ACTIVE_MASK: AtomicU8 = AtomicU8::new(0);
+/// Zen Rail chips that need live data (System, Batteries, Weather bits), so samplers run without cards.
+static RAIL_MASK: AtomicU8 = AtomicU8::new(0);
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static INITIAL_TRIGGERED: AtomicBool = AtomicBool::new(false);
 static LABEL_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub fn is_widget_active(id: WidgetId) -> bool {
     (ACTIVE_MASK.load(Ordering::SeqCst) & id.bit()) != 0
+}
+
+pub fn rail_mask_for_config(cfg: &WidgetsConfig) -> u8 {
+    [WidgetId::System, WidgetId::Batteries, WidgetId::Weather]
+        .into_iter()
+        .filter(|id| cfg.rail_chip_active(id.key()))
+        .fold(0, |m, id| m | id.bit())
+}
+
+fn rail_needs(id: WidgetId) -> bool {
+    (RAIL_MASK.load(Ordering::SeqCst) & id.bit()) != 0
 }
 
 fn any_widget_active() -> bool {
@@ -1457,24 +1471,43 @@ fn sync_sampler_activity() {
         )
     };
 
-    let sys = decide_sampler_activity(
+    let mut sys = decide_sampler_activity(
         shutting_down,
         sys_enabled,
         sys_hwnd,
         &sys_monitor,
         crate::appbar::is_monitor_fullscreen,
     );
-    let bat = decide_sampler_activity(
+    let mut bat = decide_sampler_activity(
         shutting_down,
         bat_enabled,
         bat_hwnd,
         &bat_monitor,
         crate::appbar::is_monitor_fullscreen,
     );
+    // Zen Rail chips live in the primary bar: sample for them, paused while it is fullscreen.
+    let rail_monitor = if rail_needs(WidgetId::System) || rail_needs(WidgetId::Batteries) {
+        crate::monitor::resolve_primary_monitor(HWND::default())
+            .map(|m| m.name)
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    for (id, activity) in [(WidgetId::System, &mut sys), (WidgetId::Batteries, &mut bat)] {
+        if !activity.active && rail_needs(id) {
+            *activity = decide_sampler_activity(
+                shutting_down,
+                true,
+                true,
+                &rail_monitor,
+                crate::appbar::is_monitor_fullscreen,
+            );
+        }
+    }
 
     crate::system_stats::set_state(sys.active, sys.paused);
     crate::batteries::set_state(bat.active, bat.paused);
-    crate::weather::set_active(weather_exists);
+    crate::weather::set_active(!shutting_down && (weather_exists || rail_needs(WidgetId::Weather)));
 
     if !shutting_down && !native_monitors.is_empty() {
         let paused_states: Vec<(WidgetId, bool)> = native_monitors
@@ -1515,6 +1548,7 @@ pub fn init(app: AppHandle, initial_cfg: WidgetsConfig) {
     let _ = APP_HANDLE.set(app.clone());
     let initial_mask = active_mask_for_config(&initial_cfg);
     ACTIVE_MASK.store(initial_mask, Ordering::SeqCst);
+    RAIL_MASK.store(rail_mask_for_config(&initial_cfg), Ordering::SeqCst);
     store_card_sizes(&initial_cfg);
 
     let _ = STATE.set(Mutex::new(WidgetsManagerState::new(&initial_cfg)));
@@ -1576,6 +1610,8 @@ pub(crate) fn cancel_active_drag(reason: &str) -> Option<(WidgetId, isize, bool)
 pub fn apply_config(cfg: &WidgetsConfig) {
     let next_mask = active_mask_for_config(cfg);
     let prev_mask = ACTIVE_MASK.swap(next_mask, Ordering::SeqCst);
+    let next_rail = rail_mask_for_config(cfg);
+    let rail_changed = RAIL_MASK.swap(next_rail, Ordering::SeqCst) != next_rail;
 
     let (positions_changed, drag_conflict_reason) = {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
@@ -1620,13 +1656,14 @@ pub fn apply_config(cfg: &WidgetsConfig) {
             "widgets: active mask changed {prev_mask:#06b} -> {next_mask:#06b}"
         ));
         // Stop samplers immediately when their widget is disabled, without waiting for window destroy.
-        if (next_mask & WidgetId::System.bit()) == 0 {
+        let needed = next_mask | next_rail;
+        if (needed & WidgetId::System.bit()) == 0 {
             crate::system_stats::set_active(false);
         }
-        if (next_mask & WidgetId::Batteries.bit()) == 0 {
+        if (needed & WidgetId::Batteries.bit()) == 0 {
             crate::batteries::set_active(false);
         }
-        if (next_mask & WidgetId::Weather.bit()) == 0 {
+        if (needed & WidgetId::Weather.bit()) == 0 {
             crate::weather::set_active(false);
         }
         send_cmd(WidgetCmd::SetActiveMask(next_mask));
@@ -1643,6 +1680,9 @@ pub fn apply_config(cfg: &WidgetsConfig) {
             target: None,
             force: positions_changed || drag_conflict_reason.is_some(),
         });
+    }
+    if rail_changed {
+        sync_sampler_activity();
     }
 }
 
@@ -4258,6 +4298,22 @@ mod tests {
 
         cfg.enabled = false;
         assert_eq!(active_mask_for_config(&cfg), 0);
+    }
+
+    #[test]
+    fn zen_rail_hides_every_card_and_keeps_samplers_for_its_chips() {
+        let mut cfg = WidgetsConfig::default();
+        assert_ne!(active_mask_for_config(&cfg), 0);
+        assert_eq!(rail_mask_for_config(&cfg), 0, "canvas needs no chip samplers");
+        cfg.layout_mode = crate::config::LayoutMode::ZenRail;
+        assert_eq!(active_mask_for_config(&cfg), 0);
+        assert_eq!(
+            rail_mask_for_config(&cfg),
+            WidgetId::System.bit() | WidgetId::Batteries.bit() | WidgetId::Weather.bit()
+        );
+        cfg.rail.batteries = false;
+        cfg.weather.enabled = false;
+        assert_eq!(rail_mask_for_config(&cfg), WidgetId::System.bit());
     }
 
     #[test]

@@ -15,6 +15,8 @@ mod media;
 mod monitor;
 mod notes;
 mod pomodoro;
+mod rail;
+mod settings;
 mod system_stats;
 mod tray;
 #[allow(dead_code)]
@@ -80,6 +82,8 @@ fn main() {
 
             tray::init(app.handle(), &initial_cfg);
             edit_mode::init(app.handle().clone(), &initial_cfg.widgets);
+            rail::init(app.handle().clone());
+            settings::init(app.handle().clone());
             // A broken config must not remove the user's autostart entry.
             if config_loaded {
                 autostart::apply(initial_cfg.general.autostart);
@@ -121,6 +125,8 @@ fn main() {
             media::shutdown();
             appbar::unregister_all();
             island::destroy();
+            rail::close();
+            settings::close();
             bar::destroy_all_bars();
         }
         _ => {}

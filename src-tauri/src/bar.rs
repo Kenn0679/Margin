@@ -20,6 +20,7 @@ use crate::active_window::{self, format_app_tooltip, ActiveAppSnapshot};
 use crate::config::{BarEdge, ClockDigits, ColorMode, ConfigPayload, MarginConfig};
 use crate::logger;
 use crate::monitor::MonitorInfo;
+use crate::rail::{self, ChipAnchor, ChipContent, RailChip};
 use crate::ui::draw::{is_dot_digits_compatible, measure_dot_digits, Painter};
 use crate::ui::fonts::{TextAlign, TextOptions, VertAlign};
 use crate::ui::surface::{Graphics, ImageData};
@@ -300,6 +301,8 @@ pub enum ModuleKind {
     ActiveApp,
     Clock,
     ConfigError,
+    /// A Zen Rail chip in the end zone, before the clock.
+    Chip(RailChip),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -320,6 +323,8 @@ pub struct BarLayoutInput<'a> {
     pub has_active_app: bool,
     pub has_config_error: bool,
     pub clock_content_size: Size,
+    /// Zen Rail chips with their main-axis lengths (empty in Canvas).
+    pub chips: &'a [(RailChip, f32)],
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -357,6 +362,11 @@ pub fn layout_bar(input: &BarLayoutInput<'_>) -> BarLayout {
         match kind {
             ModuleKind::ActiveApp => spacing::APP_PILL_MAIN,
             ModuleKind::ConfigError => m.module_thickness,
+            ModuleKind::Chip(chip) => input
+                .chips
+                .iter()
+                .find(|(c, _)| *c == chip)
+                .map_or(m.module_thickness, |(_, len)| *len),
             ModuleKind::Clock => {
                 if is_side {
                     (input.clock_content_size.height + m.module_pad_y * 2.0)
@@ -375,6 +385,11 @@ pub fn layout_bar(input: &BarLayoutInput<'_>) -> BarLayout {
         let mut out = Vec::new();
         if include_error && input.has_config_error {
             out.push((ModuleKind::ConfigError, module_main_len(ModuleKind::ConfigError)));
+        }
+        if include_error {
+            for &(chip, len) in input.chips {
+                out.push((ModuleKind::Chip(chip), len));
+            }
         }
         for name in names {
             match name.as_str() {
@@ -825,6 +840,7 @@ pub fn measure_tooltip_size(gfx: &Graphics, theme: &Theme, text: &str, max_width
 
 /// Paints an entire bar frame (used by both the live bar `WindowHandler` and the offscreen gallery).
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn paint_bar_scene(
     painter: &Painter<'_>,
     theme: &Theme,
@@ -834,9 +850,29 @@ pub fn paint_bar_scene(
     clock_text: &str,
     app_frame: Option<&AppCrossfadeFrame<'_>>,
     has_config_error: bool,
+    hits: Option<&mut HitMap>,
+) -> Result<BarLayout> {
+    paint_bar_scene_with_chips(
+        painter, theme, cfg, edge, bar_size, clock_text, app_frame, has_config_error, &[], hits,
+    )
+}
+
+/// [`paint_bar_scene`] with Zen Rail chips in the end zone, before the clock.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_bar_scene_with_chips(
+    painter: &Painter<'_>,
+    theme: &Theme,
+    cfg: &MarginConfig,
+    edge: BarEdge,
+    bar_size: Size,
+    clock_text: &str,
+    app_frame: Option<&AppCrossfadeFrame<'_>>,
+    has_config_error: bool,
+    chips: &[(RailChip, ChipContent)],
     mut hits: Option<&mut HitMap>,
 ) -> Result<BarLayout> {
     let clock_content_size = measure_clock_content(painter, theme, edge, clock_text);
+    let chip_lens = rail::measure_chips(painter, theme, is_side_edge(edge), chips);
     let layout = layout_bar(&BarLayoutInput {
         edge,
         bar_size,
@@ -847,6 +883,7 @@ pub fn paint_bar_scene(
         has_active_app: app_frame.is_some_and(|f| f.incoming.is_some()),
         has_config_error,
         clock_content_size,
+        chips: &chip_lens,
     });
 
     for item in &layout.items {
@@ -868,6 +905,14 @@ pub fn paint_bar_scene(
                 paint_clock_pill(painter, theme, item.rect, item.radius, edge, clock_text)?;
                 if let Some(hit_map) = hits.as_deref_mut() {
                     hit_map.push_rounded(HIT_CLOCK, item.rect, item.radius, CursorKind::Arrow);
+                }
+            }
+            ModuleKind::Chip(chip) => {
+                if let Some((_, content)) = chips.iter().find(|(c, _)| *c == chip) {
+                    rail::paint_chip(painter, theme, item.rect, item.radius, is_side_edge(edge), content)?;
+                    if let Some(hit_map) = hits.as_deref_mut() {
+                        hit_map.push_rounded(chip.hit_id(), item.rect, item.radius, CursorKind::Hand);
+                    }
                 }
             }
             ModuleKind::ConfigError => {
@@ -1069,6 +1114,7 @@ struct BarState {
     crossfade: AppCrossfadeState,
     last_app_pill_rect: Option<Rect>,
     last_error_pill_rect: Option<Rect>,
+    last_chip_rects: Vec<(RailChip, Rect)>,
     tooltip_hover: TooltipHoverState,
 }
 
@@ -1215,7 +1261,8 @@ impl WindowHandler for BarWindowHandler {
             None
         };
 
-        let layout = paint_bar_scene(
+        let chips = rail::live_chip_contents(&st.config.widgets);
+        let layout = paint_bar_scene_with_chips(
             painter,
             &st.theme,
             &st.config,
@@ -1224,11 +1271,20 @@ impl WindowHandler for BarWindowHandler {
             &st.clock_text,
             app_frame.as_ref(),
             st.config_error.is_some(),
+            &chips,
             Some(hits),
         )?;
 
         st.last_app_pill_rect = layout.find(ModuleKind::ActiveApp).map(|m| m.rect);
         st.last_error_pill_rect = layout.find(ModuleKind::ConfigError).map(|m| m.rect);
+        st.last_chip_rects = layout
+            .items
+            .iter()
+            .filter_map(|m| match m.kind {
+                ModuleKind::Chip(c) => Some((c, m.rect)),
+                _ => None,
+            })
+            .collect();
         Ok(())
     }
 
@@ -1241,6 +1297,25 @@ impl WindowHandler for BarWindowHandler {
                     st.tooltip_hover.on_hover_enter(id, has_target)
                 }
                 PointerEvent::HoverLeave { id } => st.tooltip_hover.on_hover_leave(id),
+                PointerEvent::Click { id, .. } => {
+                    let Some(chip) = RailChip::from_hit(id) else {
+                        return;
+                    };
+                    let Some(&(_, rect)) = st.last_chip_rects.iter().find(|(c, _)| *c == chip)
+                    else {
+                        return;
+                    };
+                    let anchor = ChipAnchor {
+                        chip_rect: st.pill_screen_rect(rect),
+                        edge: st.edge,
+                        monitor_bounds: st.monitor_bounds,
+                        dpi: st.dpi.dpi(),
+                    };
+                    let theme = st.theme;
+                    drop(st);
+                    rail::request_toggle(chip, anchor, theme);
+                    return;
+                }
                 _ => return,
             };
             let target = if action == TooltipAction::ShowNow {
@@ -1456,6 +1531,7 @@ pub fn create_bar_window(
         crossfade,
         last_app_pill_rect: None,
         last_error_pill_rect: None,
+        last_chip_rects: Vec::new(),
         tooltip_hover: TooltipHoverState::default(),
     }));
 
@@ -1564,6 +1640,7 @@ pub fn sync_bar_rect(
 /// timer and dismissing any open tooltip.
 pub fn hide_bar_window(hwnd: HWND) {
     let key = hwnd.0 as isize;
+    rail::close();
     NATIVE_BARS.with(|bars| {
         let map = bars.borrow();
         if let Some(handle) = map.get(&key) {
@@ -1669,6 +1746,18 @@ pub fn apply_config_to_all_bars(payload: &ConfigPayload) {
     for (hwnd, action, target) in tooltip_updates {
         execute_tooltip_action(hwnd, action, target);
     }
+}
+
+/// Repaints every visible bar that shows Zen Rail chips (main thread).
+pub fn redraw_rail_chips() {
+    NATIVE_BARS.with(|bars| {
+        for handle in bars.borrow().values() {
+            let st = handle.state.borrow();
+            if !st.hidden && !rail::active_chips(&st.config.widgets).is_empty() {
+                handle.window.request_redraw();
+            }
+        }
+    });
 }
 
 /// Applies the latest active-app snapshot (icon, glow colour, tooltip text) to every native bar
@@ -1781,6 +1870,7 @@ mod tests {
             modules_right: &right,
             has_active_app: true,
             has_config_error: false,
+            chips: &[],
             clock_content_size: Size::new(36.0, 13.0),
         });
         assert_eq!(top.items.len(), 2);
@@ -1803,6 +1893,7 @@ mod tests {
             modules_right: &right,
             has_active_app: false,
             has_config_error: false,
+            chips: &[],
             clock_content_size: Size::new(36.0, 13.0),
         });
         assert_eq!(bottom_empty.items.len(), 1);
@@ -1820,6 +1911,7 @@ mod tests {
                 modules_right: &right,
                 has_active_app: true,
                 has_config_error: true,
+                chips: &[],
                 clock_content_size: Size::new(16.0, 28.0),
             });
             assert_eq!(side_layout.items.len(), 3);
@@ -1844,6 +1936,7 @@ mod tests {
             modules_right: &[],
             has_active_app: true,
             has_config_error: false,
+            chips: &[],
             clock_content_size: Size::new(36.0, 10.0),
         });
         let c_app = h_center.find(ModuleKind::ActiveApp).unwrap();
@@ -1859,11 +1952,74 @@ mod tests {
             modules_right: &[],
             has_active_app: true,
             has_config_error: false,
+            chips: &[],
             clock_content_size: Size::new(20.0, 30.0),
         });
         let vc_app = v_center.find(ModuleKind::ActiveApp).unwrap();
         assert_eq!(vc_app.rect, Rect::new(5.0, 477.0, 54.0, 46.0));
         assert_eq!(vc_app.radius, 10.0);
+    }
+
+    #[test]
+    fn zen_rail_chips_sit_in_the_end_zone_before_the_clock_on_every_edge() {
+        let metrics = BarMetrics::from_bar_height(38);
+        let left = vec!["active_window".to_string()];
+        let right = vec!["clock".to_string()];
+        let chips = [
+            (RailChip::Weather, 62.0),
+            (RailChip::System, 123.0),
+            (RailChip::Batteries, 60.0),
+        ];
+        let top = layout_bar(&BarLayoutInput {
+            edge: BarEdge::Top,
+            bar_size: Size::new(1920.0, 38.0),
+            metrics,
+            modules_left: &left,
+            modules_center: &[],
+            modules_right: &right,
+            has_active_app: true,
+            has_config_error: true,
+            chips: &chips,
+            clock_content_size: Size::new(36.0, 13.0),
+        });
+        let kinds: Vec<ModuleKind> = top.items.iter().map(|m| m.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ModuleKind::ActiveApp,
+                ModuleKind::ConfigError,
+                ModuleKind::Chip(RailChip::Weather),
+                ModuleKind::Chip(RailChip::System),
+                ModuleKind::Chip(RailChip::Batteries),
+                ModuleKind::Clock,
+            ]
+        );
+        let clk = top.find(ModuleKind::Clock).unwrap();
+        let bat = top.find(ModuleKind::Chip(RailChip::Batteries)).unwrap();
+        let sys = top.find(ModuleKind::Chip(RailChip::System)).unwrap();
+        assert_eq!(bat.rect.width, 60.0);
+        assert_eq!(sys.rect.height, 28.0);
+        assert!((bat.rect.right() + metrics.gap - clk.rect.x).abs() < 1e-4);
+        assert!((sys.rect.right() + metrics.gap - bat.rect.x).abs() < 1e-4);
+        assert!((clk.rect.right() - 1915.0).abs() < 1e-4);
+
+        for side in [BarEdge::Left, BarEdge::Right] {
+            let l = layout_bar(&BarLayoutInput {
+                edge: side,
+                bar_size: Size::new(38.0, 1080.0),
+                metrics,
+                modules_left: &left,
+                modules_center: &[],
+                modules_right: &right,
+                has_active_app: false,
+                has_config_error: false,
+                chips: &chips[..1],
+                clock_content_size: Size::new(16.0, 28.0),
+            });
+            let chip = l.find(ModuleKind::Chip(RailChip::Weather)).unwrap();
+            let clk = l.find(ModuleKind::Clock).unwrap();
+            assert_eq!(chip.rect, Rect::new(5.0, clk.rect.y - metrics.gap - 62.0, 28.0, 62.0));
+        }
     }
 
     #[test]

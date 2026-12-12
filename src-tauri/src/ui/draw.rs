@@ -54,6 +54,9 @@ pub enum Icon {
     DeviceGamepad,
     DevicePhone,
     DeviceBluetooth,
+    // Zen Rail battery chip: battery outline, or a plug without a battery
+    Battery,
+    Plug,
     // Weather widget
     WeatherClearDay,
     WeatherClearNight,
@@ -868,6 +871,19 @@ impl<'a> Painter<'a> {
                     brush,
                 )?;
             }
+            // 20x20 battery outline with a level-independent terminal (Zen Rail chip)
+            Icon::Battery => {
+                self.vb_stroke_rrect(2.5, 6.0, 13.0, 8.0, 1.75, 1.6, brush, round);
+                self.vb_stroke_line(17.5, 8.75, 17.5, 11.25, 1.6, brush, round);
+                self.vb_fill_rect(5.0, 8.5, 6.5, 3.0, brush);
+            }
+            // 12x12 mains plug
+            Icon::Plug => {
+                self.vb_stroke_line(4.5, 1.5, 4.5, 3.75, 1.3, brush, round);
+                self.vb_stroke_line(7.5, 1.5, 7.5, 3.75, 1.3, brush, round);
+                self.vb_stroke_rrect(2.75, 4.0, 6.5, 3.5, 1.25, 1.3, brush, round);
+                self.vb_stroke_line(6.0, 7.75, 6.0, 10.5, 1.3, brush, round);
+            }
             // 20x20 battery device icons (matching BatteryDeviceIcon in src/App.tsx)
             Icon::DevicePc => {
                 self.vb_stroke_rrect(2.5, 3.5, 15.0, 10.5, 1.75, 1.6, brush, round);
@@ -1333,7 +1349,7 @@ impl<'a> Painter<'a> {
 fn icon_viewbox(icon: Icon) -> f32 {
     match icon {
         Icon::Prev | Icon::Play | Icon::Pause | Icon::Next | Icon::Reset | Icon::Search => 16.0,
-        Icon::Check | Icon::Close | Icon::Bolt => 12.0,
+        Icon::Check | Icon::Close | Icon::Bolt | Icon::Plug => 12.0,
         Icon::DevicePc
         | Icon::DeviceHeadphones
         | Icon::DeviceSpeaker
@@ -1341,7 +1357,8 @@ fn icon_viewbox(icon: Icon) -> f32 {
         | Icon::DeviceKeyboard
         | Icon::DeviceGamepad
         | Icon::DevicePhone
-        | Icon::DeviceBluetooth => 20.0,
+        | Icon::DeviceBluetooth
+        | Icon::Battery => 20.0,
         Icon::WeatherClearDay
         | Icon::WeatherClearNight
         | Icon::WeatherPartlyCloudyDay
@@ -1454,6 +1471,8 @@ mod tests {
             Icon::DeviceGamepad,
             Icon::DevicePhone,
             Icon::DeviceBluetooth,
+            Icon::Battery,
+            Icon::Plug,
             Icon::WeatherClearDay,
             Icon::WeatherClearNight,
             Icon::WeatherPartlyCloudyDay,

@@ -329,6 +329,7 @@ pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
                 &widget_show_weather,
             ],
         )?;
+        let settings = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
         let open_config =
             MenuItem::with_id(app, "open_config", "Open config.toml", true, None::<&str>)?;
         let open_user_css =
@@ -343,6 +344,7 @@ pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
         Menu::with_items(
             app,
             &[
+                &settings,
                 &material_sub,
                 &mode_sub,
                 &digits_sub,
@@ -526,6 +528,7 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
             apply_config_edit("widgets.weather", "enabled", next);
         }
         "widgets_edit" => crate::edit_mode::request_toggle(),
+        "settings" => crate::settings::request_open(),
         "autostart" => {
             let next = !config::current_payload().config.general.autostart;
             apply_config_edit("general", "autostart", next);

@@ -1939,6 +1939,168 @@ fn draw_edit_mode_gallery(
     Ok(out_path)
 }
 
+fn draw_zen_rail_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
+    use crate::bar::paint_bar_scene_with_chips;
+    use crate::config::LayoutMode;
+    use crate::rail::{chip_content, paint_card, RailChip};
+    let out_path = gallery_dir().join(filename);
+    let mut cfg = MarginConfig::default();
+    cfg.widgets.layout_mode = LayoutMode::ZenRail;
+    let weather = WeatherPayload {
+        status: WeatherStatus::Ready,
+        configured_city: Some("Hà Nội".into()),
+        reading: Some(WeatherReading {
+            city: "Hà Nội".into(),
+            temperature: 31,
+            high: Some(33),
+            low: Some(26),
+            units: WeatherUnits::Celsius,
+            weather_code: 2,
+            condition: "Partly cloudy".into(),
+            icon: WeatherIcon::PartlyCloudyDay,
+            updated_at: "14:20".into(),
+        }),
+        ..WeatherPayload::default()
+    };
+    let stats = SystemStatsPayload {
+        cpu_percent: Some(12),
+        ram_used_bytes: 13 << 30,
+        ram_total_bytes: 32 << 30,
+        ram_percent: 41,
+    };
+    let bats = |percent: Option<u8>| BatteriesPayload {
+        devices: vec![BatteryEntry {
+            id: "pc".into(),
+            name: "This PC".into(),
+            kind: BatteryDeviceKind::Pc,
+            percent,
+            charging: false,
+        }],
+    };
+    let with_battery = bats(Some(84));
+    let desktop = bats(None);
+    let chips_for = |b: &BatteriesPayload| -> Vec<(RailChip, crate::rail::ChipContent)> {
+        RailChip::ALL
+            .into_iter()
+            .map(|c| (c, chip_content(c, &weather, &stats, b)))
+            .collect()
+    };
+    let laptop_chips = chips_for(&with_battery);
+    let desktop_chips = chips_for(&desktop);
+    let dark = Theme::new(ColorMode::Dark, Material::Glass, 38);
+    let light = Theme::new(ColorMode::Light, Material::Solid, 38);
+    let sheet_w = 880.0;
+    let sheet_h = 620.0;
+
+    DibSurface::render_to_png(gfx.clone(), sheet_w, sheet_h, dpi, rgb(0x2A, 0x2C, 0x30), &out_path, |p| {
+        let label_style = dark.text.widget_mono_detail;
+        let label = rgb(0xD4, 0xD4, 0xCE);
+        let heading = |text: &str, x: f32, y: f32| {
+            p.draw_text(text, Rect::new(x, y, 600.0, 16.0), label_style, label, TextOptions::default())
+        };
+        heading(&format!("ZEN RAIL · {}% ({dpi} DPI)", dpi * 100 / 96), 16.0, 12.0)?;
+
+        heading("TOP BAR · DARK GLASS · LAPTOP (BATTERY 84%) · WEATHER CARD OPEN", 16.0, 36.0)?;
+        p.with_offset_scale(Point::new(16.0, 54.0), 1.0, |bp| {
+            paint_bar_scene_with_chips(
+                bp, &dark, &cfg, BarEdge::Top, Size::new(848.0, 38.0), "14:28", None, false, &laptop_chips, None,
+            )
+            .map(|_| ())
+        })?;
+        // The card opens under its chip (right-aligned to the bar end, like the tooltip).
+        p.with_offset_scale(Point::new(480.0, 98.0), 1.0, |cp| {
+            paint_card(cp, &dark, RailChip::Weather, &weather, &stats, &with_battery).map(|_| ())
+        })?;
+
+        heading("BOTTOM BAR · LIGHT SOLID · DESKTOP (PLUG, NO BATTERY)", 16.0, 330.0)?;
+        p.with_offset_scale(Point::new(16.0, 348.0), 1.0, |bp| {
+            paint_bar_scene_with_chips(
+                bp, &light, &cfg, BarEdge::Bottom, Size::new(848.0, 38.0), "14:28", None, false, &desktop_chips, None,
+            )
+            .map(|_| ())
+        })?;
+
+        heading("SIDE BARS", 16.0, 400.0)?;
+        for (x, edge, theme) in [(16.0f32, BarEdge::Left, &dark), (70.0, BarEdge::Right, &light)] {
+            p.with_offset_scale(Point::new(x, 418.0), 1.0, |bp| {
+                paint_bar_scene_with_chips(
+                    bp, theme, &cfg, edge, Size::new(38.0, 190.0), "14:28", None, false, &laptop_chips[..2], None,
+                )
+                .map(|_| ())
+            })?;
+        }
+        heading("LEFT/RIGHT: ICON OVER VALUE · SYSTEM CARD (FROM CPU · RAM CHIP)", 140.0, 400.0)?;
+        p.with_offset_scale(Point::new(140.0, 418.0), 1.0, |cp| {
+            paint_card(cp, &light, RailChip::System, &weather, &stats, &with_battery).map(|_| ())
+        })?;
+        Ok(())
+    })?;
+    Ok(out_path)
+}
+
+fn draw_settings_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
+    use crate::config::LayoutMode;
+    use crate::settings::{
+        controls, ctl_state, edit_rect, kind, layout_settings, paint_backdrop, paint_control,
+        settings_theme, text_value, Ctl, Kind,
+    };
+    let out_path = gallery_dir().join(filename);
+    let layout = layout_settings();
+    let mut zen = MarginConfig::default();
+    zen.widgets.layout_mode = LayoutMode::ZenRail;
+    zen.widgets.weather.city = Some("Hà Nội".into());
+    zen.widgets.rail.batteries = false;
+    let mut light = MarginConfig::default();
+    light.appearance.mode = ColorMode::Light;
+    light.bar.edge = BarEdge::Bottom;
+    light.general.autostart = true;
+    let top = 36.0;
+    let sheet_w = 16.0 + 480.0 + 16.0 + 480.0 + 16.0;
+    let sheet_h = ((top + layout.height + 16.0) / 4.0).ceil() * 4.0;
+
+    DibSurface::render_to_png(gfx.clone(), sheet_w, sheet_h, dpi, rgb(0x2A, 0x2C, 0x30), &out_path, |p| {
+        let label = rgb(0xD4, 0xD4, 0xCE);
+        let mono = Theme::new(ColorMode::Dark, Material::Solid, 38).text.widget_mono_detail;
+        p.draw_text(
+            &format!("SETTINGS · {}% ({dpi} DPI) · DARK ZEN RAIL, FOCUS ON WEATHER CHIP · LIGHT CANVAS, CITY FIELD FOCUSED", dpi * 100 / 96),
+            Rect::new(16.0, 12.0, sheet_w - 32.0, 16.0),
+            mono,
+            label,
+            TextOptions::default(),
+        )?;
+        let windows = [
+            (16.0f32, &zen, Some(Ctl::Rail("weather")), None::<Ctl>, "Changes are saved to config.toml right away."),
+            (512.0, &light, None, Some(Ctl::City), "Use a modifier and a key, such as Alt+E (Space works for the launcher)"),
+        ];
+        for (x, cfg, focus, field, status) in windows {
+            let theme = settings_theme(cfg);
+            p.with_offset_scale(Point::new(x, top), 1.0, |wp| {
+                wp.fill_rect(Rect::from_size(480.0, layout.height), theme.palette.solid)?;
+                paint_backdrop(wp, &theme, &layout, status, field)?;
+                for (ctl, _) in controls() {
+                    let r = layout.rect_of(*ctl).expect("laid out");
+                    if kind(*ctl) == Kind::Text {
+                        // The live window shows a Win32 EDIT here (Segoe UI); the sheet draws its text.
+                        wp.draw_text(
+                            &text_value(*ctl, cfg),
+                            edit_rect(r),
+                            crate::ui::tokens::TypeStyle::inter(crate::ui::tokens::FontWeight::Regular, 13.0, 1.3),
+                            theme.palette.ink,
+                            TextOptions { valign: VertAlign::Center, ..TextOptions::single_line() },
+                        )?;
+                        continue;
+                    }
+                    let st = ctl_state(*ctl, cfg, false);
+                    paint_control(wp, &theme, *ctl, r, st, focus == Some(*ctl), false)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    })?;
+    Ok(out_path)
+}
+
 #[test]
 fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
     let gfx = Graphics::new().expect("Graphics::new failed");
@@ -1970,6 +2132,16 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         draw_edit_mode_gallery(&gfx, 96, "edit-mode-100.png").expect("100% edit mode PNG failed");
     let edit_125 =
         draw_edit_mode_gallery(&gfx, 120, "edit-mode-125.png").expect("125% edit mode PNG failed");
+    let zen_100 = draw_zen_rail_gallery(&gfx, 96, "zen-rail-100.png").expect("100% zen rail PNG failed");
+    let zen_125 = draw_zen_rail_gallery(&gfx, 120, "zen-rail-125.png").expect("125% zen rail PNG failed");
+    let settings_100 =
+        draw_settings_gallery(&gfx, 96, "settings-100.png").expect("100% settings PNG failed");
+    let settings_125 =
+        draw_settings_gallery(&gfx, 120, "settings-125.png").expect("125% settings PNG failed");
+    let settings_sheet_h = {
+        let bytes = std::fs::read(&settings_100).expect("settings PNG must exist");
+        gfx.decode_image(&bytes).expect("decode settings PNG").height
+    };
     let edit_sheet_h = {
         let bytes = std::fs::read(&edit_100).expect("edit mode PNG must exist");
         gfx.decode_image(&bytes).expect("decode edit mode PNG").height
@@ -1994,6 +2166,10 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         (&notes_125, 920u32, notes_sheet_h * 5 / 4),
         (&edit_100, 800u32, edit_sheet_h),
         (&edit_125, 1000u32, edit_sheet_h * 5 / 4),
+        (&zen_100, 880u32, 620u32),
+        (&zen_125, 1100u32, 775u32),
+        (&settings_100, 1008u32, settings_sheet_h),
+        (&settings_125, 1260u32, settings_sheet_h * 5 / 4),
     ] {
         let bytes = std::fs::read(path).expect("sample sheet PNG must exist");
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "valid PNG signature");
