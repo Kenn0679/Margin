@@ -40,7 +40,11 @@ digits = "inter"          # inter | dot
 
 [widgets]
 enabled = true            # show desktop widgets on the primary monitor
-locked = false            # prevent dragging desktop widgets
+locked = false            # unused since Edit Widgets mode: cards only move while editing
+# Global hotkey that toggles Edit Widgets mode (move and resize cards; Esc or Done ends it).
+# Modifiers: Alt, Ctrl, Shift, Win; key: A-Z, 0-9 or F1-F24. While Margin runs, this
+# combination no longer reaches other apps (Alt+E often opens an app's Edit menu).
+edit_hotkey = "Alt+E"
 
 # When city is empty and the Weather widget is enabled, Margin detects your city once via
 # Windows location (rounded to 2 decimals, reverse-geocoded via BigDataCloud) and writes it here.
@@ -125,6 +129,14 @@ pub struct WidgetSlotConfig {
     pub x: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub y: Option<i32>,
+    /// Card size step in percent (100, 125 or 150); every card except Notes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale: Option<u32>,
+    /// Free card size in logical px; Notes only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
 }
 
 impl Default for WidgetSlotConfig {
@@ -134,7 +146,98 @@ impl Default for WidgetSlotConfig {
             monitor: None,
             x: None,
             y: None,
+            scale: None,
+            width: None,
+            height: None,
         }
+    }
+}
+
+/// A card's saved size: a scale step for fixed-layout cards, or a free size for Notes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardSize {
+    Scale(u32),
+    Free { width: u32, height: u32 },
+}
+
+pub const CARD_SCALE_STEPS: [u32; 3] = [100, 125, 150];
+pub const NOTES_MIN_SIZE: (u32, u32) = (240, 160);
+pub const NOTES_MAX_SIZE: (u32, u32) = (520, 440);
+pub const DEFAULT_EDIT_HOTKEY: &str = "Alt+E";
+
+/// Parses a hotkey such as `"Alt+E"` into `RegisterHotKey` `(modifiers, virtual key)`.
+/// Needs at least one modifier (Alt, Ctrl, Shift, Win) and one key (A-Z, 0-9, F1-F24).
+pub fn parse_hotkey(spec: &str) -> Result<(u32, u32), String> {
+    let invalid = || format!("widgets.edit_hotkey must look like \"Alt+E\" (got '{spec}')");
+    let mut mods = 0u32;
+    let mut key = None;
+    for part in spec.split('+').map(str::trim) {
+        let lower = part.to_ascii_lowercase();
+        let bit = match lower.as_str() {
+            "alt" => 0x1,
+            "ctrl" | "control" => 0x2,
+            "shift" => 0x4,
+            "win" => 0x8,
+            _ => 0,
+        };
+        if bit != 0 {
+            mods |= bit;
+            continue;
+        }
+        let vk = match lower.as_bytes() {
+            [c @ (b'a'..=b'z' | b'0'..=b'9')] => Some(c.to_ascii_uppercase() as u32),
+            [b'f', rest @ ..] => std::str::from_utf8(rest)
+                .ok()
+                .and_then(|n| n.parse::<u32>().ok())
+                .filter(|n| (1..=24).contains(n))
+                .map(|n| 0x6F + n),
+            _ => None,
+        };
+        if key.is_some() || vk.is_none() {
+            return Err(invalid());
+        }
+        key = vk;
+    }
+    match key {
+        Some(vk) if mods != 0 => Ok((mods, vk)),
+        _ => Err(invalid()),
+    }
+}
+
+fn validate_card_size(
+    name: &str,
+    scale: Option<u32>,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<(), String> {
+    let notes = name == "notes";
+    if let Some(s) = scale {
+        if notes {
+            return Err("widgets.notes is sized with width and height, not scale".to_string());
+        }
+        if !CARD_SCALE_STEPS.contains(&s) {
+            return Err(format!("widgets.{name}.scale must be 100, 125 or 150 (got {s})"));
+        }
+    }
+    match (width, height) {
+        (None, None) => Ok(()),
+        (Some(_), Some(_)) if !notes => Err(format!(
+            "widgets.{name} uses scale; width and height are only for notes"
+        )),
+        (Some(w), Some(h)) => {
+            let (min_w, min_h) = NOTES_MIN_SIZE;
+            let (max_w, max_h) = NOTES_MAX_SIZE;
+            if (min_w..=max_w).contains(&w) && (min_h..=max_h).contains(&h) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "widgets.notes size must be within {min_w}x{min_h}..{max_w}x{max_h} (got {w}x{h})"
+                ))
+            }
+        }
+        _ => Err(format!(
+            "widgets.{name} must specify width and height together, or neither"
+        )),
     }
 }
 
@@ -183,6 +286,8 @@ pub struct PomodoroWidgetConfig {
     pub x: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub y: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale: Option<u32>,
     pub focus_minutes: u32,
     pub break_minutes: u32,
     pub long_break_minutes: u32,
@@ -196,6 +301,7 @@ impl Default for PomodoroWidgetConfig {
             monitor: None,
             x: None,
             y: None,
+            scale: None,
             focus_minutes: DEFAULT_POMODORO_FOCUS_MINUTES,
             break_minutes: DEFAULT_POMODORO_BREAK_MINUTES,
             long_break_minutes: DEFAULT_POMODORO_LONG_BREAK_MINUTES,
@@ -263,6 +369,8 @@ pub struct WeatherWidgetConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub y: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub city: Option<String>,
     pub units: WeatherUnits,
 }
@@ -274,6 +382,7 @@ impl Default for WeatherWidgetConfig {
             monitor: None,
             x: None,
             y: None,
+            scale: None,
             city: None,
             units: WeatherUnits::Celsius,
         }
@@ -320,7 +429,9 @@ impl WeatherWidgetConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct WidgetsConfig {
     pub enabled: bool,
+    /// Kept so older config files still load; cards are locked unless Edit Widgets mode is on.
     pub locked: bool,
+    pub edit_hotkey: String,
     pub clock: WidgetSlotConfig,
     pub now_playing: WidgetSlotConfig,
     pub system: WidgetSlotConfig,
@@ -335,6 +446,7 @@ impl Default for WidgetsConfig {
         Self {
             enabled: true,
             locked: false,
+            edit_hotkey: DEFAULT_EDIT_HOTKEY.to_string(),
             clock: WidgetSlotConfig::default(),
             now_playing: WidgetSlotConfig::default(),
             system: WidgetSlotConfig::default(),
@@ -386,6 +498,38 @@ impl WidgetsConfig {
             "pomodoro" => self.pomodoro.position(),
             "weather" => self.weather.position(),
             _ => self.slot(key).and_then(WidgetSlotConfig::position),
+        }
+    }
+
+    /// The saved card size for `key`, if any (`scale` for fixed cards, `width`/`height` for Notes).
+    pub fn card_size(&self, key: &str) -> Option<CardSize> {
+        let (scale, free) = match key {
+            "pomodoro" => (self.pomodoro.scale, None),
+            "weather" => (self.weather.scale, None),
+            _ => {
+                let slot = self.slot(key)?;
+                (slot.scale, slot.width.zip(slot.height))
+            }
+        };
+        free.map(|(width, height)| CardSize::Free { width, height })
+            .or(scale.map(CardSize::Scale))
+    }
+
+    pub fn set_card_size(&mut self, key: &str, size: CardSize) {
+        let (scale, free) = match size {
+            CardSize::Scale(p) => (Some(p), None),
+            CardSize::Free { width, height } => (None, Some((width, height))),
+        };
+        match key {
+            "pomodoro" => self.pomodoro.scale = scale,
+            "weather" => self.weather.scale = scale,
+            _ => {
+                if let Some(slot) = self.slot_mut(key) {
+                    slot.scale = scale;
+                    slot.width = free.map(|f| f.0);
+                    slot.height = free.map(|f| f.1);
+                }
+            }
         }
     }
 
@@ -752,9 +896,13 @@ pub fn parse_and_validate_with_warnings(
         ("notes", &cfg.widgets.notes),
     ] {
         validate_widget_slot(name, slot)?;
+        validate_card_size(name, slot.scale, slot.width, slot.height)?;
     }
     validate_pomodoro_widget(&cfg.widgets.pomodoro)?;
     validate_weather_widget(&cfg.widgets.weather)?;
+    validate_card_size("pomodoro", cfg.widgets.pomodoro.scale, None, None)?;
+    validate_card_size("weather", cfg.widgets.weather.scale, None, None)?;
+    parse_hotkey(&cfg.widgets.edit_hotkey)?;
 
     Ok((cfg, removed))
 }
@@ -1019,12 +1167,13 @@ pub fn patch_toml_value(
     Err(format!("invalid section '{section}'"))
 }
 
-/// Patches `[widgets.<widget_key>]` (`monitor`, `x`, `y`) in one atomic TOML edit while
-/// preserving the user's comments and formatting.
+/// Patches `[widgets.<widget_key>]` (`monitor`, `x`, `y`, and `scale` or `width`/`height` when
+/// `size` is given) in one atomic TOML edit while preserving the user's comments and formatting.
 pub fn patch_widget_position_toml(
     raw: &str,
     widget_key: &str,
     pos: &WidgetPosition,
+    size: Option<CardSize>,
 ) -> Result<String, String> {
     validate_widget_position(widget_key, pos)?;
 
@@ -1055,6 +1204,16 @@ pub fn patch_widget_position_toml(
     set_table_value_preserving_decor(entry, "monitor", pos.monitor.as_str().into());
     set_table_value_preserving_decor(entry, "x", i64::from(pos.x).into());
     set_table_value_preserving_decor(entry, "y", i64::from(pos.y).into());
+    match size {
+        Some(CardSize::Scale(p)) => {
+            set_table_value_preserving_decor(entry, "scale", i64::from(p).into());
+        }
+        Some(CardSize::Free { width, height }) => {
+            set_table_value_preserving_decor(entry, "width", i64::from(width).into());
+            set_table_value_preserving_decor(entry, "height", i64::from(height).into());
+        }
+        None => {}
+    }
 
     let updated = doc.to_string();
     parse_and_validate(&updated)?;
@@ -1093,7 +1252,11 @@ pub fn update_config_key(
 /// Persists a single widget's position to `config.toml` while preserving user comments and
 /// formatting, refusing to overwrite a broken config, and suppressing the resulting file-watcher
 /// self-reload loop.
-pub fn save_widget_position(widget_key: &str, pos: &WidgetPosition) -> Result<(), String> {
+pub fn save_widget_layout(
+    widget_key: &str,
+    pos: &WidgetPosition,
+    size: Option<CardSize>,
+) -> Result<(), String> {
     let _io_guard = config_io_lock().lock().unwrap_or_else(|p| p.into_inner());
 
     // Never overwrite config.toml while it currently has a validation error.
@@ -1109,7 +1272,7 @@ pub fn save_widget_position(widget_key: &str, pos: &WidgetPosition) -> Result<()
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     parse_and_validate(&raw)?;
 
-    let updated = patch_widget_position_toml(&raw, widget_key, pos)?;
+    let updated = patch_widget_position_toml(&raw, widget_key, pos, size)?;
 
     // Record self-write BEFORE touching disk so the watcher recognizes it even if notified immediately.
     {
@@ -1129,6 +1292,9 @@ pub fn save_widget_position(widget_key: &str, pos: &WidgetPosition) -> Result<()
     {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         guard.current.widgets.set_position(widget_key, Some(pos.clone()));
+        if let Some(size) = size {
+            guard.current.widgets.set_card_size(widget_key, size);
+        }
     }
 
     Ok(())
@@ -1373,6 +1539,7 @@ fn reload_from_disk(app: &AppHandle, dir: &Path, started_at: Instant, allow_supp
         crate::bar::apply_config_to_all_bars(&payload_for_main);
         crate::island::apply_config(&payload_for_main);
         crate::ui::widgets::apply_config(&payload_for_main);
+        crate::edit_mode::apply_config(&payload_for_main.config.widgets);
     }) {
         logger::warn(format!("config reload: run_on_main_thread failed: {e}"));
     }
@@ -2227,7 +2394,7 @@ mod tests {
             x: 824,
             y: 120,
         };
-        let patched = patch_widget_position_toml(DEFAULT_CONFIG_TOML, "clock", &pos1)
+        let patched = patch_widget_position_toml(DEFAULT_CONFIG_TOML, "clock", &pos1, None)
             .expect("patching clock position into default config should succeed");
         assert!(patched.contains("# Margin configuration"));
         assert!(patched.contains("# show desktop widgets on the primary monitor"));
@@ -2244,7 +2411,7 @@ mod tests {
             x: 500,
             y: 300,
         };
-        let updated = patch_widget_position_toml(with_comments, "clock", &pos2)
+        let updated = patch_widget_position_toml(with_comments, "clock", &pos2, None)
             .expect("updating existing clock section should succeed");
         assert!(updated.contains("# Header"));
         assert!(updated.contains("# main screen"));
@@ -2274,7 +2441,7 @@ mod tests {
             x: 16,
             y: 280,
         };
-        let with_np = patch_widget_position_toml(minimal, "now_playing", &np_pos)
+        let with_np = patch_widget_position_toml(minimal, "now_playing", &np_pos, None)
             .expect("adding now_playing to minimal config should succeed");
         assert!(with_np.contains("# user file"));
         assert!(with_np.contains("[widgets.now_playing]"));
@@ -2290,7 +2457,7 @@ mod tests {
             x: 1136,
             y: 120,
         };
-        let with_pos = patch_widget_position_toml(initial, "system", &pos)
+        let with_pos = patch_widget_position_toml(initial, "system", &pos, None)
             .expect("saving position must preserve enabled");
         assert!(with_pos.contains("# hidden"));
         let parsed = parse_and_validate(&with_pos).expect("valid");
@@ -2440,7 +2607,7 @@ mod tests {
             x: 464,
             y: 120,
         };
-        let with_pos = patch_widget_position_toml(initial, "pomodoro", &pos)
+        let with_pos = patch_widget_position_toml(initial, "pomodoro", &pos, None)
             .expect("saving pomodoro position should succeed");
         assert!(with_pos.contains("# deep work"));
         let parsed = parse_and_validate(&with_pos).expect("valid");
@@ -2498,7 +2665,7 @@ mod tests {
             x: 464,
             y: 298,
         };
-        let patched = patch_widget_position_toml(DEFAULT_CONFIG_TOML, "notes", &pos)
+        let patched = patch_widget_position_toml(DEFAULT_CONFIG_TOML, "notes", &pos, None)
             .expect("patch notes position");
         let toggled =
             patch_toml_value(&patched, "widgets.notes", "enabled", false).expect("toggle notes");
@@ -2591,7 +2758,7 @@ mod tests {
             x: 1136,
             y: 476,
         };
-        let with_pos = patch_widget_position_toml(initial, "weather", &pos)
+        let with_pos = patch_widget_position_toml(initial, "weather", &pos, None)
             .expect("saving weather position should succeed");
         assert!(with_pos.contains("# home"));
         let parsed = parse_and_validate(&with_pos).expect("valid");
@@ -2695,5 +2862,101 @@ mod tests {
         // Control chars in candidate city are rejected without leaking city text.
         let err = patch_weather_city_if_unset_toml("", "Bad\nCity").unwrap_err();
         assert!(!err.contains("Bad") && !err.contains("City"));
+    }
+
+    #[test]
+    fn edit_hotkey_parses_modifiers_letters_digits_and_function_keys() {
+        assert_eq!(parse_hotkey("Alt+E"), Ok((0x1, b'E' as u32)));
+        assert_eq!(parse_hotkey(" ctrl + shift + 7 "), Ok((0x2 | 0x4, b'7' as u32)));
+        assert_eq!(parse_hotkey("Win+F12"), Ok((0x8, 0x7B)));
+        assert_eq!(parse_hotkey("Alt+F1"), Ok((0x1, 0x70)));
+        for bad in ["E", "Alt", "Alt+", "Alt+EE", "Alt+E+R", "Alt+F25", "Alt+F0", "Hyper+E", ""] {
+            assert!(parse_hotkey(bad).is_err(), "{bad} should be rejected");
+        }
+        // Default config carries the documented default and a warning about stealing the key.
+        let cfg = parse_and_validate(DEFAULT_CONFIG_TOML).expect("default valid");
+        assert_eq!(cfg.widgets.edit_hotkey, "Alt+E");
+        assert!(DEFAULT_CONFIG_TOML.contains("no longer reaches other apps"));
+        assert_eq!(WidgetsConfig::default().edit_hotkey, DEFAULT_EDIT_HOTKEY);
+        assert!(parse_and_validate("[widgets]\nedit_hotkey = \"E\"\n").is_err());
+        assert_eq!(
+            parse_and_validate("[widgets]\nedit_hotkey = \"Ctrl+Alt+W\"\n")
+                .expect("valid")
+                .widgets
+                .edit_hotkey,
+            "Ctrl+Alt+W"
+        );
+    }
+
+    #[test]
+    fn card_sizes_validate_scale_steps_and_notes_limits_and_persist_with_position() {
+        // Scale steps on fixed cards; free size on Notes only, within 240x160..520x440.
+        let ok = parse_and_validate(
+            "[widgets.clock]\nscale = 125\n[widgets.weather]\nscale = 150\n\
+             [widgets.pomodoro]\nscale = 100\n[widgets.notes]\nwidth = 520\nheight = 160\n",
+        )
+        .expect("valid sizes");
+        assert_eq!(ok.widgets.card_size("clock"), Some(CardSize::Scale(125)));
+        assert_eq!(ok.widgets.card_size("weather"), Some(CardSize::Scale(150)));
+        assert_eq!(ok.widgets.card_size("pomodoro"), Some(CardSize::Scale(100)));
+        assert_eq!(
+            ok.widgets.card_size("notes"),
+            Some(CardSize::Free { width: 520, height: 160 })
+        );
+        assert_eq!(ok.widgets.card_size("system"), None);
+        for bad in [
+            "[widgets.clock]\nscale = 110\n",
+            "[widgets.weather]\nscale = 200\n",
+            "[widgets.notes]\nscale = 125\n",
+            "[widgets.notes]\nwidth = 239\nheight = 200\n",
+            "[widgets.notes]\nwidth = 300\nheight = 441\n",
+            "[widgets.notes]\nwidth = 300\n",
+            "[widgets.system]\nwidth = 300\nheight = 200\n",
+        ] {
+            assert!(parse_and_validate(bad).is_err(), "{bad:?} should be rejected");
+        }
+
+        // Saving a resize writes position and size in one edit and keeps comments.
+        let initial = "# keep\n[widgets.notes]\nenabled = true # mine\n";
+        let pos = WidgetPosition {
+            monitor: "DISPLAY1".to_string(),
+            x: 16,
+            y: 24,
+        };
+        let notes = patch_widget_position_toml(
+            initial,
+            "notes",
+            &pos,
+            Some(CardSize::Free { width: 360, height: 280 }),
+        )
+        .expect("notes layout saves");
+        assert!(notes.contains("# keep") && notes.contains("# mine"));
+        let parsed = parse_and_validate(&notes).expect("valid");
+        assert_eq!(parsed.widgets.notes.position(), Some(pos.clone()));
+        assert_eq!(
+            parsed.widgets.card_size("notes"),
+            Some(CardSize::Free { width: 360, height: 280 })
+        );
+
+        let clock = patch_widget_position_toml(&notes, "clock", &pos, Some(CardSize::Scale(150)))
+            .expect("clock layout saves");
+        let parsed = parse_and_validate(&clock).expect("valid");
+        assert_eq!(parsed.widgets.card_size("clock"), Some(CardSize::Scale(150)));
+        // A move without size keeps the saved size.
+        let moved = WidgetPosition { x: 40, ..pos };
+        let clock2 = patch_widget_position_toml(&clock, "clock", &moved, None).expect("move saves");
+        let parsed = parse_and_validate(&clock2).expect("valid");
+        assert_eq!(parsed.widgets.card_size("clock"), Some(CardSize::Scale(150)));
+        assert_eq!(parsed.widgets.clock.position(), Some(moved));
+
+        // Out-of-range sizes are never written.
+        assert!(patch_widget_position_toml(initial, "notes", &parsed.widgets.clock.position().unwrap(), Some(CardSize::Free { width: 600, height: 280 })).is_err());
+
+        // set_card_size mirrors what was saved, switching kinds cleanly.
+        let mut w = WidgetsConfig::default();
+        w.set_card_size("notes", CardSize::Free { width: 300, height: 200 });
+        w.set_card_size("pomodoro", CardSize::Scale(125));
+        assert_eq!(w.card_size("notes"), Some(CardSize::Free { width: 300, height: 200 }));
+        assert_eq!(w.card_size("pomodoro"), Some(CardSize::Scale(125)));
     }
 }

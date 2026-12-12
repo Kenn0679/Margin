@@ -12,7 +12,7 @@ Branch `native-ui` (every surface is native since N7a; release exe at `target/re
 | N5 | Native Clock, Weather, System, Batteries cards; tooltip delay and bar clock font | done |
 | N6 | Native Now Playing and Focus timer cards | done |
 | N7a | Notes with native EDIT control | done |
-| N7b | Edit Widgets mode, resize, 8px grid, Alt+E, bar context menu | waiting |
+| N7b | Edit Widgets mode, resize, 8px grid, Alt+E, bar context menu | done |
 | N8a | Layout modes, Zen Rail chips, Settings window | waiting |
 | N8b | Remove WebView2 and Tauri completely | waiting |
 | N9 | App Launcher (Alt+Space) | waiting |
@@ -24,7 +24,7 @@ Branch `native-ui` (every surface is native since N7a; release exe at `target/re
 - **All seven widgets are kept**, including Now Playing, Focus timer and the separate Batteries card.
 - **Corner radii:** bar modules stay 10px; cards, Island hover, launcher and Dock keep their own radii from the design.
 - **Bar clock:** JetBrains Mono, as specified. The `inter` / `dot matrix` setting keeps its names.
-- **Alt+E warning:** as a global hotkey it takes Alt+E away from every app (it often opens the Edit menu). It will be configurable.
+- **Alt+E warning:** as a global hotkey it takes Alt+E away from every app (it often opens the Edit menu). It is configurable with `[widgets] edit_hotkey`.
 
 ## Part 1: N1 foundation and Vietnamese typography
 
@@ -66,6 +66,24 @@ Branch `native-ui` (every surface is native since N7a; release exe at `target/re
 - The web front end is gone: `src/` and the JavaScript Notes test were removed (ported to Rust). `index.html` is a static stub until N8b.
 - Checked: Rust tests (IME and Telex key handling, a hidden real `EDIT` taking Vietnamese input), off-screen renders `target/ui-gallery/notes-states-*.png`. Not checked live: everything in checklist item 9.
 
+### N7b Edit Widgets mode
+- Cards only move and resize in Edit Widgets mode (`src-tauri/src/edit_mode.rs`). Turn it on or off with Alt+E, the bar's right-click menu (right-click the clock pill) or the tray's "Edit widgets" item. Leave it with the "Done" button at the top of the main screen or Esc. Margin always starts with the mode off.
+- While editing, every card has a dashed accent border and a grip in the bottom-right corner. Drag the card to move it, or drag the 16px corner handle to resize it. Hold Alt to turn snapping off.
+- Moves snap to an 8px grid. A dropped card stays 12px inside the work area, which already leaves out the bar and the taskbar. On the grid, that puts the first position 16px from the edge.
+- Notes resizes freely from 240x160 to 520x440 on the grid. The field stays at the bottom and the list takes the rest. The other cards snap to 100%, 125% or 150%: they are drawn at their 100% layout with the window's DPI raised, so text stays sharp.
+- Positions and sizes are saved in the existing `[widgets.<card>]` position tables (`scale`, or `width` and `height` for Notes).
+- `[widgets] edit_hotkey = "Alt+E"` sets the hotkey. The config comment warns that the hotkey stops reaching other apps. A hotkey that is already taken logs a warning, and the bar and tray menus still work.
+- Changed behaviour:
+  - The tray's "Lock widget positions" became "Edit widgets". `[widgets] locked` is still accepted but ignored.
+  - Snapping to other cards and to the screen centre is gone; only the grid remains.
+  - Esc works anywhere while editing, so it doesn't reach the Notes field then.
+  - Outside edit mode, cards keep only their controls clickable (media and timer buttons, Notes rows and field). The rest of the card lets clicks through to the desktop, as before.
+- The old web commands `set_widget_layout` and `start_widget_drag` were removed.
+- Checked:
+  - Rust tests for grid snapping, margins, resize limits, scale steps, config validation and saving.
+  - Off-screen renders `target/ui-gallery/edit-mode-100.png` and `edit-mode-125.png`.
+- Not checked live: everything in checklist item 10.
+
 ## Part 5: launcher and Dock
 
 Pending.
@@ -83,14 +101,14 @@ Memory can only be measured with the app running, so native figures wait for `te
 
 ## Part 7: live test checklist
 
-Written for what exists now (N2 to N7a); extended when later milestones land. Close games and fullscreen apps first. The running (old) Margin must be stopped and `target/release/margin-core.exe` started.
+Written for what exists now (N2 to N7b); extended when later milestones land. Close games and fullscreen apps first. The running (old) Margin must be stopped and `target/release/margin-core.exe` started.
 
 1. **Bar:** the clock (JetBrains Mono) at the end; the icon pill at the start. Switch between apps, including a Store app: icon, glow, red dot and a quick crossfade follow. Hover the pill for about a quarter second: "App Name · Window Title" opens below, closes at once when you leave. On the bare desktop the pill hides and hovering that spot does nothing.
 2. **Bar edges:** change `bar.edge` in config to left, right and bottom: the pill stands upright on the sides, the tooltip opens towards the screen.
 3. **Island:** idle shows the date; play music: cover, title, four bars; pause: bars still. Hover: controls open, stay open while you click previous, play and next, and across a track change. Flick the mouse to the very top edge: it still catches. Island sits at the top edge (not 38px low).
 4. **Fullscreen:** fullscreen a video: bar and Island hide; leave fullscreen: they return. Try with focus on the other monitor.
 5. **Cards:** Clock, Weather (city should already be Ho Chi Minh City), System, Batteries, Now Playing, Focus timer: compare against the design; try the buttons on Now Playing and Focus without the foreground app losing focus; Focus end sound.
-6. **Move cards:** drag, snap, "Lock widget positions" in the tray; locked cards let clicks through to desktop icons.
+6. **Locked cards:** outside edit mode, clicking a card's background reaches the desktop icons behind it. Its buttons, and the Notes rows and field, still work.
 7. **Edge cases:** Win+D, restart Explorer, unplug or change scaling of the second monitor.
 8. **Resources:** idle CPU in Task Manager (should be about 0) and private memory (no WebView2 surface is left; the runtime itself goes in N8b).
 9. **Notes:**
@@ -98,5 +116,13 @@ Written for what exists now (N2 to N7a); extended when later milestones land. Cl
    - Esc clears the field and returns focus to the app you were in. Clicking another app also ends input. The card never covers app windows, before or after typing.
    - Select, cut, copy and paste in the field. Over 6 tasks the list scrolls with the wheel.
    - Click a checkbox and the X on a hovered row: the foreground app keeps focus.
-   - Drag the card, lock it, move it to the 125% monitor and back: the field stays exactly over its box and the text keeps its size.
+   - In edit mode, move the card to the 125% monitor and back, then leave edit mode: the field stays exactly over its box and the text keeps its size.
    - Disable and re-enable Notes in config: tasks survive.
+10. **Edit Widgets mode:**
+   - Alt+E turns it on: dashed borders, corner grips, and "Done" at the top centre of the main screen. Alt+E again, Esc or Done turns it off. Esc and Alt+E then reach other apps normally again, apart from Alt+E itself, which stays taken.
+   - Right-click the bar clock and choose "Edit widgets"; the menu closes on an outside click. The tray item's check mark follows the mode.
+   - Drag cards around: they snap to an 8px grid. Hold Alt: no snapping. Drop one past a screen edge: it lands 12-16px inside, clear of the bar and the taskbar.
+   - Drag the corner grip of the Clock, Weather or Focus card: it steps between 100%, 125% and 150%, with sharp text. Resize Notes: the field stays at the bottom and more or fewer rows show.
+   - Restart Margin: positions and sizes are kept. Check that `config.toml` has `scale` or `width`/`height` under each moved card.
+   - Resize and move a scaled card onto the 125% monitor and back: the size stays right with no blurry frame.
+   - Set `edit_hotkey = "Ctrl+Alt+W"` in config: the new hotkey works right away, and Alt+E reaches apps again.

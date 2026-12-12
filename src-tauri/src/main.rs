@@ -6,6 +6,7 @@ mod autostart;
 mod bar;
 mod batteries;
 mod config;
+mod edit_mode;
 mod focus;
 mod guard;
 mod island;
@@ -36,22 +37,6 @@ fn ack_config_applied(window: String, revision: u64) {
     config::ack_applied(&window, revision);
 }
 
-#[tauri::command]
-fn set_widget_layout(
-    widget: widgets::WidgetId,
-    width: f64,
-    height: f64,
-    radius: f64,
-    visible: bool,
-) {
-    widgets::update_widget_layout(widget, width, height, radius, visible);
-}
-
-#[tauri::command]
-fn start_widget_drag(widget: widgets::WidgetId, offset_x: f64, offset_y: f64) {
-    widgets::start_drag(widget, offset_x, offset_y);
-}
-
 fn main() {
     logger::init("core.log");
     std::panic::set_hook(Box::new(|info| {
@@ -75,9 +60,7 @@ fn main() {
         }))
         .invoke_handler(tauri::generate_handler![
             get_config_state,
-            ack_config_applied,
-            set_widget_layout,
-            start_widget_drag
+            ack_config_applied
         ])
         .setup(move |app| {
             active_window::init(app.handle().clone());
@@ -96,6 +79,7 @@ fn main() {
             widgets::init(app.handle().clone(), initial_cfg.widgets.clone());
 
             tray::init(app.handle(), &initial_cfg);
+            edit_mode::init(app.handle().clone(), &initial_cfg.widgets);
             // A broken config must not remove the user's autostart entry.
             if config_loaded {
                 autostart::apply(initial_cfg.general.autostart);

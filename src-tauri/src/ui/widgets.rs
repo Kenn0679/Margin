@@ -32,7 +32,7 @@ use crate::island::{
 use crate::logger;
 use crate::notes::NotesPayload;
 use crate::ui::notes_card::{
-    decode_notes_hit, paint_notes_card, populate_notes_hits, scroll_after_wheel, FieldShared,
+    decode_notes_hit, paint_notes_card, populate_notes_hits, scroll_after_wheel_in, FieldShared,
     NotesCardState, NotesFieldHost, NotesHit, NOTES_FIELD_TIMER_ID,
 };
 use crate::media::{MediaAction, MediaControls, MediaPayload, NativeMediaSnapshot, PlaybackState};
@@ -88,6 +88,10 @@ const NOW_PLAYING_PROGRESS_TIMER_ID: usize = 6304;
 
 const HIT_WIDGET_CARD: u32 = 1;
 const HIT_BTN_DISABLED: u32 = 2;
+/// Bottom-right resize handle (Edit Widgets mode only).
+const HIT_WIDGET_RESIZE: u32 = 3;
+/// Edit Widgets mode resize handle size (logical px of the card on screen).
+const RESIZE_HANDLE: f32 = 16.0;
 const HIT_MEDIA_PREV: u32 = 10;
 const HIT_MEDIA_PLAY_PAUSE: u32 = 11;
 const HIT_MEDIA_NEXT: u32 = 12;
@@ -1538,7 +1542,7 @@ impl NativeWidgetContent {
             Self::Batteries(p) => batteries_card_height(p.devices.len()),
             Self::Pomodoro(_) => pomodoro_card_height(),
             Self::Weather(p) => weather_card_height(p),
-            Self::Notes(n) => n.logical_height(),
+            Self::Notes(n) => return n.logical_size(),
         };
         Size::new(CARD_WIDTH, h)
     }
@@ -1849,10 +1853,21 @@ impl WindowHandler for NativeWidgetHandler {
                     &notes.payload,
                     notes.scroll,
                     notes.hint().is_some(),
+                    notes.size,
                     st.locked,
                     HIT_WIDGET_CARD,
                 );
             }
+        }
+        if !st.locked {
+            let size = st.content.logical_size();
+            paint_edit_overlay(painter, &st.theme, size)?;
+            let handle = RESIZE_HANDLE / widgets::card_scale(st.id) as f32;
+            hits.push_rect(
+                HIT_WIDGET_RESIZE,
+                Rect::new(size.width - handle, size.height - handle, handle, handle),
+                CursorKind::ResizeNwse,
+            );
         }
         Ok(())
     }
@@ -1860,7 +1875,7 @@ impl WindowHandler for NativeWidgetHandler {
     fn on_pointer(&mut self, event: PointerEvent, ctx: &mut WindowCtx<'_>) {
         let mut media_control_to_send: Option<(MediaAction, Option<String>)> = None;
         let mut pomodoro_action_to_send: Option<PomodoroAction> = None;
-        let mut start_drag: Option<(WidgetId, f64, f64)> = None;
+        let mut start_drag: Option<(WidgetId, f64, f64, bool)> = None;
         let mut step_drag_widget: Option<WidgetId> = None;
         let mut notes_action: Option<NotesClick> = None;
 
@@ -1886,12 +1901,15 @@ impl WindowHandler for NativeWidgetHandler {
                 }
             }
             PointerEvent::MouseDown {
-                id: HIT_WIDGET_CARD,
+                id: hit @ (HIT_WIDGET_CARD | HIT_WIDGET_RESIZE),
                 pos,
             } => {
                 let st = self.state.borrow();
                 if !st.locked {
-                    start_drag = Some((st.id, pos.x as f64, pos.y as f64));
+                    // `pos` is in unscaled card DIPs; the drag anchor is in on-screen logical px.
+                    let s = widgets::card_scale(st.id);
+                    let resize = hit == HIT_WIDGET_RESIZE;
+                    start_drag = Some((st.id, pos.x as f64 * s, pos.y as f64 * s, resize));
                 }
             }
             PointerEvent::MouseUp { .. } => {
@@ -1968,8 +1986,8 @@ impl WindowHandler for NativeWidgetHandler {
         }
 
         // Dispatch all side effects strictly after dropping RefCell borrows.
-        if let Some((id, x, y)) = start_drag {
-            widgets::start_native_drag_on_main_thread(id, x, y);
+        if let Some((id, x, y, resize)) = start_drag {
+            widgets::start_native_drag_on_main_thread(id, x, y, resize);
         }
         if let Some(id) = step_drag_widget {
             widgets::step_native_drag_on_main_thread(ctx.hwnd, id);
@@ -2002,7 +2020,12 @@ impl WindowHandler for NativeWidgetHandler {
         let NativeWidgetContent::Notes(ref mut notes) = st.content else {
             return;
         };
-        let next = scroll_after_wheel(notes.scroll, delta, notes.payload.items.len());
+        let next = scroll_after_wheel_in(
+            notes.scroll,
+            delta,
+            notes.payload.items.len(),
+            notes.list_view_h(),
+        );
         if (next - notes.scroll).abs() > 0.01 {
             notes.scroll = next;
             if paused {
@@ -2046,11 +2069,9 @@ impl WindowHandler for NativeWidgetHandler {
                 (change, st.notes_field())
             };
             if let Some(h) = height_change {
-                widgets::update_widget_layout(
+                report_layout(
                     WidgetId::Notes,
-                    CARD_WIDTH as f64,
-                    h as f64,
-                    CARD_RADIUS as f64,
+                    h,
                     true,
                 );
             } else {
@@ -2095,11 +2116,9 @@ impl WindowHandler for NativeWidgetHandler {
                 }
             }
             if let Some(vis) = visibility_change {
-                widgets::update_widget_layout(
+                report_layout(
                     WidgetId::NowPlaying,
-                    CARD_WIDTH as f64,
-                    now_playing_card_height() as f64,
-                    CARD_RADIUS as f64,
+                    now_playing_card_height(),
                     vis,
                 );
             } else if needs_redraw {
@@ -2317,15 +2336,19 @@ fn initial_content_for(id: WidgetId) -> NativeWidgetContent {
         WidgetId::Pomodoro => NativeWidgetContent::Pomodoro(crate::pomodoro::current_payload()),
         WidgetId::Weather => NativeWidgetContent::Weather(crate::weather::current_payload()),
         WidgetId::Notes => {
-            NativeWidgetContent::Notes(Box::new(NotesCardState::new(crate::notes::current_payload())))
+            let mut notes = NotesCardState::new(crate::notes::current_payload());
+            notes.set_size(notes_size_dip());
+            NativeWidgetContent::Notes(Box::new(notes))
         }
     }
 }
 
 /// Computes the current logical `(width, height)` for a native widget from its live backend state.
+/// This is the on-screen size: the card's 100% size times its Edit Widgets scale step.
 pub fn current_logical_size_for(id: WidgetId) -> (f64, f64) {
     let sz = initial_content_for(id).logical_size();
-    (sz.width as f64, sz.height as f64)
+    let s = widgets::card_scale(id);
+    (sz.width as f64 * s, sz.height as f64 * s)
 }
 
 /// Creates and pins a native layered desktop widget window on the main UI thread.
@@ -2347,11 +2370,13 @@ pub fn create_native_widget_on_main_thread(
     let content = initial_content_for(id);
     let logical_size = content.logical_size();
     let initial_visible = content.is_visible();
+    let s = widgets::card_scale(id);
+    let (logical_w, logical_h) = (logical_size.width as f64 * s, logical_size.height as f64 * s);
 
     let state = Rc::new(RefCell::new(NativeWidgetState {
         id,
         theme,
-        locked: cfg.widgets.locked,
+        locked: !crate::edit_mode::is_active(),
         paused_for_fullscreen,
         dirty_while_paused: false,
         hovered_hit: None,
@@ -2370,7 +2395,7 @@ pub fn create_native_widget_on_main_thread(
             y: rect.top,
         },
         logical_size,
-        dpi,
+        dpi: scaled_dpi(dpi, s),
         visible: initial_visible,
     };
 
@@ -2423,13 +2448,7 @@ pub fn create_native_widget_on_main_thread(
             .insert(id, NativeWidgetHandle { window, state });
     });
 
-    Some((
-        hwnd,
-        effective_owner,
-        logical_size.width as f64,
-        logical_size.height as f64,
-        initial_visible,
-    ))
+    Some((hwnd, effective_owner, logical_w, logical_h, initial_visible))
 }
 
 /// Destroys a single native widget window on the main UI thread (outside any `RefCell` borrow).
@@ -2486,8 +2505,13 @@ pub fn sync_native_widget_bounds_on_main_thread(
             x: rect.left,
             y: rect.top,
         };
-        let size = Size::new(logical_w as f32, logical_h as f32);
-        handle.window.sync_bounds_dip(pos, size, dpi, force_redraw);
+        // A scaled card paints at its 100% size into a window with a raised DPI.
+        let s = widgets::card_scale(id);
+        if let NativeWidgetContent::Notes(ref mut notes) = handle.state.borrow_mut().content {
+            notes.set_size(notes_size_dip());
+        }
+        let size = Size::new((logical_w / s) as f32, (logical_h / s) as f32);
+        handle.window.sync_bounds_dip(pos, size, scaled_dpi(dpi, s), force_redraw);
         if show {
             unsafe {
                 let _ = SetWindowPos(
@@ -2538,18 +2562,105 @@ pub fn set_native_drag_timer_on_main_thread(id: WidgetId, active: bool, interval
     });
 }
 
-/// Applies hot-reloaded configuration (Ink material/mode and widget lock state) to every live
-/// native desktop widget on the main UI thread.
+fn scaled_dpi(dpi: u32, scale: f64) -> u32 {
+    (dpi as f64 * scale).round() as u32
+}
+
+/// The Notes card's free size from Edit Widgets mode, in card DIPs.
+fn notes_size_dip() -> Option<Size> {
+    widgets::notes_size().map(|(w, h)| Size::new(w as f32, h as f32))
+}
+
+/// Reports a card's on-screen logical size (its 100% size times its scale step) to the widget
+/// manager, which places and resizes the window.
+fn report_layout(id: WidgetId, base_h: f32, visible: bool) {
+    let s = widgets::card_scale(id);
+    let base_w = match (id, notes_size_dip()) {
+        (WidgetId::Notes, Some(sz)) => sz.width,
+        _ => CARD_WIDTH,
+    };
+    widgets::update_widget_layout(
+        id,
+        base_w as f64 * s,
+        base_h as f64 * s,
+        CARD_RADIUS as f64 * s,
+        visible,
+    );
+}
+
+/// Re-reports every live card's size, after the saved sizes changed in config.toml.
+fn report_all_layouts() {
+    let sizes: Vec<(WidgetId, f32, bool)> = NATIVE_WIDGETS.with(|slot| {
+        slot.borrow()
+            .iter()
+            .map(|(&id, handle)| {
+                let mut st = handle.state.borrow_mut();
+                if let NativeWidgetContent::Notes(ref mut notes) = st.content {
+                    notes.set_size(notes_size_dip());
+                }
+                (id, st.content.logical_size().height, st.content.is_visible())
+            })
+            .collect()
+    });
+    for (id, h, visible) in sizes {
+        report_layout(id, h, visible);
+    }
+}
+
+/// Turns Edit Widgets mode on or off for every live card: dashed border, resize handle and a
+/// card-wide drag region while editing; locked hit regions (controls only) otherwise.
+pub fn set_edit_mode_on_main_thread(on: bool) {
+    NATIVE_WIDGETS.with(|slot| {
+        for handle in slot.borrow().values() {
+            let redraw = {
+                let mut st = handle.state.borrow_mut();
+                st.locked = !on;
+                if st.paused_for_fullscreen {
+                    st.dirty_while_paused = true;
+                    false
+                } else {
+                    st.content.is_visible()
+                }
+            };
+            if redraw {
+                handle.window.request_redraw();
+            }
+        }
+    });
+}
+
+/// Edit Widgets mode decoration: a dashed accent border and a two-line grip in the bottom-right
+/// corner (inside the 20px radius). `size` is the card's unscaled size.
+pub fn paint_edit_overlay(painter: &Painter<'_>, theme: &Theme, size: Size) -> Result<()> {
+    let pal = &theme.palette;
+    let card = Rect::from_size(size.width, size.height);
+    painter.stroke_dashed_rounded_rect(card, CARD_RADIUS, 1.0, pal.accent)?;
+    let (w, h) = (size.width, size.height);
+    for c in [11.0, 17.0] {
+        painter.draw_line(
+            Point::new(w - c, h - 4.0),
+            Point::new(w - 4.0, h - c),
+            1.5,
+            pal.accent,
+        )?;
+    }
+    Ok(())
+}
+
+/// Applies hot-reloaded configuration (Ink material/mode and card sizes) to every live native
+/// desktop widget on the main UI thread.
 pub fn apply_config(payload: &ConfigPayload) {
     let theme = Theme::from_config(&payload.config);
-    let locked = payload.config.widgets.locked;
+    if widgets::store_card_sizes(&payload.config.widgets) {
+        report_all_layouts();
+    }
 
     NATIVE_WIDGETS.with(|slot| {
         let map = slot.borrow();
         for handle in map.values() {
             let needs_redraw = {
                 let mut st = handle.state.borrow_mut();
-                let changed = st.theme != theme || st.locked != locked;
+                let changed = st.theme != theme;
                 if changed {
                     if st.theme != theme {
                         if let NativeWidgetContent::Notes(ref notes) = st.content {
@@ -2559,7 +2670,6 @@ pub fn apply_config(payload: &ConfigPayload) {
                         }
                     }
                     st.theme = theme;
-                    st.locked = locked;
                     if !st.content.is_visible() {
                         false
                     } else if st.paused_for_fullscreen {
@@ -2660,11 +2770,9 @@ pub fn notify_media_updated(app: &AppHandle, snapshot: NativeMediaSnapshot) {
         });
 
         if let Some(visible) = visibility_change {
-            widgets::update_widget_layout(
+            report_layout(
                 WidgetId::NowPlaying,
-                CARD_WIDTH as f64,
-                now_playing_card_height() as f64,
-                CARD_RADIUS as f64,
+                now_playing_card_height(),
                 visible,
             );
         }
@@ -2776,11 +2884,9 @@ pub fn notify_batteries_updated(app: &AppHandle, payload: BatteriesPayload) {
         });
 
         if let Some(new_h) = new_height_opt {
-            widgets::update_widget_layout(
+            report_layout(
                 WidgetId::Batteries,
-                CARD_WIDTH as f64,
-                new_h as f64,
-                CARD_RADIUS as f64,
+                new_h,
                 true,
             );
         }
@@ -2826,11 +2932,9 @@ pub fn notify_weather_updated(app: &AppHandle, payload: WeatherPayload) {
         });
 
         if let Some(new_h) = new_height_opt {
-            widgets::update_widget_layout(
+            report_layout(
                 WidgetId::Weather,
-                CARD_WIDTH as f64,
-                new_h as f64,
-                CARD_RADIUS as f64,
+                new_h,
                 true,
             );
         }
@@ -2871,11 +2975,9 @@ pub fn notify_notes_updated(app: &AppHandle, payload: NotesPayload) {
             .unwrap_or((None, None));
 
         if let Some(h) = height_change {
-            widgets::update_widget_layout(
+            report_layout(
                 WidgetId::Notes,
-                CARD_WIDTH as f64,
-                h as f64,
-                CARD_RADIUS as f64,
+                h,
                 true,
             );
         } else if let Some((field, rect, show)) = field {

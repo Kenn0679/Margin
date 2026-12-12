@@ -1791,6 +1791,7 @@ fn draw_notes_states_gallery(
         field_focused,
         field_empty,
         hint,
+        size: None,
     };
     let left = [
         ("EMPTY", view(&empty, 0.0, None, false, true, None)),
@@ -1854,6 +1855,90 @@ fn draw_notes_states_gallery(
     Ok(out_path)
 }
 
+/// Edit Widgets mode: dashed accent border, bottom-right grip, a card at the 100% and 125% steps,
+/// a freely resized Notes card and the Done button.
+fn draw_edit_mode_gallery(
+    gfx: &std::rc::Rc<Graphics>,
+    dpi: u32,
+    filename: &str,
+) -> Result<PathBuf> {
+    use crate::ui::widgets::{clock_card_height, paint_edit_overlay};
+    let out_path = gallery_dir().join(filename);
+    let theme = Theme::new(ColorMode::Dark, Material::Glass, 38);
+    let notes = gallery_notes(
+        &[
+            ("Đặt vé tàu Hà Nội – Huế", true),
+            ("Gọi thợ sửa máy lạnh", false),
+            ("Review PR Edit Widgets mode", false),
+            ("Đọc xong chương 4", false),
+            ("Dọn dẹp thư mục Downloads", true),
+            ("Đi chợ: rau muống, cá, trứng", false),
+            ("Lên lịch họp nhóm thứ Hai", false),
+        ],
+        true,
+        MAX_NOTES_ITEMS,
+    );
+    let notes_size = Size::new(424.0, 248.0);
+    let clock_h = clock_card_height();
+    let sheet_w = 800.0;
+    let row1_y = 36.0 + 18.0 + 28.0 + 16.0;
+    let row2_y = row1_y + 18.0 + clock_h * 1.25 + 16.0;
+    let sheet_h = ((row2_y + 18.0 + notes_size.height + 16.0) / 4.0).ceil() * 4.0;
+
+    DibSurface::render_to_png(
+        gfx.clone(),
+        sheet_w,
+        sheet_h,
+        dpi,
+        rgb(0x2A, 0x2C, 0x30),
+        &out_path,
+        |p| {
+            let label_style = theme.text.widget_mono_detail;
+            let label = rgb(0xD4, 0xD4, 0xCE);
+            let heading = |text: &str, x: f32, y: f32| {
+                p.draw_text(text, Rect::new(x, y, 420.0, 16.0), label_style, label, TextOptions::default())
+            };
+            heading(
+                &format!("EDIT WIDGETS MODE · {}% ({dpi} DPI)", dpi * 100 / 96),
+                16.0,
+                12.0,
+            )?;
+            heading("DONE BUTTON (TOP OF WORK AREA) · HOVER", 16.0, 36.0)?;
+            p.with_offset_scale(Point::new(16.0, 54.0), 1.0, |p| {
+                crate::edit_mode::paint_done_button(p, &theme, false)
+            })?;
+            p.with_offset_scale(Point::new(96.0, 54.0), 1.0, |p| {
+                crate::edit_mode::paint_done_button(p, &theme, true)
+            })?;
+
+            for (x, step) in [(16.0f32, 1.0f32), (360.0, 1.25)] {
+                heading(&format!("CLOCK · SCALE {}%", (step * 100.0) as u32), x, row1_y)?;
+                p.with_offset_scale(Point::new(x, row1_y + 18.0), step, |p| {
+                    let size = paint_clock_card(p, &theme, Point::default(), "14:28", "Saturday, 12 December")?;
+                    paint_edit_overlay(p, &theme, size)
+                })?;
+            }
+
+            heading("NOTES · FREE SIZE 424 × 248 (8PX GRID)", 16.0, row2_y)?;
+            p.with_offset_scale(Point::new(16.0, row2_y + 18.0), 1.0, |p| {
+                let view = NotesCardView {
+                    payload: &notes,
+                    scroll: 0.0,
+                    hovered: None,
+                    field_focused: false,
+                    field_empty: true,
+                    hint: None,
+                    size: Some(notes_size),
+                };
+                let size = paint_notes_card(p, &theme, Point::default(), &view)?;
+                paint_edit_overlay(p, &theme, size)
+            })?;
+            Ok(())
+        },
+    )?;
+    Ok(out_path)
+}
+
 #[test]
 fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
     let gfx = Graphics::new().expect("Graphics::new failed");
@@ -1881,6 +1966,14 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         draw_notes_states_gallery(&gfx, 96, "notes-states-100.png").expect("100% notes PNG failed");
     let notes_125 =
         draw_notes_states_gallery(&gfx, 120, "notes-states-125.png").expect("125% notes PNG failed");
+    let edit_100 =
+        draw_edit_mode_gallery(&gfx, 96, "edit-mode-100.png").expect("100% edit mode PNG failed");
+    let edit_125 =
+        draw_edit_mode_gallery(&gfx, 120, "edit-mode-125.png").expect("125% edit mode PNG failed");
+    let edit_sheet_h = {
+        let bytes = std::fs::read(&edit_100).expect("edit mode PNG must exist");
+        gfx.decode_image(&bytes).expect("decode edit mode PNG").height
+    };
     let notes_sheet_h = {
         let bytes = std::fs::read(&notes_100).expect("notes PNG must exist");
         gfx.decode_image(&bytes).expect("decode notes PNG").height
@@ -1899,6 +1992,8 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         (&widgets2_125, 920u32, 1090u32),
         (&notes_100, 736u32, notes_sheet_h),
         (&notes_125, 920u32, notes_sheet_h * 5 / 4),
+        (&edit_100, 800u32, edit_sheet_h),
+        (&edit_125, 1000u32, edit_sheet_h * 5 / 4),
     ] {
         let bytes = std::fs::read(path).expect("sample sheet PNG must exist");
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "valid PNG signature");

@@ -148,13 +148,27 @@ pub fn visible_row_count(item_count: usize) -> usize {
     item_count.min(NOTES_VISIBLE_ROWS)
 }
 
+/// List viewport height of the automatic-height card (up to six rows).
+fn auto_view_h(item_count: usize) -> f32 {
+    visible_row_count(item_count) as f32 * NOTES_ROW_H
+}
+
 pub fn max_scroll(item_count: usize) -> f32 {
-    item_count.saturating_sub(NOTES_VISIBLE_ROWS) as f32 * NOTES_ROW_H
+    max_scroll_in(item_count, auto_view_h(item_count))
+}
+
+/// Scroll limit for a list viewport `view_h` px tall (a resized card shows more or fewer rows).
+pub fn max_scroll_in(item_count: usize, view_h: f32) -> f32 {
+    (item_count as f32 * NOTES_ROW_H - view_h).max(0.0)
 }
 
 pub fn clamp_scroll(offset: f32, item_count: usize) -> f32 {
+    clamp_scroll_in(offset, item_count, auto_view_h(item_count))
+}
+
+pub fn clamp_scroll_in(offset: f32, item_count: usize, view_h: f32) -> f32 {
     if offset.is_finite() {
-        offset.clamp(0.0, max_scroll(item_count))
+        offset.clamp(0.0, max_scroll_in(item_count, view_h))
     } else {
         0.0
     }
@@ -162,8 +176,12 @@ pub fn clamp_scroll(offset: f32, item_count: usize) -> f32 {
 
 /// Wheel scrolling: three rows per 120-unit notch, positive delta scrolls towards the top.
 pub fn scroll_after_wheel(offset: f32, delta: i32, item_count: usize) -> f32 {
+    scroll_after_wheel_in(offset, delta, item_count, auto_view_h(item_count))
+}
+
+pub fn scroll_after_wheel_in(offset: f32, delta: i32, item_count: usize, view_h: f32) -> f32 {
     let step = delta as f32 / 120.0 * WHEEL_ROWS_PER_NOTCH * NOTES_ROW_H;
-    clamp_scroll(offset - step, item_count)
+    clamp_scroll_in(offset - step, item_count, view_h)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,33 +275,64 @@ pub struct NotesRowLayout {
 }
 
 pub fn layout_notes_card(origin: Point, payload: &NotesPayload, has_hint: bool) -> NotesCardLayout {
+    layout_notes_card_in(origin, payload, has_hint, None)
+}
+
+/// Card layout; `size` is the card's free size from Edit Widgets mode (`None`: 320px wide and as
+/// tall as up to six rows need). A sized card keeps the field at the bottom and gives the list the
+/// rest of the height.
+pub fn layout_notes_card_in(
+    origin: Point,
+    payload: &NotesPayload,
+    has_hint: bool,
+    size: Option<Size>,
+) -> NotesCardLayout {
+    let card_w = size.map_or(CARD_WIDTH, |s| s.width);
+    let content_w = card_w - CONTENT_LEFT * 2.0;
+    let count_w = CONTENT_WIDTH - 200.0;
     let x = origin.x + CONTENT_LEFT;
     let mut y = origin.y + CONTENT_TOP;
-    let label = Rect::new(x, y, 200.0, HEAD_H);
-    let count = Rect::new(x + 200.0, y, CONTENT_WIDTH - 200.0, HEAD_H);
+    let label = Rect::new(x, y, content_w - count_w, HEAD_H);
+    let count = Rect::new(x + content_w - count_w, y, count_w, HEAD_H);
     y += HEAD_H + SECTION_GAP;
+
+    let hint_h = if has_hint { HINT_GAP + HINT_H } else { 0.0 };
+    // Sized card: where the field starts so that it (and the hint) end at the bottom padding.
+    let field_y = size.map(|s| origin.y + s.height - CONTENT_TOP - hint_h - NOTES_FIELD_H);
 
     let mut unavailable = None;
     let mut list = None;
     if !payload.available {
-        unavailable = Some(Rect::new(x, y, CONTENT_WIDTH, UNAVAILABLE_H));
+        unavailable = Some(Rect::new(x, y, content_w, UNAVAILABLE_H));
         y += UNAVAILABLE_H + SECTION_GAP;
     } else if !payload.items.is_empty() {
-        let h = visible_row_count(payload.items.len()) as f32 * NOTES_ROW_H;
-        list = Some(Rect::new(x, y, CONTENT_WIDTH, h));
+        let h = match field_y {
+            Some(fy) => (fy - SECTION_GAP - y).max(NOTES_ROW_H),
+            None => auto_view_h(payload.items.len()),
+        };
+        list = Some(Rect::new(x, y, content_w, h));
         y += h + SECTION_GAP;
     }
+    if let Some(fy) = field_y {
+        y = y.max(fy);
+    }
 
-    let field = Rect::new(x, y, CONTENT_WIDTH, NOTES_FIELD_H);
+    let field = Rect::new(x, y, content_w, NOTES_FIELD_H);
     y += NOTES_FIELD_H;
     let hint = has_hint.then(|| {
-        let r = Rect::new(x, y + HINT_GAP, CONTENT_WIDTH, HINT_H);
+        let r = Rect::new(x, y + HINT_GAP, content_w, HINT_H);
         y = r.bottom();
         r
     });
 
+    let auto_h = y + CONTENT_TOP - origin.y;
     NotesCardLayout {
-        card: Rect::new(origin.x, origin.y, CARD_WIDTH, y + CONTENT_TOP - origin.y),
+        card: Rect::new(
+            origin.x,
+            origin.y,
+            card_w,
+            size.map_or(auto_h, |s| s.height.max(auto_h)),
+        ),
         label,
         count,
         unavailable,
@@ -331,9 +380,12 @@ pub fn notes_row_layout(list: Rect, index: usize, scroll: f32) -> NotesRowLayout
 
 /// Indices of rows at least partly inside the list viewport at `scroll`.
 pub fn visible_row_range(item_count: usize, scroll: f32) -> std::ops::Range<usize> {
-    let scroll = clamp_scroll(scroll, item_count);
+    visible_row_range_in(item_count, scroll, auto_view_h(item_count))
+}
+
+pub fn visible_row_range_in(item_count: usize, scroll: f32, view_h: f32) -> std::ops::Range<usize> {
+    let scroll = clamp_scroll_in(scroll, item_count, view_h);
     let first = (scroll / NOTES_ROW_H).floor() as usize;
-    let view_h = visible_row_count(item_count) as f32 * NOTES_ROW_H;
     let last = ((scroll + view_h) / NOTES_ROW_H).ceil() as usize;
     first.min(item_count)..last.min(item_count)
 }
@@ -367,6 +419,8 @@ pub struct NotesCardView<'a> {
     pub field_focused: bool,
     pub field_empty: bool,
     pub hint: Option<NotesHint>,
+    /// Free size from Edit Widgets mode; `None` is the automatic height.
+    pub size: Option<Size>,
 }
 
 fn disabled(c: D2D1_COLOR_F) -> D2D1_COLOR_F {
@@ -381,7 +435,7 @@ pub fn paint_notes_card(
 ) -> Result<Size> {
     let pal = &theme.palette;
     let payload = view.payload;
-    let layout = layout_notes_card(origin, payload, view.hint.is_some());
+    let layout = layout_notes_card_in(origin, payload, view.hint.is_some(), view.size);
 
     painter.fill_and_stroke_rounded_rect(layout.card, CARD_RADIUS, pal.surface, pal.line)?;
 
@@ -424,9 +478,9 @@ pub fn paint_notes_card(
     }
 
     if let Some(list) = layout.list {
-        let scroll = clamp_scroll(view.scroll, payload.items.len());
+        let scroll = clamp_scroll_in(view.scroll, payload.items.len(), list.height);
         painter.with_rounded_clip(list, 0.0, |p| {
-            for i in visible_row_range(payload.items.len(), scroll) {
+            for i in visible_row_range_in(payload.items.len(), scroll, list.height) {
                 let item = &payload.items[i];
                 let r = notes_row_layout(list, i, scroll);
                 if item.done {
@@ -508,22 +562,24 @@ pub fn paint_notes_card(
 
 /// Unlocked: the whole card drags (`card_hit_id`), rows and the field sit on top.
 /// Locked: only rows and the field take clicks; the rest passes through to the desktop.
+#[allow(clippy::too_many_arguments)]
 pub fn populate_notes_hits(
     hits: &mut HitMap,
     origin: Point,
     payload: &NotesPayload,
     scroll: f32,
     has_hint: bool,
+    size: Option<Size>,
     locked: bool,
     card_hit_id: u32,
 ) {
-    let layout = layout_notes_card(origin, payload, has_hint);
+    let layout = layout_notes_card_in(origin, payload, has_hint, size);
     if !locked {
         hits.push_rounded(card_hit_id, layout.card, CARD_RADIUS, CursorKind::Move);
     }
     if let Some(list) = layout.list {
-        let scroll = clamp_scroll(scroll, payload.items.len());
-        for i in visible_row_range(payload.items.len(), scroll) {
+        let scroll = clamp_scroll_in(scroll, payload.items.len(), list.height);
+        for i in visible_row_range_in(payload.items.len(), scroll, list.height) {
             let r = notes_row_layout(list, i, scroll);
             let toggle = Rect::new(r.row.x, r.row.y, r.remove.x - r.row.x, NOTES_ROW_H);
             if let Some(t) = intersect(toggle, list) {
@@ -557,6 +613,8 @@ pub struct NotesCardState {
     pub payload: NotesPayload,
     pub scroll: f32,
     pub field: Option<NotesFieldHost>,
+    /// Free size from Edit Widgets mode (`None`: automatic height).
+    pub size: Option<Size>,
 }
 
 impl NotesCardState {
@@ -565,15 +623,32 @@ impl NotesCardState {
             payload,
             scroll: 0.0,
             field: None,
+            size: None,
         }
+    }
+
+    pub fn layout(&self) -> NotesCardLayout {
+        layout_notes_card_in(Point::default(), &self.payload, self.hint().is_some(), self.size)
+    }
+
+    /// Height of the list viewport (0 when the list is not shown).
+    pub fn list_view_h(&self) -> f32 {
+        self.layout().list.map_or(0.0, |l| l.height)
+    }
+
+    /// Applies a new free size and keeps the scroll offset inside the new viewport.
+    pub fn set_size(&mut self, size: Option<Size>) {
+        self.size = size;
+        self.scroll = clamp_scroll_in(self.scroll, self.payload.items.len(), self.list_view_h());
     }
 
     pub fn hint(&self) -> Option<NotesHint> {
         self.field.as_ref().and_then(|f| f.shared.hint.get())
     }
 
-    pub fn logical_height(&self) -> f32 {
-        notes_card_height(&self.payload, self.hint().is_some())
+    pub fn logical_size(&self) -> Size {
+        let card = self.layout().card;
+        Size::new(card.width, card.height)
     }
 
     pub fn field_focused(&self) -> bool {
@@ -592,6 +667,7 @@ impl NotesCardState {
             field_focused: self.field_focused(),
             field_empty: self.field_empty(),
             hint: self.hint(),
+            size: self.size,
         }
     }
 
@@ -603,16 +679,17 @@ impl NotesCardState {
             .is_some_and(|f| f.shared.scroll_to_end.replace(false));
         self.payload = payload;
         let n = self.payload.items.len();
+        let view_h = self.list_view_h();
         self.scroll = if jump {
-            max_scroll(n)
+            max_scroll_in(n, view_h)
         } else {
-            clamp_scroll(self.scroll, n)
+            clamp_scroll_in(self.scroll, n, view_h)
         };
     }
 
     /// Field popup rectangle in card DIPs, and whether it should be shown.
     pub fn field_placement(&self) -> (Rect, bool) {
-        let layout = layout_notes_card(Point::default(), &self.payload, self.hint().is_some());
+        let layout = self.layout();
         let show = self.payload.available && (self.field_focused() || !self.field_empty());
         (field_edit_rect(layout.field), show)
     }
@@ -1335,6 +1412,37 @@ mod tests {
     }
 
     #[test]
+    fn sized_card_keeps_the_field_at_the_bottom_and_gives_the_list_the_rest() {
+        let many: Vec<(String, bool)> = (0..9).map(|i| (format!("Task {i}"), false)).collect();
+        let refs: Vec<(&str, bool)> = many.iter().map(|(s, d)| (s.as_str(), *d)).collect();
+        let nine = payload(&refs, true);
+        let size = Some(Size::new(400.0, 240.0));
+        let l = layout_notes_card_in(Point::default(), &nine, false, size);
+        assert_eq!((l.card.width, l.card.height), (400.0, 240.0));
+        assert_eq!(l.field.bottom(), 240.0 - CONTENT_TOP);
+        assert_eq!(l.field.width, 400.0 - CONTENT_LEFT * 2.0);
+        let list = l.list.unwrap();
+        // 19 top + 16 head + 10 gap = 45; field at 240-19-33 = 188; list ends 10 above it.
+        assert_eq!((list.y, list.height), (45.0, 133.0));
+        assert_eq!(l.count.right(), l.field.right());
+        assert_eq!(max_scroll_in(9, list.height), 9.0 * 28.0 - 133.0);
+        assert_eq!(visible_row_range_in(9, 0.0, list.height), 0..5);
+        assert_eq!(scroll_after_wheel_in(0.0, -120, 9, list.height), 84.0);
+        // With a hint the field moves up to keep the hint inside the card.
+        let h = layout_notes_card_in(Point::default(), &nine, true, size);
+        assert_eq!(h.hint.unwrap().bottom(), 240.0 - CONTENT_TOP);
+        // Default (None) is unchanged.
+        assert_eq!(
+            layout_notes_card_in(Point::default(), &nine, false, None),
+            layout_notes_card(Point::default(), &nine, false)
+        );
+        // Minimum size with an unavailable store still fits its content.
+        let unavailable = payload(&[], false);
+        let u = layout_notes_card_in(Point::default(), &unavailable, false, Some(Size::new(240.0, 160.0)));
+        assert_eq!(u.card.height, 170.0);
+    }
+
+    #[test]
     fn layout_heights_rows_scroll_and_hits_match_the_web_card() {
         let empty = payload(&[], true);
         // 19 top + 16 head + 10 gap + 33 field + 19 bottom.
@@ -1398,7 +1506,7 @@ mod tests {
         // Hits: locked cards expose only rows and the field; scrolled-out rows have no hits.
         let s100 = crate::ui::DpiScale::from_dpi(96);
         let mut hits = HitMap::default();
-        populate_notes_hits(&mut hits, Point::default(), &nine, 84.0, false, true, 1);
+        populate_notes_hits(&mut hits, Point::default(), &nine, 84.0, false, None, true, 1);
         let first = notes_row_layout(
             layout_notes_card(Point::default(), &nine, false)
                 .list
@@ -1435,6 +1543,7 @@ mod tests {
             &unavailable,
             0.0,
             false,
+            None,
             false,
             1,
         );

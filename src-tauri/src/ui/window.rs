@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
@@ -30,10 +30,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindow, KillTimer,
     LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_BOTTOM, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+    IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENWSE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
     SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
     WINDOWPOS, WINDOW_EX_STYLE, WM_APP, WM_CAPTURECHANGED, WM_DPICHANGED, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCHITTEST,
+    WM_LBUTTONUP, WM_RBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCHITTEST,
     WM_POWERBROADCAST, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW,
     WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -71,6 +71,8 @@ pub enum CursorKind {
     Hand,
     Move,
     IBeam,
+    /// Diagonal resize (bottom-right handle in Edit Widgets mode).
+    ResizeNwse,
 }
 
 /// Interactive painted shape in logical DIPs.
@@ -444,6 +446,10 @@ pub trait WindowHandler {
     /// Mouse wheel over a painted shape: `delta` in `WHEEL_DELTA` units (120 per notch,
     /// positive = away from the user).
     fn on_wheel(&mut self, _delta: i32, _hit: u32, _ctx: &mut WindowCtx<'_>) {}
+
+    /// Right-button release over a painted shape, at `screen_pt` (physical screen px). A handler
+    /// that opens a menu must defer it: a modal menu loop here would re-enter this window.
+    fn on_context_menu(&mut self, _screen_pt: POINT, _ctx: &mut WindowCtx<'_>) {}
 
     fn on_destroy(&mut self, _hwnd: HWND) {}
 }
@@ -933,6 +939,7 @@ unsafe extern "system" fn wnd_proc(
                         CursorKind::Hand => IDC_HAND,
                         CursorKind::Move => IDC_SIZEALL,
                         CursorKind::IBeam => IDC_IBEAM,
+                        CursorKind::ResizeNwse => IDC_SIZENWSE,
                     };
                     if let Ok(cur) = LoadCursorW(None, id) {
                         SetCursor(cur);
@@ -995,6 +1002,28 @@ unsafe extern "system" fn wnd_proc(
                 let mut events = Vec::with_capacity(2);
                 inner.pointer.on_up(hit, pos, &mut events);
                 inner.dispatch_pointer_events(hwnd, &events);
+            }
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP => {
+            if let Some(inner) = inner_mut(hwnd) {
+                let pt_px = lparam_point(lparam);
+                if inner.hits.hit_test_px(pt_px, inner.dpi).is_some() {
+                    let mut screen = pt_px;
+                    let _ = ClientToScreen(hwnd, &mut screen);
+                    let mut dirty = false;
+                    let mut ctx = WindowCtx {
+                        hwnd,
+                        dpi: inner.dpi,
+                        logical_size: inner.logical_size,
+                        animations: &mut inner.animations,
+                        dirty: &mut dirty,
+                    };
+                    inner.handler.on_context_menu(screen, &mut ctx);
+                    if dirty {
+                        inner.schedule_redraw(hwnd);
+                    }
+                }
             }
             return LRESULT(0);
         }

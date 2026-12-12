@@ -30,7 +30,7 @@ struct TrayHandles {
     widget_show_pomodoro: CheckMenuItem<Wry>,
     widget_show_notes: CheckMenuItem<Wry>,
     widget_show_weather: CheckMenuItem<Wry>,
-    widgets_locked: CheckMenuItem<Wry>,
+    widgets_edit: CheckMenuItem<Wry>,
     autostart: CheckMenuItem<Wry>,
 }
 
@@ -279,17 +279,17 @@ pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
         }
     };
 
-    let widgets_locked = match CheckMenuItem::with_id(
+    let widgets_edit = match CheckMenuItem::with_id(
         app,
-        "widgets_locked",
-        "Lock widget positions",
+        "widgets_edit",
+        "Edit widgets",
         true,
-        initial_cfg.widgets.locked,
+        crate::edit_mode::is_active(),
         None::<&str>,
     ) {
         Ok(i) => i,
         Err(e) => {
-            logger::error(format!("tray: failed to create widgets_locked item: {e}"));
+            logger::error(format!("tray: failed to create widgets_edit item: {e}"));
             return;
         }
     };
@@ -348,7 +348,7 @@ pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
                 &digits_sub,
                 &widgets_enabled,
                 &widgets_shown_sub,
-                &widgets_locked,
+                &widgets_edit,
                 &autostart,
                 &open_config,
                 &open_user_css,
@@ -396,7 +396,7 @@ pub fn init(app: &AppHandle, initial_cfg: &MarginConfig) {
                 widget_show_pomodoro,
                 widget_show_notes,
                 widget_show_weather,
-                widgets_locked,
+                widgets_edit,
                 autostart,
             }));
             logger::info("System tray icon initialized");
@@ -457,10 +457,19 @@ pub fn sync_with_config(cfg: &MarginConfig) {
     let _ = handles
         .widget_show_weather
         .set_checked(cfg.widgets.weather.enabled);
-    let _ = handles.widgets_locked.set_checked(cfg.widgets.locked);
     let _ = handles.autostart.set_checked(cfg.general.autostart);
 
     let _ = handles.tray.set_tooltip(Some(tooltip_for(cfg)));
+}
+
+/// Keeps the tray's "Edit widgets" check mark in step with Edit Widgets mode.
+pub fn set_edit_mode_checked(on: bool) {
+    let Some(lock) = TRAY_HANDLES.get() else {
+        return;
+    };
+    if let Ok(handles) = lock.lock() {
+        let _ = handles.widgets_edit.set_checked(on);
+    }
 }
 
 fn apply_config_edit(section: &str, key: &str, value: impl Into<toml_edit::Value>) {
@@ -516,10 +525,7 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
             let next = !config::current_payload().config.widgets.weather.enabled;
             apply_config_edit("widgets.weather", "enabled", next);
         }
-        "widgets_locked" => {
-            let next = !config::current_payload().config.widgets.locked;
-            apply_config_edit("widgets", "locked", next);
-        }
+        "widgets_edit" => crate::edit_mode::request_toggle(),
         "autostart" => {
             let next = !config::current_payload().config.general.autostart;
             apply_config_edit("general", "autostart", next);

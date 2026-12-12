@@ -39,6 +39,8 @@ const CLOCK_TIMER_ID: usize = 6201;
 const TOOLTIP_DELAY_TIMER_ID: usize = 6202;
 const HIT_ACTIVE_APP: u32 = 1;
 const HIT_CONFIG_ERROR: u32 = 2;
+/// Clock pill: takes clicks only so a right-click can open the bar menu (Edit widgets).
+const HIT_CLOCK: u32 = 3;
 
 const SHORT_DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const SHORT_MONTHS: [&str; 12] = [
@@ -864,6 +866,9 @@ pub fn paint_bar_scene(
             }
             ModuleKind::Clock => {
                 paint_clock_pill(painter, theme, item.rect, item.radius, edge, clock_text)?;
+                if let Some(hit_map) = hits.as_deref_mut() {
+                    hit_map.push_rounded(HIT_CLOCK, item.rect, item.radius, CursorKind::Arrow);
+                }
             }
             ModuleKind::ConfigError => {
                 paint_config_error_pill(painter, theme, item.rect, item.radius)?;
@@ -1247,6 +1252,11 @@ impl WindowHandler for BarWindowHandler {
         };
 
         execute_tooltip_action(ctx.hwnd, action, target);
+    }
+
+    fn on_context_menu(&mut self, screen_pt: POINT, ctx: &mut WindowCtx<'_>) {
+        hide_tooltip_for_bar(ctx.hwnd.0 as isize);
+        crate::edit_mode::show_bar_menu(ctx.hwnd, screen_pt);
     }
 
     fn on_animation_tick(&mut self, now: Instant, ctx: &mut WindowCtx<'_>) {
@@ -2039,10 +2049,13 @@ mod tests {
         })
         .unwrap();
 
-        assert!(
-            hits.is_empty(),
-            "bare desktop bar must have no active-app hit area"
-        );
+        // Only the clock takes clicks (right-click opens the bar menu).
+        assert!((0..400).all(|x| hits
+            .hit_test_dip(Point::new(x as f32, 19.0), DpiScale::STANDARD)
+            .is_none_or(|h| h.id == HIT_CLOCK)));
+        assert!((0..400).any(|x| hits
+            .hit_test_dip(Point::new(x as f32, 19.0), DpiScale::STANDARD)
+            .is_some_and(|h| h.id == HIT_CLOCK)));
         assert!(hits
             .hit_test_dip(Point::new(20.0, 19.0), DpiScale::STANDARD)
             .is_none());

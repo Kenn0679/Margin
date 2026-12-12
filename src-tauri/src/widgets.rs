@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
-use crate::config::{WidgetPosition, WidgetsConfig};
+use crate::config::{CardSize, WidgetPosition, WidgetsConfig};
 use crate::{config, focus, logger, monitor, webview_visibility};
 
 pub const WIDGET_LOGICAL_WIDTH: f64 = 320.0;
@@ -40,8 +40,11 @@ pub const DEFAULT_POMODORO_LOGICAL_HEIGHT: f64 = 162.0;
 pub const DEFAULT_NOTES_LOGICAL_HEIGHT: f64 = 120.0;
 pub const DEFAULT_WEATHER_LOGICAL_HEIGHT: f64 = 156.0;
 
-pub const SNAP_THRESHOLD_LOGICAL: f64 = 12.0;
-pub const SNAP_MARGIN_LOGICAL: f64 = 16.0;
+/// Edit Widgets mode: positions and Notes sizes snap to this grid (Alt held: no snapping).
+pub const EDIT_GRID_LOGICAL: f64 = 8.0;
+/// Edit Widgets mode: a dropped or resized card keeps this distance from work-area edges
+/// (the work area already excludes the bar and the taskbar).
+pub const EDIT_SAFE_MARGIN_LOGICAL: f64 = 12.0;
 pub const DRAG_THRESHOLD_LOGICAL: f64 = 5.0;
 
 const MIN_LOGICAL_WIDTH: f64 = 120.0;
@@ -237,14 +240,6 @@ pub struct CardHitRect {
     pub width: f64,
     pub height: f64,
     pub radius: f64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LogicalCardRect {
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -567,87 +562,82 @@ pub fn monitor_at_point(
     })
 }
 
-/// Snaps `(raw_x, raw_y)` within `SNAP_THRESHOLD_LOGICAL` (12 logical px) to:
-/// - monitor work area edges leaving a 16 logical px margin;
-/// - monitor work area horizontal and vertical centre lines;
-/// - other visible cards on the same monitor at a 16 logical px gap, with edges/centres aligned.
-///
-/// When `snap_enabled` is false (Alt held), returns `(raw_x, raw_y)` unchanged.
-#[allow(clippy::too_many_arguments)]
-pub fn snap_widget_position(
-    raw_x: f64,
-    raw_y: f64,
-    card_w: f64,
-    card_h: f64,
-    work_w: f64,
-    work_h: f64,
-    other_cards: &[LogicalCardRect],
-    snap_enabled: bool,
+/// Rounds a logical coordinate or length to the nearest `EDIT_GRID_LOGICAL` (8px) step.
+pub fn snap_to_grid(v: f64) -> f64 {
+    (v / EDIT_GRID_LOGICAL).round() * EDIT_GRID_LOGICAL
+}
+
+/// Places a card on one axis of its work area for a drop in Edit Widgets mode: snaps `raw` to the
+/// 8px grid (unless `snap` is false) and keeps the card at least `EDIT_SAFE_MARGIN_LOGICAL` from
+/// both edges, staying on the grid when it can. A card too big for the margins sits at the margin.
+pub fn place_on_axis(raw: f64, size: f64, extent: f64, snap: bool) -> f64 {
+    let min = EDIT_SAFE_MARGIN_LOGICAL;
+    let max = (extent - EDIT_SAFE_MARGIN_LOGICAL - size).max(min);
+    if !snap {
+        return raw.clamp(min, max);
+    }
+    let lo = (min / EDIT_GRID_LOGICAL).ceil() * EDIT_GRID_LOGICAL;
+    let hi = (max / EDIT_GRID_LOGICAL).floor() * EDIT_GRID_LOGICAL;
+    if lo > hi {
+        return min;
+    }
+    snap_to_grid(raw).clamp(lo, hi)
+}
+
+/// Notes size for a resize drag: snapped to the 8px grid (unless `snap` is false), kept within
+/// 240x160..520x440 and within the room left before the safe margin (`avail_w`, `avail_h`), but
+/// never below the minimum.
+pub fn notes_size_after_resize(
+    raw_w: f64,
+    raw_h: f64,
+    avail_w: f64,
+    avail_h: f64,
+    snap: bool,
 ) -> (f64, f64) {
-    if !snap_enabled {
-        return (raw_x, raw_y);
-    }
-
-    let mut best_x: Option<(f64, f64)> = None;
-    let mut best_y: Option<(f64, f64)> = None;
-
-    let mut consider_x = |cand: f64| {
-        let dist = (cand - raw_x).abs();
-        if dist <= SNAP_THRESHOLD_LOGICAL && best_x.is_none_or(|(_, d)| dist < d) {
-            best_x = Some((cand, dist));
-        }
+    let (min_w, min_h) = config::NOTES_MIN_SIZE;
+    let (max_w, max_h) = config::NOTES_MAX_SIZE;
+    let fit = |raw: f64, min: u32, max: u32, avail: f64| {
+        let (min, max) = (min as f64, max as f64);
+        let v = if snap { snap_to_grid(raw) } else { raw.round() };
+        // `min`/`max` are grid multiples, so a clamped grid value stays on the grid.
+        let room = if snap { (avail / EDIT_GRID_LOGICAL).floor() * EDIT_GRID_LOGICAL } else { avail.floor() };
+        v.clamp(min, max).min(room.max(min))
     };
-    let mut consider_y = |cand: f64| {
-        let dist = (cand - raw_y).abs();
-        if dist <= SNAP_THRESHOLD_LOGICAL && best_y.is_none_or(|(_, d)| dist < d) {
-            best_y = Some((cand, dist));
-        }
-    };
+    (fit(raw_w, min_w, max_w, avail_w), fit(raw_h, min_h, max_h, avail_h))
+}
 
-    // Monitor work area edges with 16px margin.
-    consider_x(SNAP_MARGIN_LOGICAL);
-    consider_x(work_w - SNAP_MARGIN_LOGICAL - card_w);
-    consider_y(SNAP_MARGIN_LOGICAL);
-    consider_y(work_h - SNAP_MARGIN_LOGICAL - card_h);
-
-    // Monitor work area centre lines.
-    consider_x(work_w * 0.5 - card_w * 0.5);
-    consider_y(work_h * 0.5 - card_h * 0.5);
-
-    // Other visible cards: edge/centre alignment and 16px gap when adjacent on the cross axis.
-    let gap_cross_pad = SNAP_MARGIN_LOGICAL + SNAP_THRESHOLD_LOGICAL;
-    for other in other_cards {
-        // X edge & centre alignments.
-        consider_x(other.x);
-        consider_x(other.x + other.width - card_w);
-        consider_x(other.x + other.width * 0.5 - card_w * 0.5);
-
-        // Y edge & centre alignments.
-        consider_y(other.y);
-        consider_y(other.y + other.height - card_h);
-        consider_y(other.y + other.height * 0.5 - card_h * 0.5);
-
-        // Horizontal 16px gap when vertically adjacent/overlapping.
-        let near_vertically =
-            raw_y + card_h >= other.y - gap_cross_pad && raw_y <= other.y + other.height + gap_cross_pad;
-        if near_vertically {
-            consider_x(other.x + other.width + SNAP_MARGIN_LOGICAL);
-            consider_x(other.x - SNAP_MARGIN_LOGICAL - card_w);
-        }
-
-        // Vertical 16px gap when horizontally adjacent/overlapping.
-        let near_horizontally =
-            raw_x + card_w >= other.x - gap_cross_pad && raw_x <= other.x + other.width + gap_cross_pad;
-        if near_horizontally {
-            consider_y(other.y + other.height + SNAP_MARGIN_LOGICAL);
-            consider_y(other.y - SNAP_MARGIN_LOGICAL - card_h);
-        }
+/// Scale step (100, 125 or 150) for a fixed-layout card resized to `raw_w` logical px wide: the
+/// step nearest the dragged width, lowered while the scaled card would not fit the room left
+/// before the safe margin. Never below 100.
+pub fn scale_step_after_resize(
+    base_w: f64,
+    base_h: f64,
+    raw_w: f64,
+    avail_w: f64,
+    avail_h: f64,
+) -> u32 {
+    if base_w <= 0.0 || !raw_w.is_finite() {
+        return 100;
     }
-
-    (
-        best_x.map_or(raw_x, |(v, _)| v),
-        best_y.map_or(raw_y, |(v, _)| v),
-    )
+    let wanted = raw_w / base_w * 100.0;
+    let steps = config::CARD_SCALE_STEPS;
+    let mut idx = steps
+        .iter()
+        .enumerate()
+        .min_by(|a, b| {
+            let da = (*a.1 as f64 - wanted).abs();
+            let db = (*b.1 as f64 - wanted).abs();
+            da.total_cmp(&db)
+        })
+        .map_or(0, |(i, _)| i);
+    while idx > 0 {
+        let f = steps[idx] as f64 / 100.0;
+        if base_w * f <= avail_w + 0.5 && base_h * f <= avail_h + 0.5 {
+            break;
+        }
+        idx -= 1;
+    }
+    steps[idx]
 }
 
 /// Returns true once the cursor has moved at least `DRAG_THRESHOLD_LOGICAL` logical px from `start`.
@@ -662,8 +652,9 @@ pub fn exceeds_drag_threshold(start: POINT, current: POINT, dpi: u32) -> bool {
 /// for a pointer sample `pt`.
 /// - During active drag (`finalize = false`), allows the card to cross monitor boundaries smoothly
 ///   without clamping to work-area edges, while still scaling to the target monitor's DPI and
-///   snapping (unless `alt_held`).
-/// - On release (`finalize = true`), clamps the card fully inside the target monitor's work area.
+///   snapping to the 8px grid (unless `alt_held`).
+/// - On release (`finalize = true`), places the card inside the target monitor's work area with
+///   the 12px safe margin, on the grid unless `alt_held`.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_drag_frame(
     pt: POINT,
@@ -672,7 +663,6 @@ pub fn compute_drag_frame(
     card_w: f64,
     card_h: f64,
     monitors: &[monitor::MonitorInfo],
-    other_visible_cards: &[(String, RECT)],
     alt_held: bool,
     finalize: bool,
 ) -> Option<DragFrame> {
@@ -684,32 +674,14 @@ pub fn compute_drag_frame(
 
     let raw_x = (pt.x - area.left) as f64 / scale - anchor_logical_x;
     let raw_y = (pt.y - area.top) as f64 / scale - anchor_logical_y;
-
-    let other_logical: Vec<LogicalCardRect> = other_visible_cards
-        .iter()
-        .filter(|(m_name, rc)| m_name == &mon.name && rc.right > rc.left && rc.bottom > rc.top)
-        .map(|(_, rc)| LogicalCardRect {
-            x: (rc.left - area.left) as f64 / scale,
-            y: (rc.top - area.top) as f64 / scale,
-            width: (rc.right - rc.left) as f64 / scale,
-            height: (rc.bottom - rc.top) as f64 / scale,
-        })
-        .collect();
-
-    let (snapped_x, snapped_y) = snap_widget_position(
-        raw_x,
-        raw_y,
-        card_w,
-        card_h,
-        work_w,
-        work_h,
-        &other_logical,
-        !alt_held,
-    );
+    let snap = !alt_held;
 
     if finalize {
+        let placed_x = place_on_axis(raw_x, card_w, work_w, snap);
+        let placed_y = place_on_axis(raw_y, card_h, work_h, snap);
+        // Integer logical px, and a guard against fractional-DPI rounding past the work area.
         let (clamped_x, clamped_y) =
-            clamp_logical_to_work_area(snapped_x, snapped_y, card_w, card_h, mon);
+            clamp_logical_to_work_area(placed_x, placed_y, card_w, card_h, mon);
         let rect = logical_pos_to_physical_rect(
             mon,
             clamped_x as f64,
@@ -726,15 +698,73 @@ pub fn compute_drag_frame(
             dpi: mon.dpi,
         })
     } else {
-        let rect = logical_pos_to_physical_rect(mon, snapped_x, snapped_y, card_w, card_h, false);
+        let (x, y) = if snap {
+            (snap_to_grid(raw_x), snap_to_grid(raw_y))
+        } else {
+            (raw_x, raw_y)
+        };
+        let rect = logical_pos_to_physical_rect(mon, x, y, card_w, card_h, false);
         Some(DragFrame {
             monitor_name: mon.name.clone(),
-            logical_x: snapped_x.round() as i32,
-            logical_y: snapped_y.round() as i32,
+            logical_x: x.round() as i32,
+            logical_y: y.round() as i32,
             rect,
             dpi: mon.dpi,
         })
     }
+}
+
+/// Card rect, logical size, saved size and saved position for a resize-drag sample `pt`.
+/// The card's top-left (`origin`, physical px) stays put; Notes resizes freely on the 8px grid
+/// (unless `alt_held`), other cards step between 100%, 125% and 150%. Both keep the 12px safe
+/// margin on the right and bottom of `mon`'s work area.
+pub fn compute_resize_frame(
+    id: WidgetId,
+    start: ResizeStart,
+    origin: POINT,
+    start_cursor: POINT,
+    pt: POINT,
+    mon: &monitor::MonitorInfo,
+    alt_held: bool,
+) -> (RECT, f64, f64, CardSize, WidgetPosition) {
+    let area = effective_work_area(mon);
+    let scale = mon.dpi.max(1) as f64 / 96.0;
+    let x = ((origin.x - area.left) as f64 / scale).round().max(0.0);
+    let y = ((origin.y - area.top) as f64 / scale).round().max(0.0);
+    let work_w = (area.right - area.left) as f64 / scale;
+    let work_h = (area.bottom - area.top) as f64 / scale;
+    let avail_w = work_w - EDIT_SAFE_MARGIN_LOGICAL - x;
+    let avail_h = work_h - EDIT_SAFE_MARGIN_LOGICAL - y;
+    let raw_w = start.start_w + (pt.x - start_cursor.x) as f64 / scale;
+    let raw_h = start.start_h + (pt.y - start_cursor.y) as f64 / scale;
+
+    let (w, h, size) = if id == WidgetId::Notes {
+        let (w, h) = notes_size_after_resize(raw_w, raw_h, avail_w, avail_h, !alt_held);
+        (
+            w,
+            h,
+            CardSize::Free {
+                width: w as u32,
+                height: h as u32,
+            },
+        )
+    } else {
+        let pct = scale_step_after_resize(start.base_w, start.base_h, raw_w, avail_w, avail_h);
+        let f = pct as f64 / 100.0;
+        (start.base_w * f, start.base_h * f, CardSize::Scale(pct))
+    };
+    let rect = RECT {
+        left: origin.x,
+        top: origin.y,
+        right: origin.x + mon.scale_logical(w),
+        bottom: origin.y + mon.scale_logical(h),
+    };
+    let pos = WidgetPosition {
+        monitor: mon.name.clone(),
+        x: x as i32,
+        y: y as i32,
+    };
+    (rect, w, h, size, pos)
 }
 
 /// Tests whether physical screen point `pt` falls inside a rounded rectangle card (all four
@@ -1003,7 +1033,11 @@ enum WidgetCmd {
     Startup,
     SetActiveMask(u8),
     Reposition { target: Option<WidgetId>, force: bool },
-    SavePosition { id: WidgetId, pos: WidgetPosition },
+    SavePosition {
+        id: WidgetId,
+        pos: WidgetPosition,
+        size: Option<CardSize>,
+    },
     ShellRestarted,
     WindowDestroyed(WidgetId),
     CheckOwnership,
@@ -1162,6 +1196,64 @@ struct ActiveDrag {
     monitors: Vec<monitor::MonitorInfo>,
     /// Set when WM_DPICHANGED fires during drag so the next tick always re-applies SetWindowPos.
     dpi_dirty: bool,
+    /// `Some` when the bottom-right handle is dragged (resize) instead of the card (move).
+    resize: Option<ResizeStart>,
+}
+
+/// Card size when a resize drag began; the card's top-left stays put while resizing.
+#[derive(Debug, Clone, Copy)]
+pub struct ResizeStart {
+    /// Unscaled content size (the card's size at 100%).
+    pub base_w: f64,
+    pub base_h: f64,
+    /// Card size (logical px) when the drag began.
+    pub start_w: f64,
+    pub start_h: f64,
+}
+
+/// Card size steps (percent) by `WidgetId::to_ref_data() - 1`; read lock-free by the UI thread.
+static CARD_SCALE_PCT: [AtomicU32; 7] = [const { AtomicU32::new(100) }; 7];
+/// Notes free size as `width << 32 | height` in logical px; 0 = automatic height.
+static NOTES_SIZE: AtomicU64 = AtomicU64::new(0);
+
+/// The card's content scale (1.0, 1.25 or 1.5). Notes always reports 1.0: it resizes freely.
+pub fn card_scale(id: WidgetId) -> f64 {
+    if id == WidgetId::Notes {
+        return 1.0;
+    }
+    CARD_SCALE_PCT[id.to_ref_data() - 1].load(Ordering::SeqCst) as f64 / 100.0
+}
+
+/// The Notes card's saved free size in logical px, or `None` for its automatic height.
+pub fn notes_size() -> Option<(f64, f64)> {
+    let v = NOTES_SIZE.load(Ordering::SeqCst);
+    (v != 0).then_some(((v >> 32) as f64, (v & 0xFFFF_FFFF) as f64))
+}
+
+fn set_card_size_runtime(id: WidgetId, size: Option<CardSize>) -> bool {
+    match (id, size) {
+        (WidgetId::Notes, Some(CardSize::Free { width, height })) => {
+            let v = (u64::from(width) << 32) | u64::from(height);
+            NOTES_SIZE.swap(v, Ordering::SeqCst) != v
+        }
+        (WidgetId::Notes, _) => NOTES_SIZE.swap(0, Ordering::SeqCst) != 0,
+        (_, size) => {
+            let pct = match size {
+                Some(CardSize::Scale(p)) => p,
+                _ => 100,
+            };
+            CARD_SCALE_PCT[id.to_ref_data() - 1].swap(pct, Ordering::SeqCst) != pct
+        }
+    }
+}
+
+/// Loads every card's saved size from `cfg`; returns true when any size changed.
+pub fn store_card_sizes(cfg: &WidgetsConfig) -> bool {
+    let mut changed = false;
+    for id in WidgetId::ALL {
+        changed |= set_card_size_runtime(id, cfg.card_size(id.key()));
+    }
+    changed
 }
 
 #[derive(Debug, Clone)]
@@ -1262,22 +1354,12 @@ impl WidgetsManagerState {
             .collect()
     }
 
-    fn other_visible_cards(&self, exclude: WidgetId) -> Vec<(String, RECT)> {
-        self.instances
-            .iter()
-            .filter(|(&id, inst)| {
-                id != exclude && inst.hwnd != 0 && inst.content_visible && !inst.monitor_name.is_empty()
-            })
-            .map(|(_, inst)| (inst.monitor_name.clone(), inst.window_rect))
-            .collect()
-    }
 }
 
 static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 static CMD_TX: OnceLock<mpsc::Sender<WidgetCmd>> = OnceLock::new();
 static STATE: OnceLock<Mutex<WidgetsManagerState>> = OnceLock::new();
 static ACTIVE_MASK: AtomicU8 = AtomicU8::new(0);
-static LOCKED: AtomicBool = AtomicBool::new(false);
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static INITIAL_TRIGGERED: AtomicBool = AtomicBool::new(false);
 static LABEL_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1433,7 +1515,7 @@ pub fn init(app: AppHandle, initial_cfg: WidgetsConfig) {
     let _ = APP_HANDLE.set(app.clone());
     let initial_mask = active_mask_for_config(&initial_cfg);
     ACTIVE_MASK.store(initial_mask, Ordering::SeqCst);
-    LOCKED.store(initial_cfg.locked, Ordering::SeqCst);
+    store_card_sizes(&initial_cfg);
 
     let _ = STATE.set(Mutex::new(WidgetsManagerState::new(&initial_cfg)));
 
@@ -1454,7 +1536,7 @@ pub fn init(app: AppHandle, initial_cfg: WidgetsConfig) {
 
 /// Cancels any active drag without holding a lock across Win32 calls.
 /// Returns `Some((widget, hwnd, was_dragging))` if a drag was active.
-fn cancel_active_drag(reason: &str) -> Option<(WidgetId, isize, bool)> {
+pub(crate) fn cancel_active_drag(reason: &str) -> Option<(WidgetId, isize, bool)> {
     let cancelled = {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         let drag = guard.active_drag.take()?;
@@ -1494,7 +1576,6 @@ fn cancel_active_drag(reason: &str) -> Option<(WidgetId, isize, bool)> {
 pub fn apply_config(cfg: &WidgetsConfig) {
     let next_mask = active_mask_for_config(cfg);
     let prev_mask = ACTIVE_MASK.swap(next_mask, Ordering::SeqCst);
-    let prev_locked = LOCKED.swap(cfg.locked, Ordering::SeqCst);
 
     let (positions_changed, drag_conflict_reason) = {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
@@ -1504,8 +1585,6 @@ pub fn apply_config(cfg: &WidgetsConfig) {
         if let Some(ref drag) = guard.active_drag {
             if (next_mask & drag.widget.bit()) == 0 {
                 drag_conflict = Some("disabled");
-            } else if cfg.locked {
-                drag_conflict = Some("locked");
             } else {
                 let dragged_id = drag.widget;
                 let prev_saved = guard
@@ -1558,7 +1637,7 @@ pub fn apply_config(cfg: &WidgetsConfig) {
             });
         }
     } else if next_mask != 0
-        && (positions_changed || drag_conflict_reason.is_some() || prev_locked != cfg.locked)
+        && (positions_changed || drag_conflict_reason.is_some())
     {
         send_cmd(WidgetCmd::Reposition {
             target: None,
@@ -1705,12 +1784,13 @@ pub fn update_widget_layout(id: WidgetId, width: f64, height: f64, radius: f64, 
     }
 }
 
-/// Shared drag initialization for both WebView2 and native desktop widget cards.
-/// Returns the live HWND on success without holding `state_lock()`.
-fn begin_drag_state(id: WidgetId, offset_x: f64, offset_y: f64) -> Option<isize> {
+/// Drag initialization for a native desktop widget card (move, or resize when `resize`).
+/// Only allowed in Edit Widgets mode. Returns the live HWND on success without holding
+/// `state_lock()`.
+fn begin_drag_state(id: WidgetId, offset_x: f64, offset_y: f64, resize: bool) -> Option<isize> {
     if SHUTTING_DOWN.load(Ordering::SeqCst)
         || !is_widget_active(id)
-        || LOCKED.load(Ordering::SeqCst)
+        || !crate::edit_mode::is_active()
     {
         return None;
     }
@@ -1779,40 +1859,29 @@ fn begin_drag_state(id: WidgetId, offset_x: f64, offset_y: f64) -> Option<isize>
         logical_h,
         monitors,
         dpi_dirty: false,
+        resize: resize.then(|| {
+            let s = card_scale(id);
+            ResizeStart {
+                base_w: logical_w / s,
+                base_h: logical_h / s,
+                start_w: logical_w,
+                start_h: logical_h,
+            }
+        }),
     });
 
     Some(hwnd)
 }
 
-/// Starts a Rust-driven Win32 drag for `id`. Called from the frontend on non-button left
-/// `mousedown` while unlocked. Movement only begins once the cursor moves past
-/// `DRAG_THRESHOLD_LOGICAL` logical px.
-pub fn start_drag(id: WidgetId, offset_x: f64, offset_y: f64) {
-    let Some(raw_hwnd) = begin_drag_state(id, offset_x, offset_y) else {
-        return;
-    };
-
-    if let Some(app) = APP_HANDLE.get() {
-        let _ = app.run_on_main_thread(move || {
-            if id.is_native() {
-                crate::ui::widgets::set_native_drag_timer_on_main_thread(id, true, POLL_DRAG_MS);
-            } else {
-                let hwnd = HWND(raw_hwnd as *mut c_void);
-                if unsafe { IsWindow(hwnd).as_bool() } {
-                    apply_widget_ex_style_for(hwnd, false, false, false);
-                    let _ = unsafe { SetTimer(hwnd, WIDGET_TIMER_ID, POLL_DRAG_MS, None) };
-                }
-            }
-        });
-    }
-}
-
-/// Starts a drag directly on the main UI thread for a native Direct2D widget card.
-pub(crate) fn start_native_drag_on_main_thread(id: WidgetId, offset_x: f64, offset_y: f64) {
-    if !id.is_native() {
-        return;
-    }
-    if begin_drag_state(id, offset_x, offset_y).is_some() {
+/// Starts a move (or, with `resize`, a bottom-right resize) on the main UI thread for a native
+/// Direct2D widget card in Edit Widgets mode.
+pub(crate) fn start_native_drag_on_main_thread(
+    id: WidgetId,
+    offset_x: f64,
+    offset_y: f64,
+    resize: bool,
+) {
+    if begin_drag_state(id, offset_x, offset_y, resize).is_some() {
         crate::ui::widgets::set_native_drag_timer_on_main_thread(id, true, POLL_DRAG_MS);
     }
 }
@@ -1862,6 +1931,7 @@ pub(crate) fn step_native_drag_on_main_thread(hwnd: HWND, id: WidgetId) {
             logical_w,
             logical_h,
             pos,
+            size,
         } => {
             crate::ui::widgets::sync_native_widget_bounds_on_main_thread(
                 id, rect, logical_w, logical_h, dpi, false, false,
@@ -1869,13 +1939,13 @@ pub(crate) fn step_native_drag_on_main_thread(hwnd: HWND, id: WidgetId) {
             crate::ui::widgets::set_native_drag_timer_on_main_thread(id, false, 0);
             sync_sampler_activity();
             logger::info(format!(
-                "Widget '{}' dropped: monitor={} logical=({}, {})",
+                "Widget '{}' dropped: monitor={} logical=({}, {}) size={size:?}",
                 id.key(),
                 pos.monitor,
                 pos.x,
                 pos.y
             ));
-            send_cmd(WidgetCmd::SavePosition { id, pos });
+            send_cmd(WidgetCmd::SavePosition { id, pos, size });
         }
     }
 }
@@ -2326,13 +2396,14 @@ enum DragTickOutcome {
         logical_w: f64,
         logical_h: f64,
         pos: WidgetPosition,
+        size: Option<CardSize>,
     },
 }
 
 fn step_drag_on_main_thread(hwnd: HWND, id: WidgetId) -> DragTickOutcome {
     if SHUTTING_DOWN.load(Ordering::SeqCst)
         || !is_widget_active(id)
-        || LOCKED.load(Ordering::SeqCst)
+        || !crate::edit_mode::is_active()
     {
         let was_this = {
             let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
@@ -2366,15 +2437,67 @@ fn step_drag_on_main_thread(hwnd: HWND, id: WidgetId) -> DragTickOutcome {
         return DragTickOutcome::NotDraggingThisWidget;
     }
 
-    let other_cards = guard.other_visible_cards(id);
-    let drag = guard.active_drag.as_mut().expect("checked above");
+    let state = &mut *guard;
+    let drag = state.active_drag.as_mut().expect("checked above");
+
+    if !lbutton_down && drag.phase == DragPhase::Pending {
+        state.active_drag = None;
+        return DragTickOutcome::CancelNoMove;
+    }
+    if lbutton_down && drag.phase == DragPhase::Pending {
+        if !exceeds_drag_threshold(drag.start_cursor, pt, drag.start_dpi) {
+            return DragTickOutcome::KeepWaiting;
+        }
+        drag.phase = DragPhase::Dragging;
+    }
+
+    if let Some(rs) = drag.resize {
+        let Some(inst) = state.instances.get_mut(&id) else {
+            state.active_drag = None;
+            return DragTickOutcome::CancelAndReposition;
+        };
+        let origin = POINT {
+            x: inst.window_rect.left,
+            y: inst.window_rect.top,
+        };
+        let Some(mon) = monitor_at_point(&drag.monitors, origin) else {
+            return DragTickOutcome::NoOp;
+        };
+        let (rect, w, h, size, pos) =
+            compute_resize_frame(id, rs, origin, drag.start_cursor, pt, mon, alt_held);
+        let dpi = mon.dpi;
+        set_card_size_runtime(id, Some(size));
+        let unchanged = inst.window_rect == rect && inst.dpi == dpi;
+        inst.window_rect = rect;
+        inst.dpi = dpi;
+        inst.logical_w = w;
+        inst.logical_h = h;
+        drag.logical_w = w;
+        drag.logical_h = h;
+        if !lbutton_down {
+            inst.saved_pos = Some(pos.clone());
+            state.active_drag = None;
+            return DragTickOutcome::Commit {
+                rect,
+                dpi,
+                logical_w: w,
+                logical_h: h,
+                pos,
+                size: Some(size),
+            };
+        }
+        if unchanged {
+            return DragTickOutcome::NoOp;
+        }
+        return DragTickOutcome::Move {
+            rect,
+            dpi,
+            logical_w: w,
+            logical_h: h,
+        };
+    }
 
     if !lbutton_down {
-        let phase = drag.phase;
-        if phase == DragPhase::Pending {
-            guard.active_drag = None;
-            return DragTickOutcome::CancelNoMove;
-        }
 
         let logical_w = drag.logical_w;
         let logical_h = drag.logical_h;
@@ -2385,11 +2508,10 @@ fn step_drag_on_main_thread(hwnd: HWND, id: WidgetId) -> DragTickOutcome {
             logical_w,
             logical_h,
             &drag.monitors,
-            &other_cards,
             alt_held,
             true,
         );
-        guard.active_drag = None;
+        state.active_drag = None;
 
         let Some(frame) = frame_opt else {
             return DragTickOutcome::CancelAndReposition;
@@ -2400,7 +2522,7 @@ fn step_drag_on_main_thread(hwnd: HWND, id: WidgetId) -> DragTickOutcome {
             x: frame.logical_x,
             y: frame.logical_y,
         };
-        if let Some(inst) = guard.instances.get_mut(&id) {
+        if let Some(inst) = state.instances.get_mut(&id) {
             inst.saved_pos = Some(pos.clone());
             inst.window_rect = frame.rect;
             inst.dpi = frame.dpi;
@@ -2412,14 +2534,8 @@ fn step_drag_on_main_thread(hwnd: HWND, id: WidgetId) -> DragTickOutcome {
             logical_w,
             logical_h,
             pos,
+            size: None,
         };
-    }
-
-    if drag.phase == DragPhase::Pending {
-        if !exceeds_drag_threshold(drag.start_cursor, pt, drag.start_dpi) {
-            return DragTickOutcome::KeepWaiting;
-        }
-        drag.phase = DragPhase::Dragging;
     }
 
     let logical_w = drag.logical_w;
@@ -2431,7 +2547,6 @@ fn step_drag_on_main_thread(hwnd: HWND, id: WidgetId) -> DragTickOutcome {
         logical_w,
         logical_h,
         &drag.monitors,
-        &other_cards,
         alt_held,
         false,
     );
@@ -2442,7 +2557,7 @@ fn step_drag_on_main_thread(hwnd: HWND, id: WidgetId) -> DragTickOutcome {
         return DragTickOutcome::NoOp;
     };
 
-    if let Some(inst) = guard.instances.get_mut(&id) {
+    if let Some(inst) = state.instances.get_mut(&id) {
         if !dpi_dirty && inst.window_rect == frame.rect && inst.dpi == frame.dpi {
             return DragTickOutcome::NoOp;
         }
@@ -2649,7 +2764,11 @@ fn on_timer_tick(hwnd: HWND, id: WidgetId) {
                 pos.x,
                 pos.y
             ));
-            send_cmd(WidgetCmd::SavePosition { id, pos });
+            send_cmd(WidgetCmd::SavePosition {
+                id,
+                pos,
+                size: None,
+            });
         }
     }
 }
@@ -3241,8 +3360,8 @@ fn run_widgets_worker(app: AppHandle, rx: mpsc::Receiver<WidgetCmd>, initial_act
 
         // Persist any completed drag positions off the main thread (never holding any widgets lock).
         for cmd in &batch {
-            if let WidgetCmd::SavePosition { id, pos } = cmd {
-                if let Err(e) = config::save_widget_position(id.key(), pos) {
+            if let WidgetCmd::SavePosition { id, pos, size } = cmd {
+                if let Err(e) = config::save_widget_layout(id.key(), pos, *size) {
                     logger::warn(format!(
                         "widgets: failed to save position for '{}': {e}",
                         id.key()
@@ -3559,135 +3678,6 @@ mod tests {
     }
 
     #[test]
-    fn snapping_attracts_to_work_area_16px_margins_and_center_lines_within_12px() {
-        let work_w = 1920.0;
-        let work_h = 1000.0;
-        let card_w = 320.0;
-        let card_h = 136.0;
-
-        // Near left & top 16px margin (within 12px).
-        assert_eq!(
-            snap_widget_position(26.0, 8.0, card_w, card_h, work_w, work_h, &[], true),
-            (16.0, 16.0)
-        );
-        // Just outside 12px threshold -> no snap.
-        assert_eq!(
-            snap_widget_position(28.5, 3.5, card_w, card_h, work_w, work_h, &[], true),
-            (28.5, 3.5)
-        );
-
-        // Near right & bottom 16px margin: right target = 1920 - 16 - 320 = 1584, bottom = 1000 - 16 - 136 = 848.
-        assert_eq!(
-            snap_widget_position(1595.0, 837.0, card_w, card_h, work_w, work_h, &[], true),
-            (1584.0, 848.0)
-        );
-
-        // Near horizontal & vertical center lines: cx target = 960 - 160 = 800, cy target = 500 - 68 = 432.
-        assert_eq!(
-            snap_widget_position(791.0, 443.0, card_w, card_h, work_w, work_h, &[], true),
-            (800.0, 432.0)
-        );
-
-        // Alt held disables all snapping.
-        assert_eq!(
-            snap_widget_position(20.0, 440.0, card_w, card_h, work_w, work_h, &[], false),
-            (20.0, 440.0)
-        );
-    }
-
-    #[test]
-    fn snapping_aligns_to_other_visible_cards_with_16px_gap_and_edge_or_center_alignment() {
-        let clock = LogicalCardRect {
-            x: 300.0,
-            y: 200.0,
-            width: 320.0,
-            height: 136.0,
-        };
-        let np_w = 320.0;
-        let np_h = 180.0;
-
-        // Dragging Now Playing below Clock: left-aligned (300) and 16px gap below (200 + 136 + 16 = 352).
-        assert_eq!(
-            snap_widget_position(308.0, 345.0, np_w, np_h, 1920.0, 1000.0, &[clock], true),
-            (300.0, 352.0)
-        );
-
-        // Dragging Now Playing above Clock: 16px gap above (200 - 16 - 180 = 4) -> wait: top margin is 16 (dist 12),
-        // let's place clock lower so above-gap is unambiguous: clock at y = 400 -> above gap = 400 - 16 - 180 = 204.
-        let lower_clock = LogicalCardRect {
-            x: 300.0,
-            y: 400.0,
-            width: 320.0,
-            height: 136.0,
-        };
-        assert_eq!(
-            snap_widget_position(294.0, 210.0, np_w, np_h, 1920.0, 1000.0, &[lower_clock], true),
-            (300.0, 204.0)
-        );
-
-        // Dragging to the right of Clock: 16px horizontal gap (300 + 320 + 16 = 636) and vertical center aligned!
-        // Clock center Y = 200 + 68 = 268 -> NP top for center align = 268 - 90 = 178.
-        assert_eq!(
-            snap_widget_position(645.0, 184.0, np_w, np_h, 1920.0, 1000.0, &[clock], true),
-            (636.0, 178.0)
-        );
-
-        // Dragging to the left of a wider/narrower card aligns right edge / horizontal center.
-        let narrow = LogicalCardRect {
-            x: 600.0,
-            y: 200.0,
-            width: 200.0,
-            height: 100.0,
-        };
-        // Center X of narrow = 700 -> dragged card (width 320) center align x = 700 - 160 = 540.
-        // Bottom edge align: narrow bottom = 300 -> dragged card (height 180) y = 300 - 180 = 120.
-        assert_eq!(
-            snap_widget_position(546.0, 125.0, np_w, np_h, 1920.0, 1000.0, &[narrow], true),
-            (540.0, 120.0)
-        );
-
-        // Alt held disables card-to-card snapping too.
-        assert_eq!(
-            snap_widget_position(308.0, 345.0, np_w, np_h, 1920.0, 1000.0, &[clock], false),
-            (308.0, 345.0)
-        );
-    }
-
-    #[test]
-    fn hidden_widget_is_excluded_from_visible_snap_targets() {
-        let mut mgr = WidgetsManagerState::new(&WidgetsConfig::default());
-        let clock = mgr.instances.get_mut(&WidgetId::Clock).unwrap();
-        clock.hwnd = 1;
-        clock.content_visible = true;
-        clock.monitor_name = "DISPLAY1".to_string();
-        clock.window_rect = RECT {
-            left: 300,
-            top: 200,
-            right: 620,
-            bottom: 336,
-        };
-
-        let np = mgr.instances.get_mut(&WidgetId::NowPlaying).unwrap();
-        np.hwnd = 2;
-        np.content_visible = false;
-        np.monitor_name = "DISPLAY1".to_string();
-        np.window_rect = RECT {
-            left: 300,
-            top: 352,
-            right: 620,
-            bottom: 532,
-        };
-
-        // Hidden Now Playing must not be offered as a snap target when dragging Clock.
-        assert!(mgr.other_visible_cards(WidgetId::Clock).is_empty());
-
-        // Visible Clock IS offered as a snap target when dragging Now Playing.
-        let targets_for_np = mgr.other_visible_cards(WidgetId::NowPlaying);
-        assert_eq!(targets_for_np.len(), 1);
-        assert_eq!(targets_for_np[0].0, "DISPLAY1");
-    }
-
-    #[test]
     fn clamping_keeps_card_fully_inside_work_area_including_fractional_dpi() {
         // 1920x1080 at 125% DPI (120) with 38px top bar (48px physical) and 60px taskbar.
         let mon = make_mon(
@@ -3850,7 +3840,7 @@ mod tests {
     }
 
     #[test]
-    fn cross_monitor_mixed_dpi_drag_scales_cleanly_and_clamps_on_release() {
+    fn cross_monitor_mixed_dpi_drag_scales_cleanly_and_keeps_safe_margin_on_release() {
         let m1 = primary_1080p();
         let m2 = make_mon(
             "DISPLAY2",
@@ -3880,7 +3870,6 @@ mod tests {
             320.0,
             136.0,
             &monitors,
-            &[],
             true, // Alt held -> no snap
             false,
         )
@@ -3899,18 +3888,18 @@ mod tests {
             320.0,
             136.0,
             &monitors,
-            &[],
             true,
             true,
         )
         .expect("dropped frame");
+        // Inside DISPLAY2 with the 12px safe margin (Alt held, so off the grid): 12 * 1.5 = 18px.
         assert_eq!(dropped.monitor_name, "DISPLAY2");
-        assert_eq!(dropped.logical_x, 0);
-        assert_eq!(dropped.logical_y, 0);
-        assert_eq!(dropped.rect.left, 1920);
-        assert_eq!(dropped.rect.top, 57);
-        assert_eq!(dropped.rect.right, 1920 + 480);
-        assert_eq!(dropped.rect.bottom, 57 + 204);
+        assert_eq!(dropped.logical_x, 12);
+        assert_eq!(dropped.logical_y, 12);
+        assert_eq!(dropped.rect.left, 1920 + 18);
+        assert_eq!(dropped.rect.top, 57 + 18);
+        assert_eq!(dropped.rect.right, 1920 + 18 + 480);
+        assert_eq!(dropped.rect.bottom, 57 + 18 + 204);
     }
 
     #[test]
@@ -4327,7 +4316,7 @@ mod tests {
     }
 
     #[test]
-    fn native_and_webview_widget_partition_coexists_for_snapping_and_fullscreen_exclusion() {
+    fn every_widget_is_native() {
         assert!(WidgetId::Clock.is_native());
         assert!(WidgetId::NowPlaying.is_native());
         assert!(WidgetId::System.is_native());
@@ -4336,35 +4325,140 @@ mod tests {
         assert!(WidgetId::Weather.is_native());
         assert!(WidgetId::Notes.is_native());
         assert_eq!(WidgetId::NATIVE_ALL, WidgetId::ALL);
+    }
 
-        let mut mgr = WidgetsManagerState::new(&WidgetsConfig::default());
-        // Native Clock (no webview label, live hwnd) and WebView2 Notes (label + live hwnd)
-        // both participate in card-to-card snapping on the same monitor.
-        let clock = mgr.instances.get_mut(&WidgetId::Clock).unwrap();
-        clock.hwnd = 0x1001;
-        clock.label = None;
-        clock.content_visible = true;
-        clock.monitor_name = "DISPLAY1".to_string();
-        clock.window_rect = RECT {
-            left: 800,
-            top: 158,
-            right: 1120,
-            bottom: 294,
-        };
+    #[test]
+    fn edit_mode_grid_snapping_rounds_to_8px_and_alt_keeps_raw_position() {
+        assert_eq!(snap_to_grid(0.0), 0.0);
+        assert_eq!(snap_to_grid(3.9), 0.0);
+        assert_eq!(snap_to_grid(4.0), 8.0);
+        assert_eq!(snap_to_grid(203.0), 200.0);
+        assert_eq!(snap_to_grid(-5.0), -8.0);
 
-        let notes = mgr.instances.get_mut(&WidgetId::Notes).unwrap();
-        notes.hwnd = 0x1002;
-        notes.label = Some("widgets-notes-1".to_string());
-        notes.content_visible = true;
-        notes.monitor_name = "DISPLAY1".to_string();
-        notes.window_rect = RECT {
-            left: 464,
-            top: 336,
-            right: 784,
-            bottom: 456,
-        };
+        // Live drag on a 1080p 100% monitor (work area top 38): the card origin lands on the grid
+        // relative to the work area, without clamping; Alt keeps the raw pointer position.
+        let monitors = [primary_1080p()];
+        let pt = POINT { x: 503, y: 38 + 301 };
+        let live = compute_drag_frame(pt, 0.0, 0.0, 320.0, 136.0, &monitors, false, false).unwrap();
+        assert_eq!((live.logical_x, live.logical_y), (504, 304));
+        assert_eq!((live.rect.left, live.rect.top), (504, 38 + 304));
+        let raw = compute_drag_frame(pt, 0.0, 0.0, 320.0, 136.0, &monitors, true, false).unwrap();
+        assert_eq!((raw.logical_x, raw.logical_y), (503, 301));
+        // Dropping keeps the snapped grid position when it is inside the margins.
+        let dropped = compute_drag_frame(pt, 0.0, 0.0, 320.0, 136.0, &monitors, false, true).unwrap();
+        assert_eq!((dropped.logical_x, dropped.logical_y), (504, 304));
+    }
 
-        assert_eq!(mgr.other_visible_cards(WidgetId::Clock).len(), 1);
-        assert_eq!(mgr.other_visible_cards(WidgetId::Notes).len(), 1);
+    #[test]
+    fn edit_mode_drop_clamps_to_12px_safe_margins_on_the_grid() {
+        // 1000px axis, 320px card: allowed origin 12..668; on the grid that is 16..664.
+        assert_eq!(place_on_axis(-40.0, 320.0, 1000.0, true), 16.0);
+        assert_eq!(place_on_axis(5.0, 320.0, 1000.0, true), 16.0);
+        assert_eq!(place_on_axis(900.0, 320.0, 1000.0, true), 664.0);
+        assert_eq!(place_on_axis(301.0, 320.0, 1000.0, true), 304.0);
+        // Alt: exact margins, no grid.
+        assert_eq!(place_on_axis(-40.0, 320.0, 1000.0, false), 12.0);
+        assert_eq!(place_on_axis(900.0, 320.0, 1000.0, false), 668.0);
+        assert_eq!(place_on_axis(301.5, 320.0, 1000.0, false), 301.5);
+        // A card bigger than the room between the margins sits at the left/top margin.
+        assert_eq!(place_on_axis(50.0, 990.0, 1000.0, true), 12.0);
+
+        // Full drop on a 125% monitor: pointer far outside the bottom-right corner.
+        let mon = make_mon(
+            "DISPLAY1",
+            RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            RECT { left: 0, top: 48, right: 1920, bottom: 1020 },
+            120,
+            true,
+        );
+        let frame = compute_drag_frame(
+            POINT { x: 5000, y: 5000 },
+            0.0,
+            0.0,
+            320.0,
+            136.0,
+            std::slice::from_ref(&mon),
+            false,
+            true,
+        )
+        .unwrap();
+        // Work area is 1536 x 777.6 logical: max x = 1536-12-320 = 1204 -> grid 1200;
+        // max y = 777.6-12-136 = 629.6 -> grid 624.
+        assert_eq!((frame.logical_x, frame.logical_y), (1200, 624));
+        let margin_px = (12.0f64 * 1.25).floor() as i32;
+        assert!(frame.rect.right <= mon.work.right - margin_px);
+        assert!(frame.rect.bottom <= mon.work.bottom - margin_px);
+        assert!(frame.rect.left >= mon.work.left + margin_px);
+    }
+
+    #[test]
+    fn edit_mode_resize_limits_notes_free_size_and_steps_other_cards() {
+        // Notes: grid, 240x160..520x440, never past the room before the safe margin.
+        assert_eq!(notes_size_after_resize(333.0, 251.0, 2000.0, 2000.0, true), (336.0, 248.0));
+        assert_eq!(notes_size_after_resize(100.0, 50.0, 2000.0, 2000.0, true), (240.0, 160.0));
+        assert_eq!(notes_size_after_resize(900.0, 900.0, 2000.0, 2000.0, true), (520.0, 440.0));
+        assert_eq!(notes_size_after_resize(333.4, 251.4, 2000.0, 2000.0, false), (333.0, 251.0));
+        assert_eq!(notes_size_after_resize(500.0, 400.0, 301.0, 205.0, true), (296.0, 200.0));
+        // Less room than the minimum still keeps the minimum size.
+        assert_eq!(notes_size_after_resize(500.0, 400.0, 100.0, 100.0, true), (240.0, 160.0));
+
+        // Other cards: nearest of 100/125/150, lowered until it fits.
+        let (bw, bh) = (320.0, 136.0);
+        assert_eq!(scale_step_after_resize(bw, bh, 330.0, 2000.0, 2000.0), 100);
+        assert_eq!(scale_step_after_resize(bw, bh, 395.0, 2000.0, 2000.0), 125);
+        assert_eq!(scale_step_after_resize(bw, bh, 2000.0, 2000.0, 2000.0), 150);
+        assert_eq!(scale_step_after_resize(bw, bh, 100.0, 2000.0, 2000.0), 100);
+        assert_eq!(scale_step_after_resize(bw, bh, 480.0, 420.0, 2000.0), 125);
+        assert_eq!(scale_step_after_resize(bw, bh, 480.0, 300.0, 2000.0), 100);
+        assert_eq!(scale_step_after_resize(bw, bh, 480.0, 2000.0, 180.0), 125);
+
+        // Full resize frames keep the top-left, persist the position and the size kind.
+        let mon = primary_1080p();
+        let origin = POINT { x: 400, y: 38 + 200 };
+        let notes_start = ResizeStart { base_w: 320.0, base_h: 120.0, start_w: 320.0, start_h: 120.0 };
+        let (rect, w, h, size, pos) = compute_resize_frame(
+            WidgetId::Notes,
+            notes_start,
+            origin,
+            POINT { x: 720, y: 358 },
+            POINT { x: 781, y: 459 },
+            &mon,
+            false,
+        );
+        assert_eq!((w, h), (384.0, 224.0));
+        assert_eq!(size, CardSize::Free { width: 384, height: 224 });
+        assert_eq!(rect, RECT { left: 400, top: 238, right: 784, bottom: 462 });
+        assert_eq!(pos, WidgetPosition { monitor: "DISPLAY1".to_string(), x: 400, y: 200 });
+
+        let clock_start = ResizeStart { base_w: 320.0, base_h: 136.0, start_w: 320.0, start_h: 136.0 };
+        let (rect, w, h, size, _) = compute_resize_frame(
+            WidgetId::Clock,
+            clock_start,
+            origin,
+            POINT { x: 720, y: 374 },
+            POINT { x: 800, y: 374 },
+            &mon,
+            false,
+        );
+        assert_eq!(size, CardSize::Scale(125));
+        assert_eq!((w, h), (400.0, 170.0));
+        assert_eq!((rect.right - rect.left, rect.bottom - rect.top), (400, 170));
+    }
+
+    #[test]
+    fn card_sizes_load_from_config_into_runtime_scale_and_notes_size() {
+        let mut cfg = WidgetsConfig::default();
+        store_card_sizes(&cfg);
+        cfg.set_card_size("weather", CardSize::Scale(150));
+        cfg.set_card_size("notes", CardSize::Free { width: 360, height: 280 });
+        assert!(store_card_sizes(&cfg));
+        assert_eq!(card_scale(WidgetId::Weather), 1.5);
+        assert_eq!(card_scale(WidgetId::Clock), 1.0);
+        assert_eq!(card_scale(WidgetId::Notes), 1.0);
+        assert_eq!(notes_size(), Some((360.0, 280.0)));
+        assert!(!store_card_sizes(&cfg), "unchanged config reports no change");
+        assert!(store_card_sizes(&WidgetsConfig::default()));
+        assert_eq!(card_scale(WidgetId::Weather), 1.0);
+        assert_eq!(notes_size(), None);
     }
 }

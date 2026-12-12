@@ -16,7 +16,8 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap, ID2D1Geometry, ID2D1PathGeometry, ID2D1RadialGradientBrush, ID2D1RenderTarget,
     ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
     D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_CUSTOM,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_ROUND,
     D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
@@ -143,6 +144,39 @@ impl<'a> Painter<'a> {
         };
         unsafe {
             self.rt.DrawRoundedRectangle(&rr, &b, stroke, None);
+        }
+        Ok(())
+    }
+
+    /// Strokes a dashed inside border (4px dash, 3px gap) for Edit Widgets mode.
+    pub fn stroke_dashed_rounded_rect(
+        &self,
+        rect: Rect,
+        radius: f32,
+        border_dip: f32,
+        color: D2D1_COLOR_F,
+    ) -> Result<()> {
+        let b = self.brush(color)?;
+        let (r, stroke) = self.scale.snap_border_rect(rect, border_dip);
+        let inner_r = (radius - stroke * 0.5).max(0.0);
+        let rr = D2D1_ROUNDED_RECT {
+            rect: r,
+            radiusX: inner_r,
+            radiusY: inner_r,
+        };
+        let props = D2D1_STROKE_STYLE_PROPERTIES {
+            startCap: D2D1_CAP_STYLE_FLAT,
+            endCap: D2D1_CAP_STYLE_FLAT,
+            dashCap: D2D1_CAP_STYLE_FLAT,
+            dashStyle: D2D1_DASH_STYLE_CUSTOM,
+            miterLimit: 10.0,
+            ..Default::default()
+        };
+        // Dash lengths are in stroke widths: 4px / 3px at a 1px stroke.
+        let dashes = [4.0 / stroke.max(0.5), 3.0 / stroke.max(0.5)];
+        let style = unsafe { self.gfx.d2d.CreateStrokeStyle(&props, Some(&dashes)) }?;
+        unsafe {
+            self.rt.DrawRoundedRectangle(&rr, &b, stroke, &style);
         }
         Ok(())
     }
@@ -329,6 +363,32 @@ impl<'a> Painter<'a> {
             self.rt.SetTransform(&prev);
         }
         Ok(())
+    }
+
+    /// Draws `draw` scaled by `s` with its origin moved to `origin` (gallery previews of scaled
+    /// cards; live cards get their scale from the window DPI instead).
+    pub fn with_offset_scale<F>(&self, origin: Point, s: f32, draw: F) -> Result<()>
+    where
+        F: FnOnce(&Painter<'a>) -> Result<()>,
+    {
+        let xform = Matrix3x2 {
+            M11: s,
+            M12: 0.0,
+            M21: 0.0,
+            M22: s,
+            M31: origin.x,
+            M32: origin.y,
+        };
+        let mut prev = Matrix3x2::identity();
+        unsafe {
+            self.rt.GetTransform(&mut prev);
+            self.rt.SetTransform(&mul_matrix(xform, prev));
+        }
+        let res = draw(self);
+        unsafe {
+            self.rt.SetTransform(&prev);
+        }
+        res
     }
 
     /// Clips drawing inside `draw` strictly to the rounded rectangle `(clip_rect, clip_radius)`
