@@ -32,6 +32,8 @@ use windows::Win32::Foundation::HWND;
 fn main() {
     logger::init("core.log");
     std::panic::set_hook(Box::new(|info| {
+        // First, before anything that could block: the taskbar must come back.
+        dock::restore_windows_taskbar();
         logger::error(format!("PANIC: {info}"));
         appbar::unregister_all();
     }));
@@ -92,6 +94,7 @@ fn main() {
 
 /// Exit cleanup: after the message loop ends, and when Windows ends the session.
 fn on_exit() {
+    dock::restore_windows_taskbar();
     logger::info("App exiting; removing AppBars");
     active_window::shutdown();
     widgets::shutdown();

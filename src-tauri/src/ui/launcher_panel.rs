@@ -528,6 +528,7 @@ pub fn open() {
         close(false);
         return;
     }
+    launcher::set_esc_hotkey(true);
     launcher::reindex_if_stale();
 }
 
@@ -539,6 +540,7 @@ pub fn close(restore_focus: bool) {
             return;
         };
         panel.open = false;
+        launcher::set_esc_hotkey(false);
         let prev = HWND(std::mem::take(&mut panel.prev_foreground) as *mut c_void);
         unsafe {
             if restore_focus
@@ -665,6 +667,7 @@ pub fn apply_config(payload: &config::ConfigPayload) {
 
 /// Exit cleanup.
 pub fn destroy() {
+    launcher::set_esc_hotkey(false);
     let panel = PANEL.with(|p| p.borrow_mut().take());
     drop(panel);
 }

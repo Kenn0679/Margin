@@ -33,7 +33,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT, VK_ESCAPE,
 };
 use windows::Win32::UI::Shell::{
     FOLDERID_AppsFolder, IEnumShellItems, IShellItem, SHGetKnownFolderItem, SHQueryUserNotificationState,
@@ -749,6 +749,7 @@ fn shell_open(target: &Target) -> bool {
 
 const HOTKEY_CLASS: PCWSTR = w!("MarginLauncherHotkey");
 const HOTKEY_ID: i32 = 1;
+const HOTKEY_ESC: i32 = 2;
 static REGISTER_CLASS: Once = Once::new();
 
 struct HotkeyState {
@@ -796,6 +797,23 @@ pub fn apply_config(cfg: &LauncherConfig) {
         }
         st.current = register(st.hwnd, &cfg.hotkey);
     });
+}
+
+/// Esc is global only while the panel is open, so it closes even when the field lacks focus.
+/// Main thread.
+pub fn set_esc_hotkey(on: bool) {
+    let hwnd = HOTKEY.with(|h| h.borrow().as_ref().map(|st| st.hwnd).unwrap_or_default());
+    if hwnd.is_invalid() {
+        return;
+    }
+    unsafe {
+        if !on {
+            let _ = UnregisterHotKey(hwnd, HOTKEY_ESC);
+        } else if let Err(e) = RegisterHotKey(hwnd, HOTKEY_ESC, MOD_NOREPEAT, VK_ESCAPE.0 as u32) {
+            // Edit Widgets mode may hold Esc; the field's own Esc still closes.
+            logger::warn(format!("launcher: Esc hotkey unavailable: {e}"));
+        }
+    }
 }
 
 fn register(hwnd: HWND, spec: &str) -> Option<(u32, u32)> {
@@ -867,6 +885,10 @@ unsafe extern "system" fn hotkey_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             }
             crate::ui::launcher_panel::toggle();
         });
+        return LRESULT(0);
+    }
+    if msg == WM_HOTKEY && wparam.0 as i32 == HOTKEY_ESC {
+        let _ = AppHandle.run_on_main_thread(|| crate::ui::launcher_panel::close(true));
         return LRESULT(0);
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)

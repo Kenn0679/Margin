@@ -22,7 +22,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, PostMessageW,
-    RegisterClassExW, SetForegroundWindow, TrackPopupMenu, HWND_MESSAGE, MF_CHECKED, MF_GRAYED, MF_STRING,
+    RegisterClassExW, SetForegroundWindow, TrackPopupMenu, HWND_MESSAGE, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_HOTKEY, WM_NULL, WNDCLASSEXW,
 };
@@ -49,6 +49,7 @@ const HOTKEY_TOGGLE: i32 = 1;
 const HOTKEY_ESC: i32 = 2;
 const MENU_EDIT_WIDGETS: usize = 1;
 const MENU_SETTINGS: usize = 2;
+const MENU_QUIT: usize = 3;
 
 const DONE_SIZE: Size = Size::new(64.0, 28.0);
 const DONE_RADIUS: f32 = 10.0;
@@ -188,6 +189,9 @@ pub fn show_bar_menu(bar_hwnd: HWND, screen_pt: POINT) {
             };
             let _ = AppendMenuW(menu, flags, MENU_EDIT_WIDGETS, w!("Edit widgets"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings…"));
+            // The tray icon is out of reach while the taskbar is hidden.
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit Margin"));
             // Without the foreground the menu would not close on an outside click.
             let _ = SetForegroundWindow(hwnd);
             let cmd = TrackPopupMenu(
@@ -206,6 +210,7 @@ pub fn show_bar_menu(bar_hwnd: HWND, screen_pt: POINT) {
         match cmd {
             MENU_EDIT_WIDGETS => set(!is_active()),
             MENU_SETTINGS => crate::settings::request_open(),
+            MENU_QUIT => crate::tray::quit("bar menu"),
             _ => {}
         }
     });
@@ -366,7 +371,7 @@ fn create_done_button() -> Option<LayeredWindow> {
         visible: true,
     };
     let handler = DoneHandler {
-        theme: Theme::from_config(&config::current_payload().config),
+        theme: Theme::from_config(&config::current_payload().config).warm(),
         hovered: false,
     };
     match LayeredWindow::create(shared_graphics()?, cfg, handler) {

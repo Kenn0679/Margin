@@ -219,7 +219,7 @@ pub fn paint_chip(
     side: bool,
     content: &ChipContent,
 ) -> Result<()> {
-    let pal = &theme.palette;
+    let pal = theme.warm().palette;
     painter.fill_and_stroke_rounded_rect(rect, radius, pal.surface, pal.line)?;
     let style = theme.text.widget_mono_stat;
     let centered = TextOptions {
@@ -234,7 +234,7 @@ pub fn paint_chip(
         let mut y = rect.y + (rect.height - icon - gap - lines) * 0.5;
         if let Some(i) = content.icon {
             let x = rect.x + (rect.width - CHIP_ICON) * 0.5;
-            painter.draw_icon(i, Rect::new(x, y, CHIP_ICON, CHIP_ICON), pal.ink)?;
+            painter.draw_icon(i, Rect::new(x, y, CHIP_ICON, CHIP_ICON), pal.accent)?;
             y += CHIP_ICON + gap;
         }
         for line in &content.stacked {
@@ -251,7 +251,7 @@ pub fn paint_chip(
     }
     if let Some(i) = content.icon {
         let y = rect.y + (rect.height - CHIP_ICON) * 0.5;
-        painter.draw_icon(i, Rect::new(x, y, CHIP_ICON, CHIP_ICON), pal.ink)?;
+        painter.draw_icon(i, Rect::new(x, y, CHIP_ICON, CHIP_ICON), pal.accent)?;
         x += CHIP_ICON + gap;
     }
     if !content.text.is_empty() {
@@ -271,17 +271,18 @@ pub fn paint_chip(
 }
 
 /// Logical size of the card a chip opens.
-pub fn card_size(
-    chip: RailChip,
-    weather: &WeatherPayload,
-    batteries: &BatteriesPayload,
-) -> Size {
+pub fn card_size(chip: RailChip, batteries: &BatteriesPayload) -> Size {
     let h = match chip {
-        RailChip::Weather => weather_card_height(weather),
+        RailChip::Weather => weather_card_height(),
         RailChip::System => system_card_height(),
         RailChip::Batteries => batteries_card_height(batteries.devices.len()),
     };
-    Size::new(CARD_WIDTH, h)
+    let width = match chip {
+        RailChip::Weather => CARD_WIDTH,
+        RailChip::System => crate::widgets::SYSTEM_LOGICAL_WIDTH as f32,
+        RailChip::Batteries => crate::widgets::BATTERIES_LOGICAL_WIDTH as f32,
+    };
+    Size::new(width, h)
 }
 
 /// Paints the card a chip opens (the same card Canvas shows on the desktop).
@@ -293,6 +294,7 @@ pub fn paint_card(
     stats: &SystemStatsPayload,
     batteries: &BatteriesPayload,
 ) -> Result<Size> {
+    let theme = &theme.warm();
     match chip {
         RailChip::Weather => paint_weather_card(painter, theme, Point::default(), weather),
         RailChip::System => paint_system_card(painter, theme, Point::default(), stats),
@@ -394,11 +396,7 @@ pub fn init(app: AppHandle) {
 
 fn place(chip: RailChip, anchor: &ChipAnchor) -> (POINT, Size, RECT) {
     let scale = DpiScale::from_dpi(anchor.dpi);
-    let size = card_size(
-        chip,
-        &crate::weather::current_payload(),
-        &crate::batteries::current_payload(),
-    );
+    let size = card_size(chip, &crate::batteries::current_payload());
     let size_px = (scale.dip_to_px(size.width), scale.dip_to_px(size.height));
     let rect = crate::bar::compute_tooltip_rect(
         anchor.chip_rect,
@@ -689,13 +687,13 @@ mod tests {
 
     #[test]
     fn card_sizes_match_the_canvas_cards() {
-        assert_eq!(card_size(RailChip::System, &weather(None), &batteries(None)).width, 320.0);
+        assert_eq!(card_size(RailChip::System, &batteries(None)).width, 248.0);
         assert_eq!(
-            card_size(RailChip::Weather, &weather(Some(30)), &batteries(None)).height,
-            weather_card_height(&weather(Some(30)))
+            card_size(RailChip::Weather, &batteries(None)).height,
+            weather_card_height()
         );
         assert_eq!(
-            card_size(RailChip::Batteries, &weather(None), &batteries(Some(50))).height,
+            card_size(RailChip::Batteries, &batteries(Some(50))).height,
             batteries_card_height(1)
         );
     }

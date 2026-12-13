@@ -107,6 +107,52 @@ impl Palette {
         }
     }
 
+    /// Shared palette for desktop cards, Zen Rail chips and Settings.
+    pub const fn warm(mode: ColorMode, material: Material) -> Self {
+        let (solid, glass, ink, muted, glass_muted, line, accent, warn, on_accent) = match mode {
+            ColorMode::Dark => (
+                rgb(32, 27, 24),
+                rgba(34, 28, 24, 0.88),
+                rgb(250, 234, 211),
+                rgb(198, 175, 152),
+                rgb(226, 206, 181),
+                rgba(247, 213, 173, 0.27),
+                rgb(247, 196, 135),
+                rgb(249, 147, 103),
+                rgb(51, 31, 16),
+            ),
+            ColorMode::Light => (
+                rgb(250, 242, 229),
+                rgba(253, 244, 231, 0.92),
+                rgb(49, 34, 22),
+                rgb(105, 78, 56),
+                rgb(91, 62, 40),
+                rgba(98, 62, 33, 0.23),
+                rgb(142, 79, 32),
+                rgb(158, 64, 34),
+                rgb(255, 244, 225),
+            ),
+        };
+        let (surface, text_muted) = match material {
+            Material::Glass => (glass, glass_muted),
+            Material::Solid => (solid, muted),
+        };
+        Self {
+            mode,
+            material,
+            solid,
+            glass,
+            surface,
+            ink,
+            muted,
+            text_muted,
+            line,
+            accent,
+            warn,
+            on_accent,
+        }
+    }
+
     /// Disabled control ink (`opacity: 0.35` in `src/styles.css`).
     pub fn disabled_ink(&self) -> D2D1_COLOR_F {
         with_alpha(self.ink, self.ink.a * 0.35)
@@ -250,7 +296,7 @@ pub mod radii {
     pub const TOOLTIP: f32 = 8.0;
     pub const ISLAND_PILL: f32 = 9.0;
     pub const ISLAND_OPEN: f32 = 22.0;
-    pub const WIDGET_CARD: f32 = 20.0;
+    pub const WIDGET_CARD: f32 = 18.0;
     pub const LAUNCHER: f32 = 14.0;
     pub const COVER_LG: f32 = 10.0;
     pub const CONTROL_BTN: f32 = 8.0;
@@ -294,8 +340,8 @@ pub mod spacing {
     pub const WIDGET_CLOCK_DOT: f32 = 8.0;
     pub const WIDGET_COVER_SIZE: f32 = 64.0;
     pub const PROGRESS_HEIGHT: f32 = 3.0;
-    pub const BATTERY_RING_SIZE: f32 = 56.0;
-    pub const BATTERY_RING_STROKE: f32 = 5.0;
+    pub const BATTERY_RING_SIZE: f32 = 46.0;
+    pub const BATTERY_RING_STROKE: f32 = 3.0;
     pub const WEATHER_ICON_SIZE: f32 = 40.0;
     pub const NOTES_ROW_H: f32 = 28.0;
     pub const NOTES_CHECKBOX_SIZE: f32 = 16.0;
@@ -355,7 +401,7 @@ impl TypeScale {
             island_title: TypeStyle::inter(FontWeight::SemiBold, 13.0, 1.35),
             island_subtitle: TypeStyle::inter(FontWeight::Regular, 12.0, 1.35),
             island_mono: TypeStyle::mono(11.0, 1.2),
-            widget_clock_time: TypeStyle::inter_tabular(FontWeight::SemiBold, 72.0, 1.0),
+            widget_clock_time: TypeStyle::inter_tabular(FontWeight::Regular, 72.0, 1.0),
             widget_clock_date: TypeStyle::inter(FontWeight::Medium, 15.0, 1.2),
             widget_media_title: TypeStyle::inter(FontWeight::SemiBold, 16.0, 1.25),
             widget_media_sub: TypeStyle::inter(FontWeight::Regular, 13.0, 1.3),
@@ -384,6 +430,11 @@ impl Theme {
             clock_digits: cfg.modules.clock.digits,
             text: TypeScale::for_bar(&bar),
         }
+    }
+
+    pub fn warm(mut self) -> Self {
+        self.palette = Palette::warm(self.palette.mode, self.palette.material);
+        self
     }
 
     pub fn new(mode: ColorMode, material: Material, bar_height: u32) -> Self {

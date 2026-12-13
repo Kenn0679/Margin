@@ -8,7 +8,17 @@
 //! opens an owner-drawn Ink menu (window list, New window, Pin/Unpin, Close).
 //!
 //! - **Pinned apps:** `[dock] pinned` names App Launcher entries. Without the key the dock pins
-//!   the most launched apps from the launcher history. Pin/Unpin in the menu writes the list.
+//!   the most launched apps from the launcher history, topped up with common apps (File
+//!   Explorer, the default browser, a terminal, an editor) while fewer than four. Pin/Unpin in
+//!   the menu writes the list.
+//! - **Windows taskbar:** with `[dock] hide_windows_taskbar` (default) every taskbar is hidden
+//!   while the dock runs and re-hidden when Explorer shows or re-creates one; margin-guard's state
+//!   file records it first, and quit, session end, the panic hook, Ctrl+C and margin-guard show it
+//!   again ([`restore_windows_taskbar`]). With the option off, an auto-hide taskbar that pops up
+//!   on the dock's monitor raises the dock 8px above it. Both use WinEvent hooks (show,
+//!   location change) on Explorer's process, filtered to the taskbar windows.
+//! - **Launcher button** (`[dock] show_launcher_button`): a leading search button, then a divider.
+//!   Middle click on an app opens a new window (as the menu's New window).
 //! - **Running apps:** taskbar-style top-level windows, one icon per app (same identity as the
 //!   active-app pill and the taskbar: window AUMID, package AUMID or exe path). Kept current by the shell hook
 //!   (`RegisterShellHookWindow`: window created, destroyed, replaced); no polling.
@@ -45,16 +55,19 @@ use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DeregisterShellHookWindow,
-    DestroyMenu, DestroyWindow, EnumWindows, GetAncestor, GetCursorPos, GetForegroundWindow, GetWindow,
-    GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow,
-    IsWindowVisible, KillTimer, PostMessageW, RegisterClassExW, RegisterShellHookWindow, RegisterWindowMessageW,
-    SetForegroundWindow, SetMenuInfo, SetTimer, ShowWindow, TrackPopupMenuEx, GA_ROOTOWNER, GWL_EXSTYLE,
-    GW_OWNER, MENUINFO, MF_OWNERDRAW, MF_SEPARATOR, MIM_BACKGROUND, SW_MINIMIZE, SW_RESTORE, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CLOSE, WM_DRAWITEM, WM_MEASUREITEM, WM_NULL, WM_TIMER,
-    WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    DestroyMenu, DestroyWindow, EnumWindows, FindWindowExW, FindWindowW, GetAncestor, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, KillTimer, PostMessageW, RegisterClassExW,
+    RegisterShellHookWindow, RegisterWindowMessageW, SetForegroundWindow, SetMenuInfo, SetTimer, ShowWindow,
+    ShowWindowAsync, TrackPopupMenuEx, CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, GA_ROOTOWNER,
+    GWL_EXSTYLE, GW_OWNER, MENUINFO, MF_OWNERDRAW, MF_SEPARATOR, MIM_BACKGROUND, OBJID_WINDOW, SW_HIDE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_DRAWITEM, WM_MEASUREITEM,
+    WM_NULL, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::app::AppHandle;
@@ -95,6 +108,10 @@ const STRIP_EDGE_DIP: f32 = 2.0;
 /// Trigger strip height above a shared edge (the pointer has to rest there for [`DWELL`]).
 const STRIP_SHARED_DIP: f32 = 8.0;
 const HOT_MARGIN_DIP: f32 = 4.0;
+/// Minimum width of the reveal strip (and hot area), centred on the dock.
+const REVEAL_MIN_DIP: f32 = 480.0;
+/// A taskbar showing at most this much at the monitor bottom is hidden (auto-hide).
+const TASKBAR_SLIVER_DIP: f32 = 4.0;
 const SIDE_MARGIN_DIP: f32 = 16.0;
 pub const POLL_MS: u32 = 100;
 pub const POLL_DWELL_MS: u32 = 50;
@@ -102,6 +119,7 @@ pub const MAX_ITEMS: usize = 24;
 pub const FALLBACK_PINS: usize = 6;
 
 const HIT_PILL: u32 = 1;
+const HIT_LAUNCHER: u32 = 2;
 const HIT_ITEM_BASE: u32 = 100;
 const SLIDE_ANIM: u32 = 1;
 
@@ -171,20 +189,45 @@ pub struct Placement {
     pub needs_dwell: bool,
 }
 
-pub fn place(mons: &[MonitorSlot], which: DockMonitor, width_dip: f32) -> Option<Placement> {
+/// How far an auto-hide taskbar on `m` that has popped up reaches above the work-area bottom
+/// (px; 0 while it is hidden). A normal taskbar is already outside the work area, so it gives 0.
+pub fn taskbar_lift(m: &MonitorSlot, taskbars: &[RECT]) -> i32 {
+    // A hidden auto-hide taskbar keeps a 2px sliver on screen.
+    let hidden_from = m.bounds.bottom - DpiScale::from_dpi(m.dpi).dip_to_px(TASKBAR_SLIVER_DIP);
+    let mid = (m.bounds.top + m.bounds.bottom) / 2;
+    taskbars
+        .iter()
+        .filter(|t| t.left < m.bounds.right && t.right > m.bounds.left && t.top >= mid && t.top < hidden_from)
+        .map(|t| m.work.bottom - t.top)
+        .max()
+        .unwrap_or(0)
+        .max(0)
+}
+
+/// `taskbars`: screen rects of the visible taskbars (an auto-hide one that pops up raises the dock).
+pub fn place(mons: &[MonitorSlot], which: DockMonitor, width_dip: f32, taskbars: &[RECT]) -> Option<Placement> {
     let idx = select_monitor(mons, which)?;
     let m = &mons[idx];
     let s = DpiScale::from_dpi(m.dpi);
     let w = s.dip_to_px(width_dip).min(m.work.right - m.work.left);
     let h = s.dip_to_px(DOCK_H + EDGE_GAP);
+    let bottom = m.work.bottom - taskbar_lift(m, taskbars).min((m.work.bottom - m.work.top - h).max(0));
     let left = m.work.left + (m.work.right - m.work.left - w) / 2;
-    let window = RECT { left, top: m.work.bottom - h, right: left + w, bottom: m.work.bottom };
+    let window = RECT { left, top: bottom - h, right: left + w, bottom };
     let pill = RECT { bottom: window.top + s.dip_to_px(DOCK_H), ..window };
-    let needs_dwell = has_monitor_below(mons, idx, pill.left, pill.right);
+    let reveal_w = s.dip_to_px(REVEAL_MIN_DIP).max(w);
+    let strip_left = ((pill.left + pill.right) / 2 - reveal_w / 2).max(m.bounds.left);
+    let strip_right = (strip_left + reveal_w).min(m.bounds.right);
+    let needs_dwell = has_monitor_below(mons, idx, strip_left, strip_right);
     let strip_h = s.dip_to_px(if needs_dwell { STRIP_SHARED_DIP } else { STRIP_EDGE_DIP });
-    let strip = RECT { left: pill.left, top: m.bounds.bottom - strip_h, right: pill.right, bottom: m.bounds.bottom };
+    let strip = RECT { left: strip_left, top: m.bounds.bottom - strip_h, right: strip_right, bottom: m.bounds.bottom };
     let margin = s.dip_to_px(HOT_MARGIN_DIP);
-    let hot = RECT { left: pill.left - margin, top: pill.top - margin, right: pill.right + margin, bottom: m.bounds.bottom };
+    let hot = RECT {
+        left: (pill.left - margin).min(strip.left),
+        top: pill.top - margin,
+        right: (pill.right + margin).max(strip.right),
+        bottom: m.bounds.bottom,
+    };
     Some(Placement { monitor: idx, monitor_name: m.name.clone(), dpi: m.dpi, window, pill, strip, hot, needs_dwell })
 }
 
@@ -274,26 +317,36 @@ impl AutoHide {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DockLayout {
     pub width: f32,
+    /// The leading App Launcher button, when shown.
+    pub launcher: Option<Rect>,
+    /// Item slots (pinned, then running).
     pub slots: Vec<Rect>,
-    pub divider_x: Option<f32>,
+    /// 1px dividers: after the launcher button, and between pinned and running apps.
+    pub dividers: Vec<f32>,
 }
 
-/// Icon slots for `pinned` + `running` items; the divider only when both are present.
-pub fn layout_dock(pinned: usize, running: usize) -> DockLayout {
+/// An optional launcher button, then icon slots for `pinned` + `running` items; each divider
+/// only when there is something on both sides of it.
+pub fn layout_dock(launcher: bool, pinned: usize, running: usize) -> DockLayout {
     let mut slots = Vec::with_capacity(pinned + running);
     let mut x = PAD_X;
     let top = (DOCK_H - ICON) / 2.0;
-    let mut divider_x = None;
+    let mut dividers = Vec::new();
+    let mut launcher_slot = None;
+    if launcher {
+        launcher_slot = Some(Rect::new(x, top, ICON, ICON));
+        x += ICON + ICON_GAP;
+    }
     for i in 0..pinned + running {
-        if i == pinned && pinned > 0 {
-            divider_x = Some(x);
+        if (launcher && i == 0) || (i == pinned && pinned > 0) {
+            dividers.push(x);
             x += DIVIDER_W + ICON_GAP;
         }
         slots.push(Rect::new(x, top, ICON, ICON));
         x += ICON + ICON_GAP;
     }
-    let width = if slots.is_empty() { 0.0 } else { x - ICON_GAP + PAD_X };
-    DockLayout { width, slots, divider_x }
+    let width = if slots.is_empty() && !launcher { 0.0 } else { x - ICON_GAP + PAD_X };
+    DockLayout { width, launcher: launcher_slot, slots, dividers }
 }
 
 /// How many icons fit across a monitor `width_dip` wide (with side margins and a divider).
@@ -323,10 +376,17 @@ pub fn indicator_dots(slot: Rect, windows: usize) -> Vec<Point> {
 /// The icon slot under a point (DIPs, pill origin): the slot plus half the gap on each side,
 /// the full pill height (the same area as its hit region).
 pub fn slot_at(layout: &DockLayout, pt: Point) -> Option<usize> {
-    layout.slots.iter().position(|s| {
-        let r = slot_hit_rect(*s);
-        pt.x >= r.x && pt.x < r.right() && pt.y >= r.y && pt.y < r.bottom()
-    })
+    layout.slots.iter().position(|s| in_slot(*s, pt))
+}
+
+/// The point is on the launcher button (same hit area as an icon slot).
+pub fn launcher_at(layout: &DockLayout, pt: Point) -> bool {
+    layout.launcher.is_some_and(|s| in_slot(s, pt))
+}
+
+fn in_slot(slot: Rect, pt: Point) -> bool {
+    let r = slot_hit_rect(slot);
+    pt.x >= r.x && pt.x < r.right() && pt.y >= r.y && pt.y < r.bottom()
 }
 
 fn slot_hit_rect(slot: Rect) -> Rect {
@@ -334,14 +394,28 @@ fn slot_hit_rect(slot: Rect) -> Rect {
 }
 
 /// Paints the pill at the origin (live window and gallery). `hover` raises that icon by 2px
-/// when `rise` (Windows animations on).
-pub fn paint_dock(p: &Painter<'_>, theme: &Theme, items: &[ItemView<'_>], pinned: usize, hover: Option<usize>, rise: bool) -> Result<()> {
+/// when `rise` (Windows animations on). `launcher` adds the leading search button (the bar's
+/// 16px search icon in ink).
+pub fn paint_dock(
+    p: &Painter<'_>,
+    theme: &Theme,
+    launcher: bool,
+    items: &[ItemView<'_>],
+    pinned: usize,
+    hover: Option<usize>,
+    rise: bool,
+) -> Result<()> {
     let pal = &theme.palette;
-    let layout = layout_dock(pinned.min(items.len()), items.len().saturating_sub(pinned));
+    let layout = layout_dock(launcher, pinned.min(items.len()), items.len().saturating_sub(pinned));
     let pill = Rect::new(0.0, 0.0, layout.width, DOCK_H);
     p.fill_rounded_rect(pill, DOCK_RADIUS, pal.surface)?;
-    if let Some(x) = layout.divider_x {
+    for x in &layout.dividers {
         p.draw_line(Point::new(x + 0.5, 12.0), Point::new(x + 0.5, DOCK_H - 12.0), DIVIDER_W, pal.line)?;
+    }
+    if let Some(slot) = layout.launcher {
+        let s = 16.0;
+        let icon = Rect::new(slot.x + (ICON - s) / 2.0, slot.y + (ICON - s) / 2.0, s, s);
+        p.draw_icon(crate::ui::draw::Icon::Search, icon, pal.ink)?;
     }
     for (i, (item, slot)) in items.iter().zip(&layout.slots).enumerate() {
         let lift = if rise && hover == Some(i) { RISE } else { 0.0 };
@@ -393,9 +467,20 @@ fn same_name(a: &str, b: &str) -> bool {
     launcher::fold_query(a) == launcher::fold_query(b)
 }
 
+/// Starter pins by category (index names on Windows 11; File Explorer is a Start Menu
+/// shortcut, Terminal and Notepad are Store apps). First installed name per category wins.
+const STARTER_PINS: [&[&str]; 4] = [
+    &["File Explorer"],
+    &["Google Chrome", "Microsoft Edge", "Brave", "Firefox", "Mozilla Firefox", "Opera", "Opera GX", "Vivaldi"],
+    &["Terminal", "Windows Terminal", "Windows PowerShell", "Command Prompt"],
+    &["Visual Studio Code", "Cursor", "Notepad++", "Notepad"],
+];
+const STARTER_BELOW: usize = 4;
+
 /// Launcher entries to pin: the configured names in order (unknown names skipped, duplicates
-/// once), or without a list the most launched apps.
-pub fn pinned_entries(index: &[Arc<Entry>], pinned: Option<&[String]>, history: &History) -> Vec<Arc<Entry>> {
+/// once), or without a list the most launched apps, topped up with [`STARTER_PINS`] (one per
+/// category, `browser` first among browsers) while fewer than four.
+pub fn pinned_entries(index: &[Arc<Entry>], pinned: Option<&[String]>, history: &History, browser: Option<&str>) -> Vec<Arc<Entry>> {
     match pinned {
         Some(names) => {
             let mut seen = HashSet::new();
@@ -407,13 +492,58 @@ pub fn pinned_entries(index: &[Arc<Entry>], pinned: Option<&[String]>, history: 
                 .cloned()
                 .collect()
         }
-        None => launcher::rank(index, "", history)
-            .into_iter()
-            .map(|i| index[i].clone())
-            .filter(|e| history.get(&e.id).is_some_and(|r| r.count > 0))
-            .take(FALLBACK_PINS)
-            .collect(),
+        None => {
+            let mut out: Vec<Arc<Entry>> = launcher::rank(index, "", history)
+                .into_iter()
+                .map(|i| index[i].clone())
+                .filter(|e| history.get(&e.id).is_some_and(|r| r.count > 0))
+                .take(FALLBACK_PINS)
+                .collect();
+            if out.len() < STARTER_BELOW {
+                for names in STARTER_PINS {
+                    let preferred = browser.filter(|b| names.iter().any(|n| same_name(n, b)));
+                    let taken = out.iter().any(|e| names.iter().any(|n| same_name(n, &e.name)));
+                    let pick = preferred.into_iter().chain(names.iter().copied()).find_map(|n| index.iter().find(|e| same_name(&e.name, n)));
+                    if let Some(e) = pick.filter(|e| !taken && !out.iter().any(|o| o.id == e.id)) {
+                        out.push(e.clone());
+                    }
+                }
+                out.truncate(FALLBACK_PINS);
+            }
+            out
+        }
     }
+}
+
+/// Launcher name of the default web browser (from its `https` ProgId), if it is a known one.
+fn default_browser() -> Option<&'static str> {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let mut buf = [0u16; 128];
+    let mut len = std::mem::size_of_val(&buf) as u32;
+    let err = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice"),
+            w!("ProgId"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut len),
+        )
+    };
+    if err.is_err() {
+        return None;
+    }
+    let prog = String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)]);
+    const KNOWN: [(&str, &str); 6] = [
+        ("ChromeHTML", "Google Chrome"),
+        ("MSEdgeHTM", "Microsoft Edge"),
+        ("BraveHTML", "Brave"),
+        ("FirefoxURL", "Firefox"),
+        ("Opera", "Opera"),
+        ("VivaldiHTM", "Vivaldi"),
+    ];
+    KNOWN.iter().find(|(p, _)| prog.starts_with(p)).map(|(_, n)| *n)
 }
 
 /// Pinned items first (taking the windows of a running app with the same key), then the other
@@ -645,7 +775,8 @@ fn build_items(st: &mut WorkerState) -> (Vec<DockItem>, usize) {
     let index = launcher::snapshot();
     let entries: &[Arc<Entry>] = index.as_deref().map_or(&[], |v| v.as_slice());
     let pinned_cfg = config::current_payload().config.dock.pinned;
-    let pinned = launcher::with_history(|h| pinned_entries(entries, pinned_cfg.as_deref(), h));
+    let browser = if pinned_cfg.is_none() { default_browser() } else { None };
+    let pinned = launcher::with_history(|h| pinned_entries(entries, pinned_cfg.as_deref(), h, browser));
 
     // App keys of indexed entries, resolved once per entry (shortcut targets need COM).
     st.keys.retain(|id, _| entries.iter().any(|e| &e.id == id));
@@ -792,6 +923,8 @@ struct Model {
     pinned: usize,
     active: Option<usize>,
     hover: Option<usize>,
+    /// The leading App Launcher button (`[dock] show_launcher_button`).
+    launcher: bool,
     /// Slide target: on screen.
     shown: bool,
     /// Slide offset at the start of the running transition (0 = in place, 1 = hidden).
@@ -800,7 +933,7 @@ struct Model {
 
 impl Model {
     fn layout(&self) -> DockLayout {
-        layout_dock(self.pinned, self.items.len() - self.pinned)
+        layout_dock(self.launcher, self.pinned, self.items.len() - self.pinned)
     }
 
     fn size(&self) -> Size {
@@ -839,10 +972,13 @@ impl WindowHandler for DockHandler {
             })
             .collect();
         let rise = ctx.animations.animations_enabled();
-        p.with_offset_scale(Point::new(0.0, dy), 1.0, |p| paint_dock(p, &m.theme, &views, m.pinned, m.hover, rise))?;
+        p.with_offset_scale(Point::new(0.0, dy), 1.0, |p| paint_dock(p, &m.theme, m.launcher, &views, m.pinned, m.hover, rise))?;
         if m.shown && progress >= 1.0 {
             let layout = m.layout();
             hits.push_rounded(HIT_PILL, Rect::new(0.0, 0.0, layout.width, DOCK_H), DOCK_RADIUS, CursorKind::Arrow);
+            if let Some(slot) = layout.launcher {
+                hits.push_rect(HIT_LAUNCHER, slot_hit_rect(slot), CursorKind::Hand);
+            }
             for (i, slot) in layout.slots.iter().enumerate() {
                 hits.push_rect(HIT_ITEM_BASE + i as u32, slot_hit_rect(*slot), CursorKind::Hand);
             }
@@ -871,6 +1007,7 @@ impl WindowHandler for DockHandler {
                 ctx.request_redraw();
                 post(|| show_tooltip(None));
             }
+            PointerEvent::Click { id: HIT_LAUNCHER, .. } => launcher::request_open(),
             PointerEvent::Click { id, .. } => {
                 if let Some(key) = item(id).and_then(|i| self.model.borrow().items.get(i).map(|it| it.key.clone())) {
                     post(move || activate(&key));
@@ -889,8 +1026,27 @@ impl WindowHandler for DockHandler {
         }
         let dip = Point::new(ctx.dpi.px_to_dip(pt.x), ctx.dpi.px_to_dip(pt.y));
         let m = self.model.borrow();
-        if let Some(key) = slot_at(&m.layout(), dip).and_then(|i| m.items.get(i)).map(|it| it.key.clone()) {
+        let layout = m.layout();
+        if launcher_at(&layout, dip) {
+            // The launcher button gets the bar's menu (Edit widgets, Settings, Quit Margin).
+            post(move || {
+                if let Some(host) = DOCK.with(|d| d.borrow().as_ref().map(|d| d.host)) {
+                    crate::edit_mode::show_bar_menu(host, screen_pt);
+                }
+            });
+            return;
+        }
+        if let Some(key) = slot_at(&layout, dip).and_then(|i| m.items.get(i)).map(|it| it.key.clone()) {
             post(move || show_menu(key, screen_pt));
+        }
+    }
+
+    fn on_middle_click(&mut self, hit: u32, _ctx: &mut WindowCtx<'_>) {
+        let key = hit
+            .checked_sub(HIT_ITEM_BASE)
+            .and_then(|i| self.model.borrow().items.get(i as usize).map(|it| it.key.clone()));
+        if let Some(key) = key {
+            post(move || new_window(&key));
         }
     }
 
@@ -916,11 +1072,17 @@ struct Dock {
     autohide: AutoHide,
     visible: bool,
     poll_ms: Option<u32>,
+    /// Location-change and show hooks on the taskbar's process (Explorer) and that process id.
+    taskbar_hooks: Vec<HWINEVENTHOOK>,
+    taskbar_pid: u32,
 }
 
 impl Drop for Dock {
     fn drop(&mut self) {
         unsafe {
+            for h in self.taskbar_hooks.drain(..) {
+                let _ = UnhookWinEvent(h);
+            }
             if IsWindow(self.host).as_bool() {
                 let _ = DeregisterShellHookWindow(self.host);
                 let _ = DestroyWindow(self.host);
@@ -976,6 +1138,7 @@ fn enable(cfg: DockConfig) {
         pinned: 0,
         active: None,
         hover: None,
+        launcher: cfg.show_launcher_button,
         shown: false,
         from: 1.0,
     }));
@@ -995,6 +1158,7 @@ fn enable(cfg: DockConfig) {
         }
     };
     let host = create_host().unwrap_or_default();
+    let hide_taskbar = hides_taskbar(&cfg);
     DOCK.with(|d| {
         *d.borrow_mut() = Some(Dock {
             window,
@@ -1005,16 +1169,21 @@ fn enable(cfg: DockConfig) {
             autohide: AutoHide::default(),
             visible: false,
             poll_ms: None,
+            taskbar_hooks: Vec::new(),
+            taskbar_pid: 0,
         })
     });
     ENABLED.store(true, Ordering::SeqCst);
     start_worker();
     request_refresh();
+    set_taskbar_suppressed(hide_taskbar);
     replace();
     logger::info("dock: enabled");
 }
 
 fn disable() {
+    // Before the hooks go away with the dock.
+    set_taskbar_suppressed(false);
     ENABLED.store(false, Ordering::SeqCst);
     *RESERVED.lock().unwrap_or_else(|p| p.into_inner()) = None;
     show_tooltip(None);
@@ -1046,16 +1215,24 @@ pub fn apply_config(payload: &ConfigPayload) {
         let Some(dock) = guard.as_mut() else {
             return (false, false);
         };
-        let moved = dock.cfg.monitor != cfg.monitor || dock.cfg.visibility != cfg.visibility;
+        let moved = dock.cfg.monitor != cfg.monitor
+            || dock.cfg.visibility != cfg.visibility
+            || dock.cfg.hide_windows_taskbar != cfg.hide_windows_taskbar
+            || dock.cfg.show_launcher_button != cfg.show_launcher_button;
         let pins_changed = dock.cfg.pinned != cfg.pinned;
+        {
+            let mut m = dock.model.borrow_mut();
+            m.theme = theme;
+            m.launcher = cfg.show_launcher_button;
+        }
         dock.cfg = cfg;
-        dock.model.borrow_mut().theme = theme;
         dock.window.request_redraw();
         (moved, pins_changed)
     });
     if pins_changed {
         request_refresh();
     }
+    set_taskbar_suppressed(payload.config.dock.hide_windows_taskbar);
     if moved {
         replace();
     }
@@ -1108,9 +1285,37 @@ fn set_items(items: Vec<DockItem>, pinned: usize) {
 /// Recomputes the monitor and size, moves the window, then re-evaluates visibility.
 fn replace() {
     let monitors: Vec<MonitorSlot> = monitor::enumerate_monitors().iter().map(MonitorSlot::from).collect();
+    let suppressed = TASKBAR_SUPPRESSED.load(Ordering::SeqCst);
+    if suppressed {
+        // Catches a taskbar Explorer re-created or showed while the show hook was not there yet.
+        hide_taskbars();
+    }
+    let (taskbars, tray_pid) = taskbar_rects();
+    // A hidden taskbar never pops up: the dock keeps its normal 8px above the bottom.
+    let taskbars = if suppressed { Vec::new() } else { taskbars };
     DOCK.with(|d| {
         let mut guard = d.borrow_mut();
         let dock = guard.as_mut()?;
+        if tray_pid != dock.taskbar_pid {
+            // First run or Explorer restarted: follow the taskbar's moves (auto-hide pop-up) and
+            // its show events (re-hide while suppressed).
+            unsafe {
+                for h in dock.taskbar_hooks.drain(..) {
+                    let _ = UnhookWinEvent(h);
+                }
+                if tray_pid != 0 {
+                    for ev in [EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW] {
+                        let h = SetWinEventHook(ev, ev, None, Some(taskbar_event_proc), tray_pid, 0, WINEVENT_OUTOFCONTEXT);
+                        if h.is_invalid() {
+                            logger::warn(format!("dock: taskbar hook {ev:#x} unavailable"));
+                        } else {
+                            dock.taskbar_hooks.push(h);
+                        }
+                    }
+                }
+            }
+            dock.taskbar_pid = tray_pid;
+        }
         let (count, pinned) = {
             let m = dock.model.borrow();
             (m.items.len(), m.pinned)
@@ -1122,7 +1327,8 @@ fn replace() {
         });
         // Too many apps for the monitor: keep pinned ones first and drop running ones at the end.
         if let Some(w) = mon_w {
-            let fit = fit_count(w);
+            let launcher = dock.model.borrow().launcher;
+            let fit = fit_count(w).saturating_sub(launcher as usize);
             let mut m = dock.model.borrow_mut();
             if count > fit {
                 m.items.truncate(fit);
@@ -1130,7 +1336,7 @@ fn replace() {
             }
         }
         let size = dock.model.borrow().size();
-        let placement = place(&monitors, which, size.width);
+        let placement = place(&monitors, which, size.width, &taskbars);
         *RESERVED.lock().unwrap_or_else(|p| p.into_inner()) = placement.as_ref().map(|p| p.monitor_name.clone());
         if let Some(p) = &placement {
             dock.window.sync_bounds_dip(POINT { x: p.window.left, y: p.window.top }, size, p.dpi, true);
@@ -1166,7 +1372,7 @@ fn evaluate() {
                 m.active = active;
                 dock.window.request_redraw();
             }
-            m.items.is_empty()
+            m.items.is_empty() && !m.launcher
         };
         let sample = Sample {
             mode: dock.cfg.visibility,
@@ -1376,6 +1582,13 @@ fn activate(key: &str) {
             }
         }
         ClickAction::Nothing => request_refresh(),
+    }
+}
+
+/// Middle click: a new instance or window, like the menu's New window.
+fn new_window(key: &str) {
+    if let Some(entry) = item_by_key(key).and_then(|(item, _)| item.entry) {
+        launch_entry(entry);
     }
 }
 
@@ -1630,6 +1843,110 @@ fn create_host() -> Option<HWND> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Windows taskbar: avoidance and suppression (`[dock] hide_windows_taskbar`)
+// ---------------------------------------------------------------------------
+
+/// Margin has hidden the taskbar. The show hook re-hides only while this is set, and every
+/// restore path clears it first, so the hook never fights a restore.
+static TASKBAR_SUPPRESSED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the taskbar is hidden for this config: only while the dock itself is on.
+pub fn hides_taskbar(cfg: &DockConfig) -> bool {
+    cfg.enabled && cfg.hide_windows_taskbar
+}
+
+/// The primary taskbar, then every secondary one. Any thread; sends no messages.
+fn for_each_taskbar(mut f: impl FnMut(HWND)) {
+    unsafe {
+        if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+            f(tray);
+        }
+        let mut prev = HWND::default();
+        while let Ok(h) = FindWindowExW(HWND::default(), prev, w!("Shell_SecondaryTrayWnd"), PCWSTR::null()) {
+            if h.0.is_null() {
+                break;
+            }
+            f(h);
+            prev = h;
+        }
+    }
+}
+
+/// Screen rects of the visible taskbars (primary and secondary) and the taskbar's process id.
+fn taskbar_rects() -> (Vec<RECT>, u32) {
+    let mut rects = Vec::new();
+    let mut pid = 0;
+    for_each_taskbar(|h| unsafe {
+        if pid == 0 {
+            GetWindowThreadProcessId(h, Some(&mut pid));
+        }
+        let mut r = RECT::default();
+        if IsWindowVisible(h).as_bool() && GetWindowRect(h, &mut r).is_ok() {
+            rects.push(r);
+        }
+    });
+    (rects, pid)
+}
+
+/// Async so a hung Explorer can never block Margin's main thread.
+fn hide_taskbars() {
+    for_each_taskbar(|h| unsafe {
+        if IsWindowVisible(h).as_bool() {
+            let _ = ShowWindowAsync(h, SW_HIDE);
+        }
+    });
+}
+
+/// Main thread. Records the state in margin-guard's file BEFORE hiding, so a crash at any
+/// point after still gets the taskbar back.
+fn set_taskbar_suppressed(on: bool) {
+    if on {
+        if !TASKBAR_SUPPRESSED.load(Ordering::SeqCst) {
+            crate::guard::set_taskbar_hidden(true);
+            TASKBAR_SUPPRESSED.store(true, Ordering::SeqCst);
+            logger::info("dock: hiding the Windows taskbar");
+        }
+        hide_taskbars();
+    } else if restore_windows_taskbar() {
+        crate::guard::set_taskbar_hidden(false);
+    }
+}
+
+/// Shows every taskbar again if Margin hid it; true when it did. Safe on any thread and in the
+/// panic hook, Ctrl+C handler and session end: atomics, `FindWindow` and `ShowWindowAsync` only,
+/// no locks and no main thread.
+pub fn restore_windows_taskbar() -> bool {
+    if !TASKBAR_SUPPRESSED.swap(false, Ordering::SeqCst) {
+        return false;
+    }
+    for_each_taskbar(|h| unsafe {
+        let _ = ShowWindowAsync(h, SW_SHOW);
+    });
+    logger::info("dock: Windows taskbar shown again");
+    true
+}
+
+/// Explorer moved or showed one of its windows. A taskbar shown while suppressed is hidden
+/// again at once; a taskbar move (auto-hide pop-up or slide-away) re-places the dock
+/// (coalesced like a display change).
+unsafe extern "system" fn taskbar_event_proc(_hook: HWINEVENTHOOK, event: u32, hwnd: HWND, id_object: i32, id_child: i32, _thread: u32, _time: u32) {
+    if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 || hwnd.0.is_null() {
+        return;
+    }
+    let mut buf = [0u16; 32];
+    let n = GetClassNameW(hwnd, &mut buf).max(0) as usize;
+    if !matches!(String::from_utf16_lossy(&buf[..n]).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+        return;
+    }
+    let suppressed = TASKBAR_SUPPRESSED.load(Ordering::SeqCst);
+    if suppressed && event == EVENT_OBJECT_SHOW {
+        let _ = ShowWindowAsync(hwnd, SW_HIDE);
+    } else if !suppressed && event == EVENT_OBJECT_LOCATIONCHANGE {
+        on_display_changed();
+    }
+}
+
 const HSHELL_WINDOWCREATED: usize = 1;
 const HSHELL_WINDOWDESTROYED: usize = 2;
 const HSHELL_WINDOWREPLACED: usize = 13;
@@ -1701,17 +2018,18 @@ mod tests {
     #[test]
     fn placement_sits_8px_above_the_work_area_and_detects_the_shared_edge() {
         let m = stacked();
-        let p = place(&m, DockMonitor::Primary, 300.0).unwrap();
+        let p = place(&m, DockMonitor::Primary, 300.0, &[]).unwrap();
         assert_eq!(p.monitor_name, "DISPLAY1");
         assert_eq!(p.window, r(810, 1032 - 60, 1110, 1032));
         assert_eq!(p.pill, r(810, 972, 1110, 1024));
         assert_eq!(p.window.bottom - p.pill.bottom, 8);
         assert!(p.needs_dwell, "DISPLAY2 starts at the primary's bottom edge");
-        assert_eq!(p.strip, r(810, 1072, 1110, 1080));
+        assert_eq!(p.strip, r(720, 1072, 1200, 1080), "480px wide, centred on the dock");
+        assert!(contains(p.hot, POINT { x: 720, y: 1079 }) && contains(p.hot, POINT { x: 1199, y: 1079 }));
         assert!(contains(p.hot, POINT { x: 900, y: 1079 }) && contains(p.hot, POINT { x: 900, y: 970 }));
 
         // The bottom monitor at 125%: 52px -> 65px, no monitor below, a 2px (3px) edge strip.
-        let b = place(&m, DockMonitor::BottomMost, 300.0).unwrap();
+        let b = place(&m, DockMonitor::BottomMost, 300.0, &[]).unwrap();
         assert_eq!(b.dpi, 120);
         assert_eq!(b.window.bottom, 2520);
         assert_eq!(b.pill.bottom - b.pill.top, 65);
@@ -1719,14 +2037,64 @@ mod tests {
         assert_eq!(b.window.left, -320 + (2560 - 375) / 2);
         assert!(!b.needs_dwell);
         assert_eq!(b.strip.bottom - b.strip.top, 3);
+        assert_eq!(b.strip.right - b.strip.left, 600, "480 DIP at 125%");
+        // A dock wider than 480 DIP: the strip spans the dock.
+        let wide = place(&m, DockMonitor::Primary, 700.0, &[]).unwrap();
+        assert_eq!((wide.strip.left, wide.strip.right), (wide.pill.left, wide.pill.right));
+        // Clamped to a narrow monitor.
+        let narrow = vec![mon("N", r(0, 0, 400, 800), 0, 96, true)];
+        let n = place(&narrow, DockMonitor::Primary, 100.0, &[]).unwrap();
+        assert_eq!((n.strip.left, n.strip.right), (0, 400));
 
         // A monitor below that does not reach under the dock's span needs no dwell.
         let offset = vec![m[0].clone(), mon("DISPLAY2", r(1500, 1080, 3420, 2160), 0, 96, false)];
-        assert!(!place(&offset, DockMonitor::Primary, 300.0).unwrap().needs_dwell);
+        assert!(!place(&offset, DockMonitor::Primary, 300.0, &[]).unwrap().needs_dwell);
         // A monitor to the right sharing no bottom edge.
         let side = vec![m[0].clone(), mon("R", r(1920, 0, 3840, 1080), 0, 96, false)];
-        assert!(!place(&side, DockMonitor::Primary, 300.0).unwrap().needs_dwell);
+        assert!(!place(&side, DockMonitor::Primary, 300.0, &[]).unwrap().needs_dwell);
         assert!(rects_overlap(r(0, 0, 10, 10), r(9, 9, 20, 20)) && !rects_overlap(r(0, 0, 10, 10), r(10, 0, 20, 10)));
+    }
+
+    #[test]
+    fn an_auto_hide_taskbar_raises_the_dock_only_while_it_is_up() {
+        // Auto-hide: the work area reaches the bottom; a monitor below shares the edge.
+        let m = vec![mon("DISPLAY1", r(0, 0, 1920, 1080), 0, 96, true), mon("DISPLAY2", r(0, 1080, 1536, 1944), 0, 96, false)];
+        let base = place(&m, DockMonitor::Primary, 300.0, &[]).unwrap();
+        assert_eq!(base.pill.bottom, 1072);
+        // Hidden: a 2px sliver (reaching into the monitor below), and the secondary one hidden too.
+        let hidden = [r(0, 1078, 1920, 1126), r(0, 1942, 1536, 1990)];
+        assert_eq!(place(&m, DockMonitor::Primary, 300.0, &hidden).unwrap(), base);
+        // Popped up: the pill sits 8px above the taskbar's top; strip and hot area stay at the edge.
+        let up = place(&m, DockMonitor::Primary, 300.0, &[r(0, 1032, 1920, 1080)]).unwrap();
+        assert_eq!(up.pill.bottom, 1032 - 8);
+        assert_eq!(up.window.bottom, 1032, "the slide-out is clipped at the taskbar, never below");
+        assert_eq!(up.strip, base.strip);
+        assert!(contains(up.hot, POINT { x: 960, y: 1079 }) && contains(up.hot, POINT { x: 960, y: 1050 }) && contains(up.hot, POINT { x: 960, y: up.pill.top }));
+        // Half way through its slide.
+        assert_eq!(place(&m, DockMonitor::Primary, 300.0, &[r(0, 1060, 1920, 1108)]).unwrap().pill.bottom, 1052);
+        // The secondary taskbar popping up only moves a dock on that monitor.
+        let tb2 = [r(0, 1896, 1536, 1944)];
+        assert_eq!(place(&m, DockMonitor::Primary, 300.0, &tb2).unwrap(), base);
+        assert_eq!(place(&m, DockMonitor::BottomMost, 300.0, &tb2).unwrap().pill.bottom, 1896 - 8);
+        // A normal taskbar is already outside the work area: nothing changes.
+        let normal = stacked();
+        let p = place(&normal, DockMonitor::Primary, 300.0, &[r(0, 1032, 1920, 1080)]).unwrap();
+        assert_eq!(p, place(&normal, DockMonitor::Primary, 300.0, &[]).unwrap());
+        // Taskbars at the top or the side are ignored.
+        assert_eq!(place(&m, DockMonitor::Primary, 300.0, &[r(0, 0, 1920, 48), r(0, 0, 48, 1080)]).unwrap(), base);
+    }
+
+    #[test]
+    fn the_taskbar_is_hidden_only_while_the_dock_runs_with_the_option_on() {
+        let mut c = DockConfig::default();
+        assert!(hides_taskbar(&c), "on by default");
+        c.hide_windows_taskbar = false;
+        assert!(!hides_taskbar(&c));
+        c.hide_windows_taskbar = true;
+        c.enabled = false;
+        assert!(!hides_taskbar(&c), "dock off: taskbar shown");
+        // Nothing was hidden: restoring is a no-op (and touches no window).
+        assert!(!restore_windows_taskbar());
     }
 
     fn sample(mode: DockVisibility, p: &Placement) -> Sample {
@@ -1735,7 +2103,7 @@ mod tests {
 
     #[test]
     fn modes_follow_overlap_and_fullscreen_per_monitor() {
-        let p = place(&stacked(), DockMonitor::Primary, 300.0).unwrap();
+        let p = place(&stacked(), DockMonitor::Primary, 300.0, &[]).unwrap();
         let t = Instant::now();
         let mut a = AutoHide::default();
         let mut s = sample(DockVisibility::AlwaysShow, &p);
@@ -1769,7 +2137,7 @@ mod tests {
     #[test]
     fn edge_reveal_is_instant_on_a_free_edge_and_holds_while_the_pointer_is_on_the_dock() {
         let m = vec![mon("DISPLAY1", r(0, 0, 1920, 1080), 48, 96, true)];
-        let p = place(&m, DockMonitor::Primary, 300.0).unwrap();
+        let p = place(&m, DockMonitor::Primary, 300.0, &[]).unwrap();
         assert!(!p.needs_dwell);
         let t = Instant::now();
         let mut a = AutoHide::default();
@@ -1802,7 +2170,7 @@ mod tests {
 
     #[test]
     fn stacked_shared_edge_needs_a_150ms_dwell() {
-        let p = place(&stacked(), DockMonitor::Primary, 300.0).unwrap();
+        let p = place(&stacked(), DockMonitor::Primary, 300.0, &[]).unwrap();
         assert!(p.needs_dwell);
         let t0 = Instant::now();
         let ms = |n: u64| t0 + Duration::from_millis(n);
@@ -1833,21 +2201,34 @@ mod tests {
 
     #[test]
     fn layout_matches_the_design_metrics() {
-        assert_eq!(layout_dock(0, 0).width, 0.0);
-        let one = layout_dock(1, 0);
+        assert_eq!(layout_dock(false, 0, 0).width, 0.0);
+        let one = layout_dock(false, 1, 0);
         assert_eq!(one.width, 52.0, "a single icon makes a 52x52 pill");
         assert_eq!(one.slots[0], Rect::new(10.0, 10.0, 32.0, 32.0));
-        let l = layout_dock(2, 3);
+        let l = layout_dock(false, 2, 3);
         assert_eq!(l.slots.len(), 5);
         assert_eq!(l.slots[1].x - l.slots[0].right(), 6.0, "6px apart");
-        let d = l.divider_x.unwrap();
+        assert_eq!(l.dividers.len(), 1);
+        let d = l.dividers[0];
         assert_eq!(d, l.slots[1].right() + 6.0);
         assert_eq!(l.slots[2].x, d + 1.0 + 6.0);
         assert_eq!(l.width, l.slots[4].right() + 10.0);
-        assert!(layout_dock(0, 3).divider_x.is_none() && layout_dock(3, 0).divider_x.is_none());
+        assert!(layout_dock(false, 0, 3).dividers.is_empty() && layout_dock(false, 3, 0).dividers.is_empty());
         assert_eq!(fit_count(1920.0), 24);
         assert_eq!(fit_count(400.0), 9);
-        assert!(layout_dock(fit_count(400.0) - 1, 1).width <= 400.0 - 2.0 * SIDE_MARGIN_DIP + 0.01);
+        assert!(layout_dock(false, fit_count(400.0) - 1, 1).width <= 400.0 - 2.0 * SIDE_MARGIN_DIP + 0.01);
+
+        // The launcher button leads, then the same 1px divider before the apps.
+        let only = layout_dock(true, 0, 0);
+        assert_eq!((only.width, only.launcher), (52.0, Some(Rect::new(10.0, 10.0, 32.0, 32.0))), "alone, no divider");
+        assert!(only.dividers.is_empty());
+        let lb = layout_dock(true, 2, 3);
+        assert_eq!(lb.dividers, vec![10.0 + 32.0 + 6.0, lb.slots[1].right() + 6.0]);
+        assert_eq!(lb.slots[0].x, lb.dividers[0] + 1.0 + 6.0);
+        assert_eq!(lb.width, l.width + 32.0 + 6.0 + 1.0 + 6.0, "one icon and one divider wider");
+        assert!(launcher_at(&lb, Point::new(20.0, 20.0)) && slot_at(&lb, Point::new(20.0, 20.0)).is_none());
+        assert_eq!(slot_at(&lb, Point::new(lb.slots[0].x + 1.0, 20.0)), Some(0), "items keep their indices");
+        assert!(!launcher_at(&l, Point::new(20.0, 20.0)));
         assert_eq!(slide_offset(1.0, true, 0.0), 1.0);
         assert_eq!(slide_offset(1.0, true, 1.0), 0.0);
         assert!((slide_offset(0.4, false, 0.5) - 0.7).abs() < 1e-6);
@@ -1866,15 +2247,52 @@ mod tests {
         let index: Vec<Arc<Entry>> = ["Alpha", "Beta", "Gamma", "Tiếng Việt"].iter().map(|n| entry(n)).collect();
         let mut h = History::empty();
         let names = |v: Vec<Arc<Entry>>| v.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
-        assert!(pinned_entries(&index, None, &h).is_empty(), "no history: nothing pinned");
+        assert!(pinned_entries(&index, None, &h, None).is_empty(), "no history: nothing pinned");
         for _ in 0..3 {
             h.record(&index[2].id, 10).unwrap();
         }
         h.record(&index[0].id, 20).unwrap();
-        assert_eq!(names(pinned_entries(&index, None, &h)), ["Gamma", "Alpha"]);
+        assert_eq!(names(pinned_entries(&index, None, &h, None)), ["Gamma", "Alpha"]);
         let cfg = vec!["tieng viet".to_string(), "BETA".to_string(), "Missing".to_string(), "beta".to_string()];
-        assert_eq!(names(pinned_entries(&index, Some(&cfg), &h)), ["Tiếng Việt", "Beta"]);
-        assert!(pinned_entries(&index, Some(&[]), &h).is_empty(), "an empty list pins nothing");
+        assert_eq!(names(pinned_entries(&index, Some(&cfg), &h, None)), ["Tiếng Việt", "Beta"]);
+        assert!(pinned_entries(&index, Some(&[]), &h, None).is_empty(), "an empty list pins nothing");
+    }
+
+    #[test]
+    fn few_launches_are_topped_up_with_one_common_app_per_category() {
+        let shortcut = |n: &str| Arc::new(Entry::new(n, Target::Shortcut(format!(r"C:\sm\{n}.lnk").into())));
+        let index: Vec<Arc<Entry>> = vec![
+            shortcut("Brave"),
+            shortcut("Discord"),
+            shortcut("File Explorer"),
+            shortcut("Google Chrome"),
+            shortcut("Microsoft Edge"),
+            entry("Notepad"),
+            entry("Terminal"),
+            shortcut("Visual Studio Code"),
+            shortcut("Windows PowerShell"),
+        ];
+        let names = |v: Vec<Arc<Entry>>| v.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        let mut h = History::empty();
+        assert_eq!(
+            names(pinned_entries(&index, None, &h, None)),
+            ["File Explorer", "Google Chrome", "Terminal", "Visual Studio Code"],
+            "no history: one per category"
+        );
+        assert_eq!(names(pinned_entries(&index, None, &h, Some("Brave")))[1], "Brave", "the default browser first");
+        // History first; a launched browser fills the browser category; no duplicates.
+        h.record(&index[1].id, 10).unwrap();
+        h.record(&index[4].id, 20).unwrap();
+        h.record(&index[2].id, 30).unwrap();
+        assert_eq!(
+            names(pinned_entries(&index, None, &h, Some("Brave"))),
+            ["File Explorer", "Microsoft Edge", "Discord", "Terminal", "Visual Studio Code"]
+        );
+        // Four or more launched apps: history only.
+        h.record(&index[5].id, 40).unwrap();
+        assert_eq!(pinned_entries(&index, None, &h, None).len(), 4);
+        // An explicit list is used as is.
+        assert!(pinned_entries(&index, Some(&[]), &h, None).is_empty());
     }
 
     #[test]
@@ -1939,7 +2357,7 @@ mod tests {
 
     #[test]
     fn indicators_and_slot_lookup() {
-        let l = layout_dock(1, 1);
+        let l = layout_dock(false, 1, 1);
         let s = l.slots[0];
         assert!(indicator_dots(s, 0).is_empty(), "not running: no dot");
         let one = indicator_dots(s, 1);

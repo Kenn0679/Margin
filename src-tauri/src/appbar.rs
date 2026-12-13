@@ -2565,6 +2565,7 @@ pub fn check_foreground() {
 
 fn install_ctrl_c_handler() {
     unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> BOOL {
+        crate::dock::restore_windows_taskbar();
         logger::info("Console control event received; removing AppBars");
         unregister_all();
         BOOL(0)
@@ -2628,6 +2629,8 @@ fn handle_taskbar_created() {
 
     check_foreground();
     crate::widgets::on_shell_restarted();
+    // The dock re-hooks the new taskbar process.
+    crate::dock::on_display_changed();
 }
 
 fn handle_workarea_change() {

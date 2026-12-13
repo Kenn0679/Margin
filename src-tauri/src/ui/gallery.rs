@@ -1162,13 +1162,13 @@ fn draw_widgets_states_gallery(
     filename: &str,
 ) -> Result<PathBuf> {
     let sheet_w = 1068.0;
-    let sheet_h = 1074.0;
+    let sheet_h = 1120.0;
     let out_path = gallery_dir().join(filename);
 
-    let dark_glass = Theme::new(ColorMode::Dark, Material::Glass, 38);
-    let light_glass = Theme::new(ColorMode::Light, Material::Glass, 38);
-    let dark_solid = Theme::new(ColorMode::Dark, Material::Solid, 38);
-    let light_solid = Theme::new(ColorMode::Light, Material::Solid, 38);
+    let dark_glass = Theme::new(ColorMode::Dark, Material::Glass, 38).warm();
+    let light_glass = Theme::new(ColorMode::Light, Material::Glass, 38).warm();
+    let dark_solid = Theme::new(ColorMode::Dark, Material::Solid, 38).warm();
+    let light_solid = Theme::new(ColorMode::Light, Material::Solid, 38).warm();
 
     let gib: u64 = 1024 * 1024 * 1024;
     let sys_active = SystemStatsPayload {
@@ -1409,7 +1409,7 @@ fn draw_widgets_states_gallery(
             )?;
 
             // --- Column 0: DARK · GLASS ---
-            p.fill_rounded_rect(Rect::new(16.0, 38.0, 336.0, 1020.0), 12.0, dark_bg)?;
+            p.fill_rounded_rect(Rect::new(16.0, 38.0, 336.0, 1066.0), 12.0, dark_bg)?;
             p.draw_text("DARK · GLASS", Rect::new(24.0, 46.0, 320.0, 16.0), label_style, dark_label, TextOptions::default())?;
             let mut y = 68.0;
             y += paint_clock_card(p, &dark_glass, Point::new(24.0, y), "14:28", "Friday, 11 December")?.height + 14.0;
@@ -1421,7 +1421,7 @@ fn draw_widgets_states_gallery(
             paint_weather_card(p, &dark_glass, Point::new(24.0, y), &wx_no_city)?;
 
             // --- Column 1: LIGHT · GLASS ---
-            p.fill_rounded_rect(Rect::new(366.0, 38.0, 336.0, 1020.0), 12.0, light_bg)?;
+            p.fill_rounded_rect(Rect::new(366.0, 38.0, 336.0, 1066.0), 12.0, light_bg)?;
             p.draw_text("LIGHT · GLASS", Rect::new(374.0, 46.0, 320.0, 16.0), label_style, light_label, TextOptions::default())?;
             let mut y = 68.0;
             y += paint_clock_card(p, &light_glass, Point::new(374.0, y), "00:05", "Wednesday, 30 September")?.height + 14.0;
@@ -1495,10 +1495,10 @@ fn draw_widgets2_states_gallery(
     let out_path = gallery_dir().join(filename);
     let cover = sample_cover_art();
 
-    let dark_glass = Theme::new(ColorMode::Dark, Material::Glass, 38);
-    let light_glass = Theme::new(ColorMode::Light, Material::Glass, 38);
-    let dark_solid = Theme::new(ColorMode::Dark, Material::Solid, 38);
-    let light_solid = Theme::new(ColorMode::Light, Material::Solid, 38);
+    let dark_glass = Theme::new(ColorMode::Dark, Material::Glass, 38).warm();
+    let light_glass = Theme::new(ColorMode::Light, Material::Glass, 38).warm();
+    let dark_solid = Theme::new(ColorMode::Dark, Material::Solid, 38).warm();
+    let light_solid = Theme::new(ColorMode::Light, Material::Solid, 38).warm();
 
     // Now Playing states
     let np_playing = MediaPayload {
@@ -1755,8 +1755,8 @@ fn draw_notes_states_gallery(
     filename: &str,
 ) -> Result<PathBuf> {
     let out_path = gallery_dir().join(filename);
-    let dark_glass = Theme::new(ColorMode::Dark, Material::Glass, 38);
-    let light_solid = Theme::new(ColorMode::Light, Material::Solid, 38);
+    let dark_glass = Theme::new(ColorMode::Dark, Material::Glass, 38).warm();
+    let light_solid = Theme::new(ColorMode::Light, Material::Solid, 38).warm();
 
     let empty = gallery_notes(&[], true, MAX_NOTES_ITEMS);
     let few = gallery_notes(
@@ -1864,7 +1864,7 @@ fn draw_edit_mode_gallery(
 ) -> Result<PathBuf> {
     use crate::ui::widgets::{clock_card_height, paint_edit_overlay};
     let out_path = gallery_dir().join(filename);
-    let theme = Theme::new(ColorMode::Dark, Material::Glass, 38);
+    let theme = Theme::new(ColorMode::Dark, Material::Glass, 38).warm();
     let notes = gallery_notes(
         &[
             ("Đặt vé tàu Hà Nội – Huế", true),
@@ -1990,7 +1990,7 @@ fn draw_zen_rail_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
     let dark = Theme::new(ColorMode::Dark, Material::Glass, 38);
     let light = Theme::new(ColorMode::Light, Material::Solid, 38);
     let sheet_w = 880.0;
-    let sheet_h = 620.0;
+    let sheet_h = 636.0;
 
     DibSurface::render_to_png(gfx.clone(), sheet_w, sheet_h, dpi, rgb(0x2A, 0x2C, 0x30), &out_path, |p| {
         let label_style = dark.text.widget_mono_detail;
@@ -2024,7 +2024,7 @@ fn draw_zen_rail_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
         for (x, edge, theme) in [(16.0f32, BarEdge::Left, &dark), (70.0, BarEdge::Right, &light)] {
             p.with_offset_scale(Point::new(x, 418.0), 1.0, |bp| {
                 paint_bar_scene_with_chips(
-                    bp, theme, &cfg, edge, Size::new(38.0, 190.0), "14:28", None, false, &laptop_chips[..2], None,
+                    bp, theme, &cfg, edge, Size::new(38.0, 202.0), "14:28", None, false, &laptop_chips[..2], None,
                 )
                 .map(|_| ())
             })?;
@@ -2039,65 +2039,78 @@ fn draw_zen_rail_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
 }
 
 fn draw_settings_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
-    use crate::config::LayoutMode;
     use crate::settings::{
-        controls, ctl_state, edit_rect, kind, layout_settings, paint_backdrop, paint_control,
-        settings_theme, text_value, Ctl, Kind,
+        edit_rect, kind, layout_settings, page_control_state, paint_backdrop, paint_control,
+        settings_theme, text_value, Ctl, Kind, Page, HEIGHT, MIN_WIDTH, WIDTH,
     };
     let out_path = gallery_dir().join(filename);
-    let layout = layout_settings();
-    let mut zen = MarginConfig::default();
-    zen.widgets.layout_mode = LayoutMode::ZenRail;
-    zen.widgets.weather.city = Some("Hà Nội".into());
-    zen.widgets.rail.batteries = false;
+    let mut dark = MarginConfig::default();
+    dark.widgets.layout_mode = crate::config::LayoutMode::ZenRail;
+    dark.widgets.rail.batteries = false;
     let mut light = MarginConfig::default();
     light.appearance.mode = ColorMode::Light;
-    light.bar.edge = BarEdge::Bottom;
+    light.widgets.weather.city = Some("Ho Chi Minh City".into());
     light.general.autostart = true;
-    let top = 36.0;
-    let sheet_w = 16.0 + 480.0 + 16.0 + 480.0 + 16.0;
-    let sheet_h = ((top + layout.height + 16.0) / 4.0).ceil() * 4.0;
-
-    DibSurface::render_to_png(gfx.clone(), sheet_w, sheet_h, dpi, rgb(0x2A, 0x2C, 0x30), &out_path, |p| {
-        let label = rgb(0xD4, 0xD4, 0xCE);
-        let mono = Theme::new(ColorMode::Dark, Material::Solid, 38).text.widget_mono_detail;
-        p.draw_text(
-            &format!("SETTINGS · {}% ({dpi} DPI) · DARK ZEN RAIL, FOCUS ON WEATHER CHIP · LIGHT CANVAS, CITY FIELD FOCUSED", dpi * 100 / 96),
-            Rect::new(16.0, 12.0, sheet_w - 32.0, 16.0),
-            mono,
-            label,
-            TextOptions::default(),
-        )?;
-        let windows = [
-            (16.0f32, &zen, Some(Ctl::Rail("weather")), None::<Ctl>, "Changes are saved to config.toml right away."),
-            (512.0, &light, None, Some(Ctl::City), "Use a modifier and a key, such as Alt+E (Space works for the launcher)"),
-        ];
-        for (x, cfg, focus, field, status) in windows {
-            let theme = settings_theme(cfg);
-            p.with_offset_scale(Point::new(x, top), 1.0, |wp| {
-                wp.fill_rect(Rect::from_size(480.0, layout.height), theme.palette.solid)?;
-                paint_backdrop(wp, &theme, &layout, status, field)?;
-                for (ctl, _) in controls() {
-                    let r = layout.rect_of(*ctl).expect("laid out");
-                    if kind(*ctl) == Kind::Text {
-                        // The live window shows a Win32 EDIT here (Segoe UI); the sheet draws its text.
-                        wp.draw_text(
-                            &text_value(*ctl, cfg),
-                            edit_rect(r),
-                            crate::ui::tokens::TypeStyle::inter(crate::ui::tokens::FontWeight::Regular, 13.0, 1.3),
-                            theme.palette.ink,
-                            TextOptions { valign: VertAlign::Center, ..TextOptions::single_line() },
-                        )?;
-                        continue;
+    let sheet_w = WIDTH * 2.0 + 48.0;
+    let sheet_h = HEIGHT * 2.0 + 48.0;
+    DibSurface::render_to_png(
+        gfx.clone(),
+        sheet_w,
+        sheet_h,
+        dpi,
+        rgb(57, 49, 40),
+        &out_path,
+        |p| {
+            for (i, page) in Page::ALL.into_iter().enumerate() {
+                let cfg = if page == Page::Shortcuts {
+                    &light
+                } else {
+                    &dark
+                };
+                let theme = settings_theme(cfg);
+                let width = if page == Page::Appearance {
+                    MIN_WIDTH
+                } else {
+                    WIDTH
+                };
+                let layout = layout_settings(page, width, HEIGHT);
+                let x = 16.0 + (i % 2) as f32 * (WIDTH + 16.0);
+                let y = 16.0 + (i / 2) as f32 * (HEIGHT + 16.0);
+                let field = (page == Page::Shortcuts).then_some(Ctl::City);
+                p.with_offset_scale(Point::new(x, y), 1.0, |wp| {
+                    wp.fill_rect(layout.size, theme.palette.solid)?;
+                    paint_backdrop(wp, &theme, &layout, "", field)?;
+                    for &(ctl, r) in &layout.controls {
+                        if kind(ctl) == Kind::Text {
+                            wp.draw_text(
+                                &text_value(ctl, cfg),
+                                edit_rect(r),
+                                theme.text.widget_body,
+                                theme.palette.ink,
+                                TextOptions {
+                                    valign: VertAlign::Center,
+                                    ..TextOptions::single_line()
+                                },
+                            )?;
+                        } else {
+                            let st = page_control_state(ctl, cfg, false, page);
+                            paint_control(
+                                wp,
+                                &theme,
+                                ctl,
+                                r,
+                                st,
+                                ctl == Ctl::Rail("weather"),
+                                false,
+                            )?;
+                        }
                     }
-                    let st = ctl_state(*ctl, cfg, false);
-                    paint_control(wp, &theme, *ctl, r, st, focus == Some(*ctl), false)?;
-                }
-                Ok(())
-            })?;
-        }
-        Ok(())
-    })?;
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        },
+    )?;
     Ok(out_path)
 }
 
@@ -2220,9 +2233,9 @@ fn draw_dock_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> R
         for (i, (theme, views, pinned, hover, title)) in rows.iter().enumerate() {
             let y = 44.0 + row_h * i as f32;
             heading(p, title, 16.0, y)?;
-            let w = layout_dock(*pinned, views.len() - pinned).width;
+            let w = layout_dock(true, *pinned, views.len() - pinned).width;
             p.with_offset_scale(Point::new(((sheet_w - w) / 2.0).round(), y + 18.0), 1.0, |p| {
-                paint_dock(p, theme, views, *pinned, *hover, true)
+                paint_dock(p, theme, true, views, *pinned, *hover, true)
             })?;
         }
         Ok(())
@@ -2291,18 +2304,18 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         (&bar_125, 1100u32, 775u32),
         (&island_100, 880u32, 820u32),
         (&island_125, 1100u32, 1025u32),
-        (&widgets_100, 1068u32, 1074u32),
-        (&widgets_125, 1335u32, 1343u32),
+        (&widgets_100, 1068u32, 1120u32),
+        (&widgets_125, 1335u32, 1400u32),
         (&widgets2_100, 736u32, 872u32),
         (&widgets2_125, 920u32, 1090u32),
         (&notes_100, 736u32, notes_sheet_h),
         (&notes_125, 920u32, notes_sheet_h * 5 / 4),
         (&edit_100, 800u32, edit_sheet_h),
         (&edit_125, 1000u32, edit_sheet_h * 5 / 4),
-        (&zen_100, 880u32, 620u32),
-        (&zen_125, 1100u32, 775u32),
-        (&settings_100, 1008u32, settings_sheet_h),
-        (&settings_125, 1260u32, settings_sheet_h * 5 / 4),
+        (&zen_100, 880u32, 636u32),
+        (&zen_125, 1100u32, 795u32),
+        (&settings_100, 1320u32, settings_sheet_h),
+        (&settings_125, 1650u32, settings_sheet_h * 5 / 4),
         (&launcher_100, 1136u32, 684u32),
         (&launcher_125, 1420u32, 855u32),
         (&dock_100, 640u32, 524u32),

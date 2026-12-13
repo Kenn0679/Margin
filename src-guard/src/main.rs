@@ -23,8 +23,8 @@ use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABM_GETSTATE, ABM_GETTASKBARPOS, ABM_REMOVE, ABS_AUTOHIDE, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetWindowRect, IsWindowVisible, SendMessageTimeoutW, HWND_BROADCAST,
-    MONITORINFOF_PRIMARY, SMTO_ABORTIFHUNG, SPI_SETWORKAREA, WM_SETTINGCHANGE,
+    FindWindowExW, FindWindowW, GetWindowRect, IsWindowVisible, SendMessageTimeoutW, ShowWindowAsync,
+    HWND_BROADCAST, MONITORINFOF_PRIMARY, SMTO_ABORTIFHUNG, SPI_SETWORKAREA, SW_SHOW, WM_SETTINGCHANGE,
 };
 
 struct GuardLogger {
@@ -102,6 +102,34 @@ fn parse_hwnd_lines(content: &str) -> Vec<usize> {
         }
     }
     out
+}
+
+/// margin-core writes this line while it has hidden the Windows taskbar.
+const TASKBAR_HIDDEN_LINE: &str = "taskbar=hidden";
+
+fn parse_taskbar_hidden(content: &str) -> bool {
+    content.lines().any(|l| l.trim() == TASKBAR_HIDDEN_LINE)
+}
+
+/// Shows the primary and every secondary taskbar again (async: a hung Explorer cannot block us).
+fn show_taskbars(log: &mut GuardLogger) {
+    let mut shown = 0;
+    unsafe {
+        if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+            let _ = ShowWindowAsync(tray, SW_SHOW);
+            shown += 1;
+        }
+        let mut prev = HWND::default();
+        while let Ok(h) = FindWindowExW(HWND::default(), prev, w!("Shell_SecondaryTrayWnd"), PCWSTR::null()) {
+            if h.0.is_null() {
+                break;
+            }
+            let _ = ShowWindowAsync(h, SW_SHOW);
+            shown += 1;
+            prev = h;
+        }
+    }
+    log.info(format!("taskbar was hidden by margin-core; showed {shown} taskbar window(s)"));
 }
 
 fn parse_args_from<I>(mut iter: I) -> Result<Args, String>
@@ -297,11 +325,14 @@ fn has_stale_reservation(wa: RECT, expected: RECT) -> bool {
         || wa.bottom < expected.bottom
 }
 
-fn collect_all_target_hwnds(args: &Args, log: &mut GuardLogger) -> Vec<usize> {
+/// Bar HWNDs to release, and whether the taskbar must be shown again.
+fn collect_all_target_hwnds(args: &Args, log: &mut GuardLogger) -> (Vec<usize>, bool) {
     let mut all = args.hwnds.clone();
+    let mut taskbar_hidden = false;
     if let Some(ref path) = args.state_file {
         match fs::read_to_string(path) {
             Ok(content) => {
+                taskbar_hidden = parse_taskbar_hidden(&content);
                 for hwnd in parse_hwnd_lines(&content) {
                     if !all.contains(&hwnd) {
                         all.push(hwnd);
@@ -316,7 +347,7 @@ fn collect_all_target_hwnds(args: &Args, log: &mut GuardLogger) -> Vec<usize> {
             }
         }
     }
-    all
+    (all, taskbar_hidden)
 }
 
 fn cleanup_state_file(args: &Args) {
@@ -407,7 +438,10 @@ fn main() {
     let t_exit = Instant::now();
 
     // 1. Collect all bar HWNDs (including any added after guard started) and call ABM_REMOVE on each.
-    let target_hwnds = collect_all_target_hwnds(&args, &mut log);
+    let (target_hwnds, taskbar_hidden) = collect_all_target_hwnds(&args, &mut log);
+    if taskbar_hidden {
+        show_taskbars(&mut log);
+    }
     log.info(format!(
         "cleaning up {} bar HWND(s) after core exit",
         target_hwnds.len()
@@ -462,7 +496,7 @@ fn main() {
 mod tests {
     use super::{
         expected_clean_work_area, expected_clean_work_area_for_monitor, has_stale_reservation,
-        parse_args_from, parse_hwnd_lines,
+        parse_args_from, parse_hwnd_lines, parse_taskbar_hidden,
     };
     use windows::Win32::Foundation::RECT;
 
@@ -535,6 +569,18 @@ mod tests {
         let content = "\n# comment\n0x1234\n0X5678\n0x1234\n0x0\ngarbage\nABCD\n";
         assert_eq!(parse_hwnd_lines(content), vec![0x1234, 0x5678, 0xABCD]);
         assert!(parse_hwnd_lines("").is_empty());
+    }
+
+    #[test]
+    fn taskbar_marker_round_trips_and_old_files_still_parse() {
+        // The exact text margin-core writes (src-tauri guard::format_state).
+        let new = "0x1234\ntaskbar=hidden\n";
+        assert!(parse_taskbar_hidden(new));
+        assert_eq!(parse_hwnd_lines(new), vec![0x1234], "the marker is not a HWND");
+        let old = "0x1234\n0x5678\n";
+        assert!(!parse_taskbar_hidden(old));
+        assert_eq!(parse_hwnd_lines(old), vec![0x1234, 0x5678]);
+        assert!(!parse_taskbar_hidden("") && parse_taskbar_hidden("  taskbar=hidden  \r\n"));
     }
 
     #[test]

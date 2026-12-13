@@ -391,13 +391,17 @@ fn handle_menu_event(id: &str) {
             logger::info("tray: reload config requested");
             config::reload_now();
         }
-        "quit" => {
-            logger::info("quit requested from tray");
-            appbar::unregister_all();
-            crate::app::AppHandle.exit(0);
-        }
+        "quit" => quit("tray"),
         _ => {}
     }
+}
+
+/// Quit Margin (tray menu, bar menu): taskbar back and AppBars removed first, then the loop ends.
+pub fn quit(from: &str) {
+    logger::info(format!("quit requested from {from}"));
+    crate::dock::restore_windows_taskbar();
+    appbar::unregister_all();
+    crate::app::AppHandle.exit(0);
 }
 
 #[cfg(test)]

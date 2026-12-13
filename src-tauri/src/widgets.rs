@@ -26,14 +26,16 @@ use crate::{config, logger, monitor};
 pub const WIDGET_LOGICAL_WIDTH: f64 = 320.0;
 pub const WIDGET_TOP_OFFSET_LOGICAL: f64 = 120.0;
 pub const WIDGET_STACK_GAP_LOGICAL: f64 = 16.0;
-pub const WIDGET_CARD_RADIUS_LOGICAL: f64 = 20.0;
+pub const WIDGET_CARD_RADIUS_LOGICAL: f64 = crate::ui::tokens::radii::WIDGET_CARD as f64;
 pub const DEFAULT_CLOCK_LOGICAL_HEIGHT: f64 = 136.0;
 pub const DEFAULT_NOW_PLAYING_LOGICAL_HEIGHT: f64 = 180.0;
-pub const DEFAULT_SYSTEM_LOGICAL_HEIGHT: f64 = 128.0;
-pub const DEFAULT_BATTERIES_LOGICAL_HEIGHT: f64 = 158.0;
+pub const SYSTEM_LOGICAL_WIDTH: f64 = 248.0;
+pub const DEFAULT_SYSTEM_LOGICAL_HEIGHT: f64 = 106.0;
+pub const BATTERIES_LOGICAL_WIDTH: f64 = 264.0;
+pub const DEFAULT_BATTERIES_LOGICAL_HEIGHT: f64 = 130.0;
 pub const DEFAULT_POMODORO_LOGICAL_HEIGHT: f64 = 162.0;
-pub const DEFAULT_NOTES_LOGICAL_HEIGHT: f64 = 120.0;
-pub const DEFAULT_WEATHER_LOGICAL_HEIGHT: f64 = 156.0;
+pub const DEFAULT_NOTES_LOGICAL_HEIGHT: f64 = 234.0;
+pub const DEFAULT_WEATHER_LOGICAL_HEIGHT: f64 = 142.0;
 
 /// Edit Widgets mode: positions and Notes sizes snap to this grid (Alt held: no snapping).
 pub const EDIT_GRID_LOGICAL: f64 = 8.0;
@@ -109,8 +111,8 @@ impl WidgetId {
         match self {
             Self::Clock => (WIDGET_LOGICAL_WIDTH, DEFAULT_CLOCK_LOGICAL_HEIGHT),
             Self::NowPlaying => (WIDGET_LOGICAL_WIDTH, DEFAULT_NOW_PLAYING_LOGICAL_HEIGHT),
-            Self::System => (WIDGET_LOGICAL_WIDTH, DEFAULT_SYSTEM_LOGICAL_HEIGHT),
-            Self::Batteries => (WIDGET_LOGICAL_WIDTH, DEFAULT_BATTERIES_LOGICAL_HEIGHT),
+            Self::System => (SYSTEM_LOGICAL_WIDTH, DEFAULT_SYSTEM_LOGICAL_HEIGHT),
+            Self::Batteries => (BATTERIES_LOGICAL_WIDTH, DEFAULT_BATTERIES_LOGICAL_HEIGHT),
             Self::Pomodoro => (WIDGET_LOGICAL_WIDTH, DEFAULT_POMODORO_LOGICAL_HEIGHT),
             Self::Notes => (WIDGET_LOGICAL_WIDTH, DEFAULT_NOTES_LOGICAL_HEIGHT),
             Self::Weather => (WIDGET_LOGICAL_WIDTH, DEFAULT_WEATHER_LOGICAL_HEIGHT),
@@ -495,6 +497,57 @@ pub fn resolve_widget_placement(
         dpi: primary.dpi,
         used_fallback: false,
     })
+}
+
+/// Search the edges of occupied rectangles for the closest available position.
+fn avoid_widget_overlap(preferred: RECT, area: RECT, occupied: &[RECT], gap: i32) -> RECT {
+    let width = preferred.right - preferred.left;
+    let height = preferred.bottom - preferred.top;
+    let max_x = (area.right - width).max(area.left);
+    let max_y = (area.bottom - height).max(area.top);
+    let x = preferred.left.clamp(area.left, max_x);
+    let y = preferred.top.clamp(area.top, max_y);
+    let rect = |left, top| RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    };
+    let anchor = rect(x, y);
+    let clear = |candidate| {
+        occupied
+            .iter()
+            .all(|other| !crate::dock::rects_overlap(candidate, *other))
+    };
+    if clear(anchor) {
+        return anchor;
+    }
+    for gutter in [gap, 0] {
+        let mut xs = vec![x, area.left, max_x];
+        let mut ys = vec![y, area.top, max_y];
+        for other in occupied {
+            xs.extend([other.left - width - gutter, other.right + gutter]);
+            ys.extend([other.top - height - gutter, other.bottom + gutter]);
+        }
+        let nearest = xs
+            .iter()
+            .filter(|&&nx| (area.left..=max_x).contains(&nx))
+            .flat_map(|&nx| {
+                ys.iter()
+                    .filter(move |&&ny| (area.top..=max_y).contains(&ny))
+                    .map(move |&ny| rect(nx, ny))
+            })
+            .filter(|&candidate| clear(candidate))
+            .min_by_key(|candidate| {
+                let dx = i64::from(candidate.left) - i64::from(x);
+                let dy = i64::from(candidate.top) - i64::from(y);
+                dx * dx + dy * dy
+            });
+        if let Some(nearest) = nearest {
+            return nearest;
+        }
+    }
+    anchor
 }
 
 /// Finds the monitor whose bounds contain `pt`, or the closest monitor if `pt` lies outside all.
@@ -1085,7 +1138,7 @@ pub struct ResizeStart {
 
 /// Card size steps (percent) by `WidgetId::to_ref_data() - 1`; read lock-free by the UI thread.
 static CARD_SCALE_PCT: [AtomicU32; 7] = [const { AtomicU32::new(100) }; 7];
-/// Notes free size as `width << 32 | height` in logical px; 0 = automatic height.
+/// Notes free size as `width << 32 | height` in logical px; 0 = default size.
 static NOTES_SIZE: AtomicU64 = AtomicU64::new(0);
 
 /// The card's content scale (1.0, 1.25 or 1.5). Notes always reports 1.0: it resizes freely.
@@ -1096,7 +1149,7 @@ pub fn card_scale(id: WidgetId) -> f64 {
     CARD_SCALE_PCT[id.to_ref_data() - 1].load(Ordering::SeqCst) as f64 / 100.0
 }
 
-/// The Notes card's saved free size in logical px, or `None` for its automatic height.
+/// The Notes card's saved free size in logical px, or `None` for its default size.
 pub fn notes_size() -> Option<(f64, f64)> {
     let v = NOTES_SIZE.load(Ordering::SeqCst);
     (v != 0).then_some(((v >> 32) as f64, (v & 0xFFFF_FFFF) as f64))
@@ -1202,6 +1255,85 @@ impl WidgetsManagerState {
                     .unwrap_or_else(|| pred.default_logical_size().1)
             })
             .collect()
+    }
+
+    fn occupied_on(
+        &self,
+        id: WidgetId,
+        mon: &monitor::MonitorInfo,
+        reserve_saved: bool,
+    ) -> Vec<RECT> {
+        self.instances
+            .iter()
+            .filter_map(|(&peer, instance)| {
+                if peer == id || !is_widget_active(peer) || !instance.content_visible {
+                    return None;
+                }
+                if instance.hwnd != 0 && instance.monitor_name == mon.name {
+                    return Some(instance.window_rect);
+                }
+                let saved = instance
+                    .saved_pos
+                    .as_ref()
+                    .filter(|pos| reserve_saved && pos.monitor == mon.name)?;
+                Some(logical_pos_to_physical_rect(
+                    mon,
+                    saved.x as f64,
+                    saved.y as f64,
+                    instance.logical_w,
+                    instance.logical_h,
+                    true,
+                ))
+            })
+            .collect()
+    }
+
+    fn place_card(
+        &self,
+        id: WidgetId,
+        logical_w: f64,
+        logical_h: f64,
+        monitors: &[monitor::MonitorInfo],
+    ) -> Option<ResolvedPlacement> {
+        let instance = self.instances.get(&id)?;
+        let saved = instance.saved_pos.as_ref();
+        let mut resolved = resolve_widget_placement(
+            id,
+            saved,
+            logical_w,
+            logical_h,
+            &self.preceding_logical_heights(id),
+            monitors,
+        )?;
+        let mon = monitors
+            .iter()
+            .find(|mon| mon.name == resolved.monitor_name)?;
+        // Keep an existing automatic placement anchored during normal desktop updates.
+        if saved.is_none()
+            && instance.hwnd != 0
+            && instance.monitor_name == mon.name
+            && instance.dpi == mon.dpi
+        {
+            let previous = instance.window_rect;
+            resolved.rect = RECT {
+                left: previous.left,
+                top: previous.top,
+                right: previous.left + mon.scale_logical(logical_w),
+                bottom: previous.top + mon.scale_logical(logical_h),
+            };
+        }
+        let mut area = effective_work_area(mon);
+        area.bottom = (area.bottom
+            - mon.scale_logical(crate::dock::reserved_bottom_dip(&mon.name)))
+        .max(area.top);
+        let occupied = self.occupied_on(id, mon, saved.is_none());
+        resolved.rect = avoid_widget_overlap(
+            resolved.rect,
+            area,
+            &occupied,
+            mon.scale_logical(WIDGET_STACK_GAP_LOGICAL),
+        );
+        Some(resolved)
     }
 
 }
@@ -1790,9 +1922,15 @@ pub(crate) fn step_native_drag_on_main_thread(hwnd: HWND, id: WidgetId) {
             dpi,
             logical_w,
             logical_h,
-            pos,
+            mut pos,
             size,
         } => {
+            let monitors = monitor::enumerate_monitors();
+            let rect = if let Some(mon) = monitors.iter().find(|mon| mon.name == pos.monitor) {
+                finish_widget_placement(id, rect, mon, &mut pos)
+            } else {
+                rect
+            };
             crate::ui::widgets::sync_native_widget_bounds_on_main_thread(
                 id, rect, logical_w, logical_h, dpi, false, false,
             );
@@ -1808,6 +1946,42 @@ pub(crate) fn step_native_drag_on_main_thread(hwnd: HWND, id: WidgetId) {
             send_cmd(WidgetCmd::SavePosition { id, pos, size });
         }
     }
+}
+
+fn finish_widget_placement(
+    id: WidgetId,
+    rect: RECT,
+    mon: &monitor::MonitorInfo,
+    pos: &mut WidgetPosition,
+) -> RECT {
+    let mut state = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+    let occupied = state.occupied_on(id, mon, false);
+    let work = effective_work_area(mon);
+    let margin = mon.scale_logical(EDIT_SAFE_MARGIN_LOGICAL);
+    let area = RECT {
+        left: work.left + margin,
+        top: work.top + margin,
+        right: work.right - margin,
+        bottom: work.bottom
+            - margin
+            - mon.scale_logical(crate::dock::reserved_bottom_dip(&mon.name)),
+    };
+    let placed = avoid_widget_overlap(
+        rect,
+        area,
+        &occupied,
+        mon.scale_logical(WIDGET_STACK_GAP_LOGICAL),
+    );
+    if placed != rect {
+        let inverse_scale = 96.0 / f64::from(mon.dpi);
+        pos.x = (f64::from(placed.left - work.left) * inverse_scale).round() as i32;
+        pos.y = (f64::from(placed.top - work.top) * inverse_scale).round() as i32;
+        if let Some(instance) = state.instances.get_mut(&id) {
+            instance.window_rect = placed;
+            instance.saved_pos = Some(pos.clone());
+        }
+    }
+    placed
 }
 
 /// Handles `WM_DPICHANGED` for a native widget window on the main UI thread.
@@ -1928,7 +2102,7 @@ fn reposition_widget_on_main_thread(id: WidgetId, force: bool) {
         return;
     }
 
-    let snapshot = {
+    let (raw_hwnd, prev_rect, prev_dpi, logical_w, logical_h, content_visible, resolved) = {
         let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         if guard
             .active_drag
@@ -1937,8 +2111,10 @@ fn reposition_widget_on_main_thread(id: WidgetId, force: bool) {
         {
             return;
         }
-        let preceding_heights = guard.preceding_logical_heights(id);
         let Some(inst) = guard.instances.get(&id) else {
+            return;
+        };
+        let Some(resolved) = guard.place_card(id, inst.logical_w, inst.logical_h, &monitors) else {
             return;
         };
         (
@@ -1948,21 +2124,9 @@ fn reposition_widget_on_main_thread(id: WidgetId, force: bool) {
             inst.logical_w,
             inst.logical_h,
             inst.content_visible,
-            inst.saved_pos.clone(),
-            preceding_heights,
+            resolved,
         )
     };
-
-    let (
-        raw_hwnd,
-        prev_rect,
-        prev_dpi,
-        logical_w,
-        logical_h,
-        content_visible,
-        saved_pos,
-        preceding_heights,
-    ) = snapshot;
 
     if raw_hwnd == 0 {
         return;
@@ -1971,17 +2135,6 @@ fn reposition_widget_on_main_thread(id: WidgetId, force: bool) {
     if !unsafe { IsWindow(hwnd).as_bool() } {
         return;
     }
-
-    let Some(resolved) = resolve_widget_placement(
-        id,
-        saved_pos.as_ref(),
-        logical_w,
-        logical_h,
-        &preceding_heights,
-        &monitors,
-    ) else {
-        return;
-    };
 
     let currently_visible = unsafe { IsWindowVisible(hwnd).as_bool() };
 
@@ -2404,29 +2557,18 @@ fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -
             return None;
         }
         let (curr_w, curr_h) = crate::ui::widgets::current_logical_size_for(id);
-        let (saved_pos, preceding_heights, height_differs) = {
+        let (resolved, height_differs) = {
             let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-            let preceding = guard.preceding_logical_heights(id);
-            let saved = guard.instances.get(&id).and_then(|i| i.saved_pos.clone());
-            let prev_h = guard
-                .instances
-                .get(&id)
-                .map_or(id.default_logical_size().1, |i| i.logical_h);
-            if let Some(inst) = guard.instances.get_mut(&id) {
-                inst.logical_w = curr_w;
-                inst.logical_h = curr_h;
-            }
-            (saved, preceding, (prev_h - curr_h).abs() > 0.01)
+            let inst = guard.instances.get_mut(&id)?;
+            let height_differs = (inst.logical_h - curr_h).abs() > 0.01;
+            inst.logical_w = curr_w;
+            inst.logical_h = curr_h;
+            (
+                guard.place_card(id, curr_w, curr_h, &monitors)?,
+                height_differs,
+            )
         };
 
-        let resolved = resolve_widget_placement(
-            id,
-            saved_pos.as_ref(),
-            curr_w,
-            curr_h,
-            &preceding_heights,
-            &monitors,
-        )?;
         let paused = !resolved.monitor_name.is_empty()
             && crate::appbar::is_monitor_fullscreen(&resolved.monitor_name);
         let cfg = config::current_payload().config;
@@ -2649,6 +2791,55 @@ fn run_widgets_worker(app: AppHandle, rx: mpsc::Receiver<WidgetCmd>, initial_act
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crowded_canvas_uses_free_slots_and_keeps_clear_anchors() {
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 650,
+            bottom: 450,
+        };
+        let occupied = [
+            RECT {
+                left: 0,
+                top: 0,
+                right: 320,
+                bottom: 160,
+            },
+            RECT {
+                left: 330,
+                top: 0,
+                right: 650,
+                bottom: 160,
+            },
+        ];
+        let preferred = RECT {
+            left: 165,
+            top: 33,
+            right: 485,
+            bottom: 193,
+        };
+        let placed = avoid_widget_overlap(preferred, area, &occupied, 16);
+        assert_eq!(
+            placed,
+            RECT {
+                left: 165,
+                top: 176,
+                right: 485,
+                bottom: 336
+            }
+        );
+        assert_eq!(avoid_widget_overlap(placed, area, &occupied, 16), placed);
+        let squeezed = RECT {
+            bottom: 320,
+            ..area
+        };
+        assert_eq!(
+            avoid_widget_overlap(preferred, squeezed, &occupied, 16).top,
+            160
+        );
+    }
 
     fn make_mon(
         name: &str,

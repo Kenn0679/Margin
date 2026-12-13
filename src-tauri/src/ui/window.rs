@@ -33,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENWSE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
     SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
     WINDOWPOS, WINDOW_EX_STYLE, WM_APP, WM_CAPTURECHANGED, WM_DPICHANGED, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_RBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCHITTEST,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_RBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCHITTEST,
     WM_POWERBROADCAST, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW,
     WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -450,6 +450,9 @@ pub trait WindowHandler {
     /// Right-button release over a painted shape, at `screen_pt` (physical screen px). A handler
     /// that opens a menu must defer it: a modal menu loop here would re-enter this window.
     fn on_context_menu(&mut self, _screen_pt: POINT, _ctx: &mut WindowCtx<'_>) {}
+
+    /// Middle-button release over the painted shape `hit` (no capture, no press tracking).
+    fn on_middle_click(&mut self, _hit: u32, _ctx: &mut WindowCtx<'_>) {}
 
     fn on_destroy(&mut self, _hwnd: HWND) {}
 }
@@ -995,7 +998,6 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_LBUTTONUP => {
             if let Some(inner) = inner_mut(hwnd) {
-                let _ = ReleaseCapture();
                 let pt_px = lparam_point(lparam);
                 let hit = inner.hits.hit_test_px(pt_px, inner.dpi).map(|r| r.id);
                 let pos = Point::new(inner.dpi.px_to_dip(pt_px.x), inner.dpi.px_to_dip(pt_px.y));
@@ -1003,6 +1005,9 @@ unsafe extern "system" fn wnd_proc(
                 inner.pointer.on_up(hit, pos, &mut events);
                 inner.dispatch_pointer_events(hwnd, &events);
             }
+            // Release after on_up: the WM_CAPTURECHANGED it sends cancels the press, and runs
+            // outside the borrow above.
+            let _ = ReleaseCapture();
             return LRESULT(0);
         }
         WM_RBUTTONUP => {
@@ -1020,6 +1025,25 @@ unsafe extern "system" fn wnd_proc(
                         dirty: &mut dirty,
                     };
                     inner.handler.on_context_menu(screen, &mut ctx);
+                    if dirty {
+                        inner.schedule_redraw(hwnd);
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_MBUTTONUP => {
+            if let Some(inner) = inner_mut(hwnd) {
+                if let Some(hit) = inner.hits.hit_test_px(lparam_point(lparam), inner.dpi).map(|r| r.id) {
+                    let mut dirty = false;
+                    let mut ctx = WindowCtx {
+                        hwnd,
+                        dpi: inner.dpi,
+                        logical_size: inner.logical_size,
+                        animations: &mut inner.animations,
+                        dirty: &mut dirty,
+                    };
+                    inner.handler.on_middle_click(hit, &mut ctx);
                     if dirty {
                         inner.schedule_redraw(hwnd);
                     }
@@ -1325,6 +1349,47 @@ mod tests {
 
         tracker.on_leave(&mut evs);
         assert_eq!(evs, vec![PointerEvent::HoverLeave { id: 1 }]);
+    }
+
+    struct ClickProbe(Rc<std::cell::RefCell<Vec<PointerEvent>>>);
+
+    impl WindowHandler for ClickProbe {
+        fn paint(&mut self, _: &mut Painter<'_>, hits: &mut HitMap, ctx: &mut WindowCtx<'_>) -> Result<()> {
+            let s = ctx.logical_size;
+            hits.push_rect(1, Rect::new(0.0, 0.0, s.width, s.height), CursorKind::Hand);
+            Ok(())
+        }
+
+        fn on_pointer(&mut self, event: PointerEvent, _: &mut WindowCtx<'_>) {
+            self.0.borrow_mut().push(event);
+        }
+    }
+
+    #[test]
+    fn left_click_through_the_window_procedure_emits_click() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
+        use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+        let events = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let cfg = WindowConfig {
+            title: "click-probe".to_string(),
+            mode: WindowMode::Topmost,
+            position_px: POINT { x: 0, y: 0 },
+            logical_size: Size::new(40.0, 40.0),
+            dpi: 96,
+            visible: false,
+        };
+        let gfx = Graphics::new().expect("Graphics::new failed");
+        let win = LayeredWindow::create(gfx, cfg, ClickProbe(events.clone())).expect("create");
+        let at = LPARAM((10 << 16) | 10);
+        unsafe {
+            SendMessageW(win.hwnd(), WM_LBUTTONDOWN, WPARAM(1), at);
+            assert_eq!(GetCapture(), win.hwnd(), "press captures the mouse");
+            SendMessageW(win.hwnd(), WM_LBUTTONUP, WPARAM(0), at);
+            assert!(GetCapture().0.is_null(), "release frees the capture");
+        }
+        let p = Point::new(10.0, 10.0);
+        assert!(events.borrow().contains(&PointerEvent::Click { id: 1, pos: p }));
     }
 
     #[test]

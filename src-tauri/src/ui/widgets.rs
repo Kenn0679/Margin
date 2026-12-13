@@ -41,7 +41,7 @@ use crate::system_stats::SystemStatsPayload;
 use crate::ui::draw::{Icon, Painter};
 use crate::ui::fonts::{TextAlign, TextOptions, VertAlign};
 use crate::ui::surface::{shared_graphics, ImageData};
-use crate::ui::tokens::{radii, spacing, FontWeight, Theme, TypeStyle};
+use crate::ui::tokens::{radii, spacing, with_alpha, FontWeight, Theme, TypeStyle};
 use crate::ui::window::{
     CursorKind, HitMap, LayeredWindow, PointerEvent, WindowConfig, WindowCtx, WindowHandler,
     WindowMode,
@@ -64,13 +64,13 @@ pub const CONTENT_WIDTH: f32 = CARD_WIDTH - CONTENT_LEFT * 2.0; // 278px
 pub const BATTERY_COLUMNS: usize = 4;
 pub const BATTERY_COL_GAP: f32 = 6.0;
 pub const BATTERY_ROW_GAP: f32 = 14.0;
-pub const BATTERY_RING_SIZE: f32 = spacing::BATTERY_RING_SIZE; // 56px
-pub const BATTERY_RING_STROKE: f32 = spacing::BATTERY_RING_STROKE; // 5px
+pub const BATTERY_RING_SIZE: f32 = spacing::BATTERY_RING_SIZE;
+pub const BATTERY_RING_STROKE: f32 = spacing::BATTERY_RING_STROKE;
 pub const BATTERY_RING_RADIUS: f32 = (BATTERY_RING_SIZE - BATTERY_RING_STROKE) * 0.5; // 25.5px
 pub const BATTERY_WARN_THRESHOLD: u8 = 20;
 pub const BATTERY_ICON_SIZE: f32 = 18.0;
 pub const BATTERY_BOLT_SIZE: f32 = 10.0;
-pub const BATTERY_CELL_HEIGHT: f32 = 92.0; // 56 ring + 6 gap + 14 name + 2 gap + 14 pct
+pub const BATTERY_CELL_HEIGHT: f32 = 78.0;
 
 pub const WEATHER_ICON_SIZE: f32 = spacing::WEATHER_ICON_SIZE; // 40px
 
@@ -91,7 +91,7 @@ const HIT_BTN_DISABLED: u32 = 2;
 /// Bottom-right resize handle (Edit Widgets mode only).
 const HIT_WIDGET_RESIZE: u32 = 3;
 /// Edit Widgets mode resize handle size (logical px of the card on screen).
-const RESIZE_HANDLE: f32 = 16.0;
+const RESIZE_HANDLE: f32 = 21.0;
 const HIT_MEDIA_PREV: u32 = 10;
 const HIT_MEDIA_PLAY_PAUSE: u32 = 11;
 const HIT_MEDIA_NEXT: u32 = 12;
@@ -319,7 +319,7 @@ pub fn format_offline_time(updated_at: Option<&str>) -> Option<String> {
 /// Formats an accessible summary string matching `formatWeatherAriaLabel` in JS.
 pub fn format_weather_aria_label(payload: &WeatherPayload) -> String {
     if payload.status == WeatherStatus::NoCity {
-        return "Weather: Set a city in config.toml".to_string();
+        return "Weather: Set a city in Settings".to_string();
     }
     if payload.status == WeatherStatus::Ready {
         if let Some(ref r) = payload.reading {
@@ -446,35 +446,27 @@ pub struct SystemRowLayout {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SystemCardLayout {
     pub card: Rect,
-    pub label_rect: Rect,
     pub cpu: SystemRowLayout,
     pub ram: SystemRowLayout,
 }
 
 pub const fn system_card_height() -> f32 {
-    // 19 top + 16 label + 12 gap + (16 + 6 + 3) cpu + 12 gap + (16 + 6 + 3) ram + 19 bottom = 128
-    128.0
+    widgets::DEFAULT_SYSTEM_LOGICAL_HEIGHT as f32
 }
 
 pub fn layout_system_card(origin: Point) -> SystemCardLayout {
+    let width = widgets::SYSTEM_LOGICAL_WIDTH as f32;
+    let content_width = width - CONTENT_LEFT * 2.0;
     let x = origin.x + CONTENT_LEFT;
-    let y = origin.y + CONTENT_TOP;
-    let label_rect = Rect::new(x, y, CONTENT_WIDTH, 16.0);
-
-    let make_row = |row_y: f32| SystemRowLayout {
-        name_rect: Rect::new(x, row_y, 64.0, 16.0),
-        val_rect: Rect::new(x + 64.0, row_y, CONTENT_WIDTH - 64.0, 16.0),
-        track_rect: Rect::new(x, row_y + 16.0 + 6.0, CONTENT_WIDTH, spacing::PROGRESS_HEIGHT),
+    let make_row = |y: f32| SystemRowLayout {
+        name_rect: Rect::new(x, y, 40.0, 18.0),
+        val_rect: Rect::new(x + 40.0, y, content_width - 40.0, 18.0),
+        track_rect: Rect::new(x, y + 23.0, content_width, 3.0),
     };
-
-    let cpu_y = label_rect.bottom() + 12.0;
-    let cpu = make_row(cpu_y);
-    let ram_y = cpu.track_rect.bottom() + 12.0;
-    let ram = make_row(ram_y);
-
+    let cpu = make_row(origin.y + CONTENT_TOP);
+    let ram = make_row(cpu.track_rect.bottom() + 13.0);
     SystemCardLayout {
-        card: Rect::new(origin.x, origin.y, CARD_WIDTH, system_card_height()),
-        label_rect,
+        card: Rect::new(origin.x, origin.y, width, system_card_height()),
         cpu,
         ram,
     }
@@ -501,21 +493,19 @@ pub struct BatteriesCardLayout {
 pub fn batteries_card_height(device_count: usize) -> f32 {
     let count = device_count.max(1);
     let rows = count.div_ceil(BATTERY_COLUMNS);
-    CONTENT_TOP
-        + 16.0
-        + 12.0
-        + (rows as f32) * BATTERY_CELL_HEIGHT
-        + (rows.saturating_sub(1) as f32) * BATTERY_ROW_GAP
-        + CONTENT_TOP
+    widgets::DEFAULT_BATTERIES_LOGICAL_HEIGHT as f32
+        + rows.saturating_sub(1) as f32 * (BATTERY_CELL_HEIGHT + BATTERY_ROW_GAP)
 }
 
 pub fn layout_batteries_card(origin: Point, device_count: usize) -> BatteriesCardLayout {
     let count = device_count.max(1);
     let x0 = origin.x + CONTENT_LEFT;
     let y0 = origin.y + CONTENT_TOP;
-    let label_rect = Rect::new(x0, y0, CONTENT_WIDTH, 16.0);
-    let grid_y = label_rect.bottom() + 12.0;
-    let col_w = (CONTENT_WIDTH - BATTERY_COL_GAP * (BATTERY_COLUMNS as f32 - 1.0))
+    let width = widgets::BATTERIES_LOGICAL_WIDTH as f32;
+    let content_width = width - CONTENT_LEFT * 2.0;
+    let label_rect = Rect::new(x0, y0 - 3.0, content_width, 16.0);
+    let grid_y = label_rect.bottom() + 5.0;
+    let col_w = (content_width - BATTERY_COL_GAP * (BATTERY_COLUMNS as f32 - 1.0))
         / (BATTERY_COLUMNS as f32);
 
     let mut cells = Vec::with_capacity(count);
@@ -546,7 +536,7 @@ pub fn layout_batteries_card(origin: Point, device_count: usize) -> BatteriesCar
     }
 
     BatteriesCardLayout {
-        card: Rect::new(origin.x, origin.y, CARD_WIDTH, batteries_card_height(count)),
+        card: Rect::new(origin.x, origin.y, width, batteries_card_height(count)),
         label_rect,
         cells,
     }
@@ -579,85 +569,47 @@ pub struct WeatherCardLayout {
     pub variant: WeatherCardVariant,
 }
 
-pub fn weather_card_height(payload: &WeatherPayload) -> f32 {
-    layout_weather_card(Point::default(), payload).card.height
+pub const fn weather_card_height() -> f32 {
+    widgets::DEFAULT_WEATHER_LOGICAL_HEIGHT as f32
 }
 
 pub fn layout_weather_card(origin: Point, payload: &WeatherPayload) -> WeatherCardLayout {
     let x = origin.x + CONTENT_LEFT;
     let y = origin.y + CONTENT_TOP;
-
-    if payload.status == WeatherStatus::NoCity {
-        let message_rect = Rect::new(x, y, CONTENT_WIDTH, 17.0);
-        let height = (message_rect.bottom() - origin.y) + CONTENT_TOP;
-        return WeatherCardLayout {
-            card: Rect::new(origin.x, origin.y, CARD_WIDTH, height),
-            variant: WeatherCardVariant::NoCity { message_rect },
-        };
-    }
-
-    if let Some(ref reading) = payload.reading {
-        let city_rect = Rect::new(x, y, CONTENT_WIDTH, 16.0);
-        let main_rect = Rect::new(x, city_rect.bottom() + 6.0, CONTENT_WIDTH, 48.0);
-        let condition_rect = Rect::new(x, main_rect.bottom() + 6.0, CONTENT_WIDTH, 19.0);
-        let has_hilo = format_high_low(reading.high, reading.low).is_some();
-        let has_offline = payload.offline && format_offline_time(Some(&reading.updated_at)).is_some();
-        let footer_rect = if has_hilo || has_offline {
-            Some(Rect::new(x, condition_rect.bottom() + 6.0, CONTENT_WIDTH, 15.0))
-        } else {
-            None
-        };
-        let content_bottom = footer_rect.map_or(condition_rect.bottom(), |r| r.bottom());
-        let height = (content_bottom - origin.y) + CONTENT_TOP;
-        return WeatherCardLayout {
-            card: Rect::new(origin.x, origin.y, CARD_WIDTH, height),
-            variant: WeatherCardVariant::Ready {
-                city_rect,
-                main_rect,
-                condition_rect,
-                footer_rect,
-            },
-        };
-    }
-
+    let main_x = x + WEATHER_ICON_SIZE + 18.0;
+    let main_width = CONTENT_WIDTH - (main_x - x);
+    let city = Rect::new(main_x, y, main_width, 17.0);
+    let temp = Rect::new(main_x, y + 21.0, main_width, 48.0);
     let has_city = payload
         .configured_city
         .as_deref()
         .is_some_and(|s| !s.is_empty());
-
-    if payload.status == WeatherStatus::Unavailable {
-        let (city_rect, msg_y) = if has_city {
-            let cr = Rect::new(x, y, CONTENT_WIDTH, 16.0);
-            (Some(cr), cr.bottom() + 8.0)
-        } else {
-            (None, y)
-        };
-        let message_rect = Rect::new(x, msg_y, CONTENT_WIDTH, 17.0);
-        let height = (message_rect.bottom() - origin.y) + CONTENT_TOP;
-        return WeatherCardLayout {
-            card: Rect::new(origin.x, origin.y, CARD_WIDTH, height),
-            variant: WeatherCardVariant::Unavailable {
-                city_rect,
-                message_rect,
-            },
-        };
-    }
-
-    // Loading state (default fallback matching WeatherWidgetView)
-    let (city_rect, temp_y) = if has_city {
-        let cr = Rect::new(x, y, CONTENT_WIDTH, 16.0);
-        (Some(cr), cr.bottom() + 6.0)
+    let variant = if payload.status == WeatherStatus::NoCity {
+        WeatherCardVariant::NoCity {
+            message_rect: Rect::new(x, y + 42.0, CONTENT_WIDTH, 20.0),
+        }
+    } else if let Some(reading) = &payload.reading {
+        let has_footer = reading.high.is_some() || reading.low.is_some() || payload.offline;
+        WeatherCardVariant::Ready {
+            city_rect: city,
+            main_rect: temp,
+            condition_rect: Rect::new(main_x, y + 72.0, main_width, 18.0),
+            footer_rect: has_footer.then_some(Rect::new(x, y + 94.0, CONTENT_WIDTH, 15.0)),
+        }
+    } else if payload.status == WeatherStatus::Unavailable {
+        WeatherCardVariant::Unavailable {
+            city_rect: has_city.then_some(city),
+            message_rect: Rect::new(main_x, y + 35.0, main_width, 20.0),
+        }
     } else {
-        (None, y)
+        WeatherCardVariant::Loading {
+            city_rect: has_city.then_some(city),
+            temp_rect: temp,
+        }
     };
-    let temp_rect = Rect::new(x, temp_y, CONTENT_WIDTH, 48.0);
-    let height = (temp_rect.bottom() - origin.y) + CONTENT_TOP;
     WeatherCardLayout {
-        card: Rect::new(origin.x, origin.y, CARD_WIDTH, height),
-        variant: WeatherCardVariant::Loading {
-            city_rect,
-            temp_rect,
-        },
+        card: Rect::new(origin.x, origin.y, CARD_WIDTH, weather_card_height()),
+        variant,
     }
 }
 
@@ -878,13 +830,6 @@ pub fn paint_system_card(
     );
 
     painter.fill_and_stroke_rounded_rect(layout.card, CARD_RADIUS, pal.surface, pal.line)?;
-    painter.draw_text(
-        "System",
-        layout.label_rect,
-        theme.text.widget_label,
-        pal.text_muted,
-        TextOptions::single_line(),
-    )?;
 
     let name_opts = TextOptions {
         align: TextAlign::Start,
@@ -951,6 +896,63 @@ pub fn paint_batteries_card(
 
     let layout = layout_batteries_card(origin, devices.len());
     painter.fill_and_stroke_rounded_rect(layout.card, CARD_RADIUS, pal.surface, pal.line)?;
+    if let [device] = devices {
+        let pct = clamp_battery_percent(device.percent);
+        let color = if get_battery_ring_tone(pct, device.charging) == BatteryRingTone::Warn {
+            pal.warn
+        } else {
+            pal.accent
+        };
+        let icon = if pct.is_some() {
+            Icon::Battery
+        } else {
+            Icon::Plug
+        };
+        let x = layout.card.x + CONTENT_LEFT;
+        let y = layout.card.y + CONTENT_TOP;
+        painter.fill_rounded_rect(Rect::new(x, y + 12.0, 50.0, 58.0), 11.0, pal.line)?;
+        painter.draw_icon(icon, Rect::new(x + 10.0, y + 26.0, 30.0, 30.0), color)?;
+        let text_x = x + 66.0;
+        let width = layout.card.right() - CONTENT_LEFT - text_x;
+        painter.draw_text(
+            &device.name,
+            Rect::new(text_x, y + 6.0, width, 18.0),
+            theme.text.widget_label,
+            pal.text_muted,
+            TextOptions::single_line(),
+        )?;
+        let caption = format_battery_caption(pct);
+        let style = if pct.is_some() {
+            TypeStyle::inter_tabular(FontWeight::Medium, 36.0, 1.15)
+        } else {
+            theme.text.widget_body
+        };
+        painter.draw_text(
+            &caption.text,
+            Rect::new(text_x, y + 25.0, width, 44.0),
+            style,
+            pal.ink,
+            TextOptions {
+                valign: VertAlign::Center,
+                ..TextOptions::single_line()
+            },
+        )?;
+        if device.charging && pct.is_some() {
+            painter.draw_icon(
+                Icon::Bolt,
+                Rect::new(text_x, y + 74.0, 13.0, 13.0),
+                pal.accent,
+            )?;
+            painter.draw_text(
+                "Charging",
+                Rect::new(text_x + 18.0, y + 72.0, width - 18.0, 17.0),
+                theme.text.widget_battery_caption,
+                pal.text_muted,
+                TextOptions::single_line(),
+            )?;
+        }
+        return Ok(Size::new(layout.card.width, layout.card.height));
+    }
     painter.draw_text(
         "Batteries",
         layout.label_rect,
@@ -1071,8 +1073,10 @@ pub fn paint_weather_card(
 
     match &layout.variant {
         WeatherCardVariant::NoCity { message_rect } => {
+            let icon = Rect::new(message_rect.x, message_rect.y - 38.0, 27.0, 27.0);
+            painter.draw_icon(Icon::WeatherCloudy, icon, pal.accent)?;
             painter.draw_text(
-                "Set a city in config.toml",
+                "Set a city in Settings",
                 *message_rect,
                 message_style,
                 pal.text_muted,
@@ -1095,36 +1099,23 @@ pub fn paint_weather_card(
                 )?;
 
                 let temp_text = format_temperature(Some(reading.temperature));
-                let temp_opts = TextOptions {
-                    exact_line_height: true,
-                    ..TextOptions::default()
-                };
-                let max_temp_w = (main_rect.width - 14.0 - WEATHER_ICON_SIZE).max(40.0);
-                let (measured_w, _) = painter
-                    .measure_text(
-                        &temp_text,
-                        theme.text.widget_display_num,
-                        temp_opts,
-                        max_temp_w,
-                        main_rect.height,
-                    )
-                    .unwrap_or((80.0, 48.0));
-                let temp_w = measured_w.ceil().min(max_temp_w);
                 painter.draw_text(
                     &temp_text,
-                    Rect::new(main_rect.x, main_rect.y, temp_w + 2.0, main_rect.height),
+                    *main_rect,
                     theme.text.widget_display_num,
                     pal.ink,
-                    temp_opts,
+                    TextOptions {
+                        exact_line_height: true,
+                        ..TextOptions::single_line()
+                    },
                 )?;
-
                 let icon_rect = Rect::new(
-                    main_rect.x + temp_w + 14.0,
+                    layout.card.x + CONTENT_LEFT,
                     main_rect.y + (main_rect.height - WEATHER_ICON_SIZE) * 0.5,
                     WEATHER_ICON_SIZE,
                     WEATHER_ICON_SIZE,
                 );
-                painter.draw_icon(weather_icon_glyph(reading.icon), icon_rect, pal.ink)?;
+                painter.draw_icon(weather_icon_glyph(reading.icon), icon_rect, pal.accent)?;
 
                 painter.draw_text(
                     &reading.condition,
@@ -1282,12 +1273,18 @@ pub fn paint_now_playing_card(
         }
     }
 
+    // Title and artist, with the player name as a fallback.
     // 2. Title & "artist · app" subtitle (both truncated single-line with ellipsis)
     let title = format_media_title(input.media);
     let subtitle = if is_idle {
         String::new()
     } else {
-        format_media_subtitle(&title, &input.media.artist, &input.media.app_name)
+        let artist = format_media_subtitle(&title, &input.media.artist, "");
+        if artist.is_empty() {
+            format_media_subtitle(&title, "", &input.media.app_name)
+        } else {
+            artist
+        }
     };
     if subtitle.is_empty() {
         painter.draw_text(
@@ -1314,7 +1311,7 @@ pub fn paint_now_playing_card(
         )?;
     }
 
-    // 3. Progress row: elapsed mono + 3px accent line + total mono (display only)
+    // Progress and elapsed / total time.
     let elapsed_text = if is_idle {
         "--:--".to_string()
     } else {
@@ -1327,61 +1324,43 @@ pub fn paint_now_playing_card(
     };
 
     let mono_style = theme.text.widget_mono_detail;
-    let (el_w, _) = painter
-        .measure_text(
-            &elapsed_text,
-            mono_style,
-            TextOptions::single_line(),
-            80.0,
-            layout.bar_rect.height,
-        )
-        .unwrap_or((34.0, 14.0));
-    let (tot_w, _) = painter
-        .measure_text(
-            &total_text,
-            mono_style,
-            TextOptions::single_line(),
-            80.0,
-            layout.bar_rect.height,
-        )
-        .unwrap_or((34.0, 14.0));
-    let left_w = el_w.ceil().max(28.0);
-    let right_w = tot_w.ceil().max(28.0);
-
+    let timestamps = Rect::new(
+        layout.bar_rect.x,
+        layout.bar_rect.y + 6.0,
+        layout.bar_rect.width,
+        15.0,
+    );
+    let half = timestamps.width * 0.5;
     painter.draw_text(
         &elapsed_text,
-        Rect::new(layout.bar_rect.x, layout.bar_rect.y, left_w, layout.bar_rect.height),
+        Rect::new(timestamps.x, timestamps.y, half, timestamps.height),
         mono_style,
         pal.text_muted,
         TextOptions::single_line(),
     )?;
     painter.draw_text(
         &total_text,
-        Rect::new(
-            layout.bar_rect.right() - right_w,
-            layout.bar_rect.y,
-            right_w,
-            layout.bar_rect.height,
-        ),
+        Rect::new(timestamps.x + half, timestamps.y, half, timestamps.height),
         mono_style,
         pal.text_muted,
         TextOptions {
             align: TextAlign::End,
-            valign: VertAlign::Center,
             ..TextOptions::single_line()
         },
     )?;
 
-    let track_x = layout.bar_rect.x + left_w + 8.0;
-    let track_w = (layout.bar_rect.width - left_w - right_w - 16.0).max(8.0);
-    let track_y = layout.bar_rect.y + (layout.bar_rect.height - spacing::PROGRESS_HEIGHT) * 0.5;
     let progress_frac = if is_idle {
         0.0
     } else {
         compute_progress_fraction(input.display_position_ms, input.media.duration_ms)
     };
     painter.draw_progress_line(
-        Rect::new(track_x, track_y, track_w, spacing::PROGRESS_HEIGHT),
+        Rect::new(
+            layout.bar_rect.x,
+            layout.bar_rect.y,
+            layout.bar_rect.width,
+            spacing::PROGRESS_HEIGHT,
+        ),
         progress_frac,
         pal.line,
         pal.accent,
@@ -1410,10 +1389,23 @@ pub fn paint_now_playing_card(
     ];
 
     for (action, icon, rect, enabled) in specs {
-        if enabled && input.hovered_button == Some(action) {
+        let mut icon_color = if enabled { pal.ink } else { pal.disabled_ink() };
+        if enabled && action == MediaAction::PlayPause {
+            let hovered = input.hovered_button == Some(action);
+            let fill = if hovered {
+                with_alpha(pal.accent, 0.8)
+            } else {
+                pal.accent
+            };
+            painter.fill_circle(
+                Point::new(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5),
+                17.0,
+                fill,
+            )?;
+            icon_color = pal.on_accent;
+        } else if enabled && input.hovered_button == Some(action) {
             painter.fill_rounded_rect(rect, radii::WIDGET_BTN, pal.line)?;
         }
-        let icon_color = if enabled { pal.ink } else { pal.disabled_ink() };
         let icon_rect = Rect::new(
             rect.x + (rect.width - WIDGET_CTL_ICON_SIZE) * 0.5,
             rect.y + (rect.height - WIDGET_CTL_ICON_SIZE) * 0.5,
@@ -1535,16 +1527,16 @@ enum NativeWidgetContent {
 
 impl NativeWidgetContent {
     fn logical_size(&self) -> Size {
-        let h = match self {
-            Self::Clock { .. } => clock_card_height(),
-            Self::NowPlaying { .. } => now_playing_card_height(),
-            Self::System(_) => system_card_height(),
-            Self::Batteries(p) => batteries_card_height(p.devices.len()),
-            Self::Pomodoro(_) => pomodoro_card_height(),
-            Self::Weather(p) => weather_card_height(p),
+        let (id, height) = match self {
+            Self::Clock { .. } => (WidgetId::Clock, clock_card_height()),
+            Self::NowPlaying { .. } => (WidgetId::NowPlaying, now_playing_card_height()),
+            Self::System(_) => (WidgetId::System, system_card_height()),
+            Self::Batteries(p) => (WidgetId::Batteries, batteries_card_height(p.devices.len())),
+            Self::Pomodoro(_) => (WidgetId::Pomodoro, pomodoro_card_height()),
+            Self::Weather(_) => (WidgetId::Weather, weather_card_height()),
             Self::Notes(n) => return n.logical_size(),
         };
-        Size::new(CARD_WIDTH, h)
+        Size::new(id.default_logical_size().0 as f32, height)
     }
 
     fn is_visible(&self) -> bool {
@@ -2337,7 +2329,7 @@ fn initial_content_for(id: WidgetId) -> NativeWidgetContent {
         WidgetId::Weather => NativeWidgetContent::Weather(crate::weather::current_payload()),
         WidgetId::Notes => {
             let mut notes = NotesCardState::new(crate::notes::current_payload());
-            notes.set_size(notes_size_dip());
+            notes.set_size(Some(notes_size_dip()));
             NativeWidgetContent::Notes(Box::new(notes))
         }
     }
@@ -2361,7 +2353,7 @@ pub fn create_native_widget_on_main_thread(
     cfg: &MarginConfig,
     paused_for_fullscreen: bool,
 ) -> Option<(HWND, isize, f64, f64, bool)> {
-    let theme = Theme::from_config(cfg);
+    let theme = Theme::from_config(cfg).warm();
     let gfx = shared_graphics()?;
 
     // Destroy any stale native instance for this widget outside the borrow.
@@ -2508,7 +2500,7 @@ pub fn sync_native_widget_bounds_on_main_thread(
         // A scaled card paints at its 100% size into a window with a raised DPI.
         let s = widgets::card_scale(id);
         if let NativeWidgetContent::Notes(ref mut notes) = handle.state.borrow_mut().content {
-            notes.set_size(notes_size_dip());
+            notes.set_size(Some(notes_size_dip()));
         }
         let size = Size::new((logical_w / s) as f32, (logical_h / s) as f32);
         handle.window.sync_bounds_dip(pos, size, scaled_dpi(dpi, s), force_redraw);
@@ -2537,10 +2529,10 @@ pub fn sync_native_widget_bounds_on_main_thread(
 
 /// Arms or disarms the 10ms drag timer strictly while a native widget is being dragged.
 pub fn set_native_drag_timer_on_main_thread(id: WidgetId, active: bool, interval_ms: u32) {
-    NATIVE_WIDGETS.with(|slot| {
+    let found = NATIVE_WIDGETS.with(|slot| {
         let map = slot.borrow();
         let Some(handle) = map.get(&id) else {
-            return;
+            return false;
         };
         let hwnd = handle.window.hwnd();
         let mut st = handle.state.borrow_mut();
@@ -2548,36 +2540,40 @@ pub fn set_native_drag_timer_on_main_thread(id: WidgetId, active: bool, interval
             if unsafe { SetTimer(hwnd, NATIVE_DRAG_TIMER_ID, interval_ms, None) } != 0 {
                 st.drag_timer_armed = true;
             }
-        } else {
-            if st.drag_timer_armed {
-                unsafe {
-                    let _ = KillTimer(hwnd, NATIVE_DRAG_TIMER_ID);
-                }
-                st.drag_timer_armed = false;
-            }
+        } else if st.drag_timer_armed {
             unsafe {
-                let _ = ReleaseCapture();
+                let _ = KillTimer(hwnd, NATIVE_DRAG_TIMER_ID);
             }
+            st.drag_timer_armed = false;
         }
+        true
     });
+    // Outside the borrows: the WM_CAPTURECHANGED this sends reads the widget state.
+    if found && !active {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
 }
 
 fn scaled_dpi(dpi: u32, scale: f64) -> u32 {
     (dpi as f64 * scale).round() as u32
 }
 
-/// The Notes card's free size from Edit Widgets mode, in card DIPs.
-fn notes_size_dip() -> Option<Size> {
-    widgets::notes_size().map(|(w, h)| Size::new(w as f32, h as f32))
+/// The Notes card size in DIPs, including the default when it has not been resized.
+fn notes_size_dip() -> Size {
+    let (w, h) = widgets::notes_size().unwrap_or_else(|| WidgetId::Notes.default_logical_size());
+    Size::new(w as f32, h as f32)
 }
 
 /// Reports a card's on-screen logical size (its 100% size times its scale step) to the widget
 /// manager, which places and resizes the window.
 fn report_layout(id: WidgetId, base_h: f32, visible: bool) {
     let s = widgets::card_scale(id);
-    let base_w = match (id, notes_size_dip()) {
-        (WidgetId::Notes, Some(sz)) => sz.width,
-        _ => CARD_WIDTH,
+    let base_w = if id == WidgetId::Notes {
+        notes_size_dip().width
+    } else {
+        id.default_logical_size().0 as f32
     };
     widgets::update_widget_layout(
         id,
@@ -2596,7 +2592,7 @@ fn report_all_layouts() {
             .map(|(&id, handle)| {
                 let mut st = handle.state.borrow_mut();
                 if let NativeWidgetContent::Notes(ref mut notes) = st.content {
-                    notes.set_size(notes_size_dip());
+                    notes.set_size(Some(notes_size_dip()));
                 }
                 (id, st.content.logical_size().height, st.content.is_visible())
             })
@@ -2630,18 +2626,20 @@ pub fn set_edit_mode_on_main_thread(on: bool) {
 }
 
 /// Edit Widgets mode decoration: a dashed accent border and a two-line grip in the bottom-right
-/// corner (inside the 20px radius). `size` is the card's unscaled size.
+/// corner (inside the card radius). `size` is the card's unscaled size.
 pub fn paint_edit_overlay(painter: &Painter<'_>, theme: &Theme, size: Size) -> Result<()> {
     let pal = &theme.palette;
     let card = Rect::from_size(size.width, size.height);
     painter.stroke_dashed_rounded_rect(card, CARD_RADIUS, 1.0, pal.accent)?;
     let (w, h) = (size.width, size.height);
-    for c in [11.0, 17.0] {
+    let grip = Rect::new(w - 19.0, h - 19.0, 12.0, 12.0);
+    painter.fill_rounded_rect(grip, 4.0, pal.accent)?;
+    for c in [12.0, 16.0] {
         painter.draw_line(
-            Point::new(w - c, h - 4.0),
-            Point::new(w - 4.0, h - c),
-            1.5,
-            pal.accent,
+            Point::new(w - c, h - 9.0),
+            Point::new(w - 9.0, h - c),
+            1.0,
+            pal.on_accent,
         )?;
     }
     Ok(())
@@ -2650,7 +2648,7 @@ pub fn paint_edit_overlay(painter: &Painter<'_>, theme: &Theme, size: Size) -> R
 /// Applies hot-reloaded configuration (Ink material/mode and card sizes) to every live native
 /// desktop widget on the main UI thread.
 pub fn apply_config(payload: &ConfigPayload) {
-    let theme = Theme::from_config(&payload.config);
+    let theme = Theme::from_config(&payload.config).warm();
     if widgets::store_card_sizes(&payload.config.widgets) {
         report_all_layouts();
     }
@@ -2896,7 +2894,7 @@ pub fn notify_batteries_updated(app: &AppHandle, payload: BatteriesPayload) {
 }
 
 /// Pushes updated weather state to the live native Weather widget on the main UI thread,
-/// updating window height whenever state transitions change card height.
+/// retaining the card bounds while the reading changes.
 pub fn notify_weather_updated(app: &AppHandle, payload: WeatherPayload) {
     let _ = app.run_on_main_thread(move || {
         crate::rail::on_data_changed();
@@ -3065,7 +3063,7 @@ mod tests {
         assert_eq!(format_ram_summary(0, 0, 0), "-- / -- GB");
 
         let layout = layout_system_card(Point::default());
-        assert_eq!(layout.card, Rect::new(0.0, 0.0, 320.0, 128.0));
+        assert_eq!(layout.card, Rect::new(0.0, 0.0, 248.0, 106.0));
         assert_eq!(layout.cpu.track_rect.height, 3.0);
         assert_eq!(layout.ram.track_rect.height, 3.0);
         assert!(layout.ram.name_rect.y > layout.cpu.track_rect.bottom());
@@ -3075,9 +3073,9 @@ mod tests {
     #[test]
     fn batteries_ring_geometry_tone_thresholds_captions_and_wrapping_match_design_frozen() {
         // Ported from tests/widgets.test.mjs
-        assert_eq!(BATTERY_RING_SIZE, 56.0);
-        assert_eq!(BATTERY_RING_STROKE, 5.0);
-        assert_eq!(BATTERY_RING_RADIUS, 25.5);
+        assert_eq!(BATTERY_RING_SIZE, 46.0);
+        assert_eq!(BATTERY_RING_STROKE, 3.0);
+        assert_eq!(BATTERY_RING_RADIUS, 21.5);
 
         // Track-only when no battery ("Plugged in").
         assert_eq!(get_battery_ring_tone(None, false), BatteryRingTone::None);
@@ -3119,9 +3117,9 @@ mod tests {
         );
         assert_eq!(clamp_battery_percent(Some(150)), Some(100));
 
-        // 1..=4 devices fit on 1 row (158px); 5..=8 devices wrap cleanly to 2 rows (264px).
+        // The first four devices fit on one row and additional devices wrap.
         let one_row = layout_batteries_card(Point::default(), 4);
-        assert_eq!(one_row.card, Rect::new(0.0, 0.0, 320.0, 158.0));
+        assert_eq!(one_row.card, Rect::new(0.0, 0.0, 264.0, 130.0));
         assert_eq!(one_row.cells.len(), 4);
         assert!(one_row.cells.iter().all(|c| c.row == 0));
         // Columns must never overlap and must stay inside card padding.
@@ -3130,11 +3128,13 @@ mod tests {
                 (pair[1].cell_rect.x - pair[0].cell_rect.right() - BATTERY_COL_GAP).abs() < 1e-4
             );
         }
-        assert!((one_row.cells[3].cell_rect.right() - (CARD_WIDTH - CONTENT_LEFT)).abs() < 1e-4);
+        assert!(
+            (one_row.cells[3].cell_rect.right() - (one_row.card.width - CONTENT_LEFT)).abs() < 1e-4
+        );
 
         let two_rows = layout_batteries_card(Point::default(), 6);
-        assert_eq!(two_rows.card.width, 320.0);
-        assert_eq!(two_rows.card.height, 264.0);
+        assert_eq!(two_rows.card.width, 264.0);
+        assert_eq!(two_rows.card.height, 222.0);
         assert_eq!(two_rows.cells[4].row, 1);
         assert_eq!(two_rows.cells[4].column, 0);
         assert_eq!(two_rows.cells[5].row, 1);
@@ -3173,10 +3173,10 @@ mod tests {
         let no_city = WeatherPayload::default();
         assert_eq!(
             format_weather_aria_label(&no_city),
-            "Weather: Set a city in config.toml"
+            "Weather: Set a city in Settings"
         );
         let no_city_layout = layout_weather_card(Point::default(), &no_city);
-        assert_eq!(no_city_layout.card.height, 55.0);
+        assert_eq!(no_city_layout.card.height, 142.0);
         assert!(matches!(
             no_city_layout.variant,
             WeatherCardVariant::NoCity { .. }
@@ -3194,7 +3194,7 @@ mod tests {
             "Ho Chi Minh City: Weather unavailable"
         );
         let unavail_layout = layout_weather_card(Point::default(), &unavail);
-        assert_eq!(unavail_layout.card.height, 79.0);
+        assert_eq!(unavail_layout.card.height, 142.0);
         assert!(matches!(
             unavail_layout.variant,
             WeatherCardVariant::Unavailable {
@@ -3215,7 +3215,7 @@ mod tests {
             "Da Nang: Loading weather"
         );
         let loading_layout = layout_weather_card(Point::default(), &loading);
-        assert_eq!(loading_layout.card.height, 108.0);
+        assert_eq!(loading_layout.card.height, 142.0);
         assert!(matches!(
             loading_layout.variant,
             WeatherCardVariant::Loading {
@@ -3246,7 +3246,7 @@ mod tests {
             "Ho Chi Minh City: 31°C, Partly cloudy, H 34° · L 26°, Offline · 14:30"
         );
         let ready_layout = layout_weather_card(Point::default(), &ready_offline);
-        assert_eq!(ready_layout.card.height, 154.0);
+        assert_eq!(ready_layout.card.height, 142.0);
         assert!(matches!(
             ready_layout.variant,
             WeatherCardVariant::Ready {
