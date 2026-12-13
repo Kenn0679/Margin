@@ -36,30 +36,20 @@ pub fn with_alpha(c: D2D1_COLOR_F, alpha: f32) -> D2D1_COLOR_F {
     }
 }
 
-/// Resolved Ink colour palette for a specific `(ColorMode, Material)` pair.
+/// Resolved Ink colors for a specific mode and material.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
     pub mode: ColorMode,
     pub material: Material,
-    /// Solid fill (`#121212` dark / `#F4F4EF` light).
     pub solid: D2D1_COLOR_F,
-    /// Glass fill (`rgb(18 18 18 / 0.72)` dark / `rgb(244 244 239 / 0.78)` light).
     pub glass: D2D1_COLOR_F,
-    /// Active surface fill (`glass` or `solid` according to `material`).
     pub surface: D2D1_COLOR_F,
-    /// Primary text, icons, dot digits (`#F1F1EC` dark / `#161615` light).
     pub ink: D2D1_COLOR_F,
-    /// Secondary text on solid surfaces (`#A6A6A0` dark / `#55554F` light).
     pub muted: D2D1_COLOR_F,
-    /// Effective secondary text colour (`ink` on glass, `muted` on solid).
+    pub metadata: D2D1_COLOR_F,
     pub text_muted: D2D1_COLOR_F,
-    /// 1px module border, separators, progress tracks, button hover fill.
     pub line: D2D1_COLOR_F,
-    /// Red signal (`#E0402F`): live dot, progress fill, active indicator; never body text.
     pub accent: D2D1_COLOR_F,
-    /// Battery low warning (`#E8962B` dark / `#B96A0B` light; widgets only).
-    pub warn: D2D1_COLOR_F,
-    /// Checkmark ink on top of an accent-filled checkbox (`#F4F4EF`).
     pub on_accent: D2D1_COLOR_F,
 }
 
@@ -69,27 +59,29 @@ impl Palette {
     }
 
     pub const fn new(mode: ColorMode, material: Material) -> Self {
-        let (solid, glass, ink, muted, line, warn) = match mode {
+        let (solid, glass, ink, muted, line, accent, on_accent) = match mode {
             ColorMode::Dark => (
-                rgb(0x12, 0x12, 0x12),
-                rgba(18, 18, 18, 0.72),
-                rgb(0xF1, 0xF1, 0xEC),
-                rgb(0xA6, 0xA6, 0xA0),
-                rgba(255, 255, 255, 0.13),
-                rgb(0xE8, 0x96, 0x2B),
+                rgb(18, 18, 21),
+                rgba(17, 17, 20, 0.84),
+                rgb(244, 244, 246),
+                rgb(161, 161, 170),
+                rgba(255, 255, 255, 0.10),
+                rgb(239, 68, 68),
+                rgb(17, 17, 19),
             ),
             ColorMode::Light => (
-                rgb(0xF4, 0xF4, 0xEF),
-                rgba(244, 244, 239, 0.78),
-                rgb(0x16, 0x16, 0x15),
-                rgb(0x55, 0x55, 0x4F),
-                rgba(0, 0, 0, 0.12),
-                rgb(0xB9, 0x6A, 0x0B),
+                rgb(255, 255, 255),
+                rgba(248, 248, 250, 0.88),
+                rgb(17, 17, 19),
+                rgb(82, 82, 91),
+                rgba(0, 0, 0, 0.08),
+                rgb(225, 29, 72),
+                rgb(255, 255, 255),
             ),
         };
-        let (surface, text_muted) = match material {
-            Material::Glass => (glass, ink),
-            Material::Solid => (solid, muted),
+        let surface = match material {
+            Material::Glass => glass,
+            Material::Solid => solid,
         };
         Self {
             mode,
@@ -99,57 +91,23 @@ impl Palette {
             surface,
             ink,
             muted,
-            text_muted,
+            metadata: rgb(113, 113, 122),
+            text_muted: muted,
             line,
-            accent: rgb(0xE0, 0x40, 0x2F),
-            warn,
-            on_accent: rgb(0xF4, 0xF4, 0xEF),
+            accent,
+            on_accent,
         }
     }
 
-    /// Shared palette for desktop cards, Zen Rail chips and Settings.
-    pub const fn warm(mode: ColorMode, material: Material) -> Self {
-        let (solid, glass, ink, muted, glass_muted, line, accent, warn, on_accent) = match mode {
-            ColorMode::Dark => (
-                rgb(32, 27, 24),
-                rgba(34, 28, 24, 0.88),
-                rgb(250, 234, 211),
-                rgb(198, 175, 152),
-                rgb(226, 206, 181),
-                rgba(247, 213, 173, 0.27),
-                rgb(247, 196, 135),
-                rgb(249, 147, 103),
-                rgb(51, 31, 16),
-            ),
-            ColorMode::Light => (
-                rgb(250, 242, 229),
-                rgba(253, 244, 231, 0.92),
-                rgb(49, 34, 22),
-                rgb(105, 78, 56),
-                rgb(91, 62, 40),
-                rgba(98, 62, 33, 0.23),
-                rgb(142, 79, 32),
-                rgb(158, 64, 34),
-                rgb(255, 244, 225),
-            ),
-        };
-        let (surface, text_muted) = match material {
-            Material::Glass => (glass, glass_muted),
-            Material::Solid => (solid, muted),
-        };
-        Self {
-            mode,
-            material,
-            solid,
-            glass,
-            surface,
-            ink,
-            muted,
-            text_muted,
-            line,
-            accent,
-            warn,
-            on_accent,
+    /// Opaque version of a subtle Ink overlay on the solid surface, for native edit controls.
+    pub fn solid_layer(&self) -> D2D1_COLOR_F {
+        let mix =
+            |background, foreground| background + (foreground - background) * self.line.a * 0.35;
+        D2D1_COLOR_F {
+            r: mix(self.solid.r, self.ink.r),
+            g: mix(self.solid.g, self.ink.g),
+            b: mix(self.solid.b, self.ink.b),
+            a: 1.0,
         }
     }
 
@@ -432,11 +390,6 @@ impl Theme {
         }
     }
 
-    pub fn warm(mut self) -> Self {
-        self.palette = Palette::warm(self.palette.mode, self.palette.material);
-        self
-    }
-
     pub fn new(mode: ColorMode, material: Material, bar_height: u32) -> Self {
         let bar = BarMetrics::from_bar_height(bar_height);
         Self {
@@ -457,30 +410,23 @@ mod tests {
     }
 
     #[test]
-    fn dark_and_light_glass_and_solid_match_design_frozen() {
-        let dg = Palette::new(ColorMode::Dark, Material::Glass);
-        assert!(approx(dg.surface.r, 18.0 / 255.0));
-        assert!(approx(dg.surface.a, 0.72));
-        assert_eq!(dg.text_muted, dg.ink);
-        assert!(approx(dg.line.a, 0.13));
-        assert!(approx(dg.accent.r, 0xE0 as f32 / 255.0));
-
-        let ds = Palette::new(ColorMode::Dark, Material::Solid);
-        assert!(approx(ds.surface.a, 1.0));
-        assert_eq!(ds.text_muted, ds.muted);
-        assert_ne!(ds.text_muted, ds.ink);
-
-        let lg = Palette::new(ColorMode::Light, Material::Glass);
-        assert!(approx(lg.surface.r, 244.0 / 255.0));
-        assert!(approx(lg.surface.b, 239.0 / 255.0));
-        assert!(approx(lg.surface.a, 0.78));
-        assert_eq!(lg.text_muted, lg.ink);
-        assert!(approx(lg.line.a, 0.12));
-
-        let ls = Palette::new(ColorMode::Light, Material::Solid);
-        assert!(approx(ls.surface.a, 1.0));
-        assert_eq!(ls.text_muted, ls.muted);
-        assert!(approx(ls.warn.r, 0xB9 as f32 / 255.0));
+    fn ink_colors_match_design_frozen() {
+        let dark = Palette::new(ColorMode::Dark, Material::Glass);
+        assert_eq!(dark.surface, rgba(17, 17, 20, 0.84));
+        assert_eq!(dark.solid, rgb(18, 18, 21));
+        assert_eq!(dark.ink, rgb(244, 244, 246));
+        assert_eq!(dark.muted, rgb(161, 161, 170));
+        assert_eq!(dark.metadata, rgb(113, 113, 122));
+        assert_eq!(dark.line, rgba(255, 255, 255, 0.10));
+        assert_eq!(dark.accent, rgb(239, 68, 68));
+        let light = Palette::new(ColorMode::Light, Material::Glass);
+        assert_eq!(light.surface, rgba(248, 248, 250, 0.88));
+        assert_eq!(light.solid, rgb(255, 255, 255));
+        assert_eq!(light.ink, rgb(17, 17, 19));
+        assert_eq!(light.muted, rgb(82, 82, 91));
+        assert_eq!(light.metadata, dark.metadata);
+        assert_eq!(light.line, rgba(0, 0, 0, 0.08));
+        assert_eq!(light.accent, rgb(225, 29, 72));
     }
 
     #[test]

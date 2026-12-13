@@ -19,7 +19,7 @@ use windows::Win32::Foundation::BOOL;
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory5, IDWriteFontCollection1, IDWriteFontFallback,
     IDWriteFontFileLoader, IDWriteInMemoryFontFileLoader, IDWriteInlineObject,
-    IDWriteLocalizedStrings, IDWriteTextFormat, IDWriteTextFormat1, IDWriteTextLayout,
+    IDWriteLocalizedStrings, IDWriteTextFormat, IDWriteTextFormat1, IDWriteTextLayout, IDWriteTextLayout1,
     IDWriteTypography, DWRITE_CONTAINER_TYPE_WOFF2, DWRITE_FONT_FEATURE,
     DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_PARAGRAPH_ALIGNMENT,
@@ -124,6 +124,7 @@ pub struct TextOptions {
     pub ellipsis: bool,
     pub wrap: bool,
     pub strikethrough: bool,
+    pub tracking: f32,
     /// When `true`, forces exact uniform line height `style.size * style.line_height`
     /// (useful for large display numerals like the 72px clock matching CSS `line-height: 1`).
     pub exact_line_height: bool,
@@ -137,6 +138,7 @@ impl Default for TextOptions {
             ellipsis: false,
             wrap: false,
             strikethrough: false,
+            tracking: 0.0,
             exact_line_height: false,
         }
     }
@@ -150,6 +152,7 @@ impl TextOptions {
             ellipsis: true,
             wrap: false,
             strikethrough: false,
+            tracking: 0.0,
             exact_line_height: false,
         }
     }
@@ -320,6 +323,14 @@ impl FontBank {
                     startPosition: 0,
                     length: wide.len() as u32,
                 };
+                if opts.tracking != 0.0 {
+                    layout.cast::<IDWriteTextLayout1>()?.SetCharacterSpacing(
+                        0.0,
+                        opts.tracking,
+                        0.0,
+                        range,
+                    )?;
+                }
                 if style.tabular_nums {
                     layout.SetTypography(&self.tnum_typography, range)?;
                 }

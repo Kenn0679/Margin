@@ -1,15 +1,22 @@
 Mirror of .claude/DESIGN_FROZEN.md. Do not edit; on conflict the frozen file wins.
 
-STATUS: FROZEN (2026-12-12, native UI: layout modes, edit widgets, settings window, dock)
+STATUS: FROZEN (2026-12-13, neutral Ink, compact desktop widgets, native Settings, taskbar replacement)
 
 # Margin design: "Ink"
 
-Approved preview: `.claude/design/margin-ink.html`. Visual reference: familiardesktop.com (feel only; nothing copied).
+## Mandatory Design Governance (Ink Design System)
+
+1. **Read Design Spec First.** Read .claude/DESIGN_FROZEN.md in full before designing, modifying, or implementing any UI surface, widget, visual token, layout rule, or user-facing feature. It is the canonical specification.
+2. **Strict Ink Tokens Only.** Use the locked Ink tokens for every surface, border, typography style, and accent. Dark Glass is neutral #111114, Dark Solid is #121215, and Dark primary text is #F4F4F6. Use the specified Light tokens, 1px neutral borders, Ink Red (#EF4444 in Dark and #E11D48 in Light), Inter, and JetBrains Mono. Warm cream, sepia, amber and ad-hoc palettes are outside the approved design.
+3. **Keep Spec Synchronized.** When an explicitly approved change alters UI layout, visual tokens, or user-facing behavior, update .claude/DESIGN_FROZEN.md, mark it frozen again, and refresh DESIGN.md in the same commit.
+4. **Pure Native Stack.** Keep margin-core pure Rust, Win32, Direct2D, and DirectWrite. Preserve native Win32 EDIT popups for UniKey Vietnamese input. WebView2 and Node.js are outside the application stack.
+
+The HTML mockups under .claude/design record earlier iterations. This specification governs the native application.
 
 ## Principles
-- Near-black, warm off-white, one red signal. No violet, no gradients on surfaces.
-- Floating modules with space between them; no solid edge-to-edge bar.
-- One theme, "Ink". It replaces Cozy, the old Glass theme and the five backdrop presets.
+- Neutral charcoal and zinc in Dark, paper white and zinc in Light. Ink Red is the only UI signal color.
+- Keep floating modules visually separate, with thin borders and no gradients on surfaces.
+- One theme, Ink. Material (Glass or Solid) and color mode (Dark or Light) are independent choices.
 
 ## User options (settings window, tray menu and config.toml)
 | Option | Values | Default |
@@ -23,20 +30,26 @@ Approved preview: `.claude/design/margin-ink.html`. Visual reference: familiarde
 | Dock monitor | primary, bottom_most | primary |
 
 ## Color tokens
+
 | Token | Dark | Light | Role |
 |---|---|---|---|
-| solid | #121212 | #F4F4EF | module and island fill (solid) |
-| glass | rgb(18 18 18 / .72) | rgb(244 244 239 / .78) | module and island fill (glass) |
-| ink | #F1F1EC | #161615 | text, icons, dot digits |
-| muted | #A6A6A0 | #55554F | secondary text on solid; on glass use ink |
-| line | rgb(255 255 255 / .13) | rgb(0 0 0 / .12) | 1px module border, separators |
-| accent | #E0402F | #E0402F | live dot, active workspace; never body text |
+| Solid | #121215 | #FFFFFF | Opaque surfaces |
+| Glass | #111114 at 0.84 alpha | #F8F8FA at 0.88 alpha | Layered surfaces; translucent fill |
+| Primary | #F4F4F6 | #111113 | Text, icons and clock digits |
+| Secondary | #A1A1AA | #52525B | Labels, conditions and supporting values |
+| Metadata | #71717A | #71717A | Low-emphasis timestamps and tags |
+| Hairline | rgba(255, 255, 255, 0.10) | rgba(0, 0, 0, 0.08) | 1px borders, dividers and meter tracks |
+| Ink Red | #EF4444 | #E11D48 | Active indicators, meter fills, checkboxes, edit borders and keyboard focus |
+| On accent | #111113 | #FFFFFF | Glyphs and labels on an Ink Red fill |
 
-Glass note: glass is a translucent fill without blur, at the opacities above. Real per-module blur is not part of this design.
+Use neutral palette tones and alpha variations for hover, selection, disabled states and secondary surfaces. Keep essential values on the primary or secondary token. Use Ink Red for the active-app bar dot, Island date dot, Dock active-app indicators, CPU and active RAM fills, Power arcs, Notes checks, Edit Widgets outlines and handles, and Settings focus rings. App icons, media art and the existing icon-derived glow retain their intrinsic colors.
+
+Glass uses translucent fill without backdrop blur. The App Launcher result surface uses the same neutral Glass RGB at 0.92 alpha in Dark and 0.94 in Light. Its native search field uses the matching opaque Solid fill.
 
 ## Typography
-- Inter 400/500/600: module text 12.5px/500, island 12px/600, widget clock in Inter tabular numbers.
+- Inter 400/500/600/700: module text 12.5px/500, island 12px/600, widget clock in Inter tabular numbers.
 - JetBrains Mono 400: status data 11.5px, island detail 11px. The bar clock pill is JetBrains Mono 13px (config value `inter` for clock digits means these plain digits; `dot matrix` is unchanged).
+- Card headers use 11px Inter with tracked uppercase labels. Readouts and status badges use tabular digits where applicable.
 - Fonts are embedded in the app and rendered with DirectWrite, including Vietnamese; fallbacks Segoe UI and Consolas for other scripts.
 - Dot matrix clock: own 3x5 grid, dot radius .44 of a cell, about 13px tall.
 
@@ -54,42 +67,48 @@ Glass note: glass is a translucent fill without blur, at the opacities above. Re
   - Later setting (not built): "show title and cover in the Island", default on; off gives a 64x18 equaliser-only pill (radius 9).
   - Hover (pointer on the Island while media is playing or paused): 360x132, radius 22px, opening downward from the same 5px line. 46px art (radius 10), title 13px/600, "artist · app" 12px muted, 3px progress line in accent with elapsed and total in JetBrains Mono 11px (display only, no seeking), then previous, play/pause, next (32x28 targets; disabled when the player does not allow it). Stays open at this size for as long as the pointer is inside it, updating in place through track changes; closes shortly after the pointer leaves. If the player really goes away, it shows "nothing playing" with the buttons disabled.
   - Missing cover art: a plain neutral square.
-- App launcher: a floating panel 540px wide, centred horizontally on the monitor that has the active window, top at 22% of its height; radius 14px, 1px line border, fill follows Material and Mode (glass without blur). Opens with the global hotkey or the bar's search button; takes keyboard focus; Esc or clicking outside closes it.
+- App launcher: a floating panel 540px wide, centred horizontally on the monitor that has the active window, top at 22% of its height; radius 14px, 1px line border, fill follows Material and Mode at the launcher opacities above. Opens with the global hotkey or the bar's search button; takes keyboard focus; Esc or clicking outside closes it.
   - Search field on top: 48px tall, search icon, 15px/500 text, placeholder "Search apps…", a 1px line separator below. It is a styled Windows EDIT control.
   - Results: rows 40px, up to 8 visible then scroll; 24px app icon, name 13px/600 truncated, source tag "App" or "Store" 11px muted at the right.
   - Selected row: soft line-colour fill, radius 8px, with a 3px accent bar at its left edge. Pointer hover selects.
   - States: "No apps match" 13px muted; "Indexing apps…" before the first index is ready; a failed launch shows one muted line and keeps the panel open.
   - No web search, suggestions or other content. No motion.
   - Bar search button: a 28px square module with a search icon, first in the start zone.
-- Desktop widgets: Ink cards on the desktop (Clock, Weather, Now playing, System, Batteries, Focus timer, Notes), 320px wide at 100%, placed where the user last put them. They sit above the wallpaper and desktop icons and below every app window, and stay visible on Win+D. Radius 20px, padding 18px 20px, 1px line border, fill follows Material and Mode. Transparent areas never block desktop clicks.
-  - Clock & date: time HH:mm in Inter 72px/600 tabular, line height 1; 8px below, an 8px accent dot and "Friday, 11 December" 15px/500 muted.
-  - Now playing: 64px cover art (radius 10) beside title 16px/600 and "artist · app" 13px muted, both truncated; 3px accent progress line with elapsed and total in JetBrains Mono 11px (display only); previous, play/pause, next centred (44x36 targets, disabled when the player does not allow it). Hidden when nothing is playing or paused; same track-skip grace as the Island.
-  - System monitor: label "System" 13px muted; two rows, CPU and RAM: name 13px/600, value in JetBrains Mono 11.5px (CPU percent; RAM used / total GB and percent), under each a 3px accent bar on a line-colour track. Usage only, no temperatures.
-  - Batteries: label "Batteries" 13px muted; up to four columns of 56px rings (5px stroke, line-colour track), device icon in the centre, name 11px truncated and percent in JetBrains Mono under each. Arc accent when normal or charging (charging adds a small bolt), warn at 20% or less (warn #E8962B dark, #B96A0B light; widgets only). This PC first; without a battery its ring is the track only with the caption "Plugged in". Only connected Bluetooth devices that report a level; more than four wrap to a second row.
-  - Focus timer: label "Focus", "Break" or "Long break" 13px muted with the round ("2 of 4") at the right; time MM:SS in Inter 48px/600 tabular; start/pause (accent play icon), reset and skip buttons centred (44x36). 25 / 5 minutes, 15 after every fourth focus round. A finished phase waits for Start and plays the Windows notification sound.
-  - Focus timer in the Island: only while no media is playing or paused and the timer is running or just finished, the 190px Island shows the accent dot, the phase and the remaining time. Priority: media, then timer, then date.
-  - Notes: label "Notes" 13px muted with the open count at the right; a checklist, rows 28px: 16px checkbox (accent when done), text 13px (done: muted, struck through), a remove button shown on hover or keyboard focus; up to 6 rows visible, then scroll. Below, a text field "Add a task" (13px, radius 10, 1px line, 2px accent focus ring); Enter adds. The text field is a styled Windows EDIT control so selection, clipboard and Vietnamese input are native.
-  - Weather: city name 13px muted; temperature in Inter 48px/600 with a 40px line icon beside it; condition 15px/500; below, high and low in JetBrains Mono 11.5px. Without a city: "Set a city in config.toml" 13px muted. Offline: the last reading with its time in muted mono; none yet: "Weather unavailable".
-  - Each widget can be switched on or off by itself; "Desktop widgets" stays the master switch.
-  - No motion on widgets.
+- Desktop widgets are layered desktop cards above the wallpaper and below app windows. They stay visible on Win+D and preserve saved positions, explicit visibility and sizes. Use thin borders, stable bounds and compact content. Transparent areas pass clicks through.
+  - Each widget has a tracked 11px uppercase header and a right-aligned compact badge when it has a meaningful state. Use real status data and show a placeholder or omit unavailable secondary values.
+  - **Weather**, about 272px wide. The WEATHER header pairs with the location or an offline status. Show the current temperature in bold Inter, a weather glyph, condition, and the daily high and low (for example, H 36° · L 27°). A 1px divider separates the current reading from three forecast slots labeled +3h, +6h and +9h. Each slot shows the provider's weather glyph and temperature for that horizon. Keep the configured unit across current, daily and hourly values. Distinguish last-known weather from live data and keep placeholders for missing forecast slots. Without a city, direct the user to Settings.
+  - **System**, about 272px wide. The SYSTEM header has a LIVE badge while valid samples are arriving. CPU shows its JetBrains Mono percentage, a bounded rolling sparkline from measured CPU samples, and a 2px Ink Red utilization bar. RAM shows used and total GB and a segmented bar for Active (Ink Red), Cached/Standby (secondary zinc) and Free (hairline track). Segment data comes from Windows counters. When a breakdown is unavailable, show the measured aggregate with a neutral remainder. Sampling follows the existing visibility and fullscreen rules.
+  - **Power**, about 272px wide. Keep the existing batteries config key. The POWER header pairs with a badge for the AC state and reported percentage, such as AC · 100%. The 44px circular gauge frames a plug or battery glyph and uses an Ink Red arc for the measured charge. Show Plugged In on AC or the reported percentage on battery power. Show Full capacity for a reported full battery and the remaining time when Windows provides it. A desktop with no battery uses the plug and an empty gauge. Keep connected devices with reported battery levels as compact secondary entries.
+  - **Notes**, 280×220px by default. The NOTES header shows the count as X OPEN. Keep 28px checklist rows, Ink Red completed checkboxes, struck-through completed text, and a hover × for removal. Scroll with the wheel when rows exceed the viewport, with up to six rows visible. Anchor Add a task… at the bottom in a native Win32 EDIT popup for selection, clipboard, IME and UniKey Vietnamese input. Enter adds the note. Resize freely from 240×160px to 520×440px on the 8px edit grid.
+  - **Clock & Date**, optional in Canvas. The CLOCK header sits above large tabular Inter time and the date. Keep the separate Bar clock.
+  - **Now Playing**, optional in Canvas. The NOW PLAYING header identifies the playback state. Preserve artwork, title, artist, elapsed and total time, progress and previous/play/pause/next controls. Keep the friendly app-name fallback when usable media metadata is missing. Drop raw package, process and AUMID strings. Hide the card when the session goes idle, with the same track-skip grace as the Island.
+  - **Focus Timer**, optional in Canvas. The FOCUS header and round badge identify the timer state. Keep the existing Focus, Break and Long break phase labels, MM:SS display and start/pause, reset and skip controls. Keep the 25/5-minute defaults and 15-minute break after every fourth round. A finished phase waits for Start and plays the Windows notification sound. The Island shows the timer when eligible behind media in priority.
+  - Each widget has its own Settings switch. The desktop widgets switch remains the master control. Preserve interaction hit areas, keyboard input and existing fullscreen behavior. Meter and forecast updates use data changes without adding decorative animation.
 - Layout mode (`layout_mode`, default `canvas`): one of
-  - Canvas: desktop widget cards are shown; the bar stays minimal (active app pill, Island, corner clock), so weather and system data are never shown twice.
+  - Canvas defaults to the Clean Layout on the primary monitor. Stack Weather above Notes in the left column and System above Power in the right column. Start each column 16px in from its work-area edge, align preferred anchors to the 8px grid and leave 16px between stacked cards. Clock and Now Playing are off by default because the Bar and Island already surface them. The clean default also leaves Focus Timer off until enabled. All seven switches remain available.
+  - Existing explicit visibility, positions and sizes take precedence. For unset positions, clamp defaults to the usable work area, respect the bar and Dock, and use nearby free space when preferred positions would overlap. Retain the current configuration schema.
   - Zen Rail: no desktop cards; compact chips for Weather, CPU/RAM and Battery sit in the end zone of the bar, before the clock. A chip is a bar module: icon plus value in JetBrains Mono 11.5px (weather icon and temperature; "CPU 12% · RAM 41%"; battery icon and percent, or a plug icon without a battery). On left/right edges the chip stacks icon over value. Chips are locked to the bar (no dragging or resizing) and each can be switched on or off in Settings.
   - Saved widget positions and sizes are kept while in Zen Rail and come back unchanged in Canvas.
 - Edit Widgets (Canvas only): widgets are locked by default (View mode). Read-only cards (Clock, Weather, System, Batteries) let clicks through and never take focus; Notes, Now Playing and the Focus timer keep their controls. Edit mode starts from Settings, the bar's context menu or the hotkey (default Alt+E, configurable) and ends with the Done button or Esc.
   - Each card shows a 1px dashed accent border and a bottom-right resize handle (16px); a Done button (a 28px bar-style module) sits at the top centre of the work area.
   - Position and size snap to an 8px grid (Alt held: no snapping); cards keep a 12px margin from screen edges, the bar and the Dock. Positions saved before this rule stay until the card is moved.
   - Notes resizes freely from 240x160 to 520x440. Other cards resize in three steps, 100%, 125% and 150% of their size, scaling their content, so text never clips.
-- Settings window: pure native (Rust and Win32, no web view), an ordinary focusable window 480px wide in Ink, opened from the tray and the bar's context menu. Rows: Layout mode (Canvas / Zen Rail), Edit widgets (button), Zen Rail chips (three checkboxes), Material (glass / solid), Mode (dark / light), Dock visibility (always show / smart hide / auto hide), Dock monitor (primary / bottom-most). Controls are real Win32 controls, owner-drawn in Ink, so keyboard and screen readers work; 2px accent focus ring. Changes apply at once and are written to config.toml.
-- Dock: a floating pill centred at the bottom of the dock monitor's work area, 8px above it (so above the Windows taskbar or a bottom bar), 52px tall, radius 14, 1px line border, fill follows Material and Mode. Pinned apps, a 1px divider, then running apps; 32px icons, 6px apart; a 4px accent dot under the active app. Hover: the icon rises 2px and shows its name in a tooltip. Click launches or activates; right-click pins or unpins. Alongside the Windows taskbar, never replacing it. Slides in and out over 160ms. No window thumbnails, previews or magnification.
+- Settings: keep the ordinary, resizable native window with four sidebar pages. Use the neutral Solid palette, native Win32 controls, selected and hover treatments derived from Ink tokens, and a 2px Ink Red keyboard focus ring. Settings opens from the tray and the bar menu. Changes apply immediately through config.toml, including text-field saving on Enter or focus loss.
+  - Appearance includes layout, material, theme, bar position, Dock visibility, Dock monitor and the Windows taskbar toggle.
+  - Widgets includes the desktop master switch, each widget switch, the Edit Widgets action and Zen Rail chip switches.
+  - Shortcuts & Location includes the Edit Widgets and Launcher shortcuts, weather city and Start with Windows.
+  - About shows the product version and configuration location.
+- Dock: a floating pill centred at the bottom of its monitor's work area, 8px above the edge, 52px tall and radius 14px. Keep the neutral surface, 1px hairline, pinned section and running section, 32px icons with 6px gaps, 4px active-app indicators and 160ms slide when Windows animations are enabled.
+  - Unpinned running apps keep creation order. New apps append and focus or Z-order changes leave their slots in place. Preserve existing grouping, click and middle-click actions, context menus and launcher button.
+  - [dock] hide_windows_taskbar defaults to true when the Dock is enabled. Margin hides the Windows taskbar while active, including after Explorer restarts. Disabling taskbar replacement or the Dock restores it; normal exit and margin-guard restore it on quit or crash. Keep Quit Margin reachable from the bar and Dock menus while the Windows tray is hidden.
   - Dock visibility (`dock_visibility`, default `smart_hide`):
     - always_show: stays visible at the bottom of its monitor; normal or maximized windows do not hide it. It still hides while a true fullscreen app (video, game) is on that monitor. It renders cleanly above the bottom edge of the work area (no work-area reservation).
     - smart_hide: hides smoothly while the active window overlaps the dock's area; returns when uncovered, or when the pointer is pushed to the bottom edge under it. Hidden while a fullscreen app is on that monitor.
     - auto_hide: hidden unless the pointer is pushed to the bottom edge under it; hides again when the pointer leaves it. Hidden while a fullscreen app is on that monitor.
   - Stacked monitors: when the dock's bottom edge is shared with a monitor below, smart_hide and auto_hide need about 150ms of pointer rest in the bottom trigger strip before the dock expands, so moving between the monitors never flickers it.
   - Dock monitor (`dock_monitor`, default `primary`): primary, or bottom_most (the monitor reaching lowest on the desktop).
-  - Both are in the Settings window (Dock section) and apply at once.
-- Workspaces and system status appear in the preview as future modules; they are not part of the current scope.
+  - Both settings appear on the Appearance page and apply at once.
+- Workspaces remain outside the current scope.
 
 ## States and motion
 - Focus ring: 2px accent, 2px offset.

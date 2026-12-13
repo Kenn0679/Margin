@@ -1,6 +1,16 @@
 # Margin native UI: handover report
 
-Branch `native-ui` (every surface is native since N7a; since N8b the app is a pure Rust/Win32 exe with no WebView2 or Tauri; release exe at `target/release/margin-core.exe`). Nothing is pushed or merged. All milestones are done. No build from this branch has been started on screen yet: the whole migration is checked live in one sitting with Part 7.
+Branch `native-ui` (every surface is native since N7a; since N8b the app is a pure Rust/Win32 exe with no WebView2 or Tauri; release exe at `target/release/margin-core.exe`). The sections below retain the earlier migration record and live test checklist.
+
+## December 13 Ink refresh
+
+- **Design and governance.** .claude/DESIGN_FROZEN.md is the canonical specification, mirrored by DESIGN.md. Root AGENTS.md and CLAUDE.md require reading the full spec before UI work, using locked Ink tokens, refreshing the frozen spec in the same commit as approved changes, and keeping the native stack and Win32 EDIT popups.
+- **Neutral Ink.** Dark Glass is #111114 at 84% alpha with #121215 Solid. Light Glass is #F8F8FA at 88% alpha with #FFFFFF Solid. Borders use 10% white in Dark and 8% black in Light. Crisp neutral text and zinc metadata replace the warm colors. Ink Red (#EF4444 Dark and #E11D48 Light) drives active indicators, meters, Notes checks, Edit Widgets grips, and Settings focus rings.
+- **Clean Canvas defaults.** Weather and Notes stack on the left and System and Power stack on the right, 16px from the work-area edges on the 8px grid. Clock, Now Playing, and Focus Timer remain available in Settings as optional cards. Explicit visibility, saved sizes, and saved positions still take precedence.
+- **Real widget data.** Weather requests Open-Meteo hourly conditions for +3h, +6h, and +9h. System plots up to 30 CPU samples on the existing sampler and combines total and available memory with the Windows Free & Zero Page List Bytes counter. Power uses the 44px charge arc and Windows-reported AC state and remaining time. Notes defaults to 280×220px, keeps wheel scrolling and the resizable viewport, and uses the existing native text field.
+- **Preserved behavior.** Settings retains its four resizable pages. The Dock continues to replace the taskbar when enabled, with margin-guard crash restoration and creation-order grouping. The Launcher retains 92%/94% Glass backing. Now Playing retains its friendly application-name fallback.
+- **Validation.** Release build, 226 core and 7 guard tests, and release Clippy with warnings treated as errors passed. Regenerated and visually reviewed the Widgets, Settings, Launcher, and Dock gallery PNGs at 100% and 125% under target/ui-gallery. The previews cover multiple modes and data fixtures.
+- **Live swap.** Windows reported no exclusive fullscreen session. The prior process exited through its main message loop, and the Windows taskbar was visible between processes. The new release registered the bar, restored Dock replacement, and ran with margin-guard. Weather reported a successful fetch. This smoke test kept the current config, including its disabled Notes card and saved widget preferences; the previews and tests cover the clean defaults.
 
 ## Status
 

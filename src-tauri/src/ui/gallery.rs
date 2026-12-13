@@ -57,7 +57,7 @@ fn sample_cover_art() -> ImageData {
             let dy = y as f32 - 24.0;
             let dist = (dx * dx + dy * dy).sqrt();
             let (r, g, b) = if dist < 5.0 {
-                (0xE0, 0x40, 0x2F) // Ink accent centre
+                (0xEF, 0x44, 0x44) // Ink accent centre
             } else if dist < 16.0 {
                 (0x28, 0x28, 0x26) // vinyl disc
             } else {
@@ -299,7 +299,7 @@ fn draw_theme_column(
     // Three battery rings: normal (78% + charging bolt), warn (16%), plugged in (None)
     let rings: [(Option<f32>, _, Icon, &str); 3] = [
         (Some(0.78), pal.accent, Icon::DevicePc, "78%"),
-        (Some(0.16), pal.warn, Icon::DeviceHeadphones, "16%"),
+        (Some(0.16), pal.accent, Icon::DeviceHeadphones, "16%"),
         (None, pal.accent, Icon::DeviceKeyboard, "Plugged"),
     ];
     for (i, (frac, arc_col, icon, cap)) in rings.iter().enumerate() {
@@ -1162,13 +1162,13 @@ fn draw_widgets_states_gallery(
     filename: &str,
 ) -> Result<PathBuf> {
     let sheet_w = 1068.0;
-    let sheet_h = 1120.0;
+    let sheet_h = 1300.0;
     let out_path = gallery_dir().join(filename);
 
-    let dark_glass = Theme::new(ColorMode::Dark, Material::Glass, 38).warm();
-    let light_glass = Theme::new(ColorMode::Light, Material::Glass, 38).warm();
-    let dark_solid = Theme::new(ColorMode::Dark, Material::Solid, 38).warm();
-    let light_solid = Theme::new(ColorMode::Light, Material::Solid, 38).warm();
+    let dark_glass = Theme::new(ColorMode::Dark, Material::Glass, 38);
+    let light_glass = Theme::new(ColorMode::Light, Material::Glass, 38);
+    let dark_solid = Theme::new(ColorMode::Dark, Material::Solid, 38);
+    let light_solid = Theme::new(ColorMode::Light, Material::Solid, 38);
 
     let gib: u64 = 1024 * 1024 * 1024;
     let sys_active = SystemStatsPayload {
@@ -1176,6 +1176,9 @@ fn draw_widgets_states_gallery(
         ram_used_bytes: (18.4 * gib as f64).round() as u64,
         ram_total_bytes: 32 * gib,
         ram_percent: 58,
+        ram_standby_bytes: Some(8 * gib),
+        cpu_history: vec![12, 16, 19, 58, 38, 44, 27, 11, 16, 9, 13, 35, 25, 21, 28, 40, 81, 42,
+            35, 68, 36, 33, 16, 10, 15, 27, 33, 24, 39, 38],
     };
     let sys_initial = SystemStatsPayload::default();
     let sys_high = SystemStatsPayload {
@@ -1183,6 +1186,8 @@ fn draw_widgets_states_gallery(
         ram_used_bytes: (28.6 * gib as f64).round() as u64,
         ram_total_bytes: 32 * gib,
         ram_percent: 89,
+        ram_standby_bytes: Some(2 * gib),
+        cpu_history: vec![63, 71, 86, 60, 84, 81, 92, 73, 86, 77, 84, 92],
     };
 
     let bat_four = BatteriesPayload {
@@ -1191,8 +1196,9 @@ fn draw_widgets_states_gallery(
                 id: "this-pc".into(),
                 name: "This PC".into(),
                 kind: BatteryDeviceKind::Pc,
-                percent: Some(84),
-                charging: true,
+                percent: Some(100),
+                charging: false,
+                pc_power: Some(crate::batteries::PcPowerDetail { ac_connected: Some(true), remaining_secs: None }),
             },
             BatteryEntry {
                 id: "bt:1".into(),
@@ -1200,6 +1206,7 @@ fn draw_widgets_states_gallery(
                 kind: BatteryDeviceKind::Headphones,
                 percent: Some(62),
                 charging: false,
+                pc_power: None,
             },
             BatteryEntry {
                 id: "bt:2".into(),
@@ -1207,6 +1214,7 @@ fn draw_widgets_states_gallery(
                 kind: BatteryDeviceKind::Mouse,
                 percent: Some(16),
                 charging: false,
+                pc_power: None,
             },
             BatteryEntry {
                 id: "bt:3".into(),
@@ -1214,6 +1222,7 @@ fn draw_widgets_states_gallery(
                 kind: BatteryDeviceKind::Keyboard,
                 percent: Some(100),
                 charging: false,
+                pc_power: None,
             },
         ],
     };
@@ -1224,7 +1233,8 @@ fn draw_widgets_states_gallery(
                 name: "This PC".into(),
                 kind: BatteryDeviceKind::Pc,
                 percent: Some(14),
-                charging: true,
+                charging: false,
+                pc_power: Some(crate::batteries::PcPowerDetail { ac_connected: Some(false), remaining_secs: Some(2460) }),
             },
             BatteryEntry {
                 id: "bt:1".into(),
@@ -1232,6 +1242,7 @@ fn draw_widgets_states_gallery(
                 kind: BatteryDeviceKind::Speaker,
                 percent: Some(75),
                 charging: false,
+                pc_power: None,
             },
             BatteryEntry {
                 id: "bt:2".into(),
@@ -1239,6 +1250,7 @@ fn draw_widgets_states_gallery(
                 kind: BatteryDeviceKind::Gamepad,
                 percent: Some(19),
                 charging: false,
+                pc_power: None,
             },
             BatteryEntry {
                 id: "bt:3".into(),
@@ -1246,6 +1258,7 @@ fn draw_widgets_states_gallery(
                 kind: BatteryDeviceKind::Phone,
                 percent: Some(52),
                 charging: false,
+                pc_power: None,
             },
             BatteryEntry {
                 id: "bt:4".into(),
@@ -1253,6 +1266,7 @@ fn draw_widgets_states_gallery(
                 kind: BatteryDeviceKind::Headphones,
                 percent: Some(88),
                 charging: false,
+                pc_power: None,
             },
             BatteryEntry {
                 id: "bt:5".into(),
@@ -1260,10 +1274,19 @@ fn draw_widgets_states_gallery(
                 kind: BatteryDeviceKind::Bluetooth,
                 percent: Some(40),
                 charging: false,
+                pc_power: None,
             },
         ],
     };
-    let bat_plugged = BatteriesPayload::default();
+    let mut bat_plugged = BatteriesPayload::default();
+    bat_plugged.devices[0].pc_power = Some(crate::batteries::PcPowerDetail {
+        ac_connected: Some(true), remaining_secs: None,
+    });
+    let forecast = [
+        Some(crate::weather::HourlyForecast { temperature: 32, icon: WeatherIcon::PartlyCloudyDay }),
+        Some(crate::weather::HourlyForecast { temperature: 30, icon: WeatherIcon::Cloudy }),
+        Some(crate::weather::HourlyForecast { temperature: 27, icon: WeatherIcon::ClearNight }),
+    ];
 
     let wx_ready = WeatherPayload {
         status: WeatherStatus::Ready,
@@ -1280,6 +1303,7 @@ fn draw_widgets_states_gallery(
             condition: "Partly cloudy".into(),
             icon: WeatherIcon::PartlyCloudyDay,
             updated_at: "14:28".into(),
+            forecast,
         }),
     };
     let wx_offline = WeatherPayload {
@@ -1297,6 +1321,7 @@ fn draw_widgets_states_gallery(
             condition: "Light rain".into(),
             icon: WeatherIcon::Rain,
             updated_at: "14:30".into(),
+            forecast: [None; 3],
         }),
     };
     let wx_loading = WeatherPayload {
@@ -1322,6 +1347,7 @@ fn draw_widgets_states_gallery(
             condition: "Snow showers".into(),
             icon: WeatherIcon::Snow,
             updated_at: "09:10".into(),
+            forecast: [None; 3],
         }),
     };
     let wx_unavail = WeatherPayload {
@@ -1346,6 +1372,7 @@ fn draw_widgets_states_gallery(
             condition: "Clear".into(),
             icon: WeatherIcon::ClearNight,
             updated_at: "22:00".into(),
+            forecast: [None; 3],
         }),
     };
     let wx_storm_offline = WeatherPayload {
@@ -1363,6 +1390,7 @@ fn draw_widgets_states_gallery(
             condition: "Thunderstorm".into(),
             icon: WeatherIcon::Thunderstorm,
             updated_at: "08:15".into(),
+            forecast: [None; 3],
         }),
     };
     let wx_fog = WeatherPayload {
@@ -1380,6 +1408,7 @@ fn draw_widgets_states_gallery(
             condition: "Fog".into(),
             icon: WeatherIcon::Fog,
             updated_at: "07:45".into(),
+            forecast: [None; 3],
         }),
     };
 
@@ -1409,7 +1438,7 @@ fn draw_widgets_states_gallery(
             )?;
 
             // --- Column 0: DARK · GLASS ---
-            p.fill_rounded_rect(Rect::new(16.0, 38.0, 336.0, 1066.0), 12.0, dark_bg)?;
+            p.fill_rounded_rect(Rect::new(16.0, 38.0, 336.0, 1246.0), 12.0, dark_bg)?;
             p.draw_text("DARK · GLASS", Rect::new(24.0, 46.0, 320.0, 16.0), label_style, dark_label, TextOptions::default())?;
             let mut y = 68.0;
             y += paint_clock_card(p, &dark_glass, Point::new(24.0, y), "14:28", "Friday, 11 December")?.height + 14.0;
@@ -1421,7 +1450,7 @@ fn draw_widgets_states_gallery(
             paint_weather_card(p, &dark_glass, Point::new(24.0, y), &wx_no_city)?;
 
             // --- Column 1: LIGHT · GLASS ---
-            p.fill_rounded_rect(Rect::new(366.0, 38.0, 336.0, 1066.0), 12.0, light_bg)?;
+            p.fill_rounded_rect(Rect::new(366.0, 38.0, 336.0, 1246.0), 12.0, light_bg)?;
             p.draw_text("LIGHT · GLASS", Rect::new(374.0, 46.0, 320.0, 16.0), label_style, light_label, TextOptions::default())?;
             let mut y = 68.0;
             y += paint_clock_card(p, &light_glass, Point::new(374.0, y), "00:05", "Wednesday, 30 September")?.height + 14.0;
@@ -1440,7 +1469,7 @@ fn draw_widgets_states_gallery(
             paint_batteries_card(p, &dark_solid, Point::new(724.0, y), &bat_plugged)?;
 
             // --- Column 2 Bottom: LIGHT · SOLID ---
-            p.fill_rounded_rect(Rect::new(716.0, 550.0, 336.0, 508.0), 12.0, light_bg)?;
+            p.fill_rounded_rect(Rect::new(716.0, 550.0, 336.0, 734.0), 12.0, light_bg)?;
             p.draw_text("LIGHT · SOLID", Rect::new(724.0, 558.0, 320.0, 16.0), label_style, light_label, TextOptions::default())?;
             let mut y = 580.0;
             y += paint_weather_card(p, &light_solid, Point::new(724.0, y), &wx_storm_offline)?.height + 14.0;
@@ -1495,10 +1524,10 @@ fn draw_widgets2_states_gallery(
     let out_path = gallery_dir().join(filename);
     let cover = sample_cover_art();
 
-    let dark_glass = Theme::new(ColorMode::Dark, Material::Glass, 38).warm();
-    let light_glass = Theme::new(ColorMode::Light, Material::Glass, 38).warm();
-    let dark_solid = Theme::new(ColorMode::Dark, Material::Solid, 38).warm();
-    let light_solid = Theme::new(ColorMode::Light, Material::Solid, 38).warm();
+    let dark_glass = Theme::new(ColorMode::Dark, Material::Glass, 38);
+    let light_glass = Theme::new(ColorMode::Light, Material::Glass, 38);
+    let dark_solid = Theme::new(ColorMode::Dark, Material::Solid, 38);
+    let light_solid = Theme::new(ColorMode::Light, Material::Solid, 38);
 
     // Now Playing states
     let np_playing = MediaPayload {
@@ -1755,8 +1784,8 @@ fn draw_notes_states_gallery(
     filename: &str,
 ) -> Result<PathBuf> {
     let out_path = gallery_dir().join(filename);
-    let dark_glass = Theme::new(ColorMode::Dark, Material::Glass, 38).warm();
-    let light_solid = Theme::new(ColorMode::Light, Material::Solid, 38).warm();
+    let dark_glass = Theme::new(ColorMode::Dark, Material::Glass, 38);
+    let light_solid = Theme::new(ColorMode::Light, Material::Solid, 38);
 
     let empty = gallery_notes(&[], true, MAX_NOTES_ITEMS);
     let few = gallery_notes(
@@ -1864,7 +1893,7 @@ fn draw_edit_mode_gallery(
 ) -> Result<PathBuf> {
     use crate::ui::widgets::{clock_card_height, paint_edit_overlay};
     let out_path = gallery_dir().join(filename);
-    let theme = Theme::new(ColorMode::Dark, Material::Glass, 38).warm();
+    let theme = Theme::new(ColorMode::Dark, Material::Glass, 38);
     let notes = gallery_notes(
         &[
             ("Đặt vé tàu Hà Nội – Huế", true),
@@ -1959,6 +1988,7 @@ fn draw_zen_rail_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
             condition: "Partly cloudy".into(),
             icon: WeatherIcon::PartlyCloudyDay,
             updated_at: "14:20".into(),
+            forecast: [None; 3],
         }),
         ..WeatherPayload::default()
     };
@@ -1967,6 +1997,7 @@ fn draw_zen_rail_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
         ram_used_bytes: 13 << 30,
         ram_total_bytes: 32 << 30,
         ram_percent: 41,
+        ..SystemStatsPayload::default()
     };
     let bats = |percent: Option<u8>| BatteriesPayload {
         devices: vec![BatteryEntry {
@@ -1975,6 +2006,7 @@ fn draw_zen_rail_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
             kind: BatteryDeviceKind::Pc,
             percent,
             charging: false,
+            pc_power: None,
         }],
     };
     let with_battery = bats(Some(84));
@@ -2058,7 +2090,7 @@ fn draw_settings_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
         sheet_w,
         sheet_h,
         dpi,
-        rgb(57, 49, 40),
+        rgb(42, 42, 46),
         &out_path,
         |p| {
             for (i, page) in Page::ALL.into_iter().enumerate() {
@@ -2304,8 +2336,8 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         (&bar_125, 1100u32, 775u32),
         (&island_100, 880u32, 820u32),
         (&island_125, 1100u32, 1025u32),
-        (&widgets_100, 1068u32, 1120u32),
-        (&widgets_125, 1335u32, 1400u32),
+        (&widgets_100, 1068u32, 1300u32),
+        (&widgets_125, 1335u32, 1625u32),
         (&widgets2_100, 736u32, 872u32),
         (&widgets2_125, 920u32, 1090u32),
         (&notes_100, 736u32, notes_sheet_h),

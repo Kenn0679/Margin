@@ -1042,7 +1042,7 @@ mod tests {
     fn glass_fill_is_raised_for_the_launcher_only() {
         let dg = Palette::new(ColorMode::Dark, Material::Glass);
         assert_eq!(launcher_fill(&dg).a, 0.92);
-        assert_eq!((launcher_fill(&dg).r, dg.surface.a), (dg.glass.r, 0.72), "same colour; shared token untouched");
+        assert_eq!((launcher_fill(&dg).r, dg.surface.a), (dg.glass.r, 0.84), "same colour; shared token untouched");
         assert_eq!(launcher_fill(&Palette::new(ColorMode::Light, Material::Glass)).a, 0.94);
         assert_eq!(launcher_fill(&Palette::new(ColorMode::Dark, Material::Solid)).a, 1.0);
     }

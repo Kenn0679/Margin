@@ -38,7 +38,7 @@ use crate::ui::tokens::{BarMetrics, Theme};
 use crate::ui::widgets::{
     batteries_card_height, format_cpu_percent, format_temperature, paint_batteries_card,
     paint_system_card, paint_weather_card, system_card_height, weather_card_height,
-    weather_icon_glyph, CARD_RADIUS, CARD_WIDTH,
+    weather_icon_glyph, CARD_RADIUS,
 };
 use crate::ui::window::{
     CursorKind, HitMap, LayeredWindow, WindowConfig, WindowCtx, WindowHandler, WindowMode,
@@ -219,7 +219,7 @@ pub fn paint_chip(
     side: bool,
     content: &ChipContent,
 ) -> Result<()> {
-    let pal = theme.warm().palette;
+    let pal = &theme.palette;
     painter.fill_and_stroke_rounded_rect(rect, radius, pal.surface, pal.line)?;
     let style = theme.text.widget_mono_stat;
     let centered = TextOptions {
@@ -278,7 +278,7 @@ pub fn card_size(chip: RailChip, batteries: &BatteriesPayload) -> Size {
         RailChip::Batteries => batteries_card_height(batteries.devices.len()),
     };
     let width = match chip {
-        RailChip::Weather => CARD_WIDTH,
+        RailChip::Weather => crate::widgets::WEATHER_LOGICAL_WIDTH as f32,
         RailChip::System => crate::widgets::SYSTEM_LOGICAL_WIDTH as f32,
         RailChip::Batteries => crate::widgets::BATTERIES_LOGICAL_WIDTH as f32,
     };
@@ -294,7 +294,6 @@ pub fn paint_card(
     stats: &SystemStatsPayload,
     batteries: &BatteriesPayload,
 ) -> Result<Size> {
-    let theme = &theme.warm();
     match chip {
         RailChip::Weather => paint_weather_card(painter, theme, Point::default(), weather),
         RailChip::System => paint_system_card(painter, theme, Point::default(), stats),
@@ -594,6 +593,7 @@ mod tests {
                 condition: "Partly cloudy".into(),
                 icon: WeatherIcon::PartlyCloudyDay,
                 updated_at: "14:00".into(),
+                forecast: [None; 3],
             }),
             ..WeatherPayload::default()
         }
@@ -607,6 +607,7 @@ mod tests {
                 kind: BatteryDeviceKind::Pc,
                 percent,
                 charging: false,
+                pc_power: None,
             }],
         }
     }
@@ -617,6 +618,7 @@ mod tests {
             ram_used_bytes: total / 2,
             ram_total_bytes: total,
             ram_percent: ram,
+            ..SystemStatsPayload::default()
         }
     }
 
@@ -687,7 +689,7 @@ mod tests {
 
     #[test]
     fn card_sizes_match_the_canvas_cards() {
-        assert_eq!(card_size(RailChip::System, &batteries(None)).width, 248.0);
+        assert_eq!(card_size(RailChip::System, &batteries(None)).width, 272.0);
         assert_eq!(
             card_size(RailChip::Weather, &batteries(None)).height,
             weather_card_height()

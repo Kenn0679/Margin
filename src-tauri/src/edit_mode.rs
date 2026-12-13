@@ -371,7 +371,7 @@ fn create_done_button() -> Option<LayeredWindow> {
         visible: true,
     };
     let handler = DoneHandler {
-        theme: Theme::from_config(&config::current_payload().config).warm(),
+        theme: Theme::from_config(&config::current_payload().config),
         hovered: false,
     };
     match LayeredWindow::create(shared_graphics()?, cfg, handler) {

@@ -1,4 +1,4 @@
-//! Native Notes checklist card (Direct2D) and its "Add a task" field.
+//! Native Notes checklist card (Direct2D) and its "Add a task…" field.
 //!
 //! The field is a real Win32 `EDIT` control so selection, clipboard, UniKey and the Windows IME
 //! stay native. Windows does not draw child controls inside a per-pixel `UpdateLayeredWindow`
@@ -44,9 +44,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::logger;
 use crate::notes::{sanitize_note_text, NotesPayload, MAX_NOTES_ITEMS, MAX_NOTE_TEXT_CHARS};
 use crate::ui::draw::{Icon, Painter};
-use crate::ui::fonts::{TextAlign, TextOptions, VertAlign};
+use crate::ui::fonts::{TextOptions, VertAlign};
 use crate::ui::tokens::{radii, spacing, with_alpha, FontWeight, Theme, TypeStyle};
-use crate::ui::widgets::{CARD_RADIUS, CARD_WIDTH, CONTENT_LEFT, CONTENT_TOP, CONTENT_WIDTH};
+use crate::ui::widgets::{paint_widget_header, CARD_RADIUS, CONTENT_LEFT, CONTENT_TOP};
 use crate::ui::window::{CursorKind, HitMap};
 use crate::ui::{Point, Rect, Size};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
@@ -116,7 +116,7 @@ pub fn notes_field_placeholder(payload: &NotesPayload) -> String {
     } else if is_notes_at_limit(payload) {
         format!("Limit reached ({})", payload.max_items)
     } else {
-        "Add a task".to_string()
+        "Add a task…".to_string()
     }
 }
 
@@ -287,9 +287,9 @@ pub fn layout_notes_card_in(
     has_hint: bool,
     size: Option<Size>,
 ) -> NotesCardLayout {
-    let card_w = size.map_or(CARD_WIDTH, |s| s.width);
+    let card_w = size.map_or(crate::widgets::NOTES_LOGICAL_WIDTH as f32, |s| s.width);
     let content_w = card_w - CONTENT_LEFT * 2.0;
-    let count_w = CONTENT_WIDTH - 200.0;
+    let count_w = 78.0;
     let x = origin.x + CONTENT_LEFT;
     let mut y = origin.y + CONTENT_TOP;
     let label = Rect::new(x, y, content_w - count_w, HEAD_H);
@@ -307,7 +307,7 @@ pub fn layout_notes_card_in(
         y += UNAVAILABLE_H + SECTION_GAP;
     } else if !payload.items.is_empty() {
         let h = match field_y {
-            Some(fy) => (fy - SECTION_GAP - y).max(NOTES_ROW_H),
+            Some(fy) => (fy - SECTION_GAP - y).clamp(NOTES_ROW_H, NOTES_ROW_H * NOTES_VISIBLE_ROWS as f32),
             None => auto_view_h(payload.items.len()),
         };
         list = Some(Rect::new(x, y, content_w, h));
@@ -439,23 +439,9 @@ pub fn paint_notes_card(
 
     painter.fill_and_stroke_rounded_rect(layout.card, CARD_RADIUS, pal.surface, pal.line)?;
 
-    painter.draw_text(
-        "Notes",
-        layout.label,
-        theme.text.widget_label,
-        pal.text_muted,
-        TextOptions::single_line(),
-    )?;
-    painter.draw_text(
-        &format_notes_open_count(payload),
-        layout.count,
-        TypeStyle::inter_tabular(FontWeight::Medium, 13.0, 1.2),
-        pal.text_muted,
-        TextOptions {
-            align: TextAlign::End,
-            ..TextOptions::single_line()
-        },
-    )?;
+    let header = Rect::new(layout.label.x, layout.label.y, layout.label.width + layout.count.width, layout.label.height);
+    let status = if payload.available { format!("{} OPEN", format_notes_open_count(payload)) } else { "UNAVAILABLE".to_owned() };
+    paint_widget_header(painter, theme, header, "NOTES", &status)?;
 
     if let Some(r) = layout.unavailable {
         painter.draw_text(
@@ -1459,7 +1445,7 @@ mod tests {
         let unavailable = payload(&[], false);
         assert_eq!(notes_card_height(&unavailable, false), 97.0 + 63.0 + 10.0);
         assert_eq!(notes_field_placeholder(&unavailable), "Notes unavailable");
-        assert_eq!(notes_field_placeholder(&empty), "Add a task");
+        assert_eq!(notes_field_placeholder(&empty), "Add a task…");
         let mut full = three.clone();
         full.max_items = 3;
         assert_eq!(notes_field_placeholder(&full), "Limit reached (3)");
@@ -1474,11 +1460,11 @@ mod tests {
         assert_eq!(NotesHint::from_error_code("empty_text"), None);
         assert_eq!(NotesHint::LimitReached.text(), "Limit reached (200)");
 
-        // Rows: 16px checkbox, text, 22px remove button, all inside the 278px content width.
+        // Rows: 16px checkbox, text, 22px remove button, all inside the 238px content width.
         let layout = layout_notes_card(Point::default(), &three, false);
         let list = layout.list.unwrap();
         let r = notes_row_layout(list, 1, 0.0);
-        assert_eq!(r.row, Rect::new(21.0, 19.0 + 26.0 + 28.0, 278.0, 28.0));
+        assert_eq!(r.row, Rect::new(21.0, 19.0 + 26.0 + 28.0, 238.0, 28.0));
         assert_eq!(r.check.width, 16.0);
         assert!(r.text.x >= r.check.right() + 8.0 && r.text.right() <= r.remove.x - 8.0);
         assert!(r.remove.right() <= list.right());

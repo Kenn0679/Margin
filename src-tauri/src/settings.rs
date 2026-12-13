@@ -54,7 +54,7 @@ use crate::logger;
 use crate::ui::draw::{Icon, Painter};
 use crate::ui::fonts::{TextAlign, TextOptions, VertAlign};
 use crate::ui::surface::{shared_graphics, DibSurface};
-use crate::ui::tokens::{radii, with_alpha, FontWeight, Palette, Theme, TypeStyle};
+use crate::ui::tokens::{radii, with_alpha, FontWeight, Theme, TypeStyle};
 use crate::ui::{DpiScale, Point, Rect};
 
 // ---------------------------------------------------------------------------
@@ -520,14 +520,7 @@ pub fn layout_settings(page: Page, width: f32, height: f32) -> SettingsLayout {
 // ---------------------------------------------------------------------------
 
 pub fn settings_theme(cfg: &MarginConfig) -> Theme {
-    Theme::new(cfg.appearance.mode, Material::Solid, cfg.bar.height).warm()
-}
-
-fn sidebar(pal: &Palette) -> D2D1_COLOR_F {
-    match pal.mode {
-        ColorMode::Dark => crate::ui::tokens::rgb(39, 33, 29),
-        ColorMode::Light => crate::ui::tokens::rgb(235, 225, 211),
-    }
+    Theme::new(cfg.appearance.mode, Material::Solid, cfg.bar.height)
 }
 
 fn body() -> TypeStyle {
@@ -548,7 +541,7 @@ pub fn paint_backdrop(
     };
     let x = SIDEBAR_W + PAD;
     let width = layout.size.width - x - PAD;
-    p.fill_rect(Rect::from_size(SIDEBAR_W, layout.size.height), sidebar(pal))?;
+    p.fill_rect(Rect::from_size(SIDEBAR_W, layout.size.height), pal.solid_layer())?;
     p.draw_line(
         Point::new(SIDEBAR_W, 0.0),
         Point::new(SIDEBAR_W, layout.size.height),
@@ -578,7 +571,7 @@ pub fn paint_backdrop(
     )?;
     if layout.page == Page::About {
         let box_rect = Rect::new(x, 92.0, width, 76.0);
-        p.fill_and_stroke_rounded_rect(box_rect, radii::INPUT, sidebar(pal), pal.line)?;
+        p.fill_and_stroke_rounded_rect(box_rect, radii::INPUT, pal.solid_layer(), pal.line)?;
         p.draw_text(
             "Configuration file",
             Rect::new(x + 14.0, 105.0, width - 28.0, 18.0),
@@ -617,7 +610,7 @@ pub fn paint_backdrop(
     }
     for (ctl, r) in &layout.controls {
         if kind(*ctl) == Kind::Text {
-            p.fill_and_stroke_rounded_rect(*r, radii::INPUT, sidebar(pal), pal.line)?;
+            p.fill_and_stroke_rounded_rect(*r, radii::INPUT, pal.solid_layer(), pal.line)?;
             if focused_field == Some(*ctl) {
                 p.draw_focus_ring(*r, radii::INPUT, pal.accent)?;
             }
@@ -628,7 +621,7 @@ pub fn paint_backdrop(
 
 pub fn control_background(theme: &Theme, ctl: Ctl) -> D2D1_COLOR_F {
     if matches!(ctl, Ctl::Page(_)) {
-        sidebar(&theme.palette)
+        theme.palette.solid_layer()
     } else {
         theme.palette.solid
     }
@@ -681,12 +674,15 @@ pub fn paint_control(
             let nav = matches!(ctl, Ctl::Page(_));
             let selected = state.on && state.enabled;
             if selected {
-                let amber = if hover {
-                    with_alpha(pal.accent, 0.87)
+                let active_fill = with_alpha(pal.ink, if hover { 0.17 } else { 0.11 });
+                p.fill_and_stroke_rounded_rect(visual, radius, active_fill, pal.line)?;
+                if nav {
+                    let marker = Rect::new(visual.x + 2.0, visual.y + 8.0, 2.0, visual.height - 16.0);
+                    p.fill_rounded_rect(marker, 1.0, pal.accent)?;
                 } else {
-                    pal.accent
-                };
-                p.fill_rounded_rect(visual, radius, amber)?;
+                    let marker = Rect::new(visual.x + visual.width * 0.5 - 9.0, visual.bottom() - 3.0, 18.0, 2.0);
+                    p.fill_rounded_rect(marker, 1.0, pal.accent)?;
+                }
             } else if !nav || hover {
                 p.fill_and_stroke_rounded_rect(visual, radius, fill, fade(pal.line))?;
             }
@@ -695,11 +691,7 @@ pub fn paint_control(
             } else {
                 label(ctl)
             };
-            let color = if selected {
-                pal.on_accent
-            } else {
-                fade(pal.ink)
-            };
+            let color = fade(pal.ink);
             let mut rect = visual.inset(3.0, 0.0);
             if let Ctl::Page(page) = ctl {
                 let icon = Rect::new(
@@ -1073,7 +1065,7 @@ fn apply_theme(theme: &Theme) {
     let height = -((13.0 * dpi.max(96) as f32 / 96.0).round() as i32);
     // shortcut: GDI cannot use the bundled Inter files, so the EDITs use Segoe UI (as in Notes).
     let font = unsafe { CreateFontW(height, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI")) };
-    let brush = unsafe { CreateSolidBrush(colorref(sidebar(&theme.palette))) };
+    let brush = unsafe { CreateSolidBrush(colorref(theme.palette.solid_layer())) };
     let old = with_win(|w| {
         (
             std::mem::replace(&mut w.font, font),
@@ -1394,7 +1386,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_CTLCOLOREDIT => {
             let colors = with_win(|w| {
                 let pal = settings_theme(&w.cfg).palette;
-                (colorref(pal.ink), colorref(sidebar(&pal)), w.brush)
+                (colorref(pal.ink), colorref(pal.solid_layer()), w.brush)
             });
             if let Some((ink, fill, brush)) = colors {
                 let hdc = HDC(wparam.0 as *mut c_void);
@@ -1734,7 +1726,7 @@ mod tests {
             edit("widgets", "layout_mode", EditValue::Str("zen_rail".into()))
         );
         assert_eq!(click_edit(Ctl::Rail("weather"), &cfg), edit("widgets.rail", "weather", EditValue::Bool(false)));
-        assert_eq!(click_edit(Ctl::Widget("now_playing"), &cfg), edit("widgets.now_playing", "enabled", EditValue::Bool(false)));
+        assert_eq!(click_edit(Ctl::Widget("now_playing"), &cfg), edit("widgets.now_playing", "enabled", EditValue::Bool(true)));
         assert_eq!(click_edit(Ctl::Edge(BarEdge::Left), &cfg), edit("bar", "edge", EditValue::Str("left".into())));
         assert_eq!(click_edit(Ctl::Mode(ColorMode::Light), &cfg), edit("appearance", "mode", EditValue::Str("light".into())));
         assert_eq!(click_edit(Ctl::Autostart, &cfg), edit("general", "autostart", EditValue::Bool(true)));

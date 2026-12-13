@@ -80,6 +80,13 @@ pub struct BatteryEntry {
     /// `None` when This PC has no battery ("Plugged in" track-only form).
     pub percent: Option<u8>,
     pub charging: bool,
+    pub pc_power: Option<PcPowerDetail>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct PcPowerDetail {
+    pub ac_connected: Option<bool>,
+    pub remaining_secs: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -100,6 +107,7 @@ pub struct PcPowerInput {
     pub ac_line_status: u8,
     pub battery_flag: u8,
     pub battery_life_percent: u8,
+    pub battery_life_secs: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,34 +196,29 @@ fn latest_lock() -> &'static Mutex<BatteriesPayload> {
 /// Maps `GetSystemPowerStatus` fields to the "This PC" entry.
 /// Machines without a battery (BatteryFlag bit 128 or unknown percentage) yield `percent: None`.
 pub fn pc_battery_entry(status: Option<PcPowerInput>) -> BatteryEntry {
-    let Some(st) = status else {
-        return BatteryEntry {
-            id: "this-pc".to_string(),
-            name: "This PC".to_string(),
-            kind: BatteryDeviceKind::Pc,
-            percent: None,
-            charging: false,
-        };
-    };
-
-    let no_battery = st.battery_flag != 255 && (st.battery_flag & 128) != 0;
-    if no_battery || st.battery_life_percent > 100 {
-        return BatteryEntry {
-            id: "this-pc".to_string(),
-            name: "This PC".to_string(),
-            kind: BatteryDeviceKind::Pc,
-            percent: None,
-            charging: false,
-        };
-    }
-
-    let charging = st.battery_flag != 255 && (st.battery_flag & 8) != 0;
+    let has_battery = |st: PcPowerInput| st.battery_flag == 255 || st.battery_flag & 128 == 0;
+    let percent = status
+        .filter(|&st| has_battery(st) && st.battery_life_percent <= 100)
+        .map(|st| st.battery_life_percent);
     BatteryEntry {
         id: "this-pc".to_string(),
         name: "This PC".to_string(),
         kind: BatteryDeviceKind::Pc,
-        percent: Some(st.battery_life_percent),
-        charging,
+        percent,
+        charging: status.is_some_and(|st| {
+            has_battery(st) && st.battery_flag != 255 && st.battery_flag & 8 != 0
+        }),
+        pc_power: status.map(|st| PcPowerDetail {
+            ac_connected: match st.ac_line_status {
+                0 => Some(false),
+                1 => Some(true),
+                _ => None,
+            },
+            remaining_secs: (has_battery(st)
+                && st.ac_line_status == 0
+                && st.battery_life_secs != u32::MAX)
+                .then_some(st.battery_life_secs),
+        }),
     }
 }
 
@@ -433,6 +436,7 @@ pub fn merge_bluetooth_batteries(nodes: &[RawBluetoothNode]) -> Vec<BatteryEntry
             kind: classify_bt_device_kind(cod),
             percent: Some(percent),
             charging: false,
+            pc_power: None,
         });
     }
 
@@ -658,6 +662,7 @@ fn read_pc_power_status() -> Option<PcPowerInput> {
             ac_line_status: status.ACLineStatus,
             battery_flag: status.BatteryFlag,
             battery_life_percent: status.BatteryLifePercent,
+            battery_life_secs: status.BatteryLifeTime,
         }),
         Err(e) => {
             logger::warn(format!("batteries: GetSystemPowerStatus failed: {e}"));
@@ -1015,6 +1020,7 @@ mod tests {
             ac_line_status: 1,
             battery_flag: 128,
             battery_life_percent: 255,
+            battery_life_secs: u32::MAX,
         }));
         assert_eq!(desktop.id, "this-pc");
         assert_eq!(desktop.name, "This PC");
@@ -1027,6 +1033,7 @@ mod tests {
             ac_line_status: 0,
             battery_flag: 1,
             battery_life_percent: 64,
+            battery_life_secs: u32::MAX,
         }));
         assert_eq!(laptop.percent, Some(64));
         assert!(!laptop.charging);
@@ -1036,6 +1043,7 @@ mod tests {
             ac_line_status: 1,
             battery_flag: 10,
             battery_life_percent: 18,
+            battery_life_secs: u32::MAX,
         }));
         assert_eq!(charging.percent, Some(18));
         assert!(charging.charging);
@@ -1177,6 +1185,7 @@ mod tests {
                 ac_line_status: 1,
                 battery_flag: 128,
                 battery_life_percent: 255,
+                battery_life_secs: u32::MAX,
             }),
             &nodes,
         );

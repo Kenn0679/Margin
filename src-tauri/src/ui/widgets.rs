@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::bar::{current_local_time, ms_until_next_clock_tick};
-use crate::batteries::{BatteriesPayload, BatteryDeviceKind, BatteryEntry};
+use crate::batteries::{BatteriesPayload, BatteryDeviceKind};
 use crate::config::{ConfigPayload, MarginConfig, WeatherUnits};
 use crate::island::{
     advance_island_timers, can_send_media_control, compute_progress_fraction,
@@ -61,20 +61,15 @@ pub const CONTENT_LEFT: f32 = CARD_BORDER + spacing::WIDGET_PAD_X; // 21px
 pub const CONTENT_TOP: f32 = CARD_BORDER + spacing::WIDGET_PAD_Y; // 19px
 pub const CONTENT_WIDTH: f32 = CARD_WIDTH - CONTENT_LEFT * 2.0; // 278px
 
-pub const BATTERY_COLUMNS: usize = 4;
-pub const BATTERY_COL_GAP: f32 = 6.0;
-pub const BATTERY_ROW_GAP: f32 = 14.0;
-pub const BATTERY_RING_SIZE: f32 = spacing::BATTERY_RING_SIZE;
-pub const BATTERY_RING_STROKE: f32 = spacing::BATTERY_RING_STROKE;
-pub const BATTERY_RING_RADIUS: f32 = (BATTERY_RING_SIZE - BATTERY_RING_STROKE) * 0.5; // 25.5px
+const PERIPHERAL_COLUMNS: usize = 3;
+const PERIPHERAL_ROW_H: f32 = 58.0;
+const BATTERY_RING_SIZE: f32 = 44.0;
+const BATTERY_RING_STROKE: f32 = 3.0;
 pub const BATTERY_WARN_THRESHOLD: u8 = 20;
-pub const BATTERY_ICON_SIZE: f32 = 18.0;
-pub const BATTERY_BOLT_SIZE: f32 = 10.0;
-pub const BATTERY_CELL_HEIGHT: f32 = 78.0;
 
 pub const WEATHER_ICON_SIZE: f32 = spacing::WEATHER_ICON_SIZE; // 40px
 
-pub const MEDIA_ART_SIZE: f32 = spacing::WIDGET_COVER_SIZE; // 64px
+pub const MEDIA_ART_SIZE: f32 = 54.0;
 pub const MEDIA_ART_RADIUS: f32 = radii::COVER_LG; // 10px
 pub const WIDGET_CTL_BTN_W: f32 = 44.0;
 pub const WIDGET_CTL_BTN_H: f32 = 36.0;
@@ -413,15 +408,14 @@ pub struct ClockCardLayout {
 }
 
 pub const fn clock_card_height() -> f32 {
-    // 19 top + 72 time + 8 gap + 18 date + 19 bottom = 136
     136.0
 }
 
 pub fn layout_clock_card(origin: Point) -> ClockCardLayout {
     let x = origin.x + CONTENT_LEFT;
-    let y = origin.y + CONTENT_TOP;
+    let y = origin.y + 32.0;
     let time_rect = Rect::new(x, y, CONTENT_WIDTH, 72.0);
-    let date_y = time_rect.bottom() + 8.0;
+    let date_y = time_rect.bottom() + 3.0;
     let date_h = 18.0;
     let dot_r = spacing::WIDGET_CLOCK_DOT * 0.5;
     let dot_center = Point::new(x + dot_r, date_y + date_h * 0.5);
@@ -461,10 +455,10 @@ pub fn layout_system_card(origin: Point) -> SystemCardLayout {
     let make_row = |y: f32| SystemRowLayout {
         name_rect: Rect::new(x, y, 40.0, 18.0),
         val_rect: Rect::new(x + 40.0, y, content_width - 40.0, 18.0),
-        track_rect: Rect::new(x, y + 23.0, content_width, 3.0),
+        track_rect: Rect::new(x, y + 22.0, content_width, 2.0),
     };
-    let cpu = make_row(origin.y + CONTENT_TOP);
-    let ram = make_row(cpu.track_rect.bottom() + 13.0);
+    let cpu = make_row(origin.y + 44.0);
+    let ram = make_row(cpu.track_rect.bottom() + 10.0);
     SystemCardLayout {
         card: Rect::new(origin.x, origin.y, width, system_card_height()),
         cpu,
@@ -472,145 +466,13 @@ pub fn layout_system_card(origin: Point) -> SystemCardLayout {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BatteryCellLayout {
-    pub column: usize,
-    pub row: usize,
-    pub cell_rect: Rect,
-    pub ring_center: Point,
-    pub icon_rect: Rect,
-    pub name_rect: Rect,
-    pub caption_rect: Rect,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct BatteriesCardLayout {
-    pub card: Rect,
-    pub label_rect: Rect,
-    pub cells: Vec<BatteryCellLayout>,
-}
-
 pub fn batteries_card_height(device_count: usize) -> f32 {
-    let count = device_count.max(1);
-    let rows = count.div_ceil(BATTERY_COLUMNS);
-    widgets::DEFAULT_BATTERIES_LOGICAL_HEIGHT as f32
-        + rows.saturating_sub(1) as f32 * (BATTERY_CELL_HEIGHT + BATTERY_ROW_GAP)
-}
-
-pub fn layout_batteries_card(origin: Point, device_count: usize) -> BatteriesCardLayout {
-    let count = device_count.max(1);
-    let x0 = origin.x + CONTENT_LEFT;
-    let y0 = origin.y + CONTENT_TOP;
-    let width = widgets::BATTERIES_LOGICAL_WIDTH as f32;
-    let content_width = width - CONTENT_LEFT * 2.0;
-    let label_rect = Rect::new(x0, y0 - 3.0, content_width, 16.0);
-    let grid_y = label_rect.bottom() + 5.0;
-    let col_w = (content_width - BATTERY_COL_GAP * (BATTERY_COLUMNS as f32 - 1.0))
-        / (BATTERY_COLUMNS as f32);
-
-    let mut cells = Vec::with_capacity(count);
-    for i in 0..count {
-        let col = i % BATTERY_COLUMNS;
-        let row = i / BATTERY_COLUMNS;
-        let cx_left = x0 + (col as f32) * (col_w + BATTERY_COL_GAP);
-        let cy_top = grid_y + (row as f32) * (BATTERY_CELL_HEIGHT + BATTERY_ROW_GAP);
-        let ring_center = Point::new(cx_left + col_w * 0.5, cy_top + BATTERY_RING_SIZE * 0.5);
-        let icon_rect = Rect::new(
-            ring_center.x - BATTERY_ICON_SIZE * 0.5,
-            ring_center.y - BATTERY_ICON_SIZE * 0.5,
-            BATTERY_ICON_SIZE,
-            BATTERY_ICON_SIZE,
-        );
-        let name_rect = Rect::new(cx_left, cy_top + BATTERY_RING_SIZE + 6.0, col_w, 14.0);
-        let caption_rect = Rect::new(cx_left, name_rect.bottom() + 2.0, col_w, 14.0);
-
-        cells.push(BatteryCellLayout {
-            column: col,
-            row,
-            cell_rect: Rect::new(cx_left, cy_top, col_w, BATTERY_CELL_HEIGHT),
-            ring_center,
-            icon_rect,
-            name_rect,
-            caption_rect,
-        });
-    }
-
-    BatteriesCardLayout {
-        card: Rect::new(origin.x, origin.y, width, batteries_card_height(count)),
-        label_rect,
-        cells,
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum WeatherCardVariant {
-    NoCity {
-        message_rect: Rect,
-    },
-    Ready {
-        city_rect: Rect,
-        main_rect: Rect,
-        condition_rect: Rect,
-        footer_rect: Option<Rect>,
-    },
-    Unavailable {
-        city_rect: Option<Rect>,
-        message_rect: Rect,
-    },
-    Loading {
-        city_rect: Option<Rect>,
-        temp_rect: Rect,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct WeatherCardLayout {
-    pub card: Rect,
-    pub variant: WeatherCardVariant,
+    let rows = device_count.saturating_sub(1).div_ceil(PERIPHERAL_COLUMNS);
+    widgets::DEFAULT_BATTERIES_LOGICAL_HEIGHT as f32 + rows as f32 * PERIPHERAL_ROW_H
 }
 
 pub const fn weather_card_height() -> f32 {
     widgets::DEFAULT_WEATHER_LOGICAL_HEIGHT as f32
-}
-
-pub fn layout_weather_card(origin: Point, payload: &WeatherPayload) -> WeatherCardLayout {
-    let x = origin.x + CONTENT_LEFT;
-    let y = origin.y + CONTENT_TOP;
-    let main_x = x + WEATHER_ICON_SIZE + 18.0;
-    let main_width = CONTENT_WIDTH - (main_x - x);
-    let city = Rect::new(main_x, y, main_width, 17.0);
-    let temp = Rect::new(main_x, y + 21.0, main_width, 48.0);
-    let has_city = payload
-        .configured_city
-        .as_deref()
-        .is_some_and(|s| !s.is_empty());
-    let variant = if payload.status == WeatherStatus::NoCity {
-        WeatherCardVariant::NoCity {
-            message_rect: Rect::new(x, y + 42.0, CONTENT_WIDTH, 20.0),
-        }
-    } else if let Some(reading) = &payload.reading {
-        let has_footer = reading.high.is_some() || reading.low.is_some() || payload.offline;
-        WeatherCardVariant::Ready {
-            city_rect: city,
-            main_rect: temp,
-            condition_rect: Rect::new(main_x, y + 72.0, main_width, 18.0),
-            footer_rect: has_footer.then_some(Rect::new(x, y + 94.0, CONTENT_WIDTH, 15.0)),
-        }
-    } else if payload.status == WeatherStatus::Unavailable {
-        WeatherCardVariant::Unavailable {
-            city_rect: has_city.then_some(city),
-            message_rect: Rect::new(main_x, y + 35.0, main_width, 20.0),
-        }
-    } else {
-        WeatherCardVariant::Loading {
-            city_rect: has_city.then_some(city),
-            temp_rect: temp,
-        }
-    };
-    WeatherCardLayout {
-        card: Rect::new(origin.x, origin.y, CARD_WIDTH, weather_card_height()),
-        variant,
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -627,13 +489,12 @@ pub struct NowPlayingCardLayout {
 }
 
 pub const fn now_playing_card_height() -> f32 {
-    // 19 top + 64 head + 14 gap + 18 progress bar + 10 gap + 36 controls + 19 bottom = 180
     180.0
 }
 
 pub fn layout_now_playing_card(origin: Point) -> NowPlayingCardLayout {
     let x = origin.x + CONTENT_LEFT;
-    let y = origin.y + CONTENT_TOP;
+    let y = origin.y + 38.0;
     let art_rect = Rect::new(x, y, MEDIA_ART_SIZE, MEDIA_ART_SIZE);
 
     let meta_x = art_rect.right() + 14.0;
@@ -648,7 +509,7 @@ pub fn layout_now_playing_card(origin: Point) -> NowPlayingCardLayout {
     let title_with_sub_rect = Rect::new(meta_x, stacked_y, meta_w, title_h);
     let sub_rect = Rect::new(meta_x, stacked_y + title_h + meta_gap, meta_w, sub_h);
 
-    let bar_rect = Rect::new(x, art_rect.bottom() + 14.0, CONTENT_WIDTH, 18.0);
+    let bar_rect = Rect::new(x, art_rect.bottom() + 10.0, CONTENT_WIDTH, 18.0);
     let ctl_y = bar_rect.bottom() + 10.0;
     let total_ctl_w = WIDGET_CTL_BTN_W * 3.0 + WIDGET_CTL_BTN_GAP * 2.0;
     let ctl_x = origin.x + (CARD_WIDTH - total_ctl_w) * 0.5;
@@ -785,6 +646,7 @@ pub fn paint_clock_card(
     let layout = layout_clock_card(origin);
 
     painter.fill_and_stroke_rounded_rect(layout.card, CARD_RADIUS, pal.surface, pal.line)?;
+    paint_widget_header(painter, theme, card_header(layout.card), "CLOCK", "LOCAL")?;
     painter.draw_text(
         time,
         layout.time_rect,
@@ -807,6 +669,67 @@ pub fn paint_clock_card(
     Ok(Size::new(layout.card.width, layout.card.height))
 }
 
+pub fn paint_widget_header(
+    painter: &Painter<'_>,
+    theme: &Theme,
+    row: Rect,
+    title: &str,
+    status: &str,
+) -> Result<()> {
+    let pal = &theme.palette;
+    let badge_font = TypeStyle::mono(10.5, 1.1);
+    let max_badge_w = row.width * 0.58;
+    let badge_w = if status.is_empty() {
+        0.0
+    } else {
+        let (width, _) = painter.measure_text(
+            status,
+            badge_font,
+            TextOptions::single_line(),
+            max_badge_w,
+            row.height,
+        )?;
+        (width.ceil() + 14.0).min(max_badge_w)
+    };
+    let title_box = Rect::new(row.x, row.y, row.width - badge_w - 8.0, row.height);
+    painter.draw_text(
+        title,
+        title_box,
+        TypeStyle::inter(FontWeight::SemiBold, 11.0, 1.2),
+        pal.muted,
+        TextOptions {
+            tracking: 1.2,
+            ..TextOptions::single_line()
+        },
+    )?;
+    if badge_w > 0.0 {
+        let badge = Rect::new(row.right() - badge_w, row.y, badge_w, row.height);
+        painter.fill_and_stroke_rounded_rect(badge, 5.0, pal.line, pal.line)?;
+        painter.draw_text(
+            status,
+            badge.inset(5.0, 0.0),
+            badge_font,
+            pal.muted,
+            TextOptions {
+                align: TextAlign::Center,
+                ..TextOptions::single_line()
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn card_header(card: Rect) -> Rect {
+    Rect::new(card.x + 16.0, card.y + 14.0, card.width - 32.0, 18.0)
+}
+
+fn card_entry_text() -> TextOptions {
+    TextOptions {
+        align: TextAlign::End,
+        ..TextOptions::single_line()
+    }
+}
+
 pub fn paint_system_card(
     painter: &Painter<'_>,
     theme: &Theme,
@@ -815,67 +738,101 @@ pub fn paint_system_card(
 ) -> Result<Size> {
     let pal = &theme.palette;
     let layout = layout_system_card(origin);
-
-    let cpu_frac = stats.cpu_percent.map_or(0.0, |v| (v.min(100) as f32) / 100.0);
-    let cpu_text = format_cpu_percent(stats.cpu_percent);
-    let ram_frac = if stats.ram_total_bytes > 0 {
-        (stats.ram_percent.min(100) as f32) / 100.0
-    } else {
-        0.0
-    };
-    let ram_text = format_ram_summary(
-        stats.ram_used_bytes,
-        stats.ram_total_bytes,
-        stats.ram_percent,
-    );
-
+    let live = stats.cpu_percent.is_some() || stats.ram_total_bytes > 0;
     painter.fill_and_stroke_rounded_rect(layout.card, CARD_RADIUS, pal.surface, pal.line)?;
-
-    let name_opts = TextOptions {
-        align: TextAlign::Start,
-        valign: VertAlign::Center,
-        ..TextOptions::default()
-    };
-    let val_opts = TextOptions {
-        align: TextAlign::End,
-        valign: VertAlign::Center,
-        ..TextOptions::default()
-    };
-
-    // CPU row
-    painter.draw_text(
-        "CPU",
-        layout.cpu.name_rect,
-        theme.text.widget_row_name,
-        pal.ink,
-        name_opts,
+    paint_widget_header(
+        painter,
+        theme,
+        card_header(layout.card),
+        "SYSTEM",
+        if live { "LIVE" } else { "WAITING" },
     )?;
-    painter.draw_text(
-        &cpu_text,
-        layout.cpu.val_rect,
-        theme.text.widget_mono_stat,
-        pal.text_muted,
-        val_opts,
-    )?;
-    painter.draw_progress_line(layout.cpu.track_rect, cpu_frac, pal.line, pal.accent)?;
 
-    // RAM row
-    painter.draw_text(
-        "RAM",
-        layout.ram.name_rect,
-        theme.text.widget_row_name,
-        pal.ink,
-        name_opts,
-    )?;
-    painter.draw_text(
-        &ram_text,
-        layout.ram.val_rect,
-        theme.text.widget_mono_stat,
-        pal.text_muted,
-        val_opts,
-    )?;
-    painter.draw_progress_line(layout.ram.track_rect, ram_frac, pal.line, pal.accent)?;
+    let readouts = [
+        ("CPU", &layout.cpu, format_cpu_percent(stats.cpu_percent)),
+        (
+            "RAM",
+            &layout.ram,
+            format_ram_summary(
+                stats.ram_used_bytes,
+                stats.ram_total_bytes,
+                stats.ram_percent,
+            ),
+        ),
+    ];
+    for (name, row, value) in readouts {
+        painter.draw_text(
+            name,
+            row.name_rect,
+            theme.text.widget_row_name,
+            pal.ink,
+            TextOptions::single_line(),
+        )?;
+        painter.draw_text(
+            &value,
+            row.val_rect,
+            theme.text.widget_mono_stat,
+            pal.ink,
+            card_entry_text(),
+        )?;
+    }
 
+    let graph = Rect::new(
+        layout.cpu.name_rect.right() + 10.0,
+        layout.cpu.name_rect.y + 1.0,
+        98.0,
+        16.0,
+    );
+    let step = graph.width / (crate::system_stats::CPU_HISTORY_LEN - 1) as f32;
+    let base_x = graph.right() - step * stats.cpu_history.len().saturating_sub(1) as f32;
+    for (i, pair) in stats.cpu_history.windows(2).enumerate() {
+        let point = |index, percent: u8| {
+            Point::new(
+                base_x + step * index as f32,
+                graph.bottom() - graph.height * f32::from(percent.min(100)) / 100.0,
+            )
+        };
+        painter.draw_line(point(i, pair[0]), point(i + 1, pair[1]), 1.0, pal.accent)?;
+    }
+    let cpu = f32::from(stats.cpu_percent.unwrap_or(0).min(100)) / 100.0;
+    painter.draw_progress_line(layout.cpu.track_rect, cpu, pal.line, pal.accent)?;
+
+    let track = layout.ram.track_rect;
+    let total = stats.ram_total_bytes;
+    painter.fill_rounded_rect(track, 1.0, pal.line)?;
+    if total > 0 {
+        let used = stats.ram_used_bytes.min(total);
+        let standby = stats.ram_standby_bytes.unwrap_or(0).min(total - used);
+        let occupied = track.width * (used + standby) as f32 / total as f32;
+        let active = track.width * used as f32 / total as f32;
+        painter.with_rounded_clip(track, 1.0, |p| {
+            if standby > 0 {
+                p.fill_rect(
+                    Rect::new(track.x, track.y, occupied, track.height),
+                    pal.metadata,
+                )?;
+            }
+            if used > 0 {
+                p.fill_rect(
+                    Rect::new(track.x, track.y, active, track.height),
+                    pal.accent,
+                )?;
+            }
+            Ok(())
+        })?;
+    }
+    if stats.ram_standby_bytes.is_some() {
+        let y = track.bottom() + 7.0;
+        let col_w = track.width / 3.0;
+        for (i, (label, color)) in [
+            ("Active", pal.accent), ("Standby", pal.metadata), ("Free", pal.line),
+        ].into_iter().enumerate() {
+            let x = track.x + i as f32 * col_w;
+            painter.fill_rounded_rect(Rect::new(x, y + 4.0, 7.0, 5.0), 1.0, color)?;
+            painter.draw_text(label, Rect::new(x + 12.0, y, col_w - 12.0, 13.0),
+                theme.text.widget_battery_caption, pal.muted, TextOptions::single_line())?;
+        }
+    }
     Ok(Size::new(layout.card.width, layout.card.height))
 }
 
@@ -886,177 +843,126 @@ pub fn paint_batteries_card(
     payload: &BatteriesPayload,
 ) -> Result<Size> {
     let pal = &theme.palette;
-    let fallback;
-    let devices: &[BatteryEntry] = if payload.devices.is_empty() {
-        fallback = BatteriesPayload::default();
-        &fallback.devices
-    } else {
-        &payload.devices
-    };
+    let fallback = BatteriesPayload::default();
+    let (pc, peripherals) = payload
+        .devices
+        .split_first()
+        .unwrap_or_else(|| fallback.devices.split_first().expect("default PC battery"));
+    let width = widgets::BATTERIES_LOGICAL_WIDTH as f32;
+    let height = batteries_card_height(1 + peripherals.len());
+    let card = Rect::new(origin.x, origin.y, width, height);
+    painter.fill_and_stroke_rounded_rect(card, CARD_RADIUS, pal.surface, pal.line)?;
 
-    let layout = layout_batteries_card(origin, devices.len());
-    painter.fill_and_stroke_rounded_rect(layout.card, CARD_RADIUS, pal.surface, pal.line)?;
-    if let [device] = devices {
-        let pct = clamp_battery_percent(device.percent);
-        let color = if get_battery_ring_tone(pct, device.charging) == BatteryRingTone::Warn {
-            pal.warn
-        } else {
-            pal.accent
-        };
-        let icon = if pct.is_some() {
-            Icon::Battery
-        } else {
-            Icon::Plug
-        };
-        let x = layout.card.x + CONTENT_LEFT;
-        let y = layout.card.y + CONTENT_TOP;
-        painter.fill_rounded_rect(Rect::new(x, y + 12.0, 50.0, 58.0), 11.0, pal.line)?;
-        painter.draw_icon(icon, Rect::new(x + 10.0, y + 26.0, 30.0, 30.0), color)?;
-        let text_x = x + 66.0;
-        let width = layout.card.right() - CONTENT_LEFT - text_x;
-        painter.draw_text(
-            &device.name,
-            Rect::new(text_x, y + 6.0, width, 18.0),
-            theme.text.widget_label,
-            pal.text_muted,
-            TextOptions::single_line(),
-        )?;
-        let caption = format_battery_caption(pct);
-        let style = if pct.is_some() {
-            TypeStyle::inter_tabular(FontWeight::Medium, 36.0, 1.15)
-        } else {
-            theme.text.widget_body
-        };
-        painter.draw_text(
-            &caption.text,
-            Rect::new(text_x, y + 25.0, width, 44.0),
-            style,
-            pal.ink,
-            TextOptions {
-                valign: VertAlign::Center,
-                ..TextOptions::single_line()
-            },
-        )?;
-        if device.charging && pct.is_some() {
-            painter.draw_icon(
-                Icon::Bolt,
-                Rect::new(text_x, y + 74.0, 13.0, 13.0),
-                pal.accent,
-            )?;
-            painter.draw_text(
-                "Charging",
-                Rect::new(text_x + 18.0, y + 72.0, width - 18.0, 17.0),
-                theme.text.widget_battery_caption,
-                pal.text_muted,
-                TextOptions::single_line(),
-            )?;
-        }
-        return Ok(Size::new(layout.card.width, layout.card.height));
-    }
+    let pct = clamp_battery_percent(pc.percent);
+    let ac = pc.pc_power.and_then(|power| power.ac_connected);
+    let status = match (ac, pct) {
+        (Some(true), Some(percent)) => format!("AC · {percent}%"),
+        (Some(true), None) => "AC".to_string(),
+        (Some(false), _) => "BATTERY".to_string(),
+        (None, _) => "POWER STATUS".to_string(),
+    };
+    let title = match (ac, pct) {
+        (Some(true), _) => "Plugged In".to_string(),
+        (_, Some(percent)) => format!("{percent}%"),
+        (Some(false), None) => "On battery".to_string(),
+        (None, None) => "Power unavailable".to_string(),
+    };
+    let detail = if pct == Some(100) {
+        Some("Full capacity".to_string())
+    } else if pc.charging {
+        Some("Charging".to_string())
+    } else {
+        pc.pc_power
+            .and_then(|power| power.remaining_secs)
+            .map(|secs| {
+                let minutes = secs / 60;
+                match minutes {
+                    0 => "<1 min remaining".into(),
+                    1..=59 => format!("{minutes} min remaining"),
+                    _ => format!("{}h {:02}m remaining", minutes / 60, minutes % 60),
+                }
+            })
+    };
+    paint_widget_header(painter, theme, card_header(card), "POWER", &status)?;
+    let center = Point::new(origin.x + 38.0, origin.y + 65.0);
+    painter.draw_ring(
+        center,
+        BATTERY_RING_SIZE,
+        BATTERY_RING_STROKE,
+        pct.map(|percent| f32::from(percent) / 100.0),
+        pal.line,
+        pal.accent,
+    )?;
+    let icon = if ac == Some(true) {
+        Icon::Plug
+    } else {
+        Icon::Battery
+    };
+    painter.draw_icon(
+        icon,
+        Rect::new(center.x - 10.0, center.y - 10.0, 20.0, 20.0),
+        pal.ink,
+    )?;
+    let hero_y = if detail.is_some() { 42.0 } else { 50.0 };
     painter.draw_text(
-        "Batteries",
-        layout.label_rect,
-        theme.text.widget_label,
-        pal.text_muted,
+        &title,
+        Rect::new(origin.x + 72.0, origin.y + hero_y, width - 88.0, 25.0),
+        TypeStyle::inter_tabular(FontWeight::SemiBold, 20.0, 1.2),
+        pal.ink,
         TextOptions::single_line(),
     )?;
-
-    let center_opts = TextOptions {
-        align: TextAlign::Center,
-        valign: VertAlign::Center,
-        ellipsis: true,
-        ..TextOptions::default()
-    };
-
-    for (device, cell) in devices.iter().zip(layout.cells.iter()) {
-        let pct = clamp_battery_percent(device.percent);
-        let tone = get_battery_ring_tone(pct, device.charging);
-        let arc_color = match tone {
-            BatteryRingTone::Warn => pal.warn,
-            BatteryRingTone::Accent | BatteryRingTone::None => pal.accent,
-        };
-        let fraction = match (tone, pct) {
-            (BatteryRingTone::None, _) => None,
-            (_, Some(p)) if p > 0 => Some((p as f32) / 100.0),
-            _ => None,
-        };
-
-        painter.draw_ring(
-            cell.ring_center,
-            BATTERY_RING_SIZE,
-            BATTERY_RING_STROKE,
-            fraction,
-            pal.line,
-            arc_color,
-        )?;
-        painter.draw_icon(battery_device_icon(device.kind), cell.icon_rect, pal.ink)?;
+    if let Some(detail) = detail {
         painter.draw_text(
-            &device.name,
-            cell.name_rect,
-            theme.text.widget_battery_name,
-            pal.ink,
-            center_opts,
+            &detail,
+            Rect::new(origin.x + 72.0, origin.y + 68.0, width - 88.0, 16.0),
+            theme.text.widget_battery_caption,
+            pal.muted,
+            TextOptions::single_line(),
         )?;
-
-        let caption = format_battery_caption(pct);
-        if caption.is_plugged_in {
-            painter.draw_text(
-                &caption.text,
-                cell.caption_rect,
-                theme.text.widget_battery_caption,
-                pal.text_muted,
-                center_opts,
-            )?;
-        } else if device.charging {
-            let (text_w, _) = painter
-                .measure_text(
-                    &caption.text,
-                    theme.text.widget_mono_detail,
-                    TextOptions::default(),
-                    cell.caption_rect.width,
-                    cell.caption_rect.height,
-                )
-                .unwrap_or((24.0, 12.0));
-            let gap = 2.0;
-            let total_w = (BATTERY_BOLT_SIZE + gap + text_w.ceil()).min(cell.caption_rect.width);
-            let start_x = cell.caption_rect.x + ((cell.caption_rect.width - total_w) * 0.5).max(0.0);
-            let bolt_rect = Rect::new(
-                start_x,
-                cell.caption_rect.y + (cell.caption_rect.height - BATTERY_BOLT_SIZE) * 0.5,
-                BATTERY_BOLT_SIZE,
-                BATTERY_BOLT_SIZE,
-            );
-            painter.draw_icon(Icon::Bolt, bolt_rect, pal.accent)?;
-            let text_x = start_x + BATTERY_BOLT_SIZE + gap;
-            let text_rect = Rect::new(
-                text_x,
-                cell.caption_rect.y,
-                (cell.caption_rect.right() - text_x).max(0.0),
-                cell.caption_rect.height,
-            );
-            painter.draw_text(
-                &caption.text,
-                text_rect,
-                theme.text.widget_mono_detail,
-                pal.text_muted,
-                TextOptions {
-                    align: TextAlign::Start,
-                    valign: VertAlign::Center,
-                    ..TextOptions::default()
-                },
-            )?;
-        } else {
-            painter.draw_text(
-                &caption.text,
-                cell.caption_rect,
-                theme.text.widget_mono_detail,
-                pal.text_muted,
-                center_opts,
-            )?;
-        }
     }
 
-    Ok(Size::new(layout.card.width, layout.card.height))
+    let x = origin.x + 16.0;
+    let inner_w = width - 32.0;
+    if !peripherals.is_empty() {
+        let y = origin.y + 98.0;
+        painter.draw_line(Point::new(x, y), Point::new(x + inner_w, y), 1.0, pal.line)?;
+    }
+    let col_w = inner_w / PERIPHERAL_COLUMNS as f32;
+    let center_text = TextOptions {
+        align: TextAlign::Center,
+        ..TextOptions::single_line()
+    };
+    for (i, device) in peripherals.iter().enumerate() {
+        let x = x + (i % PERIPHERAL_COLUMNS) as f32 * col_w;
+        let y = origin.y + 105.0 + (i / PERIPHERAL_COLUMNS) as f32 * PERIPHERAL_ROW_H;
+        let pct = clamp_battery_percent(device.percent);
+        let value = format_battery_caption(pct);
+        painter.draw_icon(
+            battery_device_icon(device.kind),
+            Rect::new(x + col_w * 0.5 - 8.0, y, 16.0, 16.0),
+            pal.muted,
+        )?;
+        painter.draw_text(
+            &device.name,
+            Rect::new(x + 2.0, y + 18.0, col_w - 4.0, 14.0),
+            theme.text.widget_battery_name,
+            pal.ink,
+            center_text,
+        )?;
+        let color = if get_battery_ring_tone(pct, device.charging) == BatteryRingTone::Warn {
+            pal.accent
+        } else {
+            pal.muted
+        };
+        painter.draw_text(
+            &value.text,
+            Rect::new(x, y + 33.0, col_w, 14.0),
+            theme.text.widget_mono_detail,
+            color,
+            center_text,
+        )?;
+    }
+    Ok(Size::new(width, height))
 }
 
 pub fn paint_weather_card(
@@ -1066,183 +972,140 @@ pub fn paint_weather_card(
     payload: &WeatherPayload,
 ) -> Result<Size> {
     let pal = &theme.palette;
-    let layout = layout_weather_card(origin, payload);
-    painter.fill_and_stroke_rounded_rect(layout.card, CARD_RADIUS, pal.surface, pal.line)?;
+    let width = widgets::WEATHER_LOGICAL_WIDTH as f32;
+    let height = weather_card_height();
+    let card = Rect::new(origin.x, origin.y, width, height);
+    let x = origin.x + 16.0;
+    let inner_w = width - 32.0;
+    let y = origin.y;
+    let one = TextOptions::single_line();
+    let reading = payload.reading.as_ref();
+    let location = reading
+        .map(|r| r.city.as_str())
+        .or(payload.configured_city.as_deref());
+    let status = if payload.offline {
+        "OFFLINE"
+    } else {
+        location.unwrap_or("NO CITY")
+    };
+    painter.fill_and_stroke_rounded_rect(card, CARD_RADIUS, pal.surface, pal.line)?;
+    paint_widget_header(painter, theme, card_header(card), "WEATHER", status)?;
 
-    let message_style = TypeStyle::inter(theme.text.widget_label.weight, 13.0, 1.3);
-
-    match &layout.variant {
-        WeatherCardVariant::NoCity { message_rect } => {
-            let icon = Rect::new(message_rect.x, message_rect.y - 38.0, 27.0, 27.0);
-            painter.draw_icon(Icon::WeatherCloudy, icon, pal.accent)?;
+    if let Some(reading) = reading {
+        let glyph = Rect::new(x, y + 46.0, 39.0, 39.0);
+        painter.draw_icon(weather_icon_glyph(reading.icon), glyph, pal.ink)?;
+        painter.draw_text(
+            &format_temperature(Some(reading.temperature)),
+            Rect::new(x + 48.0, y + 38.0, 104.0, 51.0),
+            TypeStyle::inter_tabular(FontWeight::Bold, 42.0, 1.15),
+            pal.ink,
+            one,
+        )?;
+        if let Some(high_low) = format_high_low(reading.high, reading.low) {
             painter.draw_text(
-                "Set a city in Settings",
-                *message_rect,
-                message_style,
-                pal.text_muted,
-                TextOptions::single_line(),
+                &high_low,
+                Rect::new(x + 119.0, y + 88.0, inner_w - 119.0, 17.0),
+                theme.text.widget_mono_detail,
+                pal.muted,
+                card_entry_text(),
             )?;
         }
-        WeatherCardVariant::Ready {
-            city_rect,
-            main_rect,
-            condition_rect,
-            footer_rect,
-        } => {
-            if let Some(ref reading) = payload.reading {
-                painter.draw_text(
-                    &reading.city,
-                    *city_rect,
-                    theme.text.widget_label,
-                    pal.text_muted,
-                    TextOptions::single_line(),
-                )?;
-
-                let temp_text = format_temperature(Some(reading.temperature));
-                painter.draw_text(
-                    &temp_text,
-                    *main_rect,
-                    theme.text.widget_display_num,
-                    pal.ink,
-                    TextOptions {
-                        exact_line_height: true,
-                        ..TextOptions::single_line()
-                    },
-                )?;
-                let icon_rect = Rect::new(
-                    layout.card.x + CONTENT_LEFT,
-                    main_rect.y + (main_rect.height - WEATHER_ICON_SIZE) * 0.5,
-                    WEATHER_ICON_SIZE,
-                    WEATHER_ICON_SIZE,
-                );
-                painter.draw_icon(weather_icon_glyph(reading.icon), icon_rect, pal.accent)?;
-
-                painter.draw_text(
-                    &reading.condition,
-                    *condition_rect,
-                    theme.text.widget_weather_cond,
-                    pal.ink,
-                    TextOptions::single_line(),
-                )?;
-
-                if let Some(frect) = footer_rect {
-                    let hilo = format_high_low(reading.high, reading.low);
-                    let offline = if payload.offline {
-                        format_offline_time(Some(&reading.updated_at))
-                    } else {
-                        None
-                    };
-                    match (hilo, offline) {
-                        (Some(hilo_s), Some(off_s)) => {
-                            let (off_w, _) = painter
-                                .measure_text(
-                                    &off_s,
-                                    theme.text.widget_mono_stat,
-                                    TextOptions::default(),
-                                    frect.width,
-                                    frect.height,
-                                )
-                                .unwrap_or((100.0, 14.0));
-                            let off_box_w = off_w.ceil().min(frect.width * 0.6);
-                            let hilo_box_w = (frect.width - off_box_w - 10.0).max(0.0);
-                            if hilo_box_w > 1.0 {
-                                painter.draw_text(
-                                    &hilo_s,
-                                    Rect::new(frect.x, frect.y, hilo_box_w, frect.height),
-                                    theme.text.widget_mono_stat,
-                                    pal.text_muted,
-                                    TextOptions::single_line(),
-                                )?;
-                            }
-                            painter.draw_text(
-                                &off_s,
-                                Rect::new(
-                                    frect.right() - off_box_w,
-                                    frect.y,
-                                    off_box_w,
-                                    frect.height,
-                                ),
-                                theme.text.widget_mono_stat,
-                                pal.text_muted,
-                                TextOptions {
-                                    align: TextAlign::End,
-                                    valign: VertAlign::Center,
-                                    ellipsis: true,
-                                    ..TextOptions::default()
-                                },
-                            )?;
-                        }
-                        (Some(hilo_s), None) => {
-                            painter.draw_text(
-                                &hilo_s,
-                                *frect,
-                                theme.text.widget_mono_stat,
-                                pal.text_muted,
-                                TextOptions::single_line(),
-                            )?;
-                        }
-                        (None, Some(off_s)) => {
-                            painter.draw_text(
-                                &off_s,
-                                *frect,
-                                theme.text.widget_mono_stat,
-                                pal.text_muted,
-                                TextOptions::single_line(),
-                            )?;
-                        }
-                        (None, None) => {}
-                    }
-                }
-            }
-        }
-        WeatherCardVariant::Unavailable {
-            city_rect,
-            message_rect,
-        } => {
-            if let (Some(cr), Some(city)) = (city_rect, payload.configured_city.as_deref()) {
-                painter.draw_text(
-                    city,
-                    *cr,
-                    theme.text.widget_label,
-                    pal.text_muted,
-                    TextOptions::single_line(),
-                )?;
-            }
+        painter.draw_text(
+            &reading.condition,
+            Rect::new(x, y + 88.0, 119.0, 17.0),
+            theme.text.widget_body,
+            pal.ink,
+            one,
+        )?;
+        if payload.offline {
             painter.draw_text(
-                "Weather unavailable",
-                *message_rect,
-                message_style,
-                pal.text_muted,
-                TextOptions::single_line(),
+                &reading.city,
+                Rect::new(x + 155.0, y + 40.0, inner_w - 155.0, 16.0),
+                theme.text.widget_battery_caption,
+                pal.muted,
+                card_entry_text(),
+            )?;
+            painter.draw_text(
+                &reading.updated_at,
+                Rect::new(x + 155.0, y + 57.0, inner_w - 155.0, 16.0),
+                theme.text.widget_mono_detail,
+                pal.muted,
+                card_entry_text(),
             )?;
         }
-        WeatherCardVariant::Loading {
-            city_rect,
-            temp_rect,
-        } => {
-            if let (Some(cr), Some(city)) = (city_rect, payload.configured_city.as_deref()) {
-                painter.draw_text(
-                    city,
-                    *cr,
-                    theme.text.widget_label,
-                    pal.text_muted,
-                    TextOptions::single_line(),
-                )?;
-            }
+    } else {
+        let message = match payload.status {
+            WeatherStatus::NoCity => "Set a city in Settings",
+            WeatherStatus::Unavailable => "Weather unavailable",
+            _ => "Loading weather…",
+        };
+        painter.draw_icon(
+            Icon::WeatherCloudy,
+            Rect::new(x, y + 50.0, 33.0, 33.0),
+            pal.muted,
+        )?;
+        painter.draw_text(
+            message,
+            Rect::new(x + 44.0, y + 49.0, inner_w - 44.0, 35.0),
+            theme.text.widget_body,
+            pal.muted,
+            one,
+        )?;
+    }
+
+    painter.draw_line(
+        Point::new(x, y + 113.0),
+        Point::new(x + inner_w, y + 113.0),
+        1.0,
+        pal.line,
+    )?;
+    let slot_w = inner_w / 3.0;
+    for (i, hour) in crate::weather::FORECAST_HOURS.into_iter().enumerate() {
+        let cell_x = x + i as f32 * slot_w;
+        let forecast = reading.and_then(|r| r.forecast[i]);
+        let center = TextOptions {
+            align: TextAlign::Center,
+            ..one
+        };
+        if i > 0 {
+            painter.draw_line(
+                Point::new(cell_x, y + 124.0),
+                Point::new(cell_x, y + 162.0),
+                1.0,
+                pal.line,
+            )?;
+        }
+        painter.draw_text(
+            &format!("+{hour}h"),
+            Rect::new(cell_x, y + 120.0, slot_w, 16.0),
+            theme.text.widget_mono_detail,
+            pal.muted,
+            center,
+        )?;
+        if let Some(point) = forecast {
+            painter.draw_icon(
+                weather_icon_glyph(point.icon),
+                Rect::new(cell_x + 15.0, y + 140.0, 17.0, 17.0),
+                pal.muted,
+            )?;
             painter.draw_text(
-                "--°",
-                *temp_rect,
-                theme.text.widget_display_num,
+                &format_temperature(Some(point.temperature)),
+                Rect::new(cell_x + 38.0, y + 139.0, slot_w - 42.0, 19.0),
+                theme.text.widget_mono_stat,
                 pal.ink,
-                TextOptions {
-                    exact_line_height: true,
-                    ..TextOptions::default()
-                },
+                one,
+            )?;
+        } else {
+            painter.draw_text(
+                "—",
+                Rect::new(cell_x, y + 139.0, slot_w, 19.0),
+                theme.text.widget_mono_stat,
+                pal.muted,
+                center,
             )?;
         }
     }
-
-    Ok(Size::new(layout.card.width, layout.card.height))
+    Ok(Size::new(width, height))
 }
 
 pub struct NowPlayingPaintInput<'a> {
@@ -1265,7 +1128,14 @@ pub fn paint_now_playing_card(
 
     painter.fill_and_stroke_rounded_rect(layout.card, CARD_RADIUS, pal.surface, pal.line)?;
 
-    // 1. Cover art (64x64, radius 10; neutral line square when missing)
+    let badge = match input.media.status {
+        PlaybackState::Idle => "IDLE",
+        PlaybackState::Playing => "PLAYING",
+        PlaybackState::Paused => "PAUSED",
+    };
+    paint_widget_header(painter, theme, card_header(layout.card), "NOW PLAYING", badge)?;
+
+    // Cover art (64x64, radius 10; neutral line square when missing)
     painter.fill_rounded_rect(layout.art_rect, MEDIA_ART_RADIUS, pal.line)?;
     if !is_idle {
         if let Some(img) = input.cover_art {
@@ -1437,29 +1307,9 @@ pub fn paint_pomodoro_card(
 
     painter.fill_and_stroke_rounded_rect(layout.card, CARD_RADIUS, pal.surface, pal.line)?;
 
-    // 1. Header: phase label left ("Focus", "Break", "Long break") + round right ("2 of 4")
-    let phase_label = format_pomodoro_phase(payload.phase);
-    let round_label = format_pomodoro_round(payload.round, payload.total_rounds);
-    let round_style = TypeStyle::inter_tabular(FontWeight::Medium, 13.0, 1.2);
-
-    painter.draw_text(
-        phase_label,
-        layout.phase_rect,
-        theme.text.widget_label,
-        pal.text_muted,
-        TextOptions::single_line(),
-    )?;
-    painter.draw_text(
-        &round_label,
-        layout.round_rect,
-        round_style,
-        pal.text_muted,
-        TextOptions {
-            align: TextAlign::End,
-            valign: VertAlign::Center,
-            ..TextOptions::single_line()
-        },
-    )?;
+    let phase = format_pomodoro_phase(payload.phase).to_uppercase();
+    let round = format_pomodoro_round(payload.round, payload.total_rounds).to_uppercase();
+    paint_widget_header(painter, theme, card_header(layout.card), "FOCUS", &format!("{phase} · {round}"))?;
 
     // 2. Time MM:SS in Inter 48px/600 tabular, centred
     let time_text = format_pomodoro_time(payload.remaining_ms);
@@ -2353,7 +2203,7 @@ pub fn create_native_widget_on_main_thread(
     cfg: &MarginConfig,
     paused_for_fullscreen: bool,
 ) -> Option<(HWND, isize, f64, f64, bool)> {
-    let theme = Theme::from_config(cfg).warm();
+    let theme = Theme::from_config(cfg);
     let gfx = shared_graphics()?;
 
     // Destroy any stale native instance for this widget outside the borrow.
@@ -2648,7 +2498,7 @@ pub fn paint_edit_overlay(painter: &Painter<'_>, theme: &Theme, size: Size) -> R
 /// Applies hot-reloaded configuration (Ink material/mode and card sizes) to every live native
 /// desktop widget on the main UI thread.
 pub fn apply_config(payload: &ConfigPayload) {
-    let theme = Theme::from_config(&payload.config).warm();
+    let theme = Theme::from_config(&payload.config);
     if widgets::store_card_sizes(&payload.config.widgets) {
         report_all_layouts();
     }
@@ -3025,7 +2875,7 @@ mod tests {
         assert_eq!(layout.card, Rect::new(0.0, 0.0, 320.0, 136.0));
         assert_eq!(layout.time_rect.height, 72.0);
         assert_eq!(layout.dot_radius, 4.0);
-        assert_eq!(layout.date_rect.y - layout.time_rect.bottom(), 8.0);
+        assert_eq!(layout.date_rect.y - layout.time_rect.bottom(), 3.0);
         assert!(layout.date_rect.x > layout.dot_center.x + layout.dot_radius);
         assert!(layout.date_rect.right() <= layout.card.right() - CONTENT_LEFT + 0.01);
     }
@@ -3063,9 +2913,9 @@ mod tests {
         assert_eq!(format_ram_summary(0, 0, 0), "-- / -- GB");
 
         let layout = layout_system_card(Point::default());
-        assert_eq!(layout.card, Rect::new(0.0, 0.0, 248.0, 106.0));
-        assert_eq!(layout.cpu.track_rect.height, 3.0);
-        assert_eq!(layout.ram.track_rect.height, 3.0);
+        assert_eq!(layout.card, Rect::new(0.0, 0.0, 272.0, 128.0));
+        assert_eq!(layout.cpu.track_rect.height, 2.0);
+        assert_eq!(layout.ram.track_rect.height, 2.0);
         assert!(layout.ram.name_rect.y > layout.cpu.track_rect.bottom());
         assert!(layout.ram.track_rect.bottom() < layout.card.bottom());
     }
@@ -3073,9 +2923,8 @@ mod tests {
     #[test]
     fn batteries_ring_geometry_tone_thresholds_captions_and_wrapping_match_design_frozen() {
         // Ported from tests/widgets.test.mjs
-        assert_eq!(BATTERY_RING_SIZE, 46.0);
+        assert_eq!(BATTERY_RING_SIZE, 44.0);
         assert_eq!(BATTERY_RING_STROKE, 3.0);
-        assert_eq!(BATTERY_RING_RADIUS, 21.5);
 
         // Track-only when no battery ("Plugged in").
         assert_eq!(get_battery_ring_tone(None, false), BatteryRingTone::None);
@@ -3117,39 +2966,15 @@ mod tests {
         );
         assert_eq!(clamp_battery_percent(Some(150)), Some(100));
 
-        // The first four devices fit on one row and additional devices wrap.
-        let one_row = layout_batteries_card(Point::default(), 4);
-        assert_eq!(one_row.card, Rect::new(0.0, 0.0, 264.0, 130.0));
-        assert_eq!(one_row.cells.len(), 4);
-        assert!(one_row.cells.iter().all(|c| c.row == 0));
-        // Columns must never overlap and must stay inside card padding.
-        for pair in one_row.cells.windows(2) {
-            assert!(
-                (pair[1].cell_rect.x - pair[0].cell_rect.right() - BATTERY_COL_GAP).abs() < 1e-4
-            );
-        }
-        assert!(
-            (one_row.cells[3].cell_rect.right() - (one_row.card.width - CONTENT_LEFT)).abs() < 1e-4
-        );
-
-        let two_rows = layout_batteries_card(Point::default(), 6);
-        assert_eq!(two_rows.card.width, 264.0);
-        assert_eq!(two_rows.card.height, 222.0);
-        assert_eq!(two_rows.cells[4].row, 1);
-        assert_eq!(two_rows.cells[4].column, 0);
-        assert_eq!(two_rows.cells[5].row, 1);
-        assert_eq!(two_rows.cells[5].column, 1);
-        assert!(
-            (two_rows.cells[4].cell_rect.y - two_rows.cells[0].cell_rect.bottom() - BATTERY_ROW_GAP)
-                .abs()
-                < 1e-4
-        );
+        assert_eq!(batteries_card_height(1), 100.0);
+        assert_eq!(batteries_card_height(4), 158.0);
+        assert_eq!(batteries_card_height(5), 216.0);
     }
 
     #[test]
     fn weather_formatting_states_aria_labels_and_heights_match_spec() {
         // Ported from tests/widgets.test.mjs
-        assert_eq!(WEATHER_ICON_SIZE, 40.0);
+        assert_eq!(weather_card_height(), 176.0);
         assert_eq!(format_temperature_f64(Some(31.4)), "31°");
         assert_eq!(format_temperature_f64(Some(-0.2)), "0°");
         assert_eq!(format_temperature_f64(Some(-5.6)), "-6°");
@@ -3175,12 +3000,6 @@ mod tests {
             format_weather_aria_label(&no_city),
             "Weather: Set a city in Settings"
         );
-        let no_city_layout = layout_weather_card(Point::default(), &no_city);
-        assert_eq!(no_city_layout.card.height, 142.0);
-        assert!(matches!(
-            no_city_layout.variant,
-            WeatherCardVariant::NoCity { .. }
-        ));
 
         let unavail = WeatherPayload {
             status: WeatherStatus::Unavailable,
@@ -3193,15 +3012,6 @@ mod tests {
             format_weather_aria_label(&unavail),
             "Ho Chi Minh City: Weather unavailable"
         );
-        let unavail_layout = layout_weather_card(Point::default(), &unavail);
-        assert_eq!(unavail_layout.card.height, 142.0);
-        assert!(matches!(
-            unavail_layout.variant,
-            WeatherCardVariant::Unavailable {
-                city_rect: Some(_),
-                ..
-            }
-        ));
 
         let loading = WeatherPayload {
             status: WeatherStatus::Loading,
@@ -3214,15 +3024,6 @@ mod tests {
             format_weather_aria_label(&loading),
             "Da Nang: Loading weather"
         );
-        let loading_layout = layout_weather_card(Point::default(), &loading);
-        assert_eq!(loading_layout.card.height, 142.0);
-        assert!(matches!(
-            loading_layout.variant,
-            WeatherCardVariant::Loading {
-                city_rect: Some(_),
-                ..
-            }
-        ));
 
         let ready_offline = WeatherPayload {
             status: WeatherStatus::Ready,
@@ -3239,21 +3040,13 @@ mod tests {
                 condition: "Partly cloudy".to_string(),
                 icon: WeatherIcon::PartlyCloudyDay,
                 updated_at: "14:30".to_string(),
+                forecast: [None; 3],
             }),
         };
         assert_eq!(
             format_weather_aria_label(&ready_offline),
             "Ho Chi Minh City: 31°C, Partly cloudy, H 34° · L 26°, Offline · 14:30"
         );
-        let ready_layout = layout_weather_card(Point::default(), &ready_offline);
-        assert_eq!(ready_layout.card.height, 142.0);
-        assert!(matches!(
-            ready_layout.variant,
-            WeatherCardVariant::Ready {
-                footer_rect: Some(_),
-                ..
-            }
-        ));
     }
 
     fn make_media_payload(
@@ -3522,11 +3315,11 @@ mod tests {
             60_000
         ));
 
-        // Layout dimensions match DESIGN_FROZEN (320px wide, 64px art, 44x36 controls).
+        // Layout dimensions match DESIGN_FROZEN (320px wide, 54px art, 44x36 controls).
         let layout = layout_now_playing_card(Point::default());
         assert_eq!(layout.card, Rect::new(0.0, 0.0, 320.0, 180.0));
-        assert_eq!(layout.art_rect.width, 64.0);
-        assert_eq!(layout.art_rect.height, 64.0);
+        assert_eq!(layout.art_rect.width, 54.0);
+        assert_eq!(layout.art_rect.height, 54.0);
         assert_eq!(layout.prev_btn.width, 44.0);
         assert_eq!(layout.prev_btn.height, 36.0);
         assert_eq!(layout.play_pause_btn.width, 44.0);

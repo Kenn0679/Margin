@@ -29,13 +29,15 @@ pub const WIDGET_STACK_GAP_LOGICAL: f64 = 16.0;
 pub const WIDGET_CARD_RADIUS_LOGICAL: f64 = crate::ui::tokens::radii::WIDGET_CARD as f64;
 pub const DEFAULT_CLOCK_LOGICAL_HEIGHT: f64 = 136.0;
 pub const DEFAULT_NOW_PLAYING_LOGICAL_HEIGHT: f64 = 180.0;
-pub const SYSTEM_LOGICAL_WIDTH: f64 = 248.0;
-pub const DEFAULT_SYSTEM_LOGICAL_HEIGHT: f64 = 106.0;
-pub const BATTERIES_LOGICAL_WIDTH: f64 = 264.0;
-pub const DEFAULT_BATTERIES_LOGICAL_HEIGHT: f64 = 130.0;
+pub const SYSTEM_LOGICAL_WIDTH: f64 = 272.0;
+pub const DEFAULT_SYSTEM_LOGICAL_HEIGHT: f64 = 128.0;
+pub const BATTERIES_LOGICAL_WIDTH: f64 = 272.0;
+pub const DEFAULT_BATTERIES_LOGICAL_HEIGHT: f64 = 100.0;
 pub const DEFAULT_POMODORO_LOGICAL_HEIGHT: f64 = 162.0;
-pub const DEFAULT_NOTES_LOGICAL_HEIGHT: f64 = 234.0;
-pub const DEFAULT_WEATHER_LOGICAL_HEIGHT: f64 = 142.0;
+pub const NOTES_LOGICAL_WIDTH: f64 = 280.0;
+pub const DEFAULT_NOTES_LOGICAL_HEIGHT: f64 = 220.0;
+pub const WEATHER_LOGICAL_WIDTH: f64 = 272.0;
+pub const DEFAULT_WEATHER_LOGICAL_HEIGHT: f64 = 176.0;
 
 /// Edit Widgets mode: positions and Notes sizes snap to this grid (Alt held: no snapping).
 pub const EDIT_GRID_LOGICAL: f64 = 8.0;
@@ -114,8 +116,8 @@ impl WidgetId {
             Self::System => (SYSTEM_LOGICAL_WIDTH, DEFAULT_SYSTEM_LOGICAL_HEIGHT),
             Self::Batteries => (BATTERIES_LOGICAL_WIDTH, DEFAULT_BATTERIES_LOGICAL_HEIGHT),
             Self::Pomodoro => (WIDGET_LOGICAL_WIDTH, DEFAULT_POMODORO_LOGICAL_HEIGHT),
-            Self::Notes => (WIDGET_LOGICAL_WIDTH, DEFAULT_NOTES_LOGICAL_HEIGHT),
-            Self::Weather => (WIDGET_LOGICAL_WIDTH, DEFAULT_WEATHER_LOGICAL_HEIGHT),
+            Self::Notes => (NOTES_LOGICAL_WIDTH, DEFAULT_NOTES_LOGICAL_HEIGHT),
+            Self::Weather => (WEATHER_LOGICAL_WIDTH, DEFAULT_WEATHER_LOGICAL_HEIGHT),
         }
     }
 
@@ -145,17 +147,17 @@ impl WidgetId {
 
     pub const fn default_column(self) -> usize {
         match self {
-            Self::Clock | Self::NowPlaying => 0,
-            Self::System | Self::Batteries | Self::Weather => 1,
-            Self::Pomodoro | Self::Notes => 2,
+            Self::Clock | Self::NowPlaying | Self::Pomodoro => 0,
+            Self::System | Self::Batteries => 1,
+            Self::Weather | Self::Notes => 2,
         }
     }
 
     pub const fn default_row(self) -> usize {
         match self {
-            Self::Clock | Self::System | Self::Pomodoro => 0,
+            Self::Clock | Self::System | Self::Weather => 0,
             Self::NowPlaying | Self::Batteries | Self::Notes => 1,
-            Self::Weather => 2,
+            Self::Pomodoro => 2,
         }
     }
 
@@ -356,13 +358,34 @@ pub fn compute_default_widget_rect(
     logical_h: f64,
     preceding_logical_heights: &[f64],
 ) -> RECT {
-    compute_default_slot_rect(
-        id.default_column(),
-        preceding_logical_heights,
-        mon,
-        logical_w,
-        logical_h,
-    )
+    let right_aligned = match id {
+        WidgetId::System | WidgetId::Batteries => true,
+        WidgetId::Weather | WidgetId::Notes => false,
+        _ => {
+            return compute_default_slot_rect(
+                id.default_column(),
+                preceding_logical_heights,
+                mon,
+                logical_w,
+                logical_h,
+            )
+        }
+    };
+    let area = effective_work_area(mon);
+    let work_width = f64::from(area.right - area.left) * 96.0 / f64::from(mon.dpi.max(1));
+    let x = if right_aligned {
+        work_width - logical_w - 16.0
+    } else {
+        16.0
+    };
+    let y = 16.0
+        + preceding_logical_heights
+            .iter()
+            .map(|&height| {
+                (height / EDIT_GRID_LOGICAL).ceil() * EDIT_GRID_LOGICAL + WIDGET_STACK_GAP_LOGICAL
+            })
+            .sum::<f64>();
+    logical_pos_to_physical_rect(mon, x, y, logical_w, logical_h, true)
 }
 
 /// Clamps logical `(x, y)` (relative to `mon`'s work area origin) to integer logical px so that
@@ -1248,6 +1271,7 @@ impl WidgetsManagerState {
     fn preceding_logical_heights(&self, id: WidgetId) -> Vec<f64> {
         id.default_column_predecessors()
             .into_iter()
+            .filter(|&pred| is_widget_active(pred))
             .map(|pred| {
                 self.instances
                     .get(&pred)
@@ -2642,7 +2666,15 @@ fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -
 
 fn ensure_active_widgets_pinned(app: &AppHandle, host: DesktopShellHost) -> bool {
     let mut all_ok = true;
-    for id in WidgetId::ALL {
+    for id in [
+        WidgetId::Weather,
+        WidgetId::Notes,
+        WidgetId::System,
+        WidgetId::Batteries,
+        WidgetId::Clock,
+        WidgetId::NowPlaying,
+        WidgetId::Pomodoro,
+    ] {
         if SHUTTING_DOWN.load(Ordering::SeqCst) {
             return true;
         }
@@ -2878,128 +2910,49 @@ mod tests {
     }
 
     #[test]
-    fn default_widget_rects_match_multi_column_non_overlapping_layout_and_extend_left() {
+    fn clean_canvas_anchors_four_cards_to_the_work_area_edges() {
         let mon = primary_1080p();
-
-        let clock = compute_default_widget_rect(WidgetId::Clock, &mon, 320.0, 136.0, &[]);
+        let rect = |id: WidgetId, previous: &[f64]| {
+            let (w, h) = id.default_logical_size();
+            compute_default_widget_rect(id, &mon, w, h, previous)
+        };
+        let weather = rect(WidgetId::Weather, &[]);
+        let notes = rect(WidgetId::Notes, &[DEFAULT_WEATHER_LOGICAL_HEIGHT]);
+        let system = rect(WidgetId::System, &[]);
+        let power = rect(WidgetId::Batteries, &[DEFAULT_SYSTEM_LOGICAL_HEIGHT]);
         assert_eq!(
-            clock,
-            RECT {
-                left: 800,
-                top: 158, // 38 + 120
-                right: 1120,
-                bottom: 294, // 158 + 136
-            }
+            (weather.left, weather.top, weather.right - weather.left),
+            (16, 54, 272)
         );
-
-        let now_playing =
-            compute_default_widget_rect(WidgetId::NowPlaying, &mon, 320.0, 180.0, &[136.0]);
         assert_eq!(
-            now_playing,
-            RECT {
-                left: 800,
-                top: 310, // 158 + 136 + 16
-                right: 1120,
-                bottom: 490,
-            }
+            (
+                notes.left,
+                notes.top - weather.bottom,
+                notes.bottom - notes.top
+            ),
+            (16, 16, 220)
         );
-
-        // Second column (System then Batteries): 16px to the right of centre column, same top.
-        let system = compute_default_widget_rect(WidgetId::System, &mon, 320.0, 128.0, &[]);
-        assert_eq!(
-            system,
-            RECT {
-                left: 1136, // 1120 + 16
-                top: 158,   // same top as Clock
-                right: 1456,
-                bottom: 286,
-            }
-        );
-
-        let batteries =
-            compute_default_widget_rect(WidgetId::Batteries, &mon, 320.0, 158.0, &[128.0]);
-        assert_eq!(
-            batteries,
-            RECT {
-                left: 1136,
-                top: 302, // 158 + 128 + 16
-                right: 1456,
-                bottom: 460,
-            }
-        );
-
-        // Third column (Pomodoro): 16px to the left of centre column, same top.
-        assert_eq!(default_column_offset(0), 0);
-        assert_eq!(default_column_offset(1), 1);
-        assert_eq!(default_column_offset(2), -1);
-        assert_eq!(default_column_offset(3), 2);
-        assert_eq!(default_column_offset(4), -2);
-
-        let pomodoro =
-            compute_default_widget_rect(WidgetId::Pomodoro, &mon, 320.0, 162.0, &[]);
-        assert_eq!(
-            pomodoro,
-            RECT {
-                left: 464, // 800 - 16 - 320
-                top: 158,  // same top as Clock and System
-                right: 784, // 800 - 16
-                bottom: 320, // 158 + 162
-            }
-        );
-        let notes =
-            compute_default_widget_rect(WidgetId::Notes, &mon, 320.0, 120.0, &[162.0]);
-        assert_eq!(WidgetId::Notes.default_column(), 2);
-        assert_eq!(WidgetId::Notes.default_row(), 1);
+        assert_eq!((system.right, power.right), (1904, 1904));
+        assert_eq!(system.top, weather.top);
+        assert_eq!(power.top - system.bottom, 16);
         assert_eq!(
             WidgetId::Notes.default_column_predecessors(),
-            vec![WidgetId::Pomodoro]
+            vec![WidgetId::Weather]
         );
-        assert!(WidgetId::Pomodoro.has_default_column_dependents());
-        assert_eq!(notes.left, 464);
-        assert_eq!(notes.top, 320 + 16);
-
-        // Weather sits below Batteries in the right column (column 1, row 2).
-        let weather = compute_default_widget_rect(
-            WidgetId::Weather,
-            &mon,
-            320.0,
-            DEFAULT_WEATHER_LOGICAL_HEIGHT,
-            &[128.0, 158.0],
-        );
-        assert_eq!(WidgetId::Weather.default_column(), 1);
-        assert_eq!(WidgetId::Weather.default_row(), 2);
         assert_eq!(
-            WidgetId::Weather.default_column_predecessors(),
-            vec![WidgetId::System, WidgetId::Batteries]
+            WidgetId::Batteries.default_column_predecessors(),
+            vec![WidgetId::System]
         );
-        assert!(WidgetId::Batteries.has_default_column_dependents());
-        assert!(!WidgetId::Weather.has_default_column_dependents());
-        assert_eq!(weather.left, 1136);
-        assert_eq!(weather.top, 460 + 16); // below Batteries (bottom 460) + 16px gap
-        assert_eq!(weather.right, 1456);
-        assert_eq!(weather.bottom, 476 + DEFAULT_WEATHER_LOGICAL_HEIGHT as i32);
-
-        // Pairwise non-overlap across all 7 slots.
-        let all_rects = [
-            clock,
-            now_playing,
-            system,
-            batteries,
-            pomodoro,
-            notes,
-            weather,
-        ];
-        for i in 0..all_rects.len() {
-            for j in (i + 1)..all_rects.len() {
-                let a = all_rects[i];
-                let b = all_rects[j];
-                let overlaps = a.left < b.right
-                    && a.right > b.left
-                    && a.top < b.bottom
-                    && a.bottom > b.top;
-                assert!(!overlaps, "rects {i} ({a:?}) and {j} ({b:?}) overlap");
+        let all = [weather, notes, system, power];
+        for (i, &a) in all.iter().enumerate() {
+            for &b in &all[i + 1..] {
+                assert!(!crate::dock::rects_overlap(a, b));
             }
         }
+        let clock = rect(WidgetId::Clock, &[]);
+        let media = rect(WidgetId::NowPlaying, &[DEFAULT_CLOCK_LOGICAL_HEIGHT]);
+        assert_eq!(clock.left, 800);
+        assert_eq!(media.top - clock.bottom, 16);
     }
 
     #[test]
@@ -3033,8 +2986,8 @@ mod tests {
         );
         // At 150% DPI (144), 16 logical px gap = 24 physical px.
         let sys_hi = compute_default_widget_rect(WidgetId::System, &mon, 320.0, 128.0, &[]);
-        assert_eq!(sys_hi.left - clock_hi.right, 24);
-        assert_eq!(sys_hi.top, clock_hi.top);
+        assert_eq!(sys_hi.right, -24);
+        assert_eq!(sys_hi.top, -1080 + 24);
 
         let degenerate = make_mon(
             "DISPLAY1",
@@ -3566,15 +3519,11 @@ mod tests {
         let mut cfg = WidgetsConfig::default();
         assert_eq!(
             active_mask_for_config(&cfg),
-            WidgetId::Clock.bit()
-                | WidgetId::NowPlaying.bit()
-                | WidgetId::System.bit()
-                | WidgetId::Batteries.bit()
-                | WidgetId::Pomodoro.bit()
-                | WidgetId::Notes.bit()
-                | WidgetId::Weather.bit()
+            WidgetId::System.bit() | WidgetId::Batteries.bit() | WidgetId::Notes.bit() | WidgetId::Weather.bit()
         );
 
+        cfg.clock.enabled = true;
+        cfg.now_playing.enabled = true;
         cfg.system.enabled = false;
         cfg.batteries.enabled = false;
         cfg.pomodoro.enabled = false;

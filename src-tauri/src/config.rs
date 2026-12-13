@@ -49,6 +49,15 @@ edit_hotkey = "Alt+E"
 # Saved card positions and sizes are kept while in zen_rail.
 layout_mode = "canvas"     # canvas | zen_rail
 
+[widgets.clock]
+enabled = false           # the Bar already shows time
+
+[widgets.now_playing]
+enabled = false           # the Island already shows playback
+
+[widgets.pomodoro]
+enabled = false           # optional desktop Focus Timer
+
 [widgets.rail]
 weather = true            # Zen Rail chips (only shown when layout_mode = "zen_rail")
 system = true
@@ -614,11 +623,20 @@ impl Default for WidgetsConfig {
             edit_hotkey: DEFAULT_EDIT_HOTKEY.to_string(),
             layout_mode: LayoutMode::Canvas,
             rail: RailConfig::default(),
-            clock: WidgetSlotConfig::default(),
-            now_playing: WidgetSlotConfig::default(),
+            clock: WidgetSlotConfig {
+                enabled: false,
+                ..WidgetSlotConfig::default()
+            },
+            now_playing: WidgetSlotConfig {
+                enabled: false,
+                ..WidgetSlotConfig::default()
+            },
             system: WidgetSlotConfig::default(),
             batteries: WidgetSlotConfig::default(),
-            pomodoro: PomodoroWidgetConfig::default(),
+            pomodoro: PomodoroWidgetConfig {
+                enabled: false,
+                ..PomodoroWidgetConfig::default()
+            },
             notes: WidgetSlotConfig::default(),
             weather: WeatherWidgetConfig::default(),
         }
@@ -2342,7 +2360,7 @@ mod tests {
     fn widgets_locked_and_positions_parse_validate_and_reject_invalid() {
         assert!(DEFAULT_CONFIG_TOML.contains("locked = false"));
 
-        // Defaults: locked = false, per-widget enabled = true, missing positions = None.
+        // Defaults include only the four clean Canvas cards, with no saved positions.
         let empty = parse_and_validate("").expect("empty config");
         assert!(!empty.widgets.locked);
         for key in [
@@ -2354,8 +2372,9 @@ mod tests {
             "notes",
             "weather",
         ] {
-            assert!(empty.widgets.is_widget_enabled(key));
-            assert!(empty.widgets.is_widget_active(key));
+            let enabled = matches!(key, "system" | "batteries" | "notes" | "weather");
+            assert_eq!(empty.widgets.is_widget_enabled(key), enabled);
+            assert_eq!(empty.widgets.is_widget_active(key), enabled);
             assert!(empty.widgets.position(key).is_none());
         }
 
@@ -2498,7 +2517,7 @@ mod tests {
         assert!(patched.contains("[widgets.clock]"));
         let parsed = parse_and_validate(&patched).expect("patched default config valid");
         assert_eq!(parsed.widgets.clock.position(), Some(pos1.clone()));
-        assert!(parsed.widgets.clock.enabled);
+        assert!(!parsed.widgets.clock.enabled);
         assert!(parsed.widgets.now_playing.position().is_none());
 
         // Updating an existing [widgets.clock] keeps inline comments on every key.
@@ -2640,7 +2659,7 @@ mod tests {
     #[test]
     fn pomodoro_config_defaults_validates_bounds_and_preserves_settings_on_patches() {
         let empty = parse_and_validate("").expect("empty config");
-        assert!(empty.widgets.pomodoro.enabled);
+        assert!(!empty.widgets.pomodoro.enabled);
         assert_eq!(empty.widgets.pomodoro.focus_minutes, 25);
         assert_eq!(empty.widgets.pomodoro.break_minutes, 5);
         assert_eq!(empty.widgets.pomodoro.long_break_minutes, 15);

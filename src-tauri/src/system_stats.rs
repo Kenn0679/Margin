@@ -4,15 +4,21 @@ use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
 use crate::app::AppHandle;
+use serde::Serialize;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::FILETIME;
+use windows::Win32::System::Performance::{
+    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetRawCounterValue,
+    PdhOpenQueryW, PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_RAW_COUNTER,
+};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
 
 use crate::logger;
 
 const INITIAL_CPU_WARMUP: Duration = Duration::from_millis(250);
+pub const CPU_HISTORY_LEN: usize = 30;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +34,8 @@ pub struct SystemStatsPayload {
     pub ram_used_bytes: u64,
     pub ram_total_bytes: u64,
     pub ram_percent: u8,
+    pub cpu_history: Vec<u8>,
+    pub ram_standby_bytes: Option<u64>,
 }
 
 enum SystemCmd {
@@ -164,10 +172,62 @@ fn read_memory_usage() -> Option<(u64, u64, u8)> {
         ..Default::default()
     };
     match unsafe { GlobalMemoryStatusEx(&mut status) } {
-        Ok(()) => Some(compute_memory_usage(status.ullTotalPhys, status.ullAvailPhys)),
+        Ok(()) => Some(compute_memory_usage(
+            status.ullTotalPhys,
+            status.ullAvailPhys,
+        )),
         Err(e) => {
             logger::warn(format!("system_stats: GlobalMemoryStatusEx failed: {e}"));
             None
+        }
+    }
+}
+
+/// Windows counts both free/zero and standby pages as available memory.
+struct FreePagesCounter {
+    query: isize,
+    counter: isize,
+}
+
+impl FreePagesCounter {
+    fn open() -> Option<Self> {
+        let mut counter = Self {
+            query: 0,
+            counter: 0,
+        };
+        unsafe {
+            if PdhOpenQueryW(PCWSTR::null(), 0, &mut counter.query) != 0
+                || PdhAddEnglishCounterW(
+                    counter.query,
+                    w!(r"\Memory\Free & Zero Page List Bytes"),
+                    0,
+                    &mut counter.counter,
+                ) != 0
+            {
+                return None;
+            }
+        }
+        Some(counter)
+    }
+
+    fn read(&self) -> Option<u64> {
+        let mut value = PDH_RAW_COUNTER::default();
+        unsafe {
+            if PdhCollectQueryData(self.query) != 0
+                || PdhGetRawCounterValue(self.counter, None, &mut value) != 0
+                || !matches!(value.CStatus, PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA)
+            {
+                return None;
+            }
+        }
+        u64::try_from(value.FirstValue).ok()
+    }
+}
+
+impl Drop for FreePagesCounter {
+    fn drop(&mut self) {
+        if self.query != 0 {
+            unsafe { PdhCloseQuery(self.query) };
         }
     }
 }
@@ -233,42 +293,41 @@ fn publish_and_emit(app: &AppHandle, payload: SystemStatsPayload) {
     crate::ui::widgets::notify_system_stats_updated(app, payload);
 }
 
-fn sample_and_publish(app: &AppHandle, prev_cpu: &mut Option<CpuTimes>) {
-    let curr_cpu = read_cpu_times();
-    let cpu_percent = match (*prev_cpu, curr_cpu) {
-        (Some(prev), Some(curr)) => compute_cpu_percent(prev, curr),
-        _ => None,
-    };
-    if let Some(curr) = curr_cpu {
-        *prev_cpu = Some(curr);
+fn sample_and_publish(
+    app: &AppHandle,
+    prev_cpu: &mut Option<CpuTimes>,
+    free_pages: Option<&FreePagesCounter>,
+) {
+    let mut payload = current_payload();
+    if let Some(current) = read_cpu_times() {
+        if let Some(cpu) = prev_cpu
+            .replace(current)
+            .and_then(|prev| compute_cpu_percent(prev, current))
+        {
+            payload.cpu_percent = Some(cpu);
+            if payload.cpu_history.len() == CPU_HISTORY_LEN {
+                payload.cpu_history.rotate_left(1);
+                payload.cpu_history[CPU_HISTORY_LEN - 1] = cpu;
+            } else {
+                payload.cpu_history.push(cpu);
+            }
+        }
     }
-
-    let (ram_used_bytes, ram_total_bytes, ram_percent) = read_memory_usage().unwrap_or_else(|| {
-        let prev = latest_lock().lock().unwrap_or_else(|p| p.into_inner());
-        (prev.ram_used_bytes, prev.ram_total_bytes, prev.ram_percent)
-    });
-
-    let effective_cpu = cpu_percent.or_else(|| {
-        latest_lock()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .cpu_percent
-    });
-
-    publish_and_emit(
-        app,
-        SystemStatsPayload {
-            cpu_percent: effective_cpu,
-            ram_used_bytes,
-            ram_total_bytes,
-            ram_percent,
-        },
-    );
+    if let Some((used, total, percent)) = read_memory_usage() {
+        payload.ram_used_bytes = used;
+        payload.ram_total_bytes = total;
+        payload.ram_percent = percent;
+        payload.ram_standby_bytes = free_pages
+            .and_then(FreePagesCounter::read)
+            .map(|free| total.saturating_sub(used).saturating_sub(free));
+    }
+    publish_and_emit(app, payload);
 }
 
 fn run_worker(app: AppHandle, rx: mpsc::Receiver<SystemCmd>) {
     let mut state = SamplerState::default();
     let mut prev_cpu: Option<CpuTimes> = None;
+    let mut free_pages = None;
     let mut next_sample_at: Option<Instant> = None;
     let mut batch: Vec<SystemCmd> = Vec::with_capacity(4);
 
@@ -331,38 +390,12 @@ fn run_worker(app: AppHandle, rx: mpsc::Receiver<SystemCmd>) {
         }
 
         match state.apply_batch(desired_active, desired_paused, saw_pause_or_deactivate) {
-            SamplerTransition::StartInitial => {
-                prev_cpu = read_cpu_times();
-                if let Some((used, total, pct)) = read_memory_usage() {
-                    publish_and_emit(
-                        &app,
-                        SystemStatsPayload {
-                            cpu_percent: None,
-                            ram_used_bytes: used,
-                            ram_total_bytes: total,
-                            ram_percent: pct,
-                        },
-                    );
+            SamplerTransition::StartInitial | SamplerTransition::Resume => {
+                if free_pages.is_none() {
+                    free_pages = FreePagesCounter::open();
                 }
-                next_sample_at = Some(Instant::now() + INITIAL_CPU_WARMUP);
-            }
-            SamplerTransition::Resume => {
-                prev_cpu = read_cpu_times();
-                if let Some((used, total, pct)) = read_memory_usage() {
-                    let existing_cpu = latest_lock()
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .cpu_percent;
-                    publish_and_emit(
-                        &app,
-                        SystemStatsPayload {
-                            cpu_percent: existing_cpu,
-                            ram_used_bytes: used,
-                            ram_total_bytes: total,
-                            ram_percent: pct,
-                        },
-                    );
-                }
+                prev_cpu = None;
+                sample_and_publish(&app, &mut prev_cpu, free_pages.as_ref());
                 next_sample_at = Some(Instant::now() + INITIAL_CPU_WARMUP);
             }
             SamplerTransition::Pause => {
@@ -374,10 +407,12 @@ fn run_worker(app: AppHandle, rx: mpsc::Receiver<SystemCmd>) {
                 next_sample_at = None;
                 let mut guard = latest_lock().lock().unwrap_or_else(|p| p.into_inner());
                 guard.cpu_percent = None;
+                guard.cpu_history.clear();
+                free_pages = None;
             }
             SamplerTransition::NoOp => {
                 if timed_out && state.is_running() {
-                    sample_and_publish(&app, &mut prev_cpu);
+                    sample_and_publish(&app, &mut prev_cpu, free_pages.as_ref());
                     next_sample_at = Some(Instant::now() + SAMPLE_INTERVAL);
                 }
             }
@@ -513,7 +548,10 @@ mod tests {
     #[test]
     fn memory_usage_computes_used_and_percent_safely() {
         let gib = 1024_u64 * 1024 * 1024;
-        assert_eq!(compute_memory_usage(32 * gib, 16 * gib), (16 * gib, 32 * gib, 50));
+        assert_eq!(
+            compute_memory_usage(32 * gib, 16 * gib),
+            (16 * gib, 32 * gib, 50)
+        );
         assert_eq!(compute_memory_usage(32 * gib, 0), (32 * gib, 32 * gib, 100));
         assert_eq!(compute_memory_usage(32 * gib, 32 * gib), (0, 32 * gib, 0));
         // Zero total memory -> 0% without panic.
@@ -554,7 +592,10 @@ mod tests {
 
         // Disabling while paused still deactivates cleanly.
         assert_eq!(s.apply_batch(true, true, true), SamplerTransition::Pause);
-        assert_eq!(s.apply_batch(false, true, true), SamplerTransition::Deactivate);
+        assert_eq!(
+            s.apply_batch(false, true, true),
+            SamplerTransition::Deactivate
+        );
         assert!(!s.is_running());
 
         // Re-enabling while unpaused starts fresh initial warmup.
