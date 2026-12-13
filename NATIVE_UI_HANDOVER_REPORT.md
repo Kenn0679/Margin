@@ -19,6 +19,12 @@ Branch `native-ui` (every surface is native since N7a; since N8b the app is a pu
 - Always show uses a 120ms Ink Red indicator pulse. Reduced-motion mode uses a static flash, and when no app is active the outline gives the feedback. Reveals and dismissals use the existing 160ms slide or snap when animations are off.
 - Validation passed in the release build with 230 core tests, 7 guard tests, and warning-free Clippy. Inspected the focused Dock shortcut field in the regenerated 100% and 125% Settings previews. Windows reported no exclusive fullscreen session, the prior process exited gracefully, the taskbar returned during the swap, and the new process registered Alt+B. Toggle and fullscreen scenarios were exercised by unit tests.
 
+## Topbar tray and Quick Settings
+
+- The 24px chevron before the clock opens the native Ink tray drawer. The 240px drawer keeps background icons in four columns, wraps the hovered item's Windows tooltip in the footer, and scrolls when more rows are available. Esc, an outside press, and the chevron dismiss it.
+- The tray worker queries Explorer's XAML notification area and overflow while the taskbar is hidden, with a legacy toolbar fallback. It keeps the automation targets on the worker thread and forwards activation or context actions to the selected item. The drawer uses the notification bitmap when a match is available and a neutral initial otherwise.
+- The clock sends Win+A for Windows Quick Settings. The bar previews include the drawer at 100% and 125% DPI.
+
 ## Status
 
 | Step | Scope | State |

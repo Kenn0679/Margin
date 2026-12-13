@@ -358,35 +358,53 @@ struct Open {
     chip: RailChip,
     anchor: ChipAnchor,
     window: LayeredWindow,
-    /// Thread id of the hook thread; 0 when the hooks could not be installed.
-    hook_thread: u32,
-}
-
-impl Drop for Open {
-    fn drop(&mut self) {
-        if self.hook_thread != 0 {
-            // The hook thread unhooks and exits; never joined, so closing never waits on it.
-            let _ = unsafe { PostThreadMessageW(self.hook_thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
-        }
-    }
+    dismiss: DismissHooks,
 }
 
 thread_local! {
     static OPEN: RefCell<Option<Open>> = const { RefCell::new(None) };
+    static DISMISS_WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
 }
 
-/// Bumped on every open; the hook thread reads it to tag its close requests.
+type PopupRects = std::sync::Arc<Mutex<(RECT, RECT)>>;
+
+struct Watch {
+    rects: PopupRects,
+    generation: u64,
+    close: fn(),
+}
+
+/// Outside-click and Escape handling shared by the bar's non-activating popovers.
+pub(crate) struct DismissHooks {
+    thread: u32,
+    rects: PopupRects,
+}
+
 static GENERATION: AtomicU64 = AtomicU64::new(0);
-const NO_RECT: RECT = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-/// Card and chip rects for the hook thread (written by the main thread).
-static HOOK_RECTS: Mutex<(RECT, RECT)> = Mutex::new((NO_RECT, NO_RECT));
 
-fn set_hook_rects(card: RECT, chip: RECT) {
-    *HOOK_RECTS.lock().unwrap_or_else(|p| p.into_inner()) = (card, chip);
+impl DismissHooks {
+    pub(crate) fn new(card: RECT, anchor: RECT, close: fn()) -> Self {
+        let rects = std::sync::Arc::new(Mutex::new((card, anchor)));
+        let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        let thread = spawn_hook_thread(Watch { rects: rects.clone(), generation, close });
+        if thread == 0 {
+            logger::warn("bar: popover input hooks unavailable");
+        }
+        Self { thread, rects }
+    }
+
+    pub(crate) fn set_card_rect(&self, card: RECT) {
+        self.rects.lock().unwrap_or_else(|p| p.into_inner()).0 = card;
+    }
 }
 
-fn set_card_rect(card: RECT) {
-    HOOK_RECTS.lock().unwrap_or_else(|p| p.into_inner()).0 = card;
+impl Drop for DismissHooks {
+    fn drop(&mut self) {
+        GENERATION.fetch_add(1, Ordering::SeqCst);
+        if self.thread != 0 {
+            let _ = unsafe { PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        }
+    }
 }
 
 pub fn init(app: AppHandle) {
@@ -422,6 +440,7 @@ pub fn toggle(chip: RailChip, anchor: ChipAnchor, theme: Theme) {
     if was_open == Some(chip) {
         return;
     }
+    crate::systray::close();
     let Some(gfx) = crate::ui::surface::shared_graphics() else {
         return;
     };
@@ -441,28 +460,13 @@ pub fn toggle(chip: RailChip, anchor: ChipAnchor, theme: Theme) {
             return;
         }
     };
-    set_hook_rects(rect, anchor.chip_rect);
-    GENERATION.fetch_add(1, Ordering::SeqCst);
-    let hook_thread = spawn_hook_thread();
-    if hook_thread == 0 {
-        logger::warn("rail: input hooks unavailable; click the chip again to close its card");
-    }
-    OPEN.with(|o| {
-        *o.borrow_mut() = Some(Open {
-            chip,
-            anchor,
-            window,
-            hook_thread,
-        })
-    });
+    let dismiss = DismissHooks::new(rect, anchor.chip_rect, close);
+    OPEN.with(|o| *o.borrow_mut() = Some(Open { chip, anchor, window, dismiss }));
 }
 
 /// Closes the open card, if any (main thread).
 pub fn close() {
     let old = OPEN.with(|o| o.borrow_mut().take());
-    if old.is_some() {
-        set_hook_rects(NO_RECT, NO_RECT);
-    }
     drop(old);
 }
 
@@ -471,30 +475,26 @@ pub fn open_chip() -> Option<RailChip> {
     OPEN.with(|o| o.borrow().as_ref().map(|op| op.chip))
 }
 
-fn post_close(generation: u64) {
-    if let Some(app) = APP.get() {
-        let _ = app.run_on_main_thread(move || {
-            if GENERATION.load(Ordering::SeqCst) == generation {
-                close();
-            }
-        });
-    }
+fn post_close(watch: &Watch) {
+    let Watch { generation, close, .. } = *watch;
+    let _ = AppHandle.run_on_main_thread(move || {
+        if GENERATION.load(Ordering::SeqCst) == generation {
+            close();
+        }
+    });
 }
 
 /// Sampler data changed: repaint the bars' chips and the open card, re-placing it when its
 /// height changed (main thread).
 pub fn on_data_changed() {
     crate::bar::redraw_rail_chips();
-    let resized = OPEN.with(|o| {
+    OPEN.with(|o| {
         let guard = o.borrow();
-        let op = guard.as_ref()?;
+        let Some(op) = guard.as_ref() else { return };
         let (pos, size, rect) = place(op.chip, &op.anchor);
         op.window.sync_bounds_dip(pos, size, op.anchor.dpi, true);
-        Some(rect)
+        op.dismiss.set_card_rect(rect);
     });
-    if let Some(rect) = resized {
-        set_card_rect(rect);
-    }
 }
 
 /// Config reloaded: close the card when its chip is gone (Canvas, chip or widget off) (main thread).
@@ -508,10 +508,10 @@ pub fn apply_config(cfg: &WidgetsConfig) {
 
 /// Starts a thread that installs both low-level hooks and pumps messages until `WM_QUIT`.
 /// Returns its thread id once the hooks are in, or 0 when they could not be installed.
-fn spawn_hook_thread() -> u32 {
+fn spawn_hook_thread(watch: Watch) -> u32 {
     let (tx, rx) = mpsc::channel::<u32>();
     let spawned = std::thread::Builder::new()
-        .name("margin-rail-hooks".to_string())
+        .name("margin-popover-hooks".to_string())
         .spawn(move || unsafe {
             let mut msg = MSG::default();
             // Create this thread's message queue before anyone can post WM_QUIT to it.
@@ -529,6 +529,7 @@ fn spawn_hook_thread() -> u32 {
                     return;
                 }
             };
+            DISMISS_WATCH.with(|slot| *slot.borrow_mut() = Some(watch));
             let _ = tx.send(GetCurrentThreadId());
             // Low-level hooks are called through this loop; it ends on WM_QUIT.
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -551,10 +552,14 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
         )
     {
         if let Some(info) = (lparam.0 as *const MSLLHOOKSTRUCT).as_ref() {
-            let (card, chip) = *HOOK_RECTS.lock().unwrap_or_else(|p| p.into_inner());
-            if press_dismisses(info.pt, card, chip) {
-                post_close(GENERATION.load(Ordering::SeqCst));
-            }
+            DISMISS_WATCH.with(|slot| {
+                if let Some(watch) = slot.borrow().as_ref() {
+                    let (card, anchor) = *watch.rects.lock().unwrap_or_else(|p| p.into_inner());
+                    if press_dismisses(info.pt, card, anchor) {
+                        post_close(watch);
+                    }
+                }
+            });
         }
     }
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
@@ -564,9 +569,18 @@ unsafe extern "system" fn key_hook_proc(code: i32, wparam: WPARAM, lparam: LPARA
     if code >= 0 && matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
         if let Some(info) = (lparam.0 as *const KBDLLHOOKSTRUCT).as_ref() {
             if info.vkCode == VK_ESCAPE.0 as u32 {
-                post_close(GENERATION.load(Ordering::SeqCst));
-                // Esc closes the card and goes no further, like Esc in Edit Widgets mode.
-                return LRESULT(1);
+                let handled = DISMISS_WATCH.with(|slot| {
+                    slot.borrow().as_ref().is_some_and(|watch| {
+                        if GENERATION.load(Ordering::SeqCst) != watch.generation {
+                            return false;
+                        }
+                        post_close(watch);
+                        true
+                    })
+                });
+                if handled {
+                    return LRESULT(1);
+                }
             }
         }
     }

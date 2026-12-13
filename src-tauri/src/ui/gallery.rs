@@ -743,6 +743,54 @@ fn draw_bar_pill_edge_gallery(
     Ok(out_path)
 }
 
+fn draw_bar_tray_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
+    use crate::systray::{paint_preview, TrayIcon};
+    let out = gallery_dir().join(filename);
+    DibSurface::render_to_png(gfx.clone(), 624.0, 220.0, dpi, rgb(45, 47, 55), &out, |p| {
+        for (x, mode, material) in [
+            (12.0, ColorMode::Dark, Material::Glass),
+            (318.0, ColorMode::Light, Material::Solid),
+        ] {
+            let theme = Theme::new(mode, material, 38);
+            let mut bar = DibSurface::new(gfx.clone(), 294.0, 38.0, dpi)?;
+            bar.render(crate::ui::tokens::TRANSPARENT, |bp| {
+                paint_bar_scene(
+                    bp, &theme, &MarginConfig::default(), BarEdge::Top,
+                    Size::new(294.0, 38.0), "16:47", None, false, None,
+                ).map(|_| ())
+            })?;
+            p.draw_image(
+                &ImageData { width: bar.width_px() as u32, height: bar.height_px() as u32, pbgra: bar.pixels_pbgra().to_vec() },
+                Rect::new(x, 8.0, 294.0, 38.0),
+                0.0,
+            )?;
+
+            let fixtures = [
+                ("UniKey", Some((48, 150, 90))),
+                ("Discord", Some((88, 101, 242))),
+                ("Windows Security – actions recommended", Some((65, 144, 230))),
+                ("OneDrive", Some((55, 114, 242))),
+                ("Steam", None),
+                ("Riot Vanguard", None),
+                ("NVIDIA Settings", Some((118, 185, 0))),
+            ];
+            let icons: Vec<_> = fixtures.into_iter().map(|(name, color)| TrayIcon {
+                label: name.into(),
+                bitmap: color.map(|(r, g, b)| sample_app_icon(20, r, g, b)),
+            }).collect();
+            let mut panel = DibSurface::new(gfx.clone(), 240.0, 130.0, dpi)?;
+            panel.render(crate::ui::tokens::TRANSPARENT, |pp| paint_preview(pp, &theme, icons.clone()))?;
+            p.draw_image(
+                &ImageData { width: panel.width_px() as u32, height: panel.height_px() as u32, pbgra: panel.pixels_pbgra().to_vec() },
+                Rect::new(x + 45.0, 46.0, 240.0, 130.0),
+                0.0,
+            )?;
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
 fn draw_island_states_gallery(
     gfx: &std::rc::Rc<Graphics>,
     dpi: u32,
@@ -2286,6 +2334,10 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         draw_bar_pill_edge_gallery(&gfx, 96, "bar-pill-states-100.png").expect("100% bar PNG failed");
     let bar_125 =
         draw_bar_pill_edge_gallery(&gfx, 120, "bar-pill-states-125.png").expect("125% bar PNG failed");
+    let bar_tray_100 =
+        draw_bar_tray_gallery(&gfx, 96, "bar-tray-100.png").expect("100% tray PNG failed");
+    let bar_tray_125 =
+        draw_bar_tray_gallery(&gfx, 120, "bar-tray-125.png").expect("125% tray PNG failed");
     let island_100 = draw_island_states_gallery(&gfx, 96, "island-states-100.png")
         .expect("100% island PNG failed");
     let island_125 = draw_island_states_gallery(&gfx, 120, "island-states-125.png")
@@ -2334,6 +2386,8 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         (&png_125, 1000u32, 1370u32),
         (&bar_100, 880u32, 620u32),
         (&bar_125, 1100u32, 775u32),
+        (&bar_tray_100, 624u32, 220u32),
+        (&bar_tray_125, 780u32, 275u32),
         (&island_100, 880u32, 820u32),
         (&island_125, 1100u32, 1025u32),
         (&widgets_100, 1068u32, 1300u32),

@@ -21,6 +21,7 @@ mod rail;
 mod settings;
 mod system_stats;
 mod tray;
+mod systray;
 #[allow(dead_code)]
 mod ui;
 mod weather;

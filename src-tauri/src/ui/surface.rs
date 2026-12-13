@@ -47,6 +47,41 @@ use crate::ui::draw::Painter;
 use crate::ui::fonts::FontBank;
 use crate::ui::DpiScale;
 
+pub(crate) fn decode_wic_image(wic: &IWICImagingFactory, encoded: &[u8]) -> Result<ImageData> {
+    unsafe {
+        let stream = wic.CreateStream()?;
+        stream.InitializeFromMemory(encoded)?;
+        let decoder = wic.CreateDecoderFromStream(
+            &stream,
+            ptr::null(),
+            WICDecodeMetadataCacheOnDemand,
+        )?;
+        let frame = decoder.GetFrame(0)?;
+        let mut w = 0u32;
+        let mut h = 0u32;
+        frame.GetSize(&mut w, &mut h)?;
+
+        let converter = wic.CreateFormatConverter()?;
+        converter.Initialize(
+            &frame,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )?;
+
+        let stride = w.saturating_mul(4);
+        let mut pbgra = vec![0u8; (stride as usize).saturating_mul(h as usize)];
+        converter.CopyPixels(ptr::null(), stride, &mut pbgra)?;
+        Ok(ImageData {
+            width: w,
+            height: h,
+            pbgra,
+        })
+    }
+}
+
 /// CPU-side premultiplied BGRA32 bitmap decoded via WIC or constructed from raw pixels.
 /// Kept off-GPU so render-target recreation after `D2DERR_RECREATE_TARGET` never loses images.
 #[derive(Debug, Clone)]
@@ -158,38 +193,7 @@ impl Graphics {
 
     /// Decodes encoded raster bytes (PNG, JPEG, BMP, GIF, ICO, WebP) into premultiplied BGRA32.
     pub fn decode_image(&self, encoded: &[u8]) -> Result<ImageData> {
-        unsafe {
-            let stream = self.wic.CreateStream()?;
-            stream.InitializeFromMemory(encoded)?;
-            let decoder = self.wic.CreateDecoderFromStream(
-                &stream,
-                ptr::null(),
-                WICDecodeMetadataCacheOnDemand,
-            )?;
-            let frame = decoder.GetFrame(0)?;
-            let mut w = 0u32;
-            let mut h = 0u32;
-            frame.GetSize(&mut w, &mut h)?;
-
-            let converter = self.wic.CreateFormatConverter()?;
-            converter.Initialize(
-                &frame,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone,
-                None,
-                0.0,
-                WICBitmapPaletteTypeCustom,
-            )?;
-
-            let stride = w.saturating_mul(4);
-            let mut pbgra = vec![0u8; (stride as usize).saturating_mul(h as usize)];
-            converter.CopyPixels(ptr::null(), stride, &mut pbgra)?;
-            Ok(ImageData {
-                width: w,
-                height: h,
-                pbgra,
-            })
-        }
+        decode_wic_image(&self.wic, encoded)
     }
 
     /// Encodes a premultiplied BGRA32 buffer as a standard straight-alpha PNG file via WIC.
