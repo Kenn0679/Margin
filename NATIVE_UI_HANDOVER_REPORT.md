@@ -12,6 +12,13 @@ Branch `native-ui` (every surface is native since N7a; since N8b the app is a pu
 - **Validation.** Release build, 226 core and 7 guard tests, and release Clippy with warnings treated as errors passed. Regenerated and visually reviewed the Widgets, Settings, Launcher, and Dock gallery PNGs at 100% and 125% under target/ui-gallery. The previews cover multiple modes and data fixtures.
 - **Live swap.** Windows reported no exclusive fullscreen session. The prior process exited through its main message loop, and the Windows taskbar was visible between processes. The new release registered the bar, restored Dock replacement, and ran with margin-guard. Weather reported a successful fetch. This smoke test kept the current config, including its disabled Notes card and saved widget preferences; the previews and tests cover the clean defaults.
 
+## Dock shortcut
+
+- [dock] hotkey defaults to Alt+B. The Dock field on Shortcuts & Location uses the same native edit and save behavior as App launcher and Edit widgets. The shared parser accepts the backtick character, Backtick, and Grave. Invalid values are reported by Settings or the config log. A registration conflict logs a warning and retains the previous working shortcut.
+- Smart hide and Auto hide support a manual hold. The shortcut summons the Dock over covering windows. A second press, an app launch or switch, leaving the pill after entering it, or Esc dismisses the hold. A fresh edge approach can resume the automatic reveal. D3D exclusive fullscreen blocks the shortcut, and fullscreen on the Dock monitor clears the hold.
+- Always show uses a 120ms Ink Red indicator pulse. Reduced-motion mode uses a static flash, and when no app is active the outline gives the feedback. Reveals and dismissals use the existing 160ms slide or snap when animations are off.
+- Validation passed in the release build with 230 core tests, 7 guard tests, and warning-free Clippy. Inspected the focused Dock shortcut field in the regenerated 100% and 125% Settings previews. Windows reported no exclusive fullscreen session, the prior process exited gracefully, the taskbar returned during the swap, and the new process registered Alt+B. Toggle and fullscreen scenarios were exercised by unit tests.
+
 ## Status
 
 | Step | Scope | State |

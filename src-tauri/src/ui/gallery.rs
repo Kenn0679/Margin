@@ -2108,7 +2108,7 @@ fn draw_settings_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
                 let layout = layout_settings(page, width, HEIGHT);
                 let x = 16.0 + (i % 2) as f32 * (WIDTH + 16.0);
                 let y = 16.0 + (i / 2) as f32 * (HEIGHT + 16.0);
-                let field = (page == Page::Shortcuts).then_some(Ctl::City);
+                let field = (page == Page::Shortcuts).then_some(Ctl::DockHotkey);
                 p.with_offset_scale(Point::new(x, y), 1.0, |wp| {
                     wp.fill_rect(layout.size, theme.palette.solid)?;
                     paint_backdrop(wp, &theme, &layout, "", field)?;

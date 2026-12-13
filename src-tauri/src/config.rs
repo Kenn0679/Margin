@@ -41,7 +41,7 @@ digits = "inter"          # inter | dot
 enabled = true            # show desktop widgets on the primary monitor
 locked = false            # unused since Edit Widgets mode: cards only move while editing
 # Global hotkey that toggles Edit Widgets mode (move and resize cards; Esc or Done ends it).
-# Modifiers: Alt, Ctrl, Shift, Win; key: A-Z, 0-9 or F1-F24. While Margin runs, this
+# Modifiers: Alt, Ctrl, Shift, Win; key: A-Z, 0-9, F1-F24, Space or Backtick/Grave. While Margin runs, this
 # combination no longer reaches other apps (Alt+E often opens an app's Edit menu).
 edit_hotkey = "Alt+E"
 # canvas: desktop cards placed where you put them. zen_rail: no desktop cards; compact chips
@@ -64,11 +64,12 @@ system = true
 batteries = true
 
 [launcher]
-# Global hotkey that opens the App Launcher. Same format as edit_hotkey; Space is allowed.
+# Global hotkey that opens the App Launcher. Same format as edit_hotkey.
 # The bar module "launcher" (in modules_left) adds a search button that opens it too.
 hotkey = "Alt+Space"
 
 [dock]
+hotkey = "Alt+B"           # summon or hide the Dock (e.g. "Alt+Grave")
 enabled = true            # floating App Dock at the bottom of a monitor
 # Hide the Windows taskbar while Margin runs (shown again when Margin quits or the dock is off).
 hide_windows_taskbar = true
@@ -234,6 +235,7 @@ impl DockMonitor {
     }
 }
 
+pub const DEFAULT_DOCK_HOTKEY: &str = "Alt+B";
 pub const MAX_DOCK_PINNED: usize = 24;
 const MAX_DOCK_PIN_CHARS: usize = 120;
 
@@ -242,6 +244,7 @@ const MAX_DOCK_PIN_CHARS: usize = 120;
 #[serde(default, deny_unknown_fields)]
 pub struct DockConfig {
     pub enabled: bool,
+    pub hotkey: String,
     pub visibility: DockVisibility,
     pub monitor: DockMonitor,
     /// App Launcher names; `None` (key absent) pins the most launched apps instead.
@@ -256,6 +259,7 @@ impl Default for DockConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            hotkey: DEFAULT_DOCK_HOTKEY.to_string(),
             visibility: DockVisibility::default(),
             monitor: DockMonitor::default(),
             pinned: None,
@@ -337,7 +341,7 @@ pub const NOTES_MAX_SIZE: (u32, u32) = (520, 440);
 pub const DEFAULT_EDIT_HOTKEY: &str = "Alt+E";
 
 /// Parses a hotkey such as `"Alt+E"` into `RegisterHotKey` `(modifiers, virtual key)`.
-/// Needs at least one modifier (Alt, Ctrl, Shift, Win) and one key (A-Z, 0-9, F1-F24, Space).
+/// Needs at least one modifier (Alt, Ctrl, Shift, Win) and one key (A-Z, 0-9, F1-F24, Space, or Backtick/Grave).
 pub fn parse_hotkey(spec: &str) -> Result<(u32, u32), String> {
     let invalid = || format!("hotkey must look like \"Alt+E\" (got '{spec}')");
     let mut mods = 0u32;
@@ -358,6 +362,7 @@ pub fn parse_hotkey(spec: &str) -> Result<(u32, u32), String> {
         let vk = match lower.as_bytes() {
             [c @ (b'a'..=b'z' | b'0'..=b'9')] => Some(c.to_ascii_uppercase() as u32),
             b"space" => Some(0x20),
+            [0x60] | b"backtick" | b"grave" => Some(windows::Win32::UI::Input::KeyboardAndMouse::VK_OEM_3.0 as u32),
             [b'f', rest @ ..] => std::str::from_utf8(rest)
                 .ok()
                 .and_then(|n| n.parse::<u32>().ok())
@@ -1086,6 +1091,7 @@ pub fn parse_and_validate_with_warnings(
     validate_card_size("weather", cfg.widgets.weather.scale, None, None)?;
     parse_hotkey(&cfg.widgets.edit_hotkey).map_err(|e| format!("widgets.edit_hotkey: {e}"))?;
     parse_hotkey(&cfg.launcher.hotkey).map_err(|e| format!("launcher.hotkey: {e}"))?;
+    parse_hotkey(&cfg.dock.hotkey).map_err(|e| format!("dock.hotkey: {e}"))?;
     if let Some(pinned) = &cfg.dock.pinned {
         if pinned.len() > MAX_DOCK_PINNED {
             return Err(format!("dock.pinned has at most {MAX_DOCK_PINNED} apps"));
@@ -1218,7 +1224,11 @@ fn load_startup_toml(state: &mut ConfigState, raw: Option<&str>) -> bool {
     match state.apply_toml(raw) {
         Ok(_) => true,
         Err(err) => {
-            logger::error(format!("Config validation failed on startup: {err}"));
+            if err.starts_with("dock.hotkey:") {
+                logger::warn(format!("Config validation failed on startup: {err}"));
+            } else {
+                logger::error(format!("Config validation failed on startup: {err}"));
+            }
             false
         }
     }
@@ -1635,7 +1645,11 @@ fn reload_from_disk(dir: &Path, started_at: Instant, allow_suppress: bool) {
             Ok(raw) => match guard.apply_toml(&raw) {
                 Ok(changed) => (changed, true),
                 Err(err) => {
-                    logger::error(format!("Config reload error (keeping last good): {err}"));
+                    if err.starts_with("dock.hotkey:") {
+                        logger::warn(format!("Config reload refused (keeping last good): {err}"));
+                    } else {
+                        logger::error(format!("Config reload error (keeping last good): {err}"));
+                    }
                     (false, false)
                 }
             },
@@ -2978,6 +2992,28 @@ mod tests {
         // Control chars in candidate city are rejected without leaking city text.
         let err = patch_weather_city_if_unset_toml("", "Bad\nCity").unwrap_err();
         assert!(!err.contains("Bad") && !err.contains("City"));
+    }
+
+    #[test]
+    fn dock_hotkey_defaults_and_parses_grave_aliases() {
+        let cfg = parse_and_validate("[dock]\nenabled = true\n").unwrap();
+        assert_eq!(cfg.dock.hotkey, "Alt+B");
+        for alias in [
+            String::from(char::from(0x60)),
+            "Backtick".into(),
+            "gRaVe".into(),
+        ] {
+            assert_eq!(parse_hotkey(&format!("Ctrl+Alt+{alias}")), Ok((3, 0xC0)));
+            assert!(parse_hotkey(&alias).is_err());
+        }
+        let with_hotkey = patch_toml_value("", "dock", "hotkey", "Shift+Alt+Grave").unwrap();
+        assert_eq!(
+            parse_and_validate(&with_hotkey).unwrap().dock.hotkey,
+            "Shift+Alt+Grave"
+        );
+        assert!(parse_and_validate("[dock]\nhotkey = 'B'")
+            .unwrap_err()
+            .starts_with("dock.hotkey"));
     }
 
     #[test]

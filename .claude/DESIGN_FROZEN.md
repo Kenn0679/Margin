@@ -1,4 +1,4 @@
-STATUS: FROZEN (2026-12-13, neutral Ink, compact desktop widgets, native Settings, taskbar replacement)
+STATUS: FROZEN (2026-12-13, neutral Ink, compact desktop widgets, native Settings, taskbar replacement, Dock shortcut and identity matching)
 
 # Margin design: "Ink"
 
@@ -26,6 +26,7 @@ The HTML mockups under .claude/design record earlier iterations. This specificat
 | Layout mode | canvas, zen_rail | canvas |
 | Dock visibility | always_show, smart_hide, auto_hide | smart_hide |
 | Dock monitor | primary, bottom_most | primary |
+| Dock shortcut | Modifier plus key, including Space and Backtick/Grave | Alt+B |
 
 ## Color tokens
 
@@ -94,15 +95,19 @@ Glass uses translucent fill without backdrop blur. The App Launcher result surfa
 - Settings: keep the ordinary, resizable native window with four sidebar pages. Use the neutral Solid palette, native Win32 controls, selected and hover treatments derived from Ink tokens, and a 2px Ink Red keyboard focus ring. Settings opens from the tray and the bar menu. Changes apply immediately through config.toml, including text-field saving on Enter or focus loss.
   - Appearance includes layout, material, theme, bar position, Dock visibility, Dock monitor and the Windows taskbar toggle.
   - Widgets includes the desktop master switch, each widget switch, the Edit Widgets action and Zen Rail chip switches.
-  - Shortcuts & Location includes the Edit Widgets and Launcher shortcuts, weather city and Start with Windows.
+  - Shortcuts & Location includes the Edit widgets, App launcher and Dock shortcuts, weather city and Start with Windows.
   - About shows the product version and configuration location.
 - Dock: a floating pill centred at the bottom of its monitor's work area, 8px above the edge, 52px tall and radius 14px. Keep the neutral surface, 1px hairline, pinned section and running section, 32px icons with 6px gaps, 4px active-app indicators and 160ms slide when Windows animations are enabled.
   - Unpinned running apps keep creation order. New apps append and focus or Z-order changes leave their slots in place. Preserve existing grouping, click and middle-click actions, context menus and launcher button.
+  - Dock pins absorb matching running groups. Prefer a shared AppUserModelID, then a normalized executable path, then the executable filename. Generic host filenames never identify an app on their own. Browser web apps keep their distinct explicit identities. The File Explorer Shell shortcut and Microsoft.Windows.Explorer both resolve to the Windows installation's explorer.exe for Dock grouping.
   - [dock] hide_windows_taskbar defaults to true when the Dock is enabled. Margin hides the Windows taskbar while active, including after Explorer restarts. Disabling taskbar replacement or the Dock restores it; normal exit and margin-guard restore it on quit or crash. Keep Quit Margin reachable from the bar and Dock menus while the Windows tray is hidden.
   - Dock visibility (`dock_visibility`, default `smart_hide`):
     - always_show: stays visible at the bottom of its monitor; normal or maximized windows do not hide it. It still hides while a true fullscreen app (video, game) is on that monitor. It renders cleanly above the bottom edge of the work area (no work-area reservation).
     - smart_hide: hides smoothly while the active window overlaps the dock's area; returns when uncovered, or when the pointer is pushed to the bottom edge under it. Hidden while a fullscreen app is on that monitor.
     - auto_hide: hidden unless the pointer is pushed to the bottom edge under it; hides again when the pointer leaves it. Hidden while a fullscreen app is on that monitor.
+  - Global shortcut: [dock] hotkey defaults to Alt+B. Backtick and Grave name the same key on a US keyboard. Rebind live from config.toml or Settings. Invalid values are rejected, and a failed Win32 registration leaves the previous working shortcut available. The shortcut ignores Direct3D exclusive fullscreen and fullscreen on the Dock monitor.
+  - In Smart hide and Auto hide, the shortcut reveals a hidden Dock and holds it open over covering windows. Press it again, activate an app from the Dock, let the pointer enter and then leave the pill, or press Esc during the hold to hide it. Another press or a fresh approach to the bottom edge brings it back. Fullscreen clears the hold. The Launcher, Edit Widgets and open Dock menus retain their Esc behavior.
+  - In Always show, the shortcut pulses the active indicator in Ink Red for 120ms. If there is no active indicator, flash the pill outline. With Windows animations off, use static emphasis for the same duration.
   - Stacked monitors: when the dock's bottom edge is shared with a monitor below, smart_hide and auto_hide need about 150ms of pointer rest in the bottom trigger strip before the dock expands, so moving between the monitors never flickers it.
   - Dock monitor (`dock_monitor`, default `primary`): primary, or bottom_most (the monitor reaching lowest on the desktop).
   - Both settings appear on the Appearance page and apply at once.

@@ -123,6 +123,9 @@ pub fn set(on: bool) {
         return;
     }
     logger::info(format!("edit_mode: {}", if on { "on" } else { "off" }));
+    if on {
+        crate::dock::yield_escape();
+    }
     if !on {
         let _ = crate::widgets::cancel_active_drag("edit mode off");
     }

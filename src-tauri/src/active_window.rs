@@ -68,6 +68,8 @@ pub struct ActiveAppSnapshot {
     pub title: String,
     /// Process image stem (safe to log on process change).
     pub process: String,
+    /// Full executable path of the resolved app, including the child of a Store frame.
+    pub exe_path: String,
     /// App icon rasterized at the target monitor pixel size (premultiplied BGRA32).
     pub icon: Option<Arc<ImageData>>,
     /// Dominant colour computed once per cached icon (falls back to [`FALLBACK_GLOW_COLOR`]).
@@ -672,6 +674,7 @@ fn resolve_active_app(
         app_name,
         title,
         process: real_stem,
+        exe_path: real_exe,
         icon,
         dominant_color,
     })

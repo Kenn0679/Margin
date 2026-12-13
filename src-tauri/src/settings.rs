@@ -114,6 +114,7 @@ pub enum Ctl {
     HideTaskbar,
     EditHotkey,
     LauncherHotkey,
+    DockHotkey,
     City,
     Autostart,
 }
@@ -159,8 +160,9 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::DockMonitor(DockMonitor::Primary), "Primary"),
     (Ctl::DockMonitor(DockMonitor::BottomMost), "Bottom-most"),
     (Ctl::HideTaskbar, "Hide Windows Taskbar while Margin runs"),
-    (Ctl::EditHotkey, "Edit widgets key"),
-    (Ctl::LauncherHotkey, "Launcher key"),
+    (Ctl::EditHotkey, "Edit widgets"),
+    (Ctl::LauncherHotkey, "App launcher"),
+    (Ctl::DockHotkey, "Dock"),
     (Ctl::City, "Weather city"),
     (Ctl::Autostart, "Start with Windows"),
 ];
@@ -175,7 +177,7 @@ pub const fn kind(ctl: Ctl) -> Kind {
             Kind::Segment
         }
         Ctl::Page(_) | Ctl::EditWidgets => Kind::Button,
-        Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::City => Kind::Text,
+        Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City => Kind::Text,
         Ctl::Rail(_) | Ctl::WidgetsMaster | Ctl::Widget(_) | Ctl::HideTaskbar | Ctl::Autostart => {
             Kind::Toggle
         }
@@ -218,7 +220,7 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::DockMonitor(m) => (cfg.dock.monitor == m, cfg.dock.enabled),
         Ctl::HideTaskbar => (cfg.dock.hide_windows_taskbar, cfg.dock.enabled),
         Ctl::Autostart => (cfg.general.autostart, true),
-        Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::City => (false, true),
+        Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City => (false, true),
     };
     CtlState { on, enabled }
 }
@@ -291,7 +293,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::Widget(k) => edit(format!("widgets.{k}"), "enabled", EditValue::Bool(!st.on)),
         Ctl::HideTaskbar => edit("dock", "hide_windows_taskbar", EditValue::Bool(!st.on)),
         Ctl::Autostart => edit("general", "autostart", EditValue::Bool(!st.on)),
-        Ctl::Page(_) | Ctl::EditWidgets | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::City => None,
+        Ctl::Page(_) | Ctl::EditWidgets | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City => None,
     }
 }
 
@@ -300,6 +302,7 @@ pub fn text_value(ctl: Ctl, cfg: &MarginConfig) -> String {
     match ctl {
         Ctl::EditHotkey => cfg.widgets.edit_hotkey.clone(),
         Ctl::LauncherHotkey => cfg.launcher.hotkey.clone(),
+        Ctl::DockHotkey => cfg.dock.hotkey.clone(),
         Ctl::City => cfg.widgets.weather.city.clone().unwrap_or_default(),
         _ => String::new(),
     }
@@ -307,28 +310,38 @@ pub fn text_value(ctl: Ctl, cfg: &MarginConfig) -> String {
 
 /// Validates a text field and returns its edit; `Ok(None)` when it matches the config already.
 /// Errors never contain the city text (errors are shown and may be logged).
-pub fn text_edit(ctl: Ctl, text: &str, cfg: &MarginConfig) -> std::result::Result<Option<ConfigEdit>, String> {
+pub fn text_edit(
+    ctl: Ctl,
+    text: &str,
+    cfg: &MarginConfig,
+) -> std::result::Result<Option<ConfigEdit>, String> {
     let text = text.trim();
     if text == text_value(ctl, cfg).trim() {
         return Ok(None);
     }
     match ctl {
-        Ctl::EditHotkey | Ctl::LauncherHotkey => {
+        Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey => {
             parse_hotkey(text).map_err(|_| {
-                "Use a modifier and a key, such as Alt+E (Space works for the launcher)".to_string()
+                "Use a modifier and a key, such as Alt+E, Alt+Space or Alt+Grave.".to_string()
             })?;
-            let (section, key) = if ctl == Ctl::EditHotkey {
-                ("widgets", "edit_hotkey")
-            } else {
-                ("launcher", "hotkey")
+            let (section, key) = match ctl {
+                Ctl::DockHotkey => ("dock", "hotkey"),
+                Ctl::LauncherHotkey => ("launcher", "hotkey"),
+                _ => ("widgets", "edit_hotkey"),
             };
             Ok(edit(section, key, EditValue::Str(text.to_string())))
         }
         Ctl::City => {
             if text.chars().any(char::is_control) || text.chars().count() > MAX_WEATHER_CITY_CHARS {
-                return Err(format!("A city name is at most {MAX_WEATHER_CITY_CHARS} characters"));
+                return Err(format!(
+                    "A city name is at most {MAX_WEATHER_CITY_CHARS} characters"
+                ));
             }
-            Ok(edit("widgets.weather", "city", EditValue::Str(text.to_string())))
+            Ok(edit(
+                "widgets.weather",
+                "city",
+                EditValue::Str(text.to_string()),
+            ))
         }
         _ => Ok(None),
     }
@@ -372,7 +385,7 @@ pub fn row_label(ctl: Ctl) -> &'static str {
         Ctl::Edge(_) => "Bar position",
         Ctl::DockVisibility(_) => "Dock visibility",
         Ctl::DockMonitor(_) => "Dock monitor",
-        Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::City => label(ctl),
+        Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City => label(ctl),
         _ => "",
     }
 }
@@ -507,6 +520,7 @@ pub fn layout_settings(page: Page, width: f32, height: f32) -> SettingsLayout {
         Page::Shortcuts => {
             row(&mut out, &mut y, &[Ctl::EditHotkey]);
             row(&mut out, &mut y, &[Ctl::LauncherHotkey]);
+            row(&mut out, &mut y, &[Ctl::DockHotkey]);
             row(&mut out, &mut y, &[Ctl::City]);
             tiles(&mut out, &mut y, &[Ctl::Autostart], 1);
         }
@@ -1269,7 +1283,12 @@ fn commit_text(ctl: Ctl, hwnd: HWND) {
     match text_edit(ctl, &read_text(hwnd), &cfg) {
         Ok(Some(edit)) => write(edit),
         Ok(None) => {}
-        Err(msg) => set_status(msg),
+        Err(msg) => {
+            if ctl == Ctl::DockHotkey {
+                logger::warn(format!("settings: invalid Dock shortcut: {msg}"));
+            }
+            set_status(msg);
+        }
     }
 }
 
@@ -1583,7 +1602,7 @@ mod tests {
 
     #[test]
     fn all_settings_have_unique_ids_and_a_page() {
-        assert_eq!(controls().len(), 36);
+        assert_eq!(controls().len(), 37);
         for (ctl, label) in controls() {
             assert!(!label.is_empty());
             assert_eq!(ctl_from_id(ctl_id(*ctl)), Some(*ctl));
@@ -1598,7 +1617,7 @@ mod tests {
             );
         }
         assert_eq!(ctl_from_id(99), None);
-        assert_eq!(ctl_from_id(136), None);
+        assert_eq!(ctl_from_id(137), None);
     }
 
     #[test]
@@ -1776,6 +1795,9 @@ mod tests {
             text_edit(Ctl::LauncherHotkey, "Win+Space", &cfg),
             Ok(edit("launcher", "hotkey", EditValue::Str("Win+Space".into())))
         );
+        assert_eq!(text_edit(Ctl::DockHotkey, "Alt+Grave", &cfg),
+            Ok(edit("dock", "hotkey", EditValue::Str("Alt+Grave".into()))));
+        assert!(text_edit(Ctl::DockHotkey, "Grave", &cfg).is_err());
         assert!(text_edit(Ctl::EditHotkey, "E", &cfg).is_err());
         assert_eq!(
             text_edit(Ctl::City, "Hà Nội", &cfg),

@@ -16,7 +16,7 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, Lo
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, TranslateMessage, MSG, WM_APP, WM_ENDSESSION, WNDCLASSEXW,
+    RegisterClassExW, TranslateMessage, MSG, WM_APP, WM_ENDSESSION, WM_HOTKEY, WNDCLASSEXW,
     WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
@@ -61,6 +61,11 @@ impl AppHandle {
     pub fn exit(&self, code: i32) {
         let _ = self.run_on_main_thread(move || unsafe { PostQuitMessage(code) });
     }
+}
+
+/// The window that receives main-thread tasks and Dock hotkeys.
+pub fn dispatcher_window() -> HWND {
+    HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _)
 }
 
 /// True on the thread that called [`init`] (the main UI thread).
@@ -176,6 +181,7 @@ fn ordinal(n: u16) -> PCSTR {
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        WM_HOTKEY if crate::dock::on_hotkey(wparam.0 as i32, lparam.0) => return LRESULT(0),
         WM_APP_TASK => {
             let task = Box::from_raw(wparam.0 as *mut Task);
             task();

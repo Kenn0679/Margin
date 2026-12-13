@@ -18,27 +18,30 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use windows::core::{w, PCWSTR};
+use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RPC_E_CHANGED_MODE, WPARAM};
 use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
     COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
+use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT, VK_ESCAPE,
 };
 use windows::Win32::UI::Shell::{
     FOLDERID_AppsFolder, IEnumShellItems, IShellItem, SHGetKnownFolderItem, SHQueryUserNotificationState,
     ShellExecuteW, BHID_EnumItems, KF_FLAG_DEFAULT, QUNS_RUNNING_D3D_FULL_SCREEN, SIGDN_NORMALDISPLAY,
-    SIGDN_PARENTRELATIVEPARSING,
+    SIGDN_PARENTRELATIVEPARSING, IShellLinkW, ShellLink, SHGetNameFromIDList, SIGDN_DESKTOPABSOLUTEPARSING,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, RegisterClassExW, ASFW_ANY,
@@ -104,6 +107,81 @@ impl Target {
             Self::Shortcut(p) => p.to_string_lossy().into_owned(),
             Self::Store(aumid) => format!("shell:AppsFolder\\{aumid}"),
         }
+    }
+}
+
+const EXPLORER_SHELL_TARGET: &str = "::{52205fd8-5dfb-447d-801a-d0b52f2a83e7}";
+const EXPLORER_APP_ID: &str = "Microsoft.Windows.Explorer";
+
+#[derive(Default)]
+pub(crate) struct ShortcutIdentity {
+    pub executable: Option<String>,
+    pub aumid: Option<String>,
+}
+
+impl ShortcutIdentity {
+    pub(crate) fn from_target(target: Option<String>, aumid: Option<String>) -> Self {
+        let is_explorer = aumid
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case(EXPLORER_APP_ID))
+            || target
+                .as_deref()
+                .is_some_and(|path| path.eq_ignore_ascii_case(EXPLORER_SHELL_TARGET));
+        let executable = if is_explorer {
+            let mut buffer = [0u16; 260];
+            let len = unsafe { GetWindowsDirectoryW(Some(&mut buffer)) } as usize;
+            (0 < len && len < buffer.len())
+                .then(|| {
+                    let path = String::from_utf16_lossy(&buffer[..len]);
+                    Path::new(&path)
+                        .join("explorer.exe")
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .or(target)
+        } else {
+            target
+        };
+        Self { executable, aumid }
+    }
+}
+
+/// Reads identity metadata from the shortcut without changing the Shell item used to launch it.
+pub(crate) fn shortcut_identity(path: &Path) -> Option<ShortcutIdentity> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file = link.cast::<IPersistFile>().ok()?;
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        file.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+        let aumid = link
+            .cast::<IPropertyStore>()
+            .ok()
+            .and_then(|store| crate::active_window::store_app_id(&store));
+        let mut buf = [0u16; 520];
+        let target = link
+            .GetPath(&mut buf, std::ptr::null_mut(), 0)
+            .ok()
+            .and_then(|_| {
+                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                (len > 0).then(|| String::from_utf16_lossy(&buf[..len]))
+            })
+            .or_else(|| {
+                let pidl = link.GetIDList().ok()?;
+                if pidl.is_null() {
+                    return None;
+                }
+                let name = SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING);
+                CoTaskMemFree(Some(pidl.cast()));
+                let name = name.ok()?;
+                let text = name.to_string().ok();
+                CoTaskMemFree(Some(name.0.cast()));
+                text
+            });
+        Some(ShortcutIdentity::from_target(target, aumid))
     }
 }
 
@@ -802,6 +880,9 @@ pub fn apply_config(cfg: &LauncherConfig) {
 /// Esc is global only while the panel is open, so it closes even when the field lacks focus.
 /// Main thread.
 pub fn set_esc_hotkey(on: bool) {
+    if on {
+        crate::dock::yield_escape();
+    }
     let hwnd = HOTKEY.with(|h| h.borrow().as_ref().map(|st| st.hwnd).unwrap_or_default());
     if hwnd.is_invalid() {
         return;
@@ -842,7 +923,7 @@ fn register(hwnd: HWND, spec: &str) -> Option<(u32, u32)> {
 }
 
 /// True while a Direct3D exclusive-fullscreen app (a game) runs: the hotkey then does nothing.
-fn game_running() -> bool {
+pub(crate) fn game_running() -> bool {
     matches!(unsafe { SHQueryUserNotificationState() }, Ok(s) if s == QUNS_RUNNING_D3D_FULL_SCREEN)
 }
 
