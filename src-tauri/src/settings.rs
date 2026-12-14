@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, MoveWindow, PostMessageW,
     RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowPos, SetWindowTextW, ShowWindow,
     BM_CLICK, BN_CLICKED, BS_OWNERDRAW, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, HMENU, HWND_TOP,
-    IDC_ARROW, MINMAXINFO, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNA,
+    IDC_ARROW, MINMAXINFO, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWNA,
     WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_COMMAND,
     WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO,
     WM_KEYDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SIZE, WNDCLASSEXW, WS_CAPTION,
@@ -1590,19 +1590,28 @@ fn child_rect(ctl: Ctl, visual: Rect) -> Rect {
 }
 
 fn open() {
-    let existing = with_win(|w| w.hwnd);
-    if let Some(hwnd) = existing {
-        unsafe {
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(hwnd);
-        }
-        return;
-    }
-    if let Err(e) = create(true) {
+    let result = if let Some(hwnd) = with_win(|w| w.hwnd) {
+        show_settings(hwnd)
+    } else {
+        create(true)
+    };
+    if let Err(e) = result {
         logger::error(format!("settings: window failed: {e}"));
     }
+}
+
+fn show_settings(hwnd: HWND) -> Result<()> {
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        // SetWindowPos makes an explicit Settings request visible even when the launcher supplied
+        // SW_HIDE for the process's first top-level ShowWindow call.
+        SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)?;
+        let _ = SetForegroundWindow(hwnd);
+    }
+    Ok(())
 }
 
 fn create(visible: bool) -> Result<()> {
@@ -1744,8 +1753,7 @@ fn create(visible: bool) -> Result<()> {
         relayout();
         refresh_controls(false);
         if visible {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
+            show_settings(hwnd)?;
             if let Some(first) = with_win(|w| w.children.first().map(|c| c.1)).flatten() {
                 let _ = SetFocus(first);
             }
@@ -3025,6 +3033,18 @@ mod tests {
         let after = with_win(|w| w.layout.rect_of(Ctl::City).unwrap().width).unwrap();
         close();
         assert!(after > before);
+    }
+
+    #[test]
+    fn opening_hidden_settings_shows_existing_window() {
+        create(false).unwrap();
+        let hwnd = with_win(|window| window.hwnd).unwrap();
+        assert!(!unsafe { IsWindowVisible(hwnd).as_bool() });
+        open();
+        let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+        let same_window = with_win(|window| window.hwnd) == Some(hwnd);
+        close();
+        assert!(visible && same_window);
     }
 
     #[test]
