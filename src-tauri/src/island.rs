@@ -3066,6 +3066,7 @@ fn reposition_inner(force: bool) {
 
     let tab_monitor = TAB_SESSION.with(|s| s.borrow().as_ref().map(|tab| tab.monitor.clone()));
     let Some(mon) = tab_monitor.clone().or_else(crate::overlay::target).and_then(|name| monitor::resolve_monitor_by_name(&name, hwnd))
+        .or_else(|| appbar::island_monitor_name().and_then(|name| monitor::resolve_monitor_by_name(&name, hwnd)))
         .or_else(|| monitor::resolve_primary_monitor(hwnd)) else {
         logger::warn("island::reposition: primary monitor unavailable");
         return;

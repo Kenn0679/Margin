@@ -241,22 +241,16 @@ fn make_bar_label(monitor_name: &str) -> String {
 /// Which connected monitors receive a Margin AppBar.
 /// Kept internal for now; exposing a `"primary" | "secondary" | "both"` config option later
 /// only requires threading that setting into `plan_bar_reconcile_for_mode`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BarMonitorsMode {
-    Primary,
-    #[allow(dead_code)]
-    Secondary,
-    #[allow(dead_code)]
-    Both,
-}
-
-pub const DEFAULT_BAR_MONITORS_MODE: BarMonitorsMode = BarMonitorsMode::Primary;
+use crate::config::BarMonitorsMode;
 
 /// Pure monitor filter: selects the subset of connected monitors that should host a bar.
 pub fn filter_bar_monitors(monitors: &[MonitorInfo], mode: BarMonitorsMode) -> Vec<MonitorInfo> {
     match mode {
         BarMonitorsMode::Primary => monitors.iter().filter(|m| m.is_primary).cloned().collect(),
-        BarMonitorsMode::Secondary => monitors.iter().filter(|m| !m.is_primary).cloned().collect(),
+        BarMonitorsMode::Secondary if monitors.iter().any(|monitor| !monitor.is_primary) => {
+            monitors.iter().filter(|m| !m.is_primary).cloned().collect()
+        }
+        BarMonitorsMode::Secondary => monitors.to_vec(),
         BarMonitorsMode::Both => monitors.to_vec(),
     }
 }
@@ -269,7 +263,7 @@ pub fn plan_bar_reconcile(
     monitors: &[MonitorInfo],
     bar_cfg: &BarConfig,
 ) -> ReconcilePlan {
-    plan_bar_reconcile_for_mode(existing, monitors, bar_cfg, DEFAULT_BAR_MONITORS_MODE)
+    plan_bar_reconcile_for_mode(existing, monitors, bar_cfg, bar_cfg.monitors)
 }
 
 pub fn plan_bar_reconcile_for_mode(
@@ -622,9 +616,8 @@ fn reconcile_bars(app: &AppHandle, reason: ReconcileReason) {
 
     // Update primary monitor name in config so primary_edge is accurate for newly created windows
     // and for the island.
-    let primary_name = monitors
-        .iter()
-        .find(|m| m.is_primary)
+    let selected = filter_bar_monitors(&monitors, bar_cfg.monitors);
+    let primary_name = selected.iter().find(|m| m.is_primary).or_else(|| selected.first())
         .map(|m| m.name.as_str());
     let primary_payload_update = crate::config::set_primary_monitor(primary_name);
 
@@ -830,9 +823,14 @@ pub fn primary_is_fullscreen() -> bool {
     let guard = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
     guard
         .values()
-        .find(|e| e.is_primary)
+        .min_by_key(|e| (!e.is_primary, &e.monitor_name))
         .map(|e| e.fullscreen)
         .unwrap_or(false)
+}
+
+pub(crate) fn island_monitor_name() -> Option<String> {
+    bars_lock().lock().unwrap_or_else(|p| p.into_inner()).values()
+        .min_by_key(|e| (!e.is_primary, &e.monitor_name)).map(|entry| entry.monitor_name.clone())
 }
 
 /// Returns whether a fullscreen window is currently covering `monitor_name`, using the
@@ -1354,7 +1352,7 @@ fn reposition_bar_inner(hwnd: HWND, force: bool) -> Result<(), String> {
             } else {
                 crate::bar::sync_bar_rect(hwnd, abd.rc, mon.bounds, mon.dpi, edge, is_primary, false);
             }
-            if is_primary {
+            if island_monitor_name().as_deref() == Some(mon.name.as_str()) {
                 // The work area may still have changed (e.g. async SPI_SETWORKAREA after an
                 // edge switch or a taskbar move); let the island re-check its position.
                 crate::island::reposition_if_moved();
@@ -1417,7 +1415,7 @@ fn reposition_bar_inner(hwnd: HWND, force: bool) -> Result<(), String> {
         }
     }
 
-    if is_primary {
+    if island_monitor_name().as_deref() == Some(mon.name.as_str()) {
         crate::island::reposition();
     }
     crate::widgets::on_display_or_workarea_changed();
@@ -1509,14 +1507,15 @@ fn set_bar_fullscreen(hwnd: HWND, entering: bool, via: &'static str, subject: HW
         work_rc.bottom,
     ));
 
-    if is_primary {
+    let hosts_island = island_monitor_name().as_deref() == Some(monitor_name.as_str());
+    if hosts_island {
         crate::island::set_suspended(entering);
     }
     if entering && crate::overlay::target().as_deref() != Some(monitor_name.as_str()) {
         crate::bar::hide_bar_window(hwnd);
     } else {
         reposition_bar(hwnd, true);
-        if is_primary {
+        if hosts_island {
             // Backstop: ensure the island is restored even if bar reposition returned early.
             crate::island::reposition_if_moved();
         }
@@ -3718,7 +3717,7 @@ mod tests {
         assert_eq!(filter_bar_monitors(&all, BarMonitorsMode::Both), all.to_vec());
 
         // Single monitor: secondary mode yields none.
-        assert!(filter_bar_monitors(std::slice::from_ref(&m1), BarMonitorsMode::Secondary).is_empty());
+        assert_eq!(filter_bar_monitors(std::slice::from_ref(&m1), BarMonitorsMode::Secondary), vec![m1.clone()]);
         // No monitors or no primary flag: primary mode yields none.
         assert!(filter_bar_monitors(&[], BarMonitorsMode::Primary).is_empty());
         assert!(filter_bar_monitors(std::slice::from_ref(&m2), BarMonitorsMode::Primary).is_empty());

@@ -23,6 +23,7 @@ mode = "dark"             # dark | light
 
 [bar]
 edge = "top"              # top | bottom | left | right (default for all monitors)
+monitors = "primary"      # primary | secondary | both
 height = 38               # logical px, 24..64 (bar thickness; width when edge is left/right)
 modules_left = ["launcher", "active_window"]
 modules_center = []
@@ -84,7 +85,7 @@ current_monitor_only = false # list only apps whose windows are on the dock's mo
 # smart_hide: hides while the active window covers it; push the pointer to the bottom edge.
 # auto_hide: hidden until you push the pointer to the bottom edge.
 visibility = "smart_hide" # always_show | smart_hide | auto_hide
-monitor = "primary"       # primary | bottom_most | active | all (one dock per monitor)
+monitor = "primary"       # primary | secondary | bottom_most | active | all
 edge = "bottom"           # bottom | top | left | right
 height = 52               # logical px, 32..=72 (dock thickness; width on left/right)
 icons = 100               # icon scale in percent, 100..=150
@@ -295,6 +296,7 @@ impl DockWidth {
 pub enum DockMonitor {
     #[default]
     Primary,
+    Secondary,
     BottomMost,
     Active,
     /// One dock on every monitor.
@@ -305,6 +307,7 @@ impl DockMonitor {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Primary => "primary",
+            Self::Secondary => "secondary",
             Self::BottomMost => "bottom_most",
             Self::Active => "active",
             Self::All => "all",
@@ -1094,11 +1097,31 @@ pub struct MonitorBarOverride {
 #[serde(default, deny_unknown_fields)]
 pub struct BarConfig {
     pub edge: BarEdge,
+    pub monitors: BarMonitorsMode,
     pub height: u32,
     pub modules_left: Vec<String>,
     pub modules_center: Vec<String>,
     pub modules_right: Vec<String>,
     pub monitor: BTreeMap<String, MonitorBarOverride>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BarMonitorsMode {
+    #[default]
+    Primary,
+    Secondary,
+    Both,
+}
+
+impl BarMonitorsMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Secondary => "secondary",
+            Self::Both => "both",
+        }
+    }
 }
 
 impl BarConfig {
@@ -1116,6 +1139,7 @@ impl Default for BarConfig {
     fn default() -> Self {
         Self {
             edge: BarEdge::Top,
+            monitors: BarMonitorsMode::Primary,
             height: 38,
             modules_left: vec!["launcher".to_string(), "active_window".to_string()],
             modules_center: Vec::new(),
@@ -1252,7 +1276,7 @@ impl ConfigState {
 
     /// Parses and validates `raw`, updating `current` on success or keeping the last good
     /// config and recording `error` on failure. Returns `Ok(bar_changed)` on success, where
-    /// `bar_changed` is true when `bar.height`, `bar.edge`, or `bar.monitor` changed.
+    /// `bar_changed` is true when the bar's geometry or display placement changes.
     pub fn apply_toml(&mut self, raw: &str) -> Result<bool, String> {
         match parse_and_validate_with_warnings(raw) {
             Ok((next, removed)) => {
@@ -1270,6 +1294,7 @@ impl ConfigState {
 
                 let bar_changed = next.bar.height != self.current.bar.height
                     || next.bar.edge != self.current.bar.edge
+                    || next.bar.monitors != self.current.bar.monitors
                     || next.bar.monitor != self.current.bar.monitor;
                 self.current = next;
                 self.error = None;
@@ -1772,11 +1797,16 @@ pub fn update_config_key(
 }
 
 pub(crate) fn save_wallpaper(
-    display: &str,
-    expected: &WallpaperConfig,
+    displays: &[(String, WallpaperConfig)],
     next: &WallpaperConfig,
 ) -> Result<(), String> {
-    edit_config_file(|raw| patch_wallpaper(raw, display, expected, next), true)
+    edit_config_file(|raw| patch_wallpapers(raw, displays, next), true)
+}
+
+fn patch_wallpapers(raw: &str, displays: &[(String, WallpaperConfig)], next: &WallpaperConfig) -> Result<String, String> {
+    displays.iter().try_fold(raw.to_owned(), |text, (display, expected)| {
+        patch_wallpaper(&text, display, expected, next)
+    })
 }
 
 fn patch_wallpaper(raw: &str, display: &str, expected: &WallpaperConfig, next: &WallpaperConfig) -> Result<String, String> {
@@ -1815,6 +1845,20 @@ fn wallpaper_patch_keeps_other_settings_and_rejects_a_stale_draft() {
     assert!(patched.contains("[dock]\nenabled = false"));
     assert!(patch_wallpaper(&patched, "DISPLAY2", &current, &next).is_err());
     assert!(patch_wallpaper(&patched, "DISPLAY1", &current, &next).is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn same_wallpaper_for_all_displays_is_one_valid_config_update() {
+    let before = parse_and_validate("[wallpaper_displays.DISPLAY2]\nmode = 'ink_shader'\n").unwrap();
+    let targets = ["DISPLAY1", "DISPLAY2"].map(|display| (display.to_owned(), before.wallpaper_for(display).clone()));
+    let next = WallpaperConfig { mode: WallpaperMode::Video, video_path: "both.mp4".into(), ..WallpaperConfig::default() };
+    let updated = patch_wallpapers("[wallpaper_displays.DISPLAY2]\nmode = 'ink_shader'\n", &targets, &next).unwrap();
+    let cfg = parse_and_validate(&updated).unwrap();
+    assert_eq!(cfg.wallpaper_for("DISPLAY1"), &next);
+    assert_eq!(cfg.wallpaper_for("DISPLAY2"), &next);
+    assert_eq!(cfg.wallpaper_for("DISPLAY3"), &WallpaperConfig::default());
+    assert!(patch_wallpapers(&updated, &targets, &next).is_err());
 }
 
 fn edit_config_file(
@@ -3668,13 +3712,16 @@ mod tests {
         assert_eq!((sized.dock.height, sized.dock.icons, sized.dock.gap, sized.dock.width), (64, 125, 16, DockWidth::Full));
         let side = parse_and_validate("[dock]\nedge = \"left\"\nmonitor = \"all\"\nwheel_volume = true\n").unwrap();
         assert_eq!((side.dock.edge, side.dock.monitor, side.dock.wheel_volume), (BarEdge::Left, DockMonitor::All, true));
+        let secondary = parse_and_validate("[dock]\nmonitor = \"secondary\"\n[bar]\nmonitors = \"both\"\n").unwrap();
+        assert_eq!(secondary.dock.monitor, DockMonitor::Secondary);
+        assert_eq!(secondary.bar.monitors, BarMonitorsMode::Both);
         let off = parse_and_validate("[dock]\nhide_windows_taskbar = false\nshow_launcher_button = false\n").unwrap();
         assert!(!off.dock.hide_windows_taskbar && !off.dock.show_launcher_button);
         let p = patch_toml_value(DEFAULT_CONFIG_TOML, "dock", "hide_windows_taskbar", false).expect("patch");
         assert!(!parse_and_validate(&p).unwrap().dock.hide_windows_taskbar);
         for bad in [
             "[dock]\nvisibility = \"smart\"\n",
-            "[dock]\nmonitor = \"secondary\"\n",
+            "[dock]\nmonitor = \"anywhere\"\n",
             "[dock]\nwidth = \"wide\"\n",
             "[dock]\nheight = 31\n",
             "[dock]\nheight = 73\n",

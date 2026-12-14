@@ -247,6 +247,7 @@ pub fn select_monitor(mons: &[MonitorSlot], which: DockMonitor) -> Option<usize>
         DockMonitor::Primary | DockMonitor::Active | DockMonitor::All => {
             mons.iter().position(|m| m.primary).or(if mons.is_empty() { None } else { Some(0) })
         }
+        DockMonitor::Secondary => mons.iter().position(|monitor| !monitor.primary).or_else(|| select_monitor(mons, DockMonitor::Primary)),
         DockMonitor::BottomMost => (0..mons.len()).max_by(|&a, &b| {
             let (ma, mb) = (&mons[a], &mons[b]);
             ma.bounds
@@ -1689,8 +1690,8 @@ pub enum ClickAction {
 /// Windows taskbar left click. `windows` in dock order; `fg` / `fg_root` the foreground window
 /// and its root owner (pass 0 when there is none or it is minimised); `recent` the app's window
 /// highest in Z-order. Not running: launch (pinned). In the background or minimised: focus its
-/// most recent window. In front with one window: minimise. With several windows: the window
-/// picker, or with `cycle` (Ctrl+Click) the next window in turn.
+/// most recent window. In front with one window: minimise. With several windows, `cycle` selects
+/// the next window in turn. Ctrl+Click requests the picker instead.
 pub fn click_action(
     windows: &[isize],
     fg: isize,
@@ -3352,7 +3353,7 @@ fn launch_entry(entry: Arc<Entry>) {
 
 /// Left click ([`click_action`]).
 fn activate(id: u32, key: &str) {
-    activate_with(id, key, unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0);
+    activate_with(id, key, unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } >= 0);
 }
 
 /// `cycle`: an app with several windows goes to its next window instead of opening the picker.
@@ -3587,7 +3588,7 @@ fn pick_row(id: u32, rows: &[MenuRow]) -> Option<MenuCmd> {
     cmd
 }
 
-/// Left click on an app with several windows: pick one.
+/// Ctrl+Click on an app with several windows: pick one.
 fn show_picker(id: u32, key: &str) {
     let Some((item, _)) = item_by_key(id, key) else { return };
     let titles: Vec<(isize, String)> = item.windows.iter().map(|&h| (h, window_title(h))).collect();
@@ -4213,6 +4214,8 @@ mod tests {
     fn monitor_selection_primary_and_bottom_most() {
         let m = stacked();
         assert_eq!(select_monitor(&m, DockMonitor::Primary), Some(0));
+        assert_eq!(select_monitor(&m, DockMonitor::Secondary), Some(1));
+        assert_eq!(select_monitor(&m[..1], DockMonitor::Secondary), Some(0));
         assert_eq!(select_monitor(&m, DockMonitor::BottomMost), Some(1));
         // Side by side with equal bottoms: the primary wins the tie, then the leftmost.
         let side = vec![mon("A", r(1920, 0, 3840, 1080), 0, 96, false), mon("B", r(0, 0, 1920, 1080), 0, 96, true)];
@@ -4633,10 +4636,10 @@ mod tests {
         assert_eq!(click_action(&[3], 0, 0, None, true, false), Focus(3), "minimised (fg passed as 0)");
         assert_eq!(click_action(&[3], 3, 3, Some(3), true, false), Minimize(3), "in front with one window");
         assert_eq!(click_action(&[3], 55, 3, Some(3), true, false), Minimize(3), "its dialog in front counts");
-        // Several windows: the picker, whatever is in front.
+        // Ctrl+Click opens the picker, whatever is in front.
         assert_eq!(click_action(&[3, 4], 9, 9, Some(4), true, false), Choose);
         assert_eq!(click_action(&[3, 4, 5], 4, 4, Some(4), true, false), Choose);
-        // Ctrl+Click keeps the taskbar's cycling.
+        // A plain click activates the group and cycles its windows.
         assert_eq!(click_action(&[3, 4], 9, 9, Some(4), true, true), Focus(4), "background: its most recent window");
         assert_eq!(click_action(&[3, 4], 0, 0, None, true, true), Focus(3), "minimised (fg passed as 0)");
         assert_eq!(click_action(&[3, 4], 9, 9, Some(77), true, true), Focus(3), "a stale recent window is ignored");

@@ -265,13 +265,13 @@ Locked defaults and guards:
   and restores it on exit or crash.
 - DWM previews (`DwmRegisterThumbnail`) and their 120 ms leave-check timer exist only while the
   preview popup is open; released at once on dismiss or fullscreen.
-- Left click on an app with several windows opens the window picker (previews, or a list when
-  there are too many); `Ctrl+Click` cycles windows; middle click opens a new window.
+- Left click on an app with several windows brings the most recent window forward, then cycles
+  subsequent clicks; `Ctrl+Click` opens the window picker; middle click opens a new window.
 - Dock `End task` needs a confirmation and a PID + creation-time check; never Margin or Explorer.
 - `HSHELL_GETMINRECT` (minimise animation target) is tested on Windows 11 and skipped cleanly when
   Explorer wins.
 
-- [x] **D1 clicks, menus, keys (done):** window picker on multi-window click (`Ctrl+Click` cycle,
+- [x] **D1 clicks, menus, keys (done):** cycling on multi-window click (`Ctrl+Click` opens the picker,
       middle click new window); End task with confirmation and an id + creation-time check;
       opt-in `Alt+1..9` (Shift for a new window), no keyboard hook; power button (Lock, Sleep,
       two-pick Restart / Shut down); adaptive compaction (existing 32-slot fit now counts the

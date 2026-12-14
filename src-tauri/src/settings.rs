@@ -51,7 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{
     WallpaperConfig, WallpaperMode, WallpaperPreset, WallpaperSection, WallpaperSource,
-    self, parse_hotkey, BarEdge, ColorMode, ConfigPayload, DockMonitor, DockSpeed, DockVisibility, DockWidth, LayoutMode, MarginConfig,
+    self, parse_hotkey, BarEdge, BarMonitorsMode, ColorMode, ConfigPayload, DockMonitor, DockSpeed, DockVisibility, DockWidth, LayoutMode, MarginConfig,
     Material,
     MAX_WEATHER_CITY_CHARS, format_hotkey,
 };
@@ -126,6 +126,7 @@ pub enum Ctl {
     Edge(BarEdge),
     DockVisibility(DockVisibility),
     DockMonitor(DockMonitor),
+    BarMonitors(BarMonitorsMode),
     DockEdge(BarEdge),
     DockWidth(DockWidth),
     DockHeight(u32),
@@ -149,6 +150,7 @@ pub enum Ctl {
     WallpaperRefresh,
     WallpaperApply,
     WallpaperDiscard,
+    WallpaperWindowsSettings,
     EditHotkey,
     LauncherHotkey,
     DockHotkey,
@@ -205,9 +207,13 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::DockVisibility(DockVisibility::SmartHide), "Smart hide"),
     (Ctl::DockVisibility(DockVisibility::AutoHide), "Auto hide"),
     (Ctl::DockMonitor(DockMonitor::Primary), "Primary"),
+    (Ctl::DockMonitor(DockMonitor::Secondary), "Secondary"),
     (Ctl::DockMonitor(DockMonitor::BottomMost), "Bottom-most"),
     (Ctl::DockMonitor(DockMonitor::Active), "Active"),
-    (Ctl::DockMonitor(DockMonitor::All), "All"),
+    (Ctl::DockMonitor(DockMonitor::All), "Both"),
+    (Ctl::BarMonitors(BarMonitorsMode::Primary), "Primary"),
+    (Ctl::BarMonitors(BarMonitorsMode::Secondary), "Secondary"),
+    (Ctl::BarMonitors(BarMonitorsMode::Both), "Both"),
     (Ctl::DockEdge(BarEdge::Bottom), "Bottom"),
     (Ctl::DockEdge(BarEdge::Top), "Top"),
     (Ctl::DockEdge(BarEdge::Left), "Left"),
@@ -255,6 +261,7 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::WallpaperRefresh, "Refresh now"),
     (Ctl::WallpaperApply, "Apply"),
     (Ctl::WallpaperDiscard, "Discard"),
+    (Ctl::WallpaperWindowsSettings, "Open Windows Background settings"),
     (Ctl::EditHotkey, "Edit widgets"),
     (Ctl::LauncherHotkey, "Search"),
     (Ctl::DockHotkey, "Show Dock & Topbar"),
@@ -282,10 +289,10 @@ pub fn controls() -> &'static [(Ctl, &'static str)] {
 
 pub const fn kind(ctl: Ctl) -> Kind {
     match ctl {
-        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
+        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
             Kind::Segment
         }
-        Ctl::Page(_) | Ctl::EditWidgets | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::DockImportPins => Kind::Button,
+        Ctl::Page(_) | Ctl::EditWidgets | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins => Kind::Button,
         Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey => Kind::Shortcut,
         Ctl::City => Kind::Text,
         Ctl::Rail(_)
@@ -354,6 +361,7 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::Edge(e) => (cfg.bar.edge == e, true),
         Ctl::DockVisibility(v) => (cfg.dock.visibility == v, cfg.dock.enabled),
         Ctl::DockMonitor(m) => (cfg.dock.monitor == m, cfg.dock.enabled),
+        Ctl::BarMonitors(mode) => (cfg.bar.monitors == mode, true),
         Ctl::DockEdge(e) => (cfg.dock.edge == e, cfg.dock.enabled),
         Ctl::DockWidth(v) => (cfg.dock.width == v, cfg.dock.enabled),
         Ctl::DockHeight(v) => (cfg.dock.height == v, cfg.dock.enabled),
@@ -378,7 +386,7 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::WallpaperDaily => (cfg.wallpaper.daily, online_wallpaper(&cfg.wallpaper)),
         Ctl::WallpaperRefresh => (false, online_wallpaper(&cfg.wallpaper)),
         Ctl::WallpaperApply | Ctl::WallpaperDiscard => (false, false),
-        Ctl::WallpaperDisplay => (false, true),
+        Ctl::WallpaperDisplay | Ctl::WallpaperWindowsSettings => (false, true),
         Ctl::Autostart => (cfg.general.autostart, true),
         Ctl::AutoLocation => (cfg.weather.auto_location, true),
         Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City => (false, true),
@@ -390,10 +398,11 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
 pub fn accessible_name(ctl: Ctl, state: CtlState) -> String {
     let l = label(ctl);
     match ctl {
-        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
+        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
             let group = match ctl {
                 Ctl::DockVisibility(_) => "Dock visibility",
                 Ctl::DockMonitor(_) => "Dock monitor",
+                Ctl::BarMonitors(_) => "Topbar display",
                 Ctl::DockEdge(_) => "Dock position",
                 Ctl::DockWidth(_) => "Dock width",
                 Ctl::DockHeight(_) => "Dock height",
@@ -466,7 +475,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
     }
     let s = |v: &str| EditValue::Str(v.to_string());
     match ctl {
-        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_)
+        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_)
             if st.on =>
         {
             None
@@ -477,6 +486,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::Edge(e) => edit("bar", "edge", s(e.as_str())),
         Ctl::DockVisibility(v) => edit("dock", "visibility", s(v.as_str())),
         Ctl::DockMonitor(m) => edit("dock", "monitor", s(m.as_str())),
+        Ctl::BarMonitors(mode) => edit("bar", "monitors", s(mode.as_str())),
         Ctl::DockEdge(e) => edit("dock", "edge", s(e.as_str())),
         Ctl::DockWidth(v) => edit("dock", "width", s(v.as_str())),
         Ctl::DockHeight(v) => edit("dock", "height", EditValue::Int(i64::from(v))),
@@ -506,7 +516,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::DockWheel => edit("dock", "wheel_volume", EditValue::Bool(!st.on)),
         Ctl::Autostart => edit("general", "autostart", EditValue::Bool(!st.on)),
         Ctl::AutoLocation => edit("weather", "auto_location", EditValue::Bool(!st.on)),
-        Ctl::Page(_) | Ctl::EditWidgets | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::DockImportPins => None,
+        Ctl::Page(_) | Ctl::EditWidgets | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins => None,
     }
 }
 
@@ -663,6 +673,7 @@ pub fn row_label(ctl: Ctl) -> &'static str {
         Ctl::Edge(_) => "Bar position",
         Ctl::DockVisibility(_) => "Dock visibility",
         Ctl::DockMonitor(_) => "Dock monitor",
+        Ctl::BarMonitors(_) => "Topbar display",
         Ctl::DockEdge(_) => "Position",
         Ctl::DockWidth(_) => "Width",
         Ctl::DockHeight(_) => "Height",
@@ -770,6 +781,10 @@ fn layout_page(page: Page, width: f32, height: f32, wallpaper: &WallpaperConfig,
                 &mut y,
                 &[Ctl::Mode(ColorMode::Dark), Ctl::Mode(ColorMode::Light)],
             );
+            row(&mut out, &mut y, &[
+                Ctl::BarMonitors(BarMonitorsMode::Primary), Ctl::BarMonitors(BarMonitorsMode::Secondary),
+                Ctl::BarMonitors(BarMonitorsMode::Both),
+            ]);
             row(
                 &mut out,
                 &mut y,
@@ -808,6 +823,8 @@ fn layout_page(page: Page, width: f32, height: f32, wallpaper: &WallpaperConfig,
                 }
                 if wallpaper.source != WallpaperSource::Local {
                     tiles(&mut out, &mut y, &[Ctl::WallpaperDaily, Ctl::WallpaperRefresh], 2);
+                } else {
+                    tiles(&mut out, &mut y, &[Ctl::WallpaperWindowsSettings], 1);
                 }
             }
             if wallpaper.mode == WallpaperMode::InkShader {
@@ -837,16 +854,14 @@ fn layout_page(page: Page, width: f32, height: f32, wallpaper: &WallpaperConfig,
                     Ctl::DockVisibility(DockVisibility::AutoHide),
                 ],
             );
-            row(
-                &mut out,
-                &mut y,
-                &[
-                    Ctl::DockMonitor(DockMonitor::Primary),
-                    Ctl::DockMonitor(DockMonitor::BottomMost),
-                    Ctl::DockMonitor(DockMonitor::Active),
-                    Ctl::DockMonitor(DockMonitor::All),
-                ],
-            );
+            heading(&mut out, &mut y, "Dock display");
+            tiles(&mut out, &mut y, &[
+                Ctl::DockMonitor(DockMonitor::Primary),
+                Ctl::DockMonitor(DockMonitor::Secondary),
+                Ctl::DockMonitor(DockMonitor::All),
+                Ctl::DockMonitor(DockMonitor::BottomMost),
+                Ctl::DockMonitor(DockMonitor::Active),
+            ], 5);
             row(
                 &mut out,
                 &mut y,
@@ -1311,7 +1326,7 @@ pub fn paint_control(
             } else {
                 FontWeight::Medium
             };
-            let size = if nav || matches!(ctl, Ctl::DockVisibility(_)) {
+            let size = if matches!(ctl, Ctl::DockMonitor(_)) { 11.5 } else if nav || matches!(ctl, Ctl::DockVisibility(_)) {
                 12.0
             } else {
                 13.0
@@ -1525,6 +1540,7 @@ struct Win {
     city_matches: Vec<&'static str>,
     wallpaper: WallpaperDraft,
     wallpaper_display: String,
+    all_wallpaper_displays: Option<Vec<(String, WallpaperConfig)>>,
     scroll: f32,
 }
 
@@ -1536,15 +1552,16 @@ struct WallpaperDraft {
     saving: bool,
     video: VideoStatus,
     image: Option<std::sync::Arc<ImageData>>,
+    mixed: bool,
 }
 
 impl WallpaperDraft {
     fn new(applied: &WallpaperConfig) -> Self {
         Self { base: applied.clone(), next: applied.clone(), generation: 0, checking: false,
-            saving: false, video: VideoStatus::Unselected, image: None }
+            saving: false, video: VideoStatus::Unselected, image: None, mixed: false }
     }
 
-    fn dirty(&self) -> bool { self.base != self.next }
+    fn dirty(&self) -> bool { self.mixed || self.base != self.next }
 
     fn can_apply(&self) -> bool {
         self.dirty() && !self.saving && (self.next.mode != WallpaperMode::Video
@@ -1729,6 +1746,7 @@ fn create(visible: bool) -> Result<()> {
                 city_matches: Vec::new(),
                 wallpaper: WallpaperDraft::new(cfg.wallpaper_for(&wallpaper_display)),
                 wallpaper_display,
+                all_wallpaper_displays: None,
                 scroll: 0.0,
             })
         });
@@ -1915,7 +1933,7 @@ fn refresh_controls(reload_fields: bool) {
             }).collect::<Vec<_>>(),
             w.focused_field,
             w.recording,
-            w.wallpaper_display.clone(),
+            if w.all_wallpaper_displays.is_some() { "All displays".into() } else { w.wallpaper_display.clone() },
         )
     }) else {
         return;
@@ -2231,6 +2249,7 @@ fn on_click(ctl: Ctl) {
         if let Some((hwnd, button)) = with_win(|w| {
             if w.layout.page != page {
                 w.wallpaper = WallpaperDraft::new(w.cfg.wallpaper_for(&w.wallpaper_display));
+                w.all_wallpaper_displays = None;
                 w.scroll = 0.0;
                 w.status.clear();
             }
@@ -2266,14 +2285,21 @@ fn on_click(ctl: Ctl) {
         choose_wallpaper_display();
         return;
     }
+    if ctl == Ctl::WallpaperWindowsSettings {
+        if !crate::launcher::open_uri("ms-settings:personalization-background") {
+            set_status("Could not open Windows Background settings.".into());
+        }
+        return;
+    }
     if ctl == Ctl::DockImportPins {
         crate::dock::import_taskbar_pins();
         return;
     }
     if ctl == Ctl::WallpaperRefresh {
         set_status("Refreshing wallpaper…".into());
-        if let Some((display, config)) = with_win(|w| (w.wallpaper_display.clone(), w.wallpaper.base.clone())) {
-            crate::wallpaper::feeds::request(&display, &config, true);
+        if let Some(displays) = with_win(|w| w.all_wallpaper_displays.clone()
+            .unwrap_or_else(|| vec![(w.wallpaper_display.clone(), w.wallpaper.base.clone())])) {
+            for (display, config) in displays { crate::wallpaper::feeds::request(&display, &config, true); }
         }
         return;
     }
@@ -2282,7 +2308,10 @@ fn on_click(ctl: Ctl) {
         return;
     }
     if ctl == Ctl::WallpaperDiscard {
-        with_win(|w| w.wallpaper = WallpaperDraft::new(w.cfg.wallpaper_for(&w.wallpaper_display)));
+        with_win(|w| {
+            w.wallpaper = WallpaperDraft::new(w.cfg.wallpaper_for(&w.wallpaper_display));
+            w.all_wallpaper_displays = None;
+        });
         set_status(String::new());
         update_wallpaper_page();
         return;
@@ -2322,9 +2351,9 @@ fn on_click(ctl: Ctl) {
 fn choose_wallpaper_display() {
     use windows::Win32::UI::WindowsAndMessaging::{AppendMenuW, CreatePopupMenu, DestroyMenu, GetWindowRect,
         TrackPopupMenuEx, MF_CHECKED, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD};
-    let Some(Some((owner, button, selected))) = with_win(|w| {
+    let Some(Some((owner, button, selected, all))) = with_win(|w| {
         let button = w.children.iter().find(|(ctl, _)| *ctl == Ctl::WallpaperDisplay)?.1;
-        Some((w.hwnd, button, w.wallpaper_display.clone()))
+        Some((w.hwnd, button, w.wallpaper_display.clone(), w.all_wallpaper_displays.is_some()))
     }) else { return; };
     let monitors = crate::monitor::enumerate_monitors();
     if monitors.is_empty() { return; }
@@ -2336,18 +2365,30 @@ fn choose_wallpaper_display() {
             let primary = if monitor.is_primary { " · Primary" } else { "" };
             let label = HSTRING::from(format!("{} · {}×{}{}", display_label(&monitor.name),
                 monitor.bounds.right - monitor.bounds.left, monitor.bounds.bottom - monitor.bounds.top, primary));
-            let checked = if selected == monitor.name { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let checked = if !all && selected == monitor.name { MF_STRING | MF_CHECKED } else { MF_STRING };
             let _ = AppendMenuW(menu, checked, index + 1, PCWSTR(label.as_ptr()));
+        }
+        let all_flag = if all { MF_STRING | MF_CHECKED } else { MF_STRING };
+        if monitors.len() > 1 {
+            let _ = AppendMenuW(menu, all_flag, monitors.len() + 1, w!("All displays"));
         }
         let result = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_NONOTIFY).0, rect.left, rect.bottom, owner, None).0;
         let _ = DestroyMenu(menu);
-        result.checked_sub(1).and_then(|index| monitors.get(index as usize))
+        result as usize
     };
-    if let Some(monitor) = chosen.filter(|monitor| monitor.name != selected) {
+    let choose_all = monitors.len() > 1 && chosen == monitors.len() + 1;
+    let monitor = chosen.checked_sub(1).and_then(|index| monitors.get(index));
+    if (choose_all && !all) || monitor.is_some_and(|monitor| all || monitor.name != selected) {
         let discarded = with_win(|w| {
             let discarded = w.wallpaper.dirty();
-            w.wallpaper = WallpaperDraft::new(w.cfg.wallpaper_for(&monitor.name));
-            w.wallpaper_display.clone_from(&monitor.name);
+            if let Some(monitor) = monitor { w.wallpaper_display.clone_from(&monitor.name); }
+            w.wallpaper = WallpaperDraft::new(w.cfg.wallpaper_for(&w.wallpaper_display));
+            w.all_wallpaper_displays = choose_all.then(|| monitors.iter().map(|monitor| {
+                (monitor.name.clone(), w.cfg.wallpaper_for(&monitor.name).clone())
+            }).collect());
+            w.wallpaper.mixed = w.all_wallpaper_displays.as_ref().is_some_and(|displays| {
+                displays.iter().any(|(_, wallpaper)| *wallpaper != w.wallpaper.base)
+            });
             w.scroll = 0.0;
             discarded
         }).unwrap_or(false);
@@ -2433,10 +2474,12 @@ fn finish_wallpaper_preview(token: u64, status: VideoStatus, image: Option<Image
 }
 
 fn apply_wallpaper() {
-    let Some(Some((token, base, next, display))) = with_win(|w| {
+    let Some(Some((token, targets, next, display))) = with_win(|w| {
         if !w.wallpaper.can_apply() { return None; }
         w.wallpaper.saving = true;
-        Some((w.wallpaper.generation, w.wallpaper.base.clone(), w.wallpaper.next.clone(), w.wallpaper_display.clone()))
+        let targets = w.all_wallpaper_displays.clone()
+            .unwrap_or_else(|| vec![(w.wallpaper_display.clone(), w.wallpaper.base.clone())]);
+        Some((w.wallpaper.generation, targets, w.wallpaper.next.clone(), w.wallpaper_display.clone()))
     }) else { return; };
     refresh_controls(false);
     let spawned = std::thread::Builder::new().name("margin-wallpaper-apply".into()).spawn(move || {
@@ -2447,9 +2490,9 @@ fn apply_wallpaper() {
                 _ => Err("Could not decode the video. Try an MP4 encoded with H.264.".into()),
             }
         } else {
-            crate::wallpaper::feeds::prepare(&display, &next)
+            targets.iter().try_for_each(|(display, _)| crate::wallpaper::feeds::prepare(display, &next))
                 .map_err(|_| "Could not download this wallpaper. The desktop wallpaper was kept.".to_owned())
-        }.and_then(|()| config::save_wallpaper(&display, &base, &next));
+        }.and_then(|()| config::save_wallpaper(&targets, &next));
         let _ = AppHandle.run_on_main_thread(move || wallpaper_applied(token, result.map(|()| next)));
     });
     if spawned.is_err() { wallpaper_applied(token, Err("Could not start wallpaper Apply.".into())); }
@@ -2462,7 +2505,11 @@ fn wallpaper_applied(token: u64, result: std::result::Result<WallpaperConfig, St
         Some(match result {
             Ok(next) => {
                 let preview = online_wallpaper(&next);
+                if let Some(displays) = &mut w.all_wallpaper_displays {
+                    for (_, wallpaper) in displays { wallpaper.clone_from(&next); }
+                }
                 w.wallpaper.base = next;
+                w.wallpaper.mixed = false;
                 ("Wallpaper saved".into(), preview)
             }
             Err(error) => (error, w.wallpaper.next.mode == WallpaperMode::Video),
@@ -2627,7 +2674,8 @@ fn draw_item(di: &DrawItem) {
     };
     let Some((dpi, cfg, hovered, recording, mut st, display)) =
         with_win(|w| (w.dpi, w.cfg.clone(), w.hovered, w.recording,
-            w.wallpaper.state(ctl, &w.cfg, crate::edit_mode::is_active(), w.layout.page), w.wallpaper_display.clone()))
+            w.wallpaper.state(ctl, &w.cfg, crate::edit_mode::is_active(), w.layout.page),
+            if w.all_wallpaper_displays.is_some() { "All displays".into() } else { w.wallpaper_display.clone() }))
     else {
         return;
     };
@@ -2987,8 +3035,12 @@ mod tests {
 
     #[test]
     fn all_settings_have_unique_ids_and_a_page() {
-        let cases = [WallpaperMode::Static, WallpaperMode::InkShader, WallpaperMode::Video]
-            .map(|mode| WallpaperConfig { mode, source: WallpaperSource::Wallhaven, ..WallpaperConfig::default() });
+        let cases = [
+            WallpaperConfig::default(),
+            WallpaperConfig { source: WallpaperSource::Wallhaven, ..WallpaperConfig::default() },
+            WallpaperConfig { mode: WallpaperMode::InkShader, ..WallpaperConfig::default() },
+            WallpaperConfig { mode: WallpaperMode::Video, ..WallpaperConfig::default() },
+        ];
         for (ctl, label) in controls() {
             assert!(!label.is_empty());
             assert_eq!(ctl_from_id(ctl_id(*ctl)), Some(*ctl));
