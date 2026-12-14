@@ -159,13 +159,15 @@ pub fn poll() {
         || crate::audio_popup::any_open()
         || crate::systray::any_open()
         || crate::ui::panels::search::is_open();
+    // Resolved before STATE is borrowed: `dock::summon_hwnd` reads `target()`, which borrows STATE.
+    let (island_hwnd, dock_hwnd) = (island::hwnd(), dock::summon_hwnd());
     let should_dismiss = STATE.with(|slot| {
         let mut state = slot.borrow_mut();
         let Some(hold) = state.hold.as_mut() else {
             return false;
         };
         let over = cursor.is_some_and(|window| {
-            [hold.bar, island::hwnd(), dock::summon_hwnd()].contains(&window) && window != 0
+            [hold.bar, island_hwnd, dock_hwnd].contains(&window) && window != 0
         });
         let switched = foreground.0 as isize != hold.foreground && pid != std::process::id();
         switched || (cursor.is_some() && pointer_left(&mut hold.entered, over, popup))
@@ -193,6 +195,21 @@ pub fn window(raw: isize) -> HWND {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_during_a_hold_does_not_reborrow_state() {
+        STATE.with(|slot| {
+            slot.borrow_mut().hold = Some(Hold {
+                monitor: "DISPLAY1".into(),
+                foreground: 0,
+                entered: false,
+                bar: 0,
+                _escape: crate::rail::DismissHooks::escape_only(|| {}),
+            });
+        });
+        poll();
+        STATE.with(|slot| slot.borrow_mut().hold = None);
+    }
 
     #[test]
     fn hold_dismisses_only_after_entry_and_when_no_popup_is_active() {
