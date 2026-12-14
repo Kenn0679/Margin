@@ -2365,7 +2365,7 @@ fn draw_dock_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> R
         for (i, (theme, views, pinned, hover, title)) in rows.iter().enumerate() {
             let y = 44.0 + row_h * i as f32;
             heading(p, title, 16.0, y)?;
-            let w = layout_dock(true, *pinned, views.len() - pinned).width;
+            let w = crate::dock::add_trailing(layout_dock(true, *pinned, views.len() - pinned), false, true).width;
             if i == 0 {
                 p.with_offset_scale(Point::new((sheet_w - 132.0) / 2.0, y + 18.0), 1.0, |p| {
                     crate::ui::visualizer::paint_preview(p, **theme)

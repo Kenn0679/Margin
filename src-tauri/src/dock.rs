@@ -501,7 +501,8 @@ pub fn paint_dock(
     hover: Option<usize>,
     rise: bool,
 ) -> Result<()> {
-    let layout = layout_dock(launcher, pinned.min(items.len()), items.len().saturating_sub(pinned));
+    // The sample sheets show the Dock as shipped: with its Power button.
+    let layout = add_trailing(layout_dock(launcher, pinned.min(items.len()), items.len().saturating_sub(pinned)), false, true);
     paint_layout(p, theme, &layout, items, hover, rise)
 }
 

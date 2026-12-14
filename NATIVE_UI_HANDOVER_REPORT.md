@@ -377,3 +377,56 @@ Tray **Quit Margin**, then start the previous exe (for example `target/release/m
     - Motion: Observe the CPU graph and fill and the Power arc in Canvas and Zen Rail. Sweep the pointer along a card and the Dock and move off it. Confirm that clicking a locked card reaches the desktop, and that turning Windows animations off snaps telemetry.
     - Visualizer: Enable it, play audio on the default output, switch endpoints, and then pause playback. Check the strip above the Dock at 100% and 125%. Fullscreen the Dock display and verify immediate disappearance and capture suspension. Measure idle activity both with stopped playback and with a playing but silent stream.
     - Wallpaper: Try all three presets. Select a local MP4 and WebM, watch each loop, then fullscreen an app on either monitor and lock and unlock the session. Confirm the desktop icons and Win+D remain usable, move or disconnect a display, and verify Static and Quit release the wallpaper window and rendering resources. Measure memory and idle GPU use on this display arrangement.
+
+## Part 8: N13 to N17 (Island Panel tabs, system tools, online wallpaper, Dock parity)
+
+Source of truth for scope and rules: `MIGRATION_PLAN.md`. Behaviours adapted from PixelPerch
+(MIT, (c) Rover1218) are written natively and carry an attribution line in their module header:
+`dock_actions.rs`, `dock_preview.rs`, `dock_drop.rs`.
+
+| Milestone | Commit | What it adds |
+|---|---|---|
+| N13 | `910619f` | Music, Search (with the Google fallback row), Widgets, Notes, Todo tabs |
+| N14 | `6f935c5` | Calendar, Clipboard history, File Shelf |
+| N15 | `e982383` | Quick Controls, OSD, Task Manager, Screen Time, Tools, Preview |
+| N16 | `b2cdec4` | Online wallpaper feeds (Wallhaven, Bing Daily, Picsum), cached per monitor |
+| N17 D1 | `7ca7ea0` | Window picker, End task, Power button, opt-in Alt+1..9 |
+| N17 D1b-D5 | see git log | More button, flash dots, Dock menu, previews, drag and drop, taskbar pin import, speed, this-screen filter, opt-in AppBar reserve, startup self-heal, Dock Settings page |
+
+### Deviations from the plan
+- **Settings has a Dock page** (Dock visibility, monitor, speed, taskbar, Power, Alt+1..9, reserve,
+  this screen, import pins). The Appearance page had no room left; the window is 636x640 DIP.
+- **Previews:** no per-card close button (middle click closes the window); the leave check uses a
+  bounding box over popup, Dock and gap instead of PixelPerch's triangle aim test.
+- **Dock menu** has Settings, Edit widgets, Always show, Windows taskbar and Quit. No Pause or
+  Restart: Margin has no restart path.
+- **ABS_AUTOHIDE persistence** was not needed: Margin hides the taskbar window and never changes
+  Windows' auto-hide setting. The guard already restores the hidden taskbar.
+- **Taskbar pin import** orders pins by shortcut name; Windows keeps the real order in a registry
+  blob that is not read.
+- **Not built (N17 stays open):** Dock on any edge, Dock on all monitors, hide while a window is
+  snapped under the Dock, and the `HSHELL_GETMINRECT` minimise target (needs a live Windows 11
+  test).
+
+### Guards kept
+- Alt+1..9 are off by default and use `RegisterHotKey` only while the Dock is on and the option is
+  set; there is no keyboard hook.
+- Preview popup, its thumbnails and its 120 ms timer exist only while open.
+- End task asks for confirmation and re-checks process id and creation time; never ends Margin,
+  Explorer or core system processes.
+- `reserve_space` is off by default, only acts in always_show, and the Dock's AppBar window is
+  written to margin-guard's state file before `ABM_NEW`. A new Margin also heals the state file of
+  a dead run (taskbar shown, stale AppBars removed).
+
+### Live checks not run (please do these)
+1. Left click an app with two windows: picker; Ctrl+Click cycles; middle click opens a new window.
+2. Right-click an app: End task asks first and ends only that app. Power button: Lock, Sleep, and
+   Restart / Shut down only on the second pick (do not confirm unless you mean it).
+3. Rest on a running app 0.3 s: live previews; move into them and click one; leave: closes.
+4. Drag a pinned icon onto another; drop a file on an app; drop an .exe or .lnk on the pill.
+5. Settings, Dock page: Import Windows taskbar pins; speed; Reserve screen space with Always show,
+   then kill `margin-core.exe` in Task Manager and confirm the space and taskbar come back.
+6. Crowd the Dock (many apps) for the More button; flash a window (a chat app) for accent dots.
+7. Opt-in Alt+1..9 (and Alt+Shift) after turning it on in Settings, Dock.
+8. New Margin icon in Explorer, tray and Alt+Tab; N16 wallpaper sources and Refresh now.
+
