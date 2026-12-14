@@ -856,37 +856,53 @@ pub fn is_monitor_fullscreen(monitor_name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The window currently deciding fullscreen coverage on this display.
-pub(crate) fn fullscreen_window(monitor_name: &str) -> Option<isize> {
-    let tracked = monitor_fullscreen_lock().lock().unwrap_or_else(|p| p.into_inner());
-    let entry = tracked.get(monitor_name)?;
-    (entry.fullscreen && entry.deciding_hwnd != 0).then_some(entry.deciding_hwnd)
+thread_local! {
+    static TEMPORARY_TOPBAR: std::cell::Cell<HWND> = const { std::cell::Cell::new(HWND(std::ptr::null_mut())) };
 }
 
-/// Change only the Topbar's presentation. The fullscreen state and AppBar reservation
-/// remain in effect for the Island, wallpaper, widgets and other fullscreen consumers.
-pub(crate) fn show_fullscreen_topbar(monitor: Option<&str>) {
+pub(crate) fn summon_topbar(mon: &MonitorInfo) -> HWND {
+    let existing = {
+        let mut bars = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
+        bars.values_mut().find(|entry| entry.monitor_name == mon.name).and_then(|entry| {
+            let (edge, rect) = entry.registered_edge.zip(entry.last_rect)?;
+            entry.fullscreen_reveal = true;
+            Some((entry.hwnd, edge, rect))
+        })
+    };
+    let (hwnd, edge, rect) = if let Some((raw, edge, rect)) = existing {
+        (HWND(raw as *mut c_void), edge, rect)
+    } else {
+        let payload = crate::config::current_payload();
+        let edge = payload.config.bar.effective_edge(&mon.name);
+        let Some(hwnd) = crate::bar::create_bar_window(mon, edge, &payload) else {
+            return HWND::default();
+        };
+        TEMPORARY_TOPBAR.set(hwnd);
+        let thickness = crate::ui::DpiScale::from_dpi(mon.dpi).dip_to_px(payload.config.bar.height as f32);
+        (hwnd, edge, propose_bar_rect(mon.bounds, edge, thickness))
+    };
+    crate::bar::sync_bar_rect(hwnd, rect, mon.bounds, mon.dpi, edge, mon.is_primary, false);
+    raise_overlay(hwnd);
+    hwnd
+}
+
+pub(crate) fn dismiss_summoned_topbar() {
+    let temporary = TEMPORARY_TOPBAR.replace(HWND::default());
+    if !temporary.is_invalid() {
+        crate::bar::destroy_bar_window(temporary);
+    }
     let changes = {
         let mut bars = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
-        let mut changes = Vec::new();
-        for bar in bars.values_mut() {
-            let reveal = bar.fullscreen && monitor == Some(bar.monitor_name.as_str());
-            if reveal != bar.fullscreen_reveal {
-                if let Some((edge, rect)) = bar.registered_edge.zip(bar.last_rect) {
-                    bar.fullscreen_reveal = reveal;
-                    changes.push((bar.clone(), edge, rect));
-                }
-            }
-        }
-        changes
+        bars.values_mut().filter_map(|entry| {
+            std::mem::take(&mut entry.fullscreen_reveal).then_some((entry.hwnd, entry.fullscreen))
+        }).collect::<Vec<_>>()
     };
-    for (bar, edge, rect) in changes {
-        let hwnd = HWND(bar.hwnd as *mut c_void);
-        if bar.fullscreen_reveal {
-            crate::bar::sync_bar_rect(hwnd, rect, bar.bounds, bar.dpi, edge, bar.is_primary, false);
-            raise_overlay(hwnd);
-        } else if bar.fullscreen {
+    for (raw, fullscreen) in changes {
+        let hwnd = HWND(raw as *mut c_void);
+        if fullscreen {
             crate::bar::hide_bar_window(hwnd);
+        } else {
+            reposition_bar(hwnd, true);
         }
     }
 }
@@ -908,6 +924,16 @@ pub fn any_monitor_fullscreen() -> bool {
 }
 
 /// SetWindowPos flags for a bar given its fullscreen hidden state.
+/// Restore the normal topmost band, below the app that a summon explicitly raised over.
+pub(crate) fn restore_overlay_order(hwnd: HWND, foreground: HWND) {
+    if hwnd == foreground || !unsafe { IsWindow(hwnd).as_bool() } || !is_window_topmost(foreground) {
+        return;
+    }
+    let _ = unsafe {
+        SetWindowPos(hwnd, foreground, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE)
+    };
+}
+
 pub fn show_flags_for(fullscreen: bool) -> SET_WINDOW_POS_FLAGS {
     if fullscreen {
         SWP_NOACTIVATE
@@ -1428,7 +1454,6 @@ fn set_bar_fullscreen(hwnd: HWND, entering: bool, via: &'static str, subject: HW
         let mut map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
         map.get_mut(&key).map(|entry| {
             entry.fullscreen = entering;
-            entry.fullscreen_reveal = false;
             (
                 entry.monitor_name.clone(),
                 entry.is_primary,
@@ -1491,7 +1516,7 @@ fn set_bar_fullscreen(hwnd: HWND, entering: bool, via: &'static str, subject: HW
     if is_primary {
         crate::island::set_suspended(entering);
     }
-    if entering {
+    if entering && crate::overlay::target().as_deref() != Some(monitor_name.as_str()) {
         crate::bar::hide_bar_window(hwnd);
     } else {
         reposition_bar(hwnd, true);

@@ -671,7 +671,7 @@ pub fn paint_app_pill(
     let glow_peak = app_glow_peak(pal);
 
     // 1. Pill surface fill
-    painter.fill_rounded_rect(pill, radius, pal.surface)?;
+    painter.fill_rounded_rect(pill, radius, pal.surface())?;
 
     // 2. Radial glow(s) clipped strictly inside the pill
     if let Some((out_v, out_alpha)) = frame.outgoing {
@@ -745,7 +745,7 @@ pub fn paint_clock_pill(
     clock_text: &str,
 ) -> Result<()> {
     let pal = &theme.palette;
-    painter.fill_and_stroke_rounded_rect(pill, radius, pal.surface, pal.line)?;
+    painter.fill_and_stroke_rounded_rect(pill, radius, pal.surface(), pal.line)?;
 
     let is_side = is_side_edge(edge);
     if is_side {
@@ -815,7 +815,7 @@ pub fn paint_clock_pill(
 /// Paints the bar's App Launcher button: a square module with a 16px search icon.
 pub fn paint_launcher_button(painter: &Painter<'_>, theme: &Theme, rect: Rect, radius: f32) -> Result<()> {
     let pal = &theme.palette;
-    painter.fill_and_stroke_rounded_rect(rect, radius, pal.surface, pal.line)?;
+    painter.fill_and_stroke_rounded_rect(rect, radius, pal.surface(), pal.line)?;
     let s = 16.0f32.min(rect.width - 8.0).min(rect.height - 8.0).max(8.0);
     let icon = Rect::new(rect.x + (rect.width - s) * 0.5, rect.y + (rect.height - s) * 0.5, s, s);
     painter.draw_icon(Icon::Search, icon, pal.ink)
@@ -829,7 +829,7 @@ pub fn paint_config_error_pill(
     radius: f32,
 ) -> Result<()> {
     let pal = &theme.palette;
-    painter.fill_and_stroke_rounded_rect(pill, radius, pal.surface, pal.line)?;
+    painter.fill_and_stroke_rounded_rect(pill, radius, pal.surface(), pal.line)?;
     let dot_r = ((theme.bar.module_thickness * 0.28).clamp(5.0, 7.0)) * 0.5;
     painter.fill_circle(
         Point::new(pill.x + pill.width * 0.5, pill.y + pill.height * 0.5),
@@ -841,7 +841,7 @@ pub fn paint_config_error_pill(
 /// Paints the floating single-line tooltip (`12px`, ellipsis, same fill and border, `radius 8`).
 pub fn paint_tooltip(painter: &Painter<'_>, theme: &Theme, rect: Rect, text: &str) -> Result<()> {
     let pal = &theme.palette;
-    painter.fill_and_stroke_rounded_rect(rect, radii::TOOLTIP, pal.surface, pal.line)?;
+    painter.fill_and_stroke_rounded_rect(rect, radii::TOOLTIP, pal.surface(), pal.line)?;
     let text_rect = Rect::new(
         rect.x + spacing::TOOLTIP_PAD_X,
         rect.y,

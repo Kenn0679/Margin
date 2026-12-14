@@ -145,7 +145,7 @@ fn draw_theme_column(
     let pill_r = bar.module_radius;
 
     let search_rect = Rect::new(x, y, pill_h, pill_h);
-    p.fill_and_stroke_rounded_rect(search_rect, pill_r, pal.surface, pal.line)?;
+    p.fill_and_stroke_rounded_rect(search_rect, pill_r, pal.surface(), pal.line)?;
     p.draw_icon(
         Icon::Search,
         Rect::new(x + 7.0, y + 7.0, 14.0, 14.0),
@@ -169,7 +169,7 @@ fn draw_theme_column(
 
     let clk_x = app_x + spacing::APP_PILL_MAIN + bar.gap;
     let clk_w = 62.0;
-    p.fill_and_stroke_rounded_rect(Rect::new(clk_x, y, clk_w, pill_h), pill_r, pal.surface, pal.line)?;
+    p.fill_and_stroke_rounded_rect(Rect::new(clk_x, y, clk_w, pill_h), pill_r, pal.surface(), pal.line)?;
     p.draw_text(
         "14:28",
         Rect::new(clk_x, y, clk_w, pill_h),
@@ -184,13 +184,13 @@ fn draw_theme_column(
 
     let dot_x = clk_x + clk_w + bar.gap;
     let dot_w = 64.0;
-    p.fill_and_stroke_rounded_rect(Rect::new(dot_x, y, dot_w, pill_h), pill_r, pal.surface, pal.line)?;
+    p.fill_and_stroke_rounded_rect(Rect::new(dot_x, y, dot_w, pill_h), pill_r, pal.surface(), pal.line)?;
     p.draw_dot_digits("14:28", Point::new(dot_x + 11.0, y + 7.5), bar.dot_height, pal.ink)?;
     y += pill_h + 14.0;
 
     // 2. Island pills row: Idle date pill (128x28) + Playing compact pill (190x28)
     let idle_rect = Rect::new(x, y, bar.island_idle_width, pill_h);
-    p.fill_and_stroke_rounded_rect(idle_rect, pill_r, pal.surface, pal.line)?;
+    p.fill_and_stroke_rounded_rect(idle_rect, pill_r, pal.surface(), pal.line)?;
     p.fill_circle(
         Point::new(x + 20.5, y + pill_h * 0.5),
         spacing::ISLAND_DOT_SIZE * 0.5,
@@ -206,7 +206,7 @@ fn draw_theme_column(
 
     let play_x = x + bar.island_idle_width + 12.0;
     let play_rect = Rect::new(play_x, y, bar.island_width, pill_h);
-    p.fill_and_stroke_rounded_rect(play_rect, pill_r, pal.surface, pal.line)?;
+    p.fill_and_stroke_rounded_rect(play_rect, pill_r, pal.surface(), pal.line)?;
     p.draw_image(
         cover,
         Rect::new(play_x + 10.0, y + 5.0, bar.island_art_size, bar.island_art_size),
@@ -229,7 +229,7 @@ fn draw_theme_column(
     // 3. Desktop Clock card (320x136, radius 20)
     let card_w = spacing::WIDGET_W;
     let clock_rect = Rect::new(x, y, card_w, 136.0);
-    p.fill_and_stroke_rounded_rect(clock_rect, radii::WIDGET_CARD, pal.surface, pal.line)?;
+    p.fill_and_stroke_rounded_rect(clock_rect, radii::WIDGET_CARD, pal.surface(), pal.line)?;
     p.draw_text(
         "14:28",
         Rect::new(
@@ -263,7 +263,7 @@ fn draw_theme_column(
     // 4. Primitives showcase card: progress line, battery rings (accent / warn / plugged-in),
     //    media + weather icons, and Vietnamese text in both Inter and JetBrains Mono.
     let prim_rect = Rect::new(x, y, card_w, 250.0);
-    p.fill_and_stroke_rounded_rect(prim_rect, radii::WIDGET_CARD, pal.surface, pal.line)?;
+    p.fill_and_stroke_rounded_rect(prim_rect, radii::WIDGET_CARD, pal.surface(), pal.line)?;
 
     let px = x + spacing::WIDGET_PAD_X;
     let pw = card_w - spacing::WIDGET_PAD_X * 2.0;
@@ -818,7 +818,7 @@ fn draw_island_states_gallery(
     filename: &str,
 ) -> Result<PathBuf> {
     let sheet_w = 880.0;
-    let sheet_h = 820.0;
+    let sheet_h = 896.0;
     let out_path = gallery_dir().join(filename);
     let cover = sample_cover_art();
 
@@ -1076,7 +1076,7 @@ fn draw_island_states_gallery(
                 }
             }
 
-            // --- Row 3: Hover 360x132 (Playing + Hover button highlight, Dark Glass & Light Glass) ---
+            // --- Row 3: Island Panel 360x160 (Playing + Hover button highlight, Dark Glass & Light Glass) ---
             for (col_idx, (theme, bg, x0, heading)) in [
                 (&dark_glass, rgb(0x2A, 0x2C, 0x30), 16.0f32, "HOVER · PLAYING · DARK GLASS"),
                 (&light_glass, rgb(0xCE, 0xD1, 0xD6), 448.0f32, "HOVER · PLAYING · LIGHT GLASS"),
@@ -1089,7 +1089,7 @@ fn draw_island_states_gallery(
                 } else {
                     label_light_bg
                 };
-                p.fill_rounded_rect(Rect::new(x0, 228.0, 416.0, 184.0), 12.0, bg)?;
+                p.fill_rounded_rect(Rect::new(x0, 228.0, 416.0, 208.0), 12.0, bg)?;
                 p.draw_text(
                     heading,
                     Rect::new(x0 + 16.0, 238.0, 380.0, 14.0),
@@ -1100,7 +1100,7 @@ fn draw_island_states_gallery(
                 let tile = render_island_tile(
                     theme,
                     380.0,
-                    148.0,
+                    176.0,
                     &IslandPaintInput {
                         view: IslandViewState {
                             kind: IslandViewKind::Open,
@@ -1118,14 +1118,14 @@ fn draw_island_states_gallery(
                         hovered_button: Some(MediaAction::PlayPause),
                     },
                 )?;
-                p.draw_image(&tile, Rect::new(x0 + 18.0, 256.0, 380.0, 148.0), 0.0)?;
+                p.draw_image(&tile, Rect::new(x0 + 18.0, 256.0, 380.0, 176.0), 0.0)?;
             }
 
             // --- Row 4: Hover Paused (disabled prev, no art, Dark Solid) & "nothing playing" (Light Solid) ---
-            p.fill_rounded_rect(Rect::new(16.0, 424.0, 416.0, 184.0), 12.0, rgb(0x2A, 0x2C, 0x30))?;
+            p.fill_rounded_rect(Rect::new(16.0, 448.0, 416.0, 208.0), 12.0, rgb(0x2A, 0x2C, 0x30))?;
             p.draw_text(
                 "HOVER · PAUSED (PREV DISABLED, NO ART) · DARK SOLID",
-                Rect::new(32.0, 434.0, 384.0, 14.0),
+                Rect::new(32.0, 458.0, 384.0, 14.0),
                 label_style,
                 label_dark_bg,
                 TextOptions::default(),
@@ -1133,7 +1133,7 @@ fn draw_island_states_gallery(
             let paused_hover = render_island_tile(
                 &dark_solid,
                 380.0,
-                148.0,
+                176.0,
                 &IslandPaintInput {
                     view: IslandViewState {
                         kind: IslandViewKind::Open,
@@ -1151,12 +1151,12 @@ fn draw_island_states_gallery(
                     hovered_button: Some(MediaAction::Next),
                 },
             )?;
-            p.draw_image(&paused_hover, Rect::new(34.0, 452.0, 380.0, 148.0), 0.0)?;
+            p.draw_image(&paused_hover, Rect::new(34.0, 476.0, 380.0, 176.0), 0.0)?;
 
-            p.fill_rounded_rect(Rect::new(448.0, 424.0, 416.0, 184.0), 12.0, rgb(0xCE, 0xD1, 0xD6))?;
+            p.fill_rounded_rect(Rect::new(448.0, 448.0, 416.0, 208.0), 12.0, rgb(0xCE, 0xD1, 0xD6))?;
             p.draw_text(
                 "HOVER · NOTHING PLAYING (LOCKED OPEN) · LIGHT SOLID",
-                Rect::new(464.0, 434.0, 384.0, 14.0),
+                Rect::new(464.0, 458.0, 384.0, 14.0),
                 label_style,
                 label_light_bg,
                 TextOptions::default(),
@@ -1164,7 +1164,7 @@ fn draw_island_states_gallery(
             let nothing_hover = render_island_tile(
                 &light_solid,
                 380.0,
-                148.0,
+                176.0,
                 &IslandPaintInput {
                     view: IslandViewState {
                         kind: IslandViewKind::Open,
@@ -1182,23 +1182,23 @@ fn draw_island_states_gallery(
                     hovered_button: None,
                 },
             )?;
-            p.draw_image(&nothing_hover, Rect::new(466.0, 452.0, 380.0, 148.0), 0.0)?;
+            p.draw_image(&nothing_hover, Rect::new(466.0, 476.0, 380.0, 176.0), 0.0)?;
 
-            // --- Row 5: Mid-transition 220ms ease frame (50% compact -> Hover, clipped cleanly) ---
-            p.fill_rounded_rect(Rect::new(16.0, 620.0, 848.0, 184.0), 12.0, rgb(0x2A, 0x2C, 0x30))?;
+            // --- Row 5: Mid-transition spring frame ---
+            p.fill_rounded_rect(Rect::new(16.0, 668.0, 848.0, 208.0), 12.0, rgb(0x2A, 0x2C, 0x30))?;
             p.draw_text(
-                "220ms SIZE EASE MID-TRANSITION (50% COMPACT -> HOVER, ROUNDED CLIP)",
-                Rect::new(32.0, 630.0, 600.0, 14.0),
+                "SPRING MID-TRANSITION (COMPACT TO ISLAND PANEL)",
+                Rect::new(32.0, 678.0, 600.0, 14.0),
                 label_style,
                 label_dark_bg,
                 TextOptions::default(),
             )?;
             let mid_geom = PillGeometry::for_view(IslandViewKind::Compact, 38.0)
-                .lerp(PillGeometry::for_view(IslandViewKind::Open, 38.0), 0.5);
+                .lerp(PillGeometry::for_view(IslandViewKind::Open, 38.0), crate::island::spring_progress(0.3));
             let mid_tile = render_island_tile(
                 &dark_glass,
                 380.0,
-                148.0,
+                176.0,
                 &IslandPaintInput {
                     view: IslandViewState {
                         kind: IslandViewKind::Open,
@@ -1216,7 +1216,7 @@ fn draw_island_states_gallery(
                     hovered_button: None,
                 },
             )?;
-            p.draw_image(&mid_tile, Rect::new(250.0, 648.0, 380.0, 148.0), 0.0)?;
+            p.draw_image(&mid_tile, Rect::new(250.0, 696.0, 380.0, 176.0), 0.0)?;
 
             Ok(())
         },
@@ -1549,7 +1549,7 @@ fn draw_widgets_states_gallery(
             p.fill_and_stroke_rounded_rect(
                 icons_card,
                 radii::WIDGET_CARD,
-                light_solid.palette.surface,
+                light_solid.palette.surface(),
                 light_solid.palette.line,
             )?;
             let all_wx_icons = [
@@ -2399,6 +2399,10 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         .expect("100% island PNG failed");
     let island_125 = draw_island_states_gallery(&gfx, 120, "island-states-125.png")
         .expect("125% island PNG failed");
+    crate::ui::tokens::with_test_transparency(false, || {
+        draw_island_states_gallery(&gfx, 96, "island-dense-glass-100.png").expect("100% denser Glass PNG");
+        draw_island_states_gallery(&gfx, 120, "island-dense-glass-125.png").expect("125% denser Glass PNG");
+    });
     let widgets_100 = draw_widgets_states_gallery(&gfx, 96, "widgets-states-100.png")
         .expect("100% widgets PNG failed");
     let widgets_125 = draw_widgets_states_gallery(&gfx, 120, "widgets-states-125.png")
@@ -2445,8 +2449,8 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         (&bar_125, 1100u32, 775u32),
         (&bar_tray_100, 624u32, 220u32),
         (&bar_tray_125, 780u32, 275u32),
-        (&island_100, 880u32, 820u32),
-        (&island_125, 1100u32, 1025u32),
+        (&island_100, 880u32, 896u32),
+        (&island_125, 1100u32, 1120u32),
         (&widgets_100, 1068u32, 1300u32),
         (&widgets_125, 1335u32, 1625u32),
         (&widgets2_100, 736u32, 872u32),

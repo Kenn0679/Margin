@@ -82,7 +82,7 @@ pub(crate) fn paint_toggle(
     open: bool,
 ) -> Result<()> {
     let pal = &theme.palette;
-    p.fill_rounded_rect(rect, 10.0, pal.surface)?;
+    p.fill_rounded_rect(rect, 10.0, pal.surface())?;
     if open {
         p.fill_rounded_rect(rect, 10.0, crate::ui::tokens::with_alpha(pal.accent, 0.12))?;
     }
@@ -435,6 +435,10 @@ thread_local! {
     static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+pub(crate) fn any_open() -> bool {
+    OPEN.with(|slot| slot.borrow().is_some())
+}
+
 pub(crate) fn close() {
     let prior = OPEN.with(|o| o.borrow_mut().take());
     if prior.is_some() {
@@ -513,6 +517,7 @@ pub(crate) fn toggle(anchor: ChipAnchor, theme: Theme) {
             return;
         }
     };
+    crate::overlay::refresh_z_order(window.hwnd());
     let dismiss = DismissHooks::new(rect, anchor.chip_rect, close);
     OPEN.with(|o| {
         *o.borrow_mut() = Some(Open {

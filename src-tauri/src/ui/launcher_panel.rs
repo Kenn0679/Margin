@@ -223,7 +223,7 @@ pub fn launcher_fill(pal: &Palette) -> D2D1_COLOR_F {
     match (pal.material, pal.mode) {
         (Material::Glass, ColorMode::Dark) => D2D1_COLOR_F { a: 0.92, ..pal.glass },
         (Material::Glass, ColorMode::Light) => D2D1_COLOR_F { a: 0.94, ..pal.glass },
-        (Material::Solid, _) => pal.surface,
+        (Material::Solid, _) => pal.surface(),
     }
 }
 

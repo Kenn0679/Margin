@@ -1,9 +1,51 @@
 //! Ink design tokens mirroring `.claude/DESIGN_FROZEN.md` and `src/styles.css`,
 //! selected directly from `crate::config` types (`AppearanceConfig`, `BarConfig`, `ClockDigits`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use windows::core::w;
+use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
 use crate::config::{AppearanceConfig, BarConfig, ClockDigits, ColorMode, MarginConfig, Material};
+
+static TRANSPARENCY: AtomicBool = AtomicBool::new(true);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_TRANSPARENCY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub fn with_test_transparency<T>(enabled: bool, render: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_TRANSPARENCY.set(self.0);
+        }
+    }
+    let _reset = Reset(TEST_TRANSPARENCY.replace(Some(enabled)));
+    render()
+}
+
+pub fn refresh_transparency() {
+    let mut enabled = 1u32;
+    let mut size = size_of::<u32>() as u32;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("EnableTransparency"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut enabled as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    TRANSPARENCY.store(result != ERROR_SUCCESS || enabled != 0, Ordering::Relaxed);
+}
 
 /// Constructs a straight-alpha `D2D1_COLOR_F` from sRGB 0..=255 components and alpha 0.0..=1.0.
 pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
@@ -54,15 +96,22 @@ pub struct Palette {
 }
 
 impl Palette {
-    pub const fn for_appearance(appearance: &AppearanceConfig) -> Self {
+    pub fn for_appearance(appearance: &AppearanceConfig) -> Self {
         Self::new(appearance.mode, appearance.material)
     }
 
-    pub const fn new(mode: ColorMode, material: Material) -> Self {
+    pub fn new(mode: ColorMode, material: Material) -> Self {
+        let enabled = TRANSPARENCY.load(Ordering::Relaxed);
+        #[cfg(test)]
+        let enabled = TEST_TRANSPARENCY.get().unwrap_or(enabled);
+        Self::with_transparency(mode, material, enabled)
+    }
+
+    pub const fn with_transparency(mode: ColorMode, material: Material, enabled: bool) -> Self {
         let (solid, glass, ink, muted, line, accent, on_accent) = match mode {
             ColorMode::Dark => (
                 rgb(18, 18, 21),
-                rgba(17, 17, 20, 0.84),
+                rgba(17, 17, 20, if enabled { 0.84 } else { 0.92 }),
                 rgb(244, 244, 246),
                 rgb(161, 161, 170),
                 rgba(255, 255, 255, 0.10),
@@ -71,7 +120,7 @@ impl Palette {
             ),
             ColorMode::Light => (
                 rgb(255, 255, 255),
-                rgba(248, 248, 250, 0.88),
+                rgba(248, 248, 250, if enabled { 0.88 } else { 0.94 }),
                 rgb(17, 17, 19),
                 rgb(82, 82, 91),
                 rgba(0, 0, 0, 0.08),
@@ -96,6 +145,14 @@ impl Palette {
             line,
             accent,
             on_accent,
+        }
+    }
+
+    pub fn surface(&self) -> D2D1_COLOR_F {
+        if self.material == Material::Glass {
+            Self::new(self.mode, self.material).surface
+        } else {
+            self.solid
         }
     }
 
@@ -282,7 +339,7 @@ pub mod spacing {
     pub const TOOLTIP_MAX_W: f32 = 420.0;
 
     pub const ISLAND_OPEN_W: f32 = 360.0;
-    pub const ISLAND_OPEN_H: f32 = 132.0;
+    pub const ISLAND_OPEN_H: f32 = 160.0;
     pub const ISLAND_PILL_W: f32 = 64.0;
     pub const ISLAND_PILL_H: f32 = 18.0;
     pub const ISLAND_EQ_BAR_W: f32 = 3.0;
@@ -404,6 +461,17 @@ impl Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transparency_fallback_preserves_rgb_and_solid_alpha() {
+        for (mode, floor) in [(ColorMode::Dark, 0.92), (ColorMode::Light, 0.94)] {
+            let glass = Palette::with_transparency(mode, Material::Glass, true);
+            let fallback = Palette::with_transparency(mode, Material::Glass, false);
+            assert_eq!(fallback.surface, with_alpha(glass.surface, floor));
+            assert_eq!(Palette::with_transparency(mode, Material::Solid, false).surface.a, 1.0);
+        }
+    }
+
 
     fn approx(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-4

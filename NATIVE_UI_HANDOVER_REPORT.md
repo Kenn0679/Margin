@@ -2,6 +2,16 @@
 
 Branch `native-ui` (every surface is native since N7a; since N8b the app is a pure Rust/Win32 exe with no WebView2 or Tauri; release exe at `target/release/margin-core.exe`). The sections below retain the earlier migration record and live test checklist.
 
+## N12 Island Panel and unified summon
+
+- **Island Panel.** Music uses the existing playback controls below a 28px tab strip. A tab press keeps the panel open through pointer exit. Esc or an outside click closes it. Disabling Music in Settings closes an open tab. The shared panel lifecycle and hit regions give later tabs the same interaction path. Island geometry uses a 320ms critically damped spring that stops at its target. Windows reduced motion snaps directly to the target.
+- **Show Dock & Topbar.** The default Alt+B raises the Dock, Topbar, and Island on the foreground app's monitor, with cursor and primary fallbacks. An unconfigured monitor receives a temporary Topbar without a work-area reservation. The existing monitor coverage tracker continues running throughout the hold. Alt+B again, Esc, an app launch or switch, or pointer entry followed by exit without active popover or input ends the hold. `[overlay] summon_hotkey` takes precedence over `[dock] hotkey`. Recording writes the overlay key and synchronizes the legacy key when present. The Settings Search pill keeps the N9 native launcher path until N13.
+- **Rendering and persistence.** Windows Transparency effects disables the lower Glass opacity. The fallback uses at least 0.92 alpha in Dark and 0.94 in Light and refreshes on Windows settings changes. The shared JSON store syncs a temporary file before replacement and quarantines corrupt data as `*.bad`, preserving earlier quarantines. Notes and launcher history share the byte writer and keep their existing file formats and recovery behavior.
+- **Attribution.** PixelPerch informed the tabs, atomic store and dock feature roadmap. The Win32 and Direct2D implementation is Margin's own. The PixelPerch MIT license is in `THIRD_PARTY_NOTICES.md`.
+- **Release checks.** The release build passed. The workspace suite passed 266 core and 7 guard tests. All 5 opt-in interactive native tests passed separately. Release Clippy passed with warnings denied. Regenerated the off-screen gallery and visually reviewed Island, denser Glass, Settings, Dock, and Topbar at 100% and 125% in `target/ui-gallery/`.
+- **Live checks.** A temporary native Win32 fixture exercised maximized and topmost borderless windows on both displays (96 and 120 DPI). Alt+B raised all three surfaces on the target without taking foreground focus. The fixture checked Alt+B toggle, Esc and pointer enter/leave dismissal, including teardown of the temporary secondary Topbar. Windows reported no exclusive fullscreen session at the final swap. The previous build exited cleanly, the Windows taskbar returned between processes, and the release started as PID 9924 with margin-guard PID 15140. Taskbar replacement resumed.
+- **Not checked live.** A real game, manual media playback through the Music panel, and changing the Windows transparency preference in Settings. Automated tests cover panel state, rendering and transparency alpha.
+
 ## December 13 Ink refresh
 
 - **Design and governance.** .claude/DESIGN_FROZEN.md is the canonical specification, mirrored by DESIGN.md. Root AGENTS.md and CLAUDE.md require reading the full spec before UI work, using locked Ink tokens, refreshing the frozen spec in the same commit as approved changes, and keeping the native stack and Win32 EDIT popups.
@@ -94,6 +104,7 @@ None of this has been run on screen yet: Margin was running under a fullscreen g
 | N9 | App Launcher (Alt+Space) | done |
 | N10 | Floating App Dock and active-display targeting | done |
 | N11 | Opt-in D3D11 shader and video wallpaper | implemented, see live checks |
+| N12 | Island Panel, spring motion, shared summon, transparency fallback | done |
 
 ## Decisions I made that you should know
 

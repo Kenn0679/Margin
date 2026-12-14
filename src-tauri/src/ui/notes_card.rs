@@ -437,7 +437,7 @@ pub fn paint_notes_card(
     let payload = view.payload;
     let layout = layout_notes_card_in(origin, payload, view.hint.is_some(), view.size);
 
-    painter.fill_and_stroke_rounded_rect(layout.card, CARD_RADIUS, pal.surface, pal.line)?;
+    painter.fill_and_stroke_rounded_rect(layout.card, CARD_RADIUS, pal.surface(), pal.line)?;
 
     let header = Rect::new(layout.label.x, layout.label.y, layout.label.width + layout.count.width, layout.label.height);
     let status = if payload.available { format!("{} OPEN", format_notes_open_count(payload)) } else { "UNAVAILABLE".to_owned() };

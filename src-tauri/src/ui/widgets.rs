@@ -645,7 +645,7 @@ pub fn paint_clock_card(
     let pal = &theme.palette;
     let layout = layout_clock_card(origin);
 
-    painter.fill_and_stroke_rounded_rect(layout.card, CARD_RADIUS, pal.surface, pal.line)?;
+    painter.fill_and_stroke_rounded_rect(layout.card, CARD_RADIUS, pal.surface(), pal.line)?;
     paint_widget_header(painter, theme, card_header(layout.card), "CLOCK", "LOCAL")?;
     painter.draw_text(
         time,
@@ -749,7 +749,7 @@ pub(crate) fn paint_system_meter(
     let pal = &theme.palette;
     let layout = layout_system_card(origin);
     let live = stats.cpu_percent.is_some() || stats.ram_total_bytes > 0;
-    painter.fill_and_stroke_rounded_rect(layout.card, CARD_RADIUS, pal.surface, pal.line)?;
+    painter.fill_and_stroke_rounded_rect(layout.card, CARD_RADIUS, pal.surface(), pal.line)?;
     paint_widget_header(
         painter,
         theme,
@@ -885,7 +885,7 @@ pub(crate) fn paint_power_meter(
     let width = widgets::BATTERIES_LOGICAL_WIDTH as f32;
     let height = batteries_card_height(1 + peripherals.len());
     let card = Rect::new(origin.x, origin.y, width, height);
-    painter.fill_and_stroke_rounded_rect(card, CARD_RADIUS, pal.surface, pal.line)?;
+    painter.fill_and_stroke_rounded_rect(card, CARD_RADIUS, pal.surface(), pal.line)?;
 
     let pct = clamp_battery_percent(pc.percent);
     let ac = pc.pc_power.and_then(|power| power.ac_connected);
@@ -1025,7 +1025,7 @@ pub fn paint_weather_card(
     } else {
         location.unwrap_or("NO CITY")
     };
-    painter.fill_and_stroke_rounded_rect(card, CARD_RADIUS, pal.surface, pal.line)?;
+    painter.fill_and_stroke_rounded_rect(card, CARD_RADIUS, pal.surface(), pal.line)?;
     paint_widget_header(painter, theme, card_header(card), "WEATHER", status)?;
 
     if let Some(reading) = reading {
@@ -1163,7 +1163,7 @@ pub fn paint_now_playing_card(
     let is_idle = input.media.status == PlaybackState::Idle;
     let is_playing = input.media.status == PlaybackState::Playing;
 
-    painter.fill_and_stroke_rounded_rect(layout.card, CARD_RADIUS, pal.surface, pal.line)?;
+    painter.fill_and_stroke_rounded_rect(layout.card, CARD_RADIUS, pal.surface(), pal.line)?;
 
     let badge = match input.media.status {
         PlaybackState::Idle => "IDLE",
@@ -1342,7 +1342,7 @@ pub fn paint_pomodoro_card(
     let pal = &theme.palette;
     let layout = layout_pomodoro_card(origin);
 
-    painter.fill_and_stroke_rounded_rect(layout.card, CARD_RADIUS, pal.surface, pal.line)?;
+    painter.fill_and_stroke_rounded_rect(layout.card, CARD_RADIUS, pal.surface(), pal.line)?;
 
     let phase = format_pomodoro_phase(payload.phase).to_uppercase();
     let round = format_pomodoro_round(payload.round, payload.total_rounds).to_uppercase();

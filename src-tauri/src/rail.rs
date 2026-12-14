@@ -12,7 +12,7 @@
 //! of the card they saw, so a stale close never shuts a card that was opened after it.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 
 use crate::app::AppHandle;
@@ -220,7 +220,7 @@ pub fn paint_chip(
     content: &ChipContent,
 ) -> Result<()> {
     let pal = &theme.palette;
-    painter.fill_and_stroke_rounded_rect(rect, radius, pal.surface, pal.line)?;
+    painter.fill_and_stroke_rounded_rect(rect, radius, pal.surface(), pal.line)?;
     let style = theme.text.widget_mono_stat;
     let centered = TextOptions {
         align: TextAlign::Center,
@@ -429,27 +429,35 @@ type PopupRects = std::sync::Arc<Mutex<(RECT, RECT)>>;
 
 struct Watch {
     rects: PopupRects,
-    generation: u64,
+    active: std::sync::Arc<AtomicBool>,
     close: fn(),
+    escape_only: bool,
 }
 
 /// Outside-click and Escape handling shared by the bar's non-activating popovers.
 pub(crate) struct DismissHooks {
     thread: u32,
     rects: PopupRects,
+    active: std::sync::Arc<AtomicBool>,
 }
-
-static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 impl DismissHooks {
     pub(crate) fn new(card: RECT, anchor: RECT, close: fn()) -> Self {
+        Self::install(card, anchor, close, false)
+    }
+
+    pub(crate) fn escape_only(close: fn()) -> Self {
+        Self::install(RECT::default(), RECT::default(), close, true)
+    }
+
+    fn install(card: RECT, anchor: RECT, close: fn(), escape_only: bool) -> Self {
         let rects = std::sync::Arc::new(Mutex::new((card, anchor)));
-        let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-        let thread = spawn_hook_thread(Watch { rects: rects.clone(), generation, close });
+        let active = std::sync::Arc::new(AtomicBool::new(true));
+        let thread = spawn_hook_thread(Watch { rects: rects.clone(), active: active.clone(), close, escape_only });
         if thread == 0 {
             logger::warn("bar: popover input hooks unavailable");
         }
-        Self { thread, rects }
+        Self { thread, rects, active }
     }
 
     pub(crate) fn set_card_rect(&self, card: RECT) {
@@ -483,6 +491,7 @@ pub(crate) fn test_popover(
         .expect("create test popover");
     let dismiss = DismissHooks {
         thread: 0,
+        active: std::sync::Arc::new(AtomicBool::new(true)),
         rects: std::sync::Arc::new(Mutex::new((card, anchor))),
     };
     (window, dismiss)
@@ -500,7 +509,7 @@ pub(crate) fn click_test_popover(hwnd: windows::Win32::Foundation::HWND, x: i32,
 
 impl Drop for DismissHooks {
     fn drop(&mut self) {
-        GENERATION.fetch_add(1, Ordering::SeqCst);
+        self.active.store(false, Ordering::SeqCst);
         if self.thread != 0 {
             let _ = unsafe { PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
         }
@@ -565,6 +574,7 @@ pub fn toggle(chip: RailChip, anchor: ChipAnchor, theme: Theme) {
             return;
         }
     };
+    crate::overlay::refresh_z_order(window.hwnd());
     let dismiss = DismissHooks::new(rect, anchor.chip_rect, close);
     OPEN.with(|o| *o.borrow_mut() = Some(Open { chip, anchor, window, dismiss, motion }));
 }
@@ -581,9 +591,10 @@ pub fn open_chip() -> Option<RailChip> {
 }
 
 fn post_close(watch: &Watch) {
-    let Watch { generation, close, .. } = *watch;
+    let active = watch.active.clone();
+    let close = watch.close;
     let _ = AppHandle.run_on_main_thread(move || {
-        if GENERATION.load(Ordering::SeqCst) == generation {
+        if active.load(Ordering::SeqCst) {
             close();
         }
     });
@@ -664,7 +675,7 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
             DISMISS_WATCH.with(|slot| {
                 if let Some(watch) = slot.borrow().as_ref() {
                     let (card, anchor) = *watch.rects.lock().unwrap_or_else(|p| p.into_inner());
-                    if press_dismisses(info.pt, card, anchor) {
+                    if !watch.escape_only && press_dismisses(info.pt, card, anchor) {
                         post_close(watch);
                     }
                 }
@@ -680,11 +691,14 @@ unsafe extern "system" fn key_hook_proc(code: i32, wparam: WPARAM, lparam: LPARA
             if info.vkCode == VK_ESCAPE.0 as u32 {
                 let handled = DISMISS_WATCH.with(|slot| {
                     slot.borrow().as_ref().is_some_and(|watch| {
-                        if GENERATION.load(Ordering::SeqCst) != watch.generation {
+                        if !watch.active.load(Ordering::SeqCst) {
                             return false;
                         }
                         post_close(watch);
-                        true
+                        if !watch.escape_only {
+                            let _ = AppHandle.run_on_main_thread(crate::overlay::dismiss);
+                        }
+                        !watch.escape_only
                     })
                 });
                 if handled {

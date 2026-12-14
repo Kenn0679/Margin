@@ -10,10 +10,9 @@
 //!   (500 Unicode scalar values).
 
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
@@ -186,21 +185,6 @@ pub(crate) fn format_io_error_safe(err: &std::io::Error) -> String {
     }
 }
 
-static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn next_temp_path(target: &Path) -> PathBuf {
-    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-    let pid = std::process::id();
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("notes.json");
-    let tmp_name = format!("{file_name}.tmp.{pid}.{seq}");
-    match target.parent() {
-        Some(parent) => parent.join(tmp_name),
-        None => PathBuf::from(tmp_name),
-    }
-}
 
 fn write_notes_atomic(path: &Path, items: &[NoteItem]) -> Result<(), String> {
     let payload = NotesFile {
@@ -209,56 +193,9 @@ fn write_notes_atomic(path: &Path, items: &[NoteItem]) -> Result<(), String> {
     };
     let bytes = serde_json::to_vec_pretty(&payload)
         .map_err(|e| format!("serialize failed ({:?})", e.classify()))?;
-    write_bytes_atomic(path, &bytes)
+    crate::kept::write_bytes_atomic(path, &bytes)
 }
 
-/// Writes `bytes` to a fresh temp file beside `path`, syncs it and renames it over `path`.
-/// Errors never contain file contents. Also used by the launcher history.
-pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create_dir_all failed ({})", format_io_error_safe(&e)))?;
-        }
-    }
-
-    let tmp_path = next_temp_path(path);
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("temp write failed ({})", format_io_error_safe(&e)));
-    }
-
-    let mut last_rename_err = None;
-    for attempt in 0..4 {
-        match fs::rename(&tmp_path, path) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                let retryable = e.kind() == ErrorKind::PermissionDenied
-                    || matches!(e.raw_os_error(), Some(5 | 32 | 33));
-                last_rename_err = Some(e);
-                if retryable && attempt < 3 {
-                    thread::sleep(Duration::from_millis(12));
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-
-    let _ = fs::remove_file(&tmp_path);
-    let err = last_rename_err.unwrap_or_else(|| std::io::Error::other("rename failed"));
-    Err(format!("atomic replace failed ({})", format_io_error_safe(&err)))
-}
 
 fn compute_next_id(items: &[NoteItem]) -> u64 {
     items
@@ -269,6 +206,7 @@ fn compute_next_id(items: &[NoteItem]) -> u64 {
         .saturating_add(1)
         .max(1)
 }
+
 
 #[derive(Debug)]
 pub struct NotesStore {
@@ -573,6 +511,7 @@ pub fn remove_item(id: String) -> Result<NotesPayload, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     struct TempNotesDir {
         dir: PathBuf,

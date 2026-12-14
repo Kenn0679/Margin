@@ -65,6 +65,8 @@ Settings, launcher, dock, D3D11 wallpaper). See `NATIVE_UI_HANDOVER_REPORT.md`.
 | Frozen spec says | Milestone that changes it |
 |---|---|
 | Island hover is 360x132, display-only progress, "no seeking" | N12 (tabbed panel), N13 (seek bar) |
+| Dock shortcut has separate windowed/fullscreen behavior and only reveals an existing Topbar on its display | N12 (one summon hold for Dock, Topbar, and Island on the active monitor) |
+| Launcher opens a standalone window | N12 (shared Island shell and Search routing boundary), N13 (Island Search with native EDIT replaces the window) |
 | Launcher: "No web search, suggestions or other content. No motion." | N13 (calculator, Settings pages, recents, web fallback) |
 | Island size ease 220ms | N12 (spring easing, reduced-motion respected) |
 | Dock "at most 32 slots", no power control | N17 |
@@ -90,29 +92,60 @@ Settings, launcher, dock, D3D11 wallpaper). See `NATIVE_UI_HANDOVER_REPORT.md`.
 - Per-tab enable switches in Settings and `config.toml` (`[island] tabs = [...]`, new keys are
   listed in the spec in the same commit).
 
+### Locked overlay and search decisions (N12–N13)
+
+- **One global summon hotkey.** Default `Alt+B`. `[dock] hotkey` and
+  `[overlay] summon_hotkey` configure the same action and share one registration. Shortcuts &
+  Location has exactly three shortcut pills: **Show Dock & Topbar** (`Alt+B`), **Search**
+  (`Alt+Space`), and **Edit widgets** (`Alt+E`).
+- **One summon hold.** Resolve the target from the foreground app's monitor, then the cursor's
+  monitor, then the primary. Shell/desktop focus uses the cursor fallback. Summon the Dock and
+  Topbar (+ Island) together on that monitor. Per-monitor fullscreen detection never blocks
+  the shortcut. The hold bypasses fullscreen hiding for the summoned surfaces and raises them
+  and any popover opened from them to `HWND_TOPMOST` with `SWP_NOACTIVATE` over maximized and
+  borderless-fullscreen windows. Keep per-monitor coverage tracking and the regular AppBar
+  work-area reservation active.
+- **Dismiss together.** A second press, Esc, launching or switching apps, or pointer entry
+  followed by exit when no popover or input is active ends the hold. Demote the summoned surfaces
+  together, including any associated popovers, restore normal placement and Z-order, and resume
+  per-monitor fullscreen hiding.
+- **One Search destination.** N12 establishes the Island shell and its tab lifecycle. In N13,
+  route `Alt+Space` and the Topbar/Dock search icons directly to Island **Search** on the active
+  monitor, with a fullscreen visibility override, `HWND_TOPMOST`, and focus on its native Win32
+  `EDIT` host for Vietnamese UniKey IME. Keep `launcher.rs` as the shared pure-Rust search,
+  index, calculator, and history backend. Retire the standalone window in `launcher_panel.rs`
+  when Island Search lands in N13.
+- **Island hold-open contract.** A tab-header click, focus on any Island native Win32 `EDIT`
+  host, or a drag onto File Shelf sets `holds_open = true` until Esc or an outside click dismisses
+  the Island. N12 establishes the contract. Search EDIT and File Shelf connect to it when their
+  tabs land in N13 and N14, respectively.
+
 ---
 
 ## Milestone N12 (P0): Island Panel shell and motion polish
 
 Goal: the Island's hover state becomes a tabbed panel that later milestones fill.
 
-- [ ] Read spec, handover report, `island.rs`, `ui/window.rs`, `ui/launcher_panel.rs`, `notes_card.rs`.
-- [ ] `Panel` trait, `PanelId`, and a tab strip (11px tracked uppercase labels, Ink Red active underline, 28px targets).
-- [ ] Island hover grows into the panel downward from the same 5px line; the current media
+- [x] Read spec, handover report, `island.rs`, `ui/window.rs`, `ui/launcher_panel.rs`, `notes_card.rs`.
+- [x] `Panel` trait, `PanelId`, and a tab strip (11px tracked uppercase labels, Ink Red active underline, 28px targets).
+- [x] Island hover grows into the panel downward from the same 5px line; the current media
       controls become the first tab (Music), unchanged in look until N13.
-- [ ] `HitRegion` registry shared by all panels.
-- [ ] Atomic JSON store with corrupt-file quarantine (`*.bad`), tests for torn write and corrupt file.
-- [ ] Per-tab enable/disable toggles in Settings (applies immediately through `config.toml`).
-- [ ] Panel lifecycle test: a closed tab owns no thread, timer, hook or handle.
-- [ ] Denser-tint fallback: when Windows "Transparency effects" is off
+- [x] `HitRegion` registry shared by all panels.
+- [x] Unified summon hold and active-monitor placement for Dock, Topbar (+ Island), and their
+      popovers, with one configurable hotkey and coordinated dismissal.
+- [x] Island hold-open lifecycle for tab clicks, with hooks for native input and File Shelf drag.
+- [x] Atomic JSON store with corrupt-file quarantine (`*.bad`), tests for torn write and corrupt file.
+- [x] Per-tab enable/disable toggles in Settings (applies immediately through `config.toml`).
+- [x] Panel lifecycle test: a closed tab owns no thread, timer, hook or handle.
+- [x] Denser-tint fallback: when Windows "Transparency effects" is off
       (`HKCU\...\Themes\Personalize\EnableTransparency` = 0) raise Glass alpha to a legible floor
       (at least 0.92 Dark / 0.94 Light) on all Glass surfaces. Re-read on settings change.
-- [ ] Spring easing for Island and panel size changes (replaces the 220ms ease), snapping instantly
+- [x] Spring easing for Island and panel size changes (replaces the 220ms ease), snapping instantly
       under Windows reduced motion ("show animations" off). No per-frame work while idle.
-- [ ] `THIRD_PARTY_NOTICES.md` with the PixelPerch MIT notice.
-- [ ] Spec: tabbed Island panel layout, tab strip, spring motion, transparency fallback, new
-      config keys. Refresh `DESIGN.md`.
-- [ ] Milestone checkpoint (rule 5) and commit.
+- [x] `THIRD_PARTY_NOTICES.md` with the PixelPerch MIT notice.
+- [x] Spec: tabbed Island layout and hold-open behavior, spring motion, transparency fallback,
+      unified summon, three shortcut labels, and config keys. Refresh `DESIGN.md`.
+- [x] Milestone checkpoint (rule 5) and commit.
 
 ## Milestone N13 (P1): reuse tabs and full game search
 
@@ -121,6 +154,9 @@ Goal: the Island's hover state becomes a tabbed panel that later milestones fill
       or no match shows the track info only, never an error banner; short timeout, one request per
       track, results cached in memory.
 - [ ] **Search tab:** reuse the launcher index and fuzzy ranking.
+  - [ ] Route all launcher entry points to Island Search, including the tray action. Override
+        fullscreen hiding on the active monitor and focus the native field. Retire the
+        standalone `launcher_panel.rs` window in the same milestone.
   - [ ] Index Internet Shortcut (`.url`) game protocols (`uplay:`, `steam:`,
         `com.epicgames.launcher:` and the existing fixed allowlist) from Start Menu and Desktop.
   - [ ] Desktop folders (user and public) and `shell:AppsFolder` entries that are **not** `!`
@@ -168,8 +204,9 @@ Goal: the Island's hover state becomes a tabbed panel that later milestones fill
 - [ ] **Quick Controls tab:** reuse `audio_devices.rs` for volume and devices. Add brightness
       (DDC/CI through `dxva2` for external monitors, WMI `WmiMonitorBrightness` for internal),
       Wi-Fi (`wlanapi`), Bluetooth and Airplane/radios (radio management), Night Light. Tiles that
-      the PC lacks are greyed and sorted last. Night Light has no public API: use the documented
-      fallback if the CloudStore blob is not usable, and say so in the report.
+      the PC lacks are greyed and sorted last. Night Light must use a safe documented gamma-ramp
+      fallback or disable the tile if unsupported. Never write undocumented CloudStore binary
+      blobs. Record which behavior is available in the handover report.
 - [ ] **Island OSD popups:** one Ink overlay in the Island for volume, brightness, mic mute, Caps
       Lock and Bluetooth connect/disconnect; shows briefly, no polling when idle (event-driven:
       Core Audio callbacks, keyboard state on key events). Never shown over a fullscreen game
@@ -185,7 +222,9 @@ Goal: the Island's hover state becomes a tabbed panel that later milestones fill
       dependency without asking.
 - [ ] **Explorer Space-to-Preview:** a low-level hook or UI Automation on Explorer's selection only
       while enabled, `Space` opens a lightweight Win32/D2D preview popup (images, text, PDF/video
-      shown as an icon plus metadata); Space or Esc closes; arrows move to the next file.
+      shown as an icon plus metadata). Require focus on Explorer's file list (`DirectUIHWND` /
+      `SysListView32`). Leave Space untouched in rename/search `Edit` controls and when file-list
+      focus cannot be verified. Space or Esc closes the preview. Arrows move to the next file.
 - [ ] Spec: Quick Controls, OSD, Task Manager, Screen Time, Tools, Preview. Refresh `DESIGN.md`.
 - [ ] Milestone checkpoint and commit.
 
@@ -212,8 +251,8 @@ Goal: the Island's hover state becomes a tabbed panel that later milestones fill
       exposes it; no notification-listener API, rule 4).
 - [ ] **Drag-to-reorder** pinned icons (writes `[dock] pinned`).
 - [ ] **Drop a file onto an app icon** to launch the app with that file.
-- [ ] **`Win+1..9`** shortcuts for the first nine Dock slots (only while the Dock is enabled,
-      registered/unregistered with it).
+- [ ] Configurable **`Alt+1..9`** defaults for the first nine Dock slots. Register only while
+      the Dock is enabled and release on disable. Windows Shell reserves `MOD_WIN` + digits.
 - [ ] **All-edge and all-monitor Dock placement** (bottom, top, left, right; one monitor or all).
 - [ ] **`margin-guard` hardening:** restore the Windows taskbar on every exit path including both
       processes being killed (startup self-heal from the state file), with tests.
@@ -234,7 +273,7 @@ Goal: the Island's hover state becomes a tabbed panel that later milestones fill
 
 | Milestone | Scope | State |
 |---|---|---|
-| N12 | Island Panel shell, motion polish | [ ] |
+| N12 | Island Panel shell, motion polish, unified Dock and Topbar summon | [x] |
 | N13 | Music, Search, Widgets, Notes and Todo | [ ] |
 | N14 | Calendar, Clipboard, File Shelf | [ ] |
 | N15 | Quick Controls, OSD, Task Manager, Screen Time, Tools, Preview | [ ] |

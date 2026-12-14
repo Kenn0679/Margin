@@ -255,3 +255,5 @@ mod tests {
         assert!((s125.crisp_stroke_width(1.0) * 1.25 - 1.0).abs() < 1e-4);
     }
 }
+
+pub mod panel;

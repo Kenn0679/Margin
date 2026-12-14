@@ -69,7 +69,7 @@ batteries = true
 hotkey = "Alt+Space"
 
 [dock]
-hotkey = "Alt+B"           # summon or hide the Dock (e.g. "Alt+Grave")
+hotkey = "Alt+B"           # legacy alias for Show Dock & Topbar (e.g. "Alt+Grave")
 enabled = true            # floating App Dock at the bottom of a monitor
 # Hide the Windows taskbar while Margin runs (shown again when Margin quits or the dock is off).
 hide_windows_taskbar = true
@@ -282,6 +282,24 @@ impl Default for DockConfig {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct OverlayConfig {
+    pub summon_hotkey: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IslandConfig {
+    pub tabs: Vec<crate::ui::panel::PanelId>,
+}
+
+impl Default for IslandConfig {
+    fn default() -> Self {
+        Self { tabs: crate::ui::panel::PanelId::ALL.to_vec() }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct MarginConfig {
     pub general: GeneralConfig,
     pub appearance: AppearanceConfig,
@@ -290,8 +308,16 @@ pub struct MarginConfig {
     pub widgets: WidgetsConfig,
     pub launcher: LauncherConfig,
     pub dock: DockConfig,
+    pub overlay: OverlayConfig,
+    pub island: IslandConfig,
     pub weather: WeatherConfig,
     pub wallpaper: WallpaperConfig,
+}
+
+impl MarginConfig {
+    pub fn summon_hotkey(&self) -> &str {
+        self.overlay.summon_hotkey.as_deref().unwrap_or(&self.dock.hotkey)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1201,6 +1227,9 @@ pub fn parse_and_validate_with_warnings(
     parse_hotkey(&cfg.widgets.edit_hotkey).map_err(|e| format!("widgets.edit_hotkey: {e}"))?;
     parse_hotkey(&cfg.launcher.hotkey).map_err(|e| format!("launcher.hotkey: {e}"))?;
     parse_hotkey(&cfg.dock.hotkey).map_err(|e| format!("dock.hotkey: {e}"))?;
+    if let Some(hotkey) = &cfg.overlay.summon_hotkey {
+        parse_hotkey(hotkey).map_err(|e| format!("overlay.summon_hotkey: {e}"))?;
+    }
     if let Some(pinned) = &cfg.dock.pinned {
         if pinned.len() > MAX_DOCK_PINNED {
             return Err(format!("dock.pinned has at most {MAX_DOCK_PINNED} apps"));
@@ -1341,7 +1370,7 @@ fn load_startup_toml(state: &mut ConfigState, raw: Option<&str>) -> bool {
     match state.apply_toml(raw) {
         Ok(_) => true,
         Err(err) => {
-            if err.starts_with("dock.hotkey:") {
+            if err.starts_with("dock.hotkey:") || err.starts_with("overlay.summon_hotkey:") {
                 logger::warn(format!("Config validation failed on startup: {err}"));
             } else {
                 logger::error(format!("Config validation failed on startup: {err}"));
@@ -1540,6 +1569,20 @@ pub fn patch_widget_position_toml(
     Ok(updated)
 }
 
+fn patch_setting(raw: &str, section: &str, key: &str, value: toml_edit::Value) -> Result<String, String> {
+    let mut updated = patch_toml_value(raw, section, key, value.clone())?;
+    if (section, key) == ("overlay", "summon_hotkey") {
+        let doc = raw.parse::<toml_edit::DocumentMut>()
+            .map_err(|err| format!("TOML edit parse error: {err}"))?;
+        let has_legacy_key = doc.get("dock").and_then(|dock| dock.as_table_like())
+            .is_some_and(|dock| dock.contains_key("hotkey"));
+        if has_legacy_key {
+            updated = patch_toml_value(&updated, "dock", "hotkey", value)?;
+        }
+    }
+    Ok(updated)
+}
+
 pub fn update_config_key(
     section: &str,
     key: &str,
@@ -1560,7 +1603,7 @@ pub fn update_config_key(
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     parse_and_validate(&raw)?;
 
-    let updated = patch_toml_value(&raw, section, key, value)?;
+    let updated = patch_setting(&raw, section, key, value.into())?;
     {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         guard.clear_self_write();
@@ -1762,7 +1805,7 @@ fn reload_from_disk(dir: &Path, started_at: Instant, allow_suppress: bool) {
             Ok(raw) => match guard.apply_toml(&raw) {
                 Ok(changed) => (changed, true),
                 Err(err) => {
-                    if err.starts_with("dock.hotkey:") {
+                    if err.starts_with("dock.hotkey:") || err.starts_with("overlay.summon_hotkey:") {
                         logger::warn(format!("Config reload refused (keeping last good): {err}"));
                     } else {
                         logger::error(format!("Config reload error (keeping last good): {err}"));
@@ -1800,6 +1843,7 @@ fn reload_from_disk(dir: &Path, started_at: Instant, allow_suppress: bool) {
         crate::settings::apply_config(&payload_for_main);
         crate::launcher::apply_config(&payload_for_main.config.launcher);
         crate::ui::launcher_panel::apply_config(&payload_for_main);
+        crate::overlay::apply_config(&payload_for_main.config);
         crate::dock::apply_config(&payload_for_main);
         crate::ui::visualizer::apply_config(&payload_for_main.config);
         crate::wallpaper::apply_config(&payload_for_main.config);
@@ -3143,6 +3187,23 @@ mod tests {
         // Control chars in candidate city are rejected without leaking city text.
         let err = patch_weather_city_if_unset_toml("", "Bad\nCity").unwrap_err();
         assert!(!err.contains("Bad") && !err.contains("City"));
+    }
+
+    #[test]
+    fn summon_recording_synchronizes_only_an_existing_legacy_key() {
+        let legacy = "[dock]\nhotkey = \"Alt+J\" # Keep this comment\n";
+        assert_eq!(parse_and_validate(legacy).unwrap().summon_hotkey(), "Alt+J");
+        let updated = patch_setting(legacy, "overlay", "summon_hotkey", "Ctrl+Alt+F5".into()).unwrap();
+        let config = parse_and_validate(&updated).unwrap();
+        assert_eq!(config.summon_hotkey(), "Ctrl+Alt+F5");
+        assert_eq!(config.dock.hotkey, "Ctrl+Alt+F5");
+        assert!(updated.contains("# Keep this comment"));
+        let updated = patch_setting("[dock]\nenabled = false\n", "overlay", "summon_hotkey", "Alt+J".into()).unwrap();
+        assert_eq!(parse_and_validate(&updated).unwrap().summon_hotkey(), "Alt+J");
+        let doc = updated.parse::<toml_edit::DocumentMut>().unwrap();
+        assert!(doc["dock"].get("hotkey").is_none());
+        let updated = patch_toml_value(&updated, "island", "tabs", toml_edit::Array::new()).unwrap();
+        assert!(parse_and_validate(&updated).unwrap().island.tabs.is_empty());
     }
 
     #[test]

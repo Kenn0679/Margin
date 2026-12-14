@@ -1,5 +1,5 @@
 //! Native Direct2D + DirectWrite Island window, media/timer/date state machine, hover controls,
-//! 220ms size easing, equaliser motion, and zero-CPU idle/paused/hidden timer management.
+//! spring size easing, equaliser motion, and zero-CPU idle/paused/hidden timer management.
 //!
 //! All live `LayeredWindow` state and timers live strictly on the main UI thread (`thread_local!`),
 //! so no cross-thread mutex is ever held across Win32 calls or main-thread dispatches.
@@ -29,6 +29,7 @@ use crate::media::{MediaAction, MediaControls, MediaPayload, NativeMediaSnapshot
 use crate::pomodoro::{PomodoroPayload, PomodoroPhase, PomodoroStatus};
 use crate::ui::draw::{Icon, Painter};
 use crate::ui::fonts::{TextAlign, TextOptions, VertAlign};
+use crate::ui::panel::Panel;
 use crate::ui::surface::{shared_graphics, ImageData};
 use crate::ui::tokens::{radii, rgba, spacing, Theme, TypeStyle};
 use crate::ui::window::{
@@ -54,8 +55,8 @@ pub const ISLAND_DATE_WIDTH: f64 = 128.0;
 pub const ISLAND_COMPACT_WIDTH: f64 = 190.0;
 pub const ISLAND_MAX_RADIUS: f64 = 10.0;
 
-pub const OPEN_LOGICAL_WIDTH: f64 = 360.0;
-pub const OPEN_LOGICAL_HEIGHT: f64 = 132.0;
+pub const OPEN_LOGICAL_WIDTH: f64 = spacing::ISLAND_OPEN_W as f64;
+pub const OPEN_LOGICAL_HEIGHT: f64 = spacing::ISLAND_OPEN_H as f64;
 pub const OPEN_LOGICAL_RADIUS: f64 = 22.0;
 
 pub const PILL_WIDTH: f64 = 64.0;
@@ -70,7 +71,7 @@ pub const ISLAND_SHOW_TITLE: bool = true;
 pub const IDLE_GRACE_MS: u64 = 2_000;
 pub const CONTROL_GRACE_MS: u64 = IDLE_GRACE_MS;
 pub const CLOSE_DELAY_MS: u32 = 300;
-pub const SIZE_EASE_DURATION: Duration = Duration::from_millis(220);
+pub const SIZE_SPRING_DURATION: Duration = Duration::from_millis(320);
 
 const ISLAND_SUBCLASS_ID: usize = 3001;
 const CLOSE_DELAY_TIMER_ID: usize = 3003;
@@ -88,10 +89,11 @@ const HIT_BTN_PREV: u32 = 10;
 const HIT_BTN_PLAY_PAUSE: u32 = 11;
 const HIT_BTN_NEXT: u32 = 12;
 const HIT_AUDIO: u32 = 13;
+const HIT_MUSIC_TAB: u32 = 45;
 
 /// Invisible `alpha = 1/255` premultiplied hit-capture backing so `UpdateLayeredWindow` routes
 /// `WM_NCHITTEST` / `WM_MOUSEMOVE` in the 5px top-edge hover bridge and across Hover during its
-/// 220ms open ease without any cursor polling.
+/// spring expansion without cursor polling.
 const HIT_BACKING_COLOR: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F =
     rgba(0, 0, 0, 1.5 / 255.0);
 
@@ -113,7 +115,7 @@ pub struct PillRect {
     pub radius: f64,
 }
 
-/// Visible Hover card rect (360x132, radius 22 on all corners, opening downward from y = 5px).
+/// Visible Hover card rect (360x160, radius 22 on all corners, opening downward from y = 5px).
 pub const fn open_visible_rect() -> PillRect {
     PillRect {
         x: (ISLAND_LOGICAL_WIDTH - OPEN_LOGICAL_WIDTH) / 2.0,
@@ -242,7 +244,7 @@ pub fn point_in_pill_hover_box(pt: POINT, wr: RECT, pill: PillRect, scale: f64) 
     true
 }
 
-/// Hover-keep region while Hover is open: the 360x132 rounded Hover card (at y = 5..137) plus
+/// Hover-keep region while Hover is open: the 360x160 rounded Hover card (at y = 5..165) plus
 /// the top-edge bridge (y = 0..6) so moving from y = 0 down into Hover never closes it.
 pub fn point_in_open_hover_region(pt: POINT, wr: RECT, scale: f64) -> bool {
     point_in_rounded_rect(pt, wr, open_visible_rect(), scale)
@@ -309,7 +311,7 @@ pub struct PendingFallbackState {
 #[derive(Debug, Clone)]
 pub struct IslandControllerState {
     pub hovered: bool,
-    /// True once Hover (360x132) has been entered; remains true until `hovered` becomes false.
+    /// True once Hover (360x160) has been entered; remains true until `hovered` becomes false.
     /// Keeps Hover open at full size/hit region even if the media session drops past grace.
     pub hover_open_locked: bool,
     /// Effective media shown in the UI (preserves last active track during the idle grace period).
@@ -1043,7 +1045,7 @@ pub fn is_pomodoro_visible_in_island(payload: &PomodoroPayload) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Motion math: 220ms size ease & 4-bar equaliser waveform (pure, unit-tested)
+// Motion math: spring size ease & 4-bar equaliser waveform (pure, unit-tested)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1125,12 +1127,12 @@ impl SizeEaseState {
         self.transitioning = false;
     }
 
-    /// Sets the target pill size. Returns `true` when a 220ms transition was started.
+    /// Sets the target pill size. Returns `true` when a spring transition starts.
     pub fn set_target(
         &mut self,
         next: PillGeometry,
         animations_enabled: bool,
-        current_eased: f32,
+        current_progress: f32,
     ) -> bool {
         if !self.initialized || !animations_enabled {
             self.snap(next);
@@ -1140,7 +1142,7 @@ impl SizeEaseState {
             return false;
         }
         let cur = if self.transitioning {
-            self.from.lerp(self.target, current_eased)
+            self.from.lerp(self.target, spring_progress(current_progress))
         } else {
             self.target
         };
@@ -1150,11 +1152,11 @@ impl SizeEaseState {
         true
     }
 
-    pub fn current(&self, animations_enabled: bool, eased_progress: f32) -> PillGeometry {
-        if !self.transitioning || !animations_enabled || eased_progress >= 1.0 {
+    pub fn current(&self, animations_enabled: bool, progress: f32) -> PillGeometry {
+        if !self.transitioning || !animations_enabled || progress >= 1.0 {
             self.target
         } else {
-            self.from.lerp(self.target, eased_progress)
+            self.from.lerp(self.target, spring_progress(progress))
         }
     }
 
@@ -1164,6 +1166,13 @@ impl SizeEaseState {
             self.transitioning = false;
         }
     }
+}
+
+// Normalized step response of a critically damped spring. At the finite
+// settling deadline it lands exactly on the target and the animation timer stops.
+pub(crate) fn spring_progress(progress: f32) -> f32 {
+    let response = |time: f32| 1.0 - (1.0 + time) * (-time).exp();
+    response(progress.clamp(0.0, 1.0) * 8.0) / response(8.0)
 }
 
 /// Computes the four equaliser bar heights (`0.0..=1.0`) matching `src/styles.css`:
@@ -1230,7 +1239,7 @@ pub fn paint_island_scene(
     );
 
     // 1. Live window hit-capture backing (alpha=1/255 in the 5px top-edge hover bridge and
-    //    across the full open Hover region during its 220ms open ease).
+    //    across the full open Hover region during spring expansion).
     if let Some(hit_map) = hits.as_deref_mut() {
         if input.hover_backing_open {
             let open_r = open_visible_rect();
@@ -1277,10 +1286,9 @@ pub fn paint_island_scene(
     }
 
     // 2. Pill surface fill
-    painter.fill_rounded_rect(pill, g.radius, pal.surface)?;
+    painter.fill_rounded_rect(pill, g.radius, pal.surface())?;
 
-    // 3. Pill interior content (strictly clipped to animated rounded rect during 220ms ease)
-    let mut open_buttons: Option<[(u32, Rect, bool); 4]> = None;
+    // 3. Pill interior content (strictly clipped to animated rounded rect during spring motion)
     let mut draw_interior = |p: &Painter<'_>| -> Result<()> {
         match input.view.kind {
             IslandViewKind::Hidden => Ok(()),
@@ -1288,10 +1296,11 @@ pub fn paint_island_scene(
             IslandViewKind::Timer => paint_timer_content(p, theme, pill, input.pomodoro),
             IslandViewKind::Compact => paint_compact_content(p, theme, pill, input),
             IslandViewKind::Pill => paint_eq_pill_content(p, theme, pill, input),
-            IslandViewKind::Open => {
-                open_buttons = Some(paint_open_content(p, theme, pill, input)?);
-                Ok(())
-            }
+            IslandViewKind::Open => MusicPanel::default().draw(
+                p,
+                hits.as_deref_mut(),
+                MusicScene { theme, pill, input },
+            ),
         }
     };
 
@@ -1303,15 +1312,6 @@ pub fn paint_island_scene(
 
     // 4. Crisp 1px inside border over content
     painter.stroke_rounded_rect(pill, g.radius, 1.0, pal.line)?;
-
-    // 5. Register enabled Hover media buttons on top of the Hover card hit region
-    if let (Some(hit_map), Some(btns)) = (hits, open_buttons) {
-        for (id, rect, enabled) in btns {
-            if enabled {
-                hit_map.push_rounded(id, rect, radii::CONTROL_BTN, CursorKind::Hand);
-            }
-        }
-    }
 
     Ok(())
 }
@@ -1496,6 +1496,97 @@ fn paint_eq_pill_content(
     painter.draw_equaliser(eq_rect, bars, eq_color)
 }
 
+
+fn music_tab_rect(pill: Rect) -> Rect {
+    Rect::new(pill.x + 16.0, pill.y + 4.0, 68.0, 28.0)
+}
+
+#[derive(Default)]
+struct MusicPanel {
+    open: bool,
+    latched: bool,
+    watch: Option<crate::rail::DismissHooks>,
+}
+
+struct MusicScene<'a> {
+    theme: &'a Theme,
+    pill: Rect,
+    input: &'a IslandPaintInput<'a>,
+}
+
+impl Panel for MusicPanel {
+    type Scene<'a> = MusicScene<'a>;
+
+    fn open(&mut self) {
+        self.open = true;
+    }
+
+    fn close(&mut self) {
+        self.open = false;
+        self.latched = false;
+        self.watch = None;
+    }
+
+    fn draw(&self, painter: &Painter<'_>, hits: Option<&mut HitMap>, scene: MusicScene<'_>) -> Result<()> {
+        let bounds = music_tab_rect(scene.pill);
+        let pal = scene.theme.palette;
+        painter.draw_text(
+            "MUSIC",
+            bounds,
+            TypeStyle::inter(crate::ui::tokens::FontWeight::SemiBold, 11.0, 15.0),
+            pal.ink,
+            TextOptions {
+                align: TextAlign::Center,
+                valign: VertAlign::Center,
+                tracking: 1.2,
+                ..TextOptions::single_line()
+            },
+        )?;
+        painter.fill_rect(Rect::new(bounds.x, bounds.bottom() - 1.0, bounds.width, 1.0), pal.accent)?;
+        let controls = paint_open_content(painter, scene.theme, scene.pill, scene.input)?;
+        if let Some(hits) = hits {
+            let visible = |rect: Rect| rect.x >= scene.pill.x
+                && rect.right() <= scene.pill.right() && rect.bottom() <= scene.pill.bottom();
+            if visible(bounds) {
+                hits.push_rect(HIT_MUSIC_TAB, bounds, CursorKind::Hand);
+            }
+            for (id, rect, enabled) in controls {
+                if enabled && visible(rect) {
+                    hits.push_rounded(id, rect, radii::CONTROL_BTN, CursorKind::Hand);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn action(&mut self, id: u32) {
+        if self.open && id == HIT_MUSIC_TAB {
+            self.latched = true;
+        }
+    }
+
+    fn event(&mut self, event: PointerEvent) {
+        if let PointerEvent::Click { id, .. } = event {
+            self.action(id);
+        }
+    }
+
+    fn holds_open(&self) -> bool {
+        self.latched
+    }
+}
+
+pub(crate) fn dismiss_panel() {
+    ISLAND_HOST.with(|slot| {
+        if let Some(host) = slot.borrow().as_ref() {
+            let mut state = host.state.borrow_mut();
+            state.music_panel.close();
+            state.controller = reduce_hover_change(state.controller.clone(), false, monotonic_now_ms());
+        }
+    });
+    sync_island_state_on_main_thread();
+}
+
 fn paint_open_content(
     painter: &Painter<'_>,
     theme: &Theme,
@@ -1506,13 +1597,13 @@ fn paint_open_content(
     let is_idle = input.view.status == PlaybackState::Idle;
     let is_playing = input.view.status == PlaybackState::Playing;
 
-    // Anchor internal layout to the full 360x132 Hover coordinates centred on `pill` so the 220ms
+    // Anchor internal layout to the full 360x160 Hover coordinates centred on `pill` so the spring
     // ease clips cleanly into/out of Hover without squashing text or buttons.
     let card_w = OPEN_LOGICAL_WIDTH as f32;
     let card_x = pill.x + (pill.width - card_w) * 0.5;
     let inner_x = card_x + 16.0;
     let inner_w = card_w - 32.0; // 328px
-    let top_y = pill.y + 14.0;
+    let top_y = pill.y + 42.0;
 
     // 1. Header row: 46px cover art + title (13/600) & "artist · app" (12/400 muted)
     let art_sz = spacing::ISLAND_COVER_LG;
@@ -1823,6 +1914,7 @@ struct IslandRuntimeState {
     short_date: String,
     controller: IslandControllerState,
     pomodoro: PomodoroPayload,
+    music_panel: MusicPanel,
     size_ease: SizeEaseState,
     window_rect: RECT,
     dpi: u32,
@@ -1855,6 +1947,7 @@ impl IslandRuntimeState {
             short_date,
             controller: create_initial_island_state(now_ms),
             pomodoro: crate::pomodoro::current_payload(),
+            music_panel: MusicPanel::default(),
             size_ease: SizeEaseState::new(initial_geom),
             window_rect: RECT::default(),
             dpi: 96,
@@ -1870,7 +1963,7 @@ impl IslandRuntimeState {
 
     fn current_view(&self, now_ms: u64) -> IslandViewState {
         let timer_in_island = is_pomodoro_visible_in_island(&self.pomodoro);
-        let primary_bar_on_top = self.primary_edge == BarEdge::Top;
+        let primary_bar_on_top = self.primary_edge == BarEdge::Top || crate::overlay::target().is_some();
         select_island_view(
             &self.controller,
             now_ms,
@@ -1915,7 +2008,7 @@ impl IslandRuntimeState {
     }
 
     fn arm_close_timer(&mut self, hwnd: HWND) {
-        if !self.close_timer_armed
+        if !self.music_panel.holds_open() && !self.close_timer_armed
             && unsafe { SetTimer(hwnd, CLOSE_DELAY_TIMER_ID, CLOSE_DELAY_MS, None) } != 0
         {
             self.close_timer_armed = true;
@@ -1933,6 +2026,7 @@ impl IslandRuntimeState {
 
     fn kill_all_timers(&mut self, hwnd: HWND) {
         self.kill_close_timer(hwnd);
+        self.music_panel.close();
         if self.grace_timer_armed {
             unsafe {
                 let _ = KillTimer(hwnd, GRACE_TIMER_ID);
@@ -2086,7 +2180,7 @@ impl WindowHandler for IslandWindowHandler {
 
         let view = st.current_view(now_ms);
         let target_geom = PillGeometry::for_view(view.kind, st.config.bar.height as f64);
-        let eased_size_prog = ctx.animations.eased_progress(SIZE_ANIM_ID, now_inst);
+        let eased_size_prog = ctx.animations.progress(SIZE_ANIM_ID, now_inst);
         let pill_geom = if view.kind == IslandViewKind::Hidden {
             target_geom
         } else {
@@ -2139,21 +2233,27 @@ impl WindowHandler for IslandWindowHandler {
                     return;
                 }
 
+                if !st.config.island.tabs.contains(&crate::ui::panel::PanelId::Music) {
+                    return;
+                }
                 let prev_view = st.current_view(now_ms);
                 let next_ctrl = reduce_hover_change(st.controller.clone(), true, now_ms);
                 st.controller = next_ctrl;
                 let next_view = st.current_view(now_ms);
 
                 if next_view.kind != prev_view.kind {
+                    if next_view.kind == IslandViewKind::Open {
+                        st.music_panel.open();
+                    }
                     let target =
                         PillGeometry::for_view(next_view.kind, st.config.bar.height as f64);
-                    let cur_eased = ctx.animations.eased_progress(SIZE_ANIM_ID, now_inst);
+                    let cur_eased = ctx.animations.progress(SIZE_ANIM_ID, now_inst);
                     if st
                         .size_ease
                         .set_target(target, ctx.animations.animations_enabled(), cur_eased)
                     {
                         ctx.animations
-                            .start_transition(SIZE_ANIM_ID, SIZE_EASE_DURATION, now_inst);
+                            .start_transition(SIZE_ANIM_ID, SIZE_SPRING_DURATION, now_inst);
                     }
                     self.sync_animations_in_ctx(&mut st, ctx, now_ms, now_inst);
                     ctx.request_redraw();
@@ -2173,9 +2273,25 @@ impl WindowHandler for IslandWindowHandler {
                     ctx.request_redraw();
                 }
             }
+            PointerEvent::Click { id: HIT_MUSIC_TAB, .. } => {
+                let mut st = self.state.borrow_mut();
+                st.kill_close_timer(ctx.hwnd);
+                st.music_panel.open();
+                st.music_panel.event(event);
+                if let Some(rect) = get_window_rect(ctx.hwnd).filter(|_| st.music_panel.watch.is_none()) {
+                    let card = open_visible_rect();
+                    let card = RECT {
+                        left: rect.left + ctx.dpi.dip_to_px(card.x as f32),
+                        top: rect.top,
+                        right: rect.left + ctx.dpi.dip_to_px((card.x + card.width) as f32),
+                        bottom: rect.top + ctx.dpi.dip_to_px((card.y + card.height) as f32),
+                    };
+                    st.music_panel.watch = Some(crate::rail::DismissHooks::new(card, card, dismiss_panel));
+                }
+            }
             PointerEvent::Click { id: HIT_AUDIO, .. } => {
                 let st = self.state.borrow();
-                let Some(mon) = monitor::resolve_primary_monitor(ctx.hwnd) else { return };
+                let Some(mon) = monitor::monitor_for_window(ctx.hwnd) else { return };
                 let Some(bounds) = get_window_rect(ctx.hwnd) else { return };
                 let card = open_visible_rect();
                 let anchor = crate::rail::ChipAnchor {
@@ -2261,7 +2377,7 @@ impl WindowHandler for IslandWindowHandler {
                     let mut st = self.state.borrow_mut();
                     st.kill_close_timer(ctx.hwnd);
                     if !crate::audio_popup::is_open(crate::audio_popup::Source::Island)
-                        && st.hovered_region.is_none() && (st.controller.hovered || st.controller.hover_open_locked) {
+                        && !st.music_panel.holds_open() && st.hovered_region.is_none() && (st.controller.hovered || st.controller.hover_open_locked) {
                         st.controller = reduce_hover_change(st.controller.clone(), false, now_ms);
                         true
                     } else {
@@ -2343,7 +2459,8 @@ impl WindowHandler for IslandWindowHandler {
 fn sync_island_state_on_main_thread() {
     let now_ms = monotonic_now_ms();
     let now_inst = Instant::now();
-    let fullscreen = appbar::primary_is_fullscreen();
+    let summoned = crate::overlay::target().is_some();
+    let fullscreen = !summoned && appbar::primary_is_fullscreen();
 
     let (
         hwnd,
@@ -2374,7 +2491,7 @@ fn sync_island_state_on_main_thread() {
         };
         let hwnd = host.window.hwnd();
         let anim_enabled = host.window.is_animations_enabled();
-        let cur_size_eased = host.window.eased_progress(SIZE_ANIM_ID, now_inst);
+        let cur_size_eased = host.window.progress(SIZE_ANIM_ID, now_inst);
 
         let mut st = host.state.borrow_mut();
         st.controller = advance_island_timers(st.controller.clone(), now_ms);
@@ -2393,8 +2510,13 @@ fn sync_island_state_on_main_thread() {
         }
 
         let view = st.current_view(now_ms);
+        if view.kind == IslandViewKind::Open {
+            st.music_panel.open();
+        } else {
+            st.music_panel.close();
+        }
         let content_visible = view.kind != IslandViewKind::Hidden;
-        let want_visible = should_island_be_visible(st.suspended, fullscreen, content_visible);
+        let want_visible = should_island_be_visible(st.suspended && !summoned, fullscreen, content_visible);
         let was_visible = st.visible;
         st.visible = want_visible;
         let bar_height = st.config.bar.height as f64;
@@ -2491,7 +2613,7 @@ fn sync_island_state_on_main_thread() {
             host.window.stop_transition(SIZE_ANIM_ID);
         } else if start_size_anim {
             host.window
-                .start_transition(SIZE_ANIM_ID, SIZE_EASE_DURATION, now_inst);
+                .start_transition(SIZE_ANIM_ID, SIZE_SPRING_DURATION, now_inst);
         }
         host.window.set_loop(EQ_ANIM_ID, want_eq_loop, now_inst);
         host.window
@@ -2693,13 +2815,15 @@ fn reposition_inner(force: bool) {
     }
     let hwnd = HWND(raw as *mut c_void);
 
-    let Some(mon) = monitor::resolve_primary_monitor(hwnd) else {
+    let Some(mon) = crate::overlay::target().and_then(|name| monitor::resolve_monitor_by_name(&name, hwnd))
+        .or_else(|| monitor::resolve_primary_monitor(hwnd)) else {
         logger::warn("island::reposition: primary monitor unavailable");
         return;
     };
 
     let now_ms = monotonic_now_ms();
-    let fullscreen = appbar::primary_is_fullscreen();
+    let summoned = crate::overlay::target().is_some();
+    let fullscreen = !summoned && appbar::primary_is_fullscreen();
 
     let (prev_rect, prev_dpi, prev_visible, want_visible) = ISLAND_HOST.with(|slot| {
         let borrow = slot.borrow();
@@ -2711,7 +2835,7 @@ fn reposition_inner(force: bool) {
         st.controller = advance_island_timers(st.controller.clone(), now_ms);
         let view = st.current_view(now_ms);
         let content_visible = view.kind != IslandViewKind::Hidden;
-        let want = should_island_be_visible(st.suspended, fullscreen, content_visible);
+        let want = should_island_be_visible(st.suspended && !summoned, fullscreen, content_visible);
         st.visible = want;
         (st.window_rect, st.dpi, was_vis, want)
     });
@@ -2816,6 +2940,17 @@ fn reposition_inner(force: bool) {
     ));
 }
 
+pub(crate) fn summon_changed() {
+    reposition_inner(true);
+    sync_island_state_on_main_thread();
+    crate::overlay::refresh_z_order(crate::overlay::window(hwnd()));
+}
+
+pub(crate) fn panel_latched() -> bool {
+    ISLAND_HOST.with(|slot| slot.borrow().as_ref()
+        .is_some_and(|host| host.state.borrow().music_panel.holds_open()))
+}
+
 /// Suspends (hides and stops all animations/timers) while a fullscreen app covers the primary
 /// monitor; restores cleanly on exit. Called on the main UI thread by `appbar.rs`.
 pub fn set_suspended(suspend: bool) {
@@ -2848,6 +2983,10 @@ pub fn apply_config(payload: &ConfigPayload) {
         let diff = st.theme != theme
             || st.config != payload.config
             || st.primary_edge != payload.primary_edge;
+        if !payload.config.island.tabs.contains(&crate::ui::panel::PanelId::Music) {
+            st.music_panel.close();
+            st.controller = reduce_hover_change(st.controller.clone(), false, monotonic_now_ms());
+        }
         st.config = payload.config.clone();
         st.primary_edge = payload.primary_edge;
         st.theme = theme;
@@ -3158,18 +3297,18 @@ mod tests {
         assert!(!point_in_rounded_rect(POINT { x: 960, y: 0 }, wr, open, 1.0));
         assert!(!point_in_rounded_rect(POINT { x: 960, y: 4 }, wr, open, 1.0));
         assert!(point_in_rounded_rect(POINT { x: 960, y: 5 }, wr, open, 1.0));
-        assert!(point_in_rounded_rect(POINT { x: 960, y: 136 }, wr, open, 1.0));
-        assert!(!point_in_rounded_rect(POINT { x: 960, y: 137 }, wr, open, 1.0));
+        assert!(point_in_rounded_rect(POINT { x: 960, y: 164 }, wr, open, 1.0));
+        assert!(!point_in_rounded_rect(POINT { x: 960, y: 165 }, wr, open, 1.0));
         assert!(!point_in_rounded_rect(POINT { x: 781, y: 6 }, wr, open, 1.0));
         assert!(!point_in_rounded_rect(POINT { x: 1138, y: 6 }, wr, open, 1.0));
-        assert!(!point_in_rounded_rect(POINT { x: 781, y: 135 }, wr, open, 1.0));
-        assert!(!point_in_rounded_rect(POINT { x: 1138, y: 135 }, wr, open, 1.0));
+        assert!(!point_in_rounded_rect(POINT { x: 781, y: 163 }, wr, open, 1.0));
+        assert!(!point_in_rounded_rect(POINT { x: 1138, y: 163 }, wr, open, 1.0));
 
         assert!(point_in_open_hover_region(POINT { x: 960, y: 0 }, wr, 1.0));
         assert!(point_in_open_hover_region(POINT { x: 865, y: 0 }, wr, 1.0));
         assert!(point_in_open_hover_region(POINT { x: 1054, y: 4 }, wr, 1.0));
         assert!(!point_in_open_hover_region(POINT { x: 781, y: 2 }, wr, 1.0));
-        assert!(!point_in_open_hover_region(POINT { x: 1138, y: 135 }, wr, 1.0));
+        assert!(!point_in_open_hover_region(POINT { x: 1138, y: 163 }, wr, 1.0));
 
         let compact = compact_hit_rect(38.0);
         assert!(point_in_pill_hover_box(POINT { x: 865, y: 0 }, wr, compact, 1.0));
@@ -3695,7 +3834,7 @@ mod tests {
             assert!(!should_animate_island_equaliser(kind, PlaybackState::Paused, true));
         }
 
-        // Size ease transitions over 220ms when animations on, snaps immediately when off.
+        // The spring settles with animations on and snaps immediately when they are off.
         let compact = PillGeometry::for_view(IslandViewKind::Compact, 38.0);
         let open = PillGeometry::for_view(IslandViewKind::Open, 38.0);
         let mut ease = SizeEaseState::new(compact);
@@ -3703,9 +3842,10 @@ mod tests {
         assert!(ease.set_target(open, true, 0.0));
         assert!(ease.is_transitioning());
         let mid = ease.current(true, 0.5);
-        assert!((mid.width - 275.0).abs() < 0.1);
-        assert!((mid.height - 80.0).abs() < 0.1);
-        assert!((mid.radius - 16.0).abs() < 0.1);
+        assert!(mid.width > 275.0 && mid.width < open.width);
+        assert!(ease.set_target(compact, true, 0.5));
+        assert_eq!(ease.current(true, 0.0), mid);
+        assert!(ease.set_target(open, true, 0.0));
         ease.finish_if_done(true, 1.0);
         assert!(!ease.is_transitioning());
         assert_eq!(ease.current(true, 1.0), open);
@@ -3849,18 +3989,32 @@ mod tests {
                 .map(|r| r.id),
             Some(HIT_HOVER_CARD)
         );
-        // Play/Pause button (centre x=240, y=109) is enabled -> HIT_BTN_PLAY_PAUSE with Hand cursor.
+        // Play/Pause button (centre x=240, y=137) is enabled -> HIT_BTN_PLAY_PAUSE with Hand cursor.
         let pp = open_hits
-            .hit_test_dip(Point::new(240.0, 109.0), DpiScale::STANDARD)
+            .hit_test_dip(Point::new(240.0, 137.0), DpiScale::STANDARD)
             .expect("play/pause hit");
         assert_eq!(pp.id, HIT_BTN_PLAY_PAUSE);
         assert_eq!(pp.cursor, CursorKind::Hand);
-        // Previous button (x=188, y=109) is disabled -> falls through to HIT_HOVER_CARD (Arrow).
+        // Previous button (x=188, y=137) is disabled -> falls through to HIT_HOVER_CARD (Arrow).
         let prev = open_hits
-            .hit_test_dip(Point::new(188.0, 109.0), DpiScale::STANDARD)
+            .hit_test_dip(Point::new(188.0, 137.0), DpiScale::STANDARD)
             .expect("disabled prev stays inside hover card");
         assert_eq!(prev.id, HIT_HOVER_CARD);
         assert_eq!(prev.cursor, CursorKind::Arrow);
+    }
+
+    #[test]
+    fn closing_music_releases_the_hold_and_dismiss_watch() {
+        let mut music = MusicPanel::default();
+        music.action(HIT_MUSIC_TAB);
+        assert!(!music.holds_open());
+        music.open();
+        music.action(HIT_MUSIC_TAB);
+        assert!(music.holds_open());
+        music.close();
+        assert!(!music.open);
+        assert!(!music.holds_open());
+        assert!(music.watch.is_none());
     }
 
     #[test]
@@ -3884,7 +4038,7 @@ mod tests {
         let open_rect = compute_hit_rect_for_view(IslandViewKind::Open, 480.0, 38.0);
         assert_eq!(open_rect.x, 60.0);
         assert_eq!(open_rect.width, 360.0);
-        assert_eq!(open_rect.height, 132.0);
+        assert_eq!(open_rect.height, OPEN_LOGICAL_HEIGHT);
         assert_eq!(open_rect.radius, 22.0);
         assert!(open_rect.expands_to_open);
         assert!(open_rect.is_open);

@@ -13,11 +13,13 @@ mod dock;
 mod edit_mode;
 mod guard;
 mod island;
+mod kept;
 mod launcher;
 mod logger;
 mod media;
 mod monitor;
 mod notes;
+mod overlay;
 mod pomodoro;
 mod rail;
 mod settings;
@@ -70,6 +72,7 @@ fn main() {
     notes::init(app);
     weather::init(app, &initial_cfg, config_loaded);
 
+    ui::tokens::refresh_transparency();
     let initial_payload = config::current_payload();
     let island_hwnd = island::init(app, &initial_payload);
 
@@ -83,6 +86,7 @@ fn main() {
     settings::init(app);
     launcher::init(app, &initial_cfg.launcher);
     dock::init(&initial_cfg.dock);
+    overlay::apply_config(&initial_cfg);
     ui::visualizer::apply_config(&initial_cfg);
     wallpaper::init(dispatcher, &initial_cfg);
     // A broken config must not remove the user's autostart entry.
@@ -104,6 +108,8 @@ fn main() {
 fn on_exit() {
     dock::restore_windows_taskbar();
     logger::info("App exiting; removing AppBars");
+    overlay::dismiss();
+    overlay::suspend_hotkey(true);
     // Cards go back to the bottom band before anything else is torn down.
     edit_mode::set(false);
     audio_popup::close();

@@ -145,7 +145,6 @@ pub fn set(on: bool) {
     logger::info(format!("edit_mode: {}", if on { "on" } else { "off" }));
     let target = if on { target_monitor() } else { None };
     if on {
-        crate::dock::yield_escape();
         if let Some(mon) = target.as_ref() {
             crate::widgets::gather_cards_on_main_thread(mon);
         }
@@ -381,7 +380,7 @@ impl WindowHandler for DoneHandler {
 
 /// The monitor to edit on: the focused window's (Margin's own bar, menu or Settings count, as the
 /// user acted there), else the cursor's when the desktop or nothing has focus, else the primary.
-fn target_monitor() -> Option<monitor::MonitorInfo> {
+pub(crate) fn target_monitor() -> Option<monitor::MonitorInfo> {
     let monitors = monitor::enumerate_monitors();
     let name = |hmon| monitor::info_for(hmon).map(|m| m.name);
     let focused = unsafe {

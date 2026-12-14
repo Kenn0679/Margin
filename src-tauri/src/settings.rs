@@ -125,6 +125,7 @@ pub enum Ctl {
     EditHotkey,
     LauncherHotkey,
     DockHotkey,
+    IslandMusic,
     City,
     AutoLocation,
     Autostart,
@@ -183,8 +184,9 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::WallpaperPreset(WallpaperPreset::AudioWaves), "Audio Waves"),
     (Ctl::WallpaperVideo, "Choose MP4 or WebM…"),
     (Ctl::EditHotkey, "Edit widgets"),
-    (Ctl::LauncherHotkey, "App launcher"),
-    (Ctl::DockHotkey, "Dock"),
+    (Ctl::LauncherHotkey, "Search"),
+    (Ctl::DockHotkey, "Show Dock & Topbar"),
+    (Ctl::IslandMusic, "Music"),
     (Ctl::City, "Weather city"),
     (Ctl::AutoLocation, "Auto"),
     (Ctl::Autostart, "Start with Windows"),
@@ -204,6 +206,7 @@ pub const fn kind(ctl: Ctl) -> Kind {
         Ctl::City => Kind::Text,
         Ctl::Rail(_)
         | Ctl::WidgetsMaster
+        | Ctl::IslandMusic
         | Ctl::AudioVisualizer
         | Ctl::Widget(_)
         | Ctl::HideTaskbar
@@ -242,6 +245,7 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::EditWidgets => (editing, w.cards_shown()),
         Ctl::Rail(k) => (w.rail.chip_on(k), true),
         Ctl::WidgetsMaster => (w.enabled, true),
+        Ctl::IslandMusic => (cfg.island.tabs.contains(&crate::ui::panel::PanelId::Music), true),
         Ctl::AudioVisualizer => (w.audio_visualizer, w.enabled),
         Ctl::Widget(k) => (w.is_widget_enabled(k), w.enabled),
         Ctl::Material(m) => (cfg.appearance.material == m, true),
@@ -273,6 +277,7 @@ pub fn accessible_name(ctl: Ctl, state: CtlState) -> String {
             format!("{group}: {l}{}", if state.on { ", selected" } else { "" })
         }
         Ctl::Rail(_) => format!("{l} chip, {}", if state.on { "on" } else { "off" }),
+        Ctl::IslandMusic => format!("{l} Island tab, {}", if state.on { "on" } else { "off" }),
         Ctl::Widget(_) => format!("{l} widget, {}", if state.on { "on" } else { "off" }),
         Ctl::WidgetsMaster | Ctl::AudioVisualizer | Ctl::HideTaskbar | Ctl::Autostart => {
             format!("{l}, {}", if state.on { "on" } else { "off" })
@@ -291,6 +296,23 @@ pub fn accessible_name(ctl: Ctl, state: CtlState) -> String {
 pub enum EditValue {
     Str(String),
     Bool(bool),
+    IslandMusic(bool),
+}
+
+impl From<EditValue> for toml_edit::Value {
+    fn from(value: EditValue) -> Self {
+        match value {
+            EditValue::Str(s) => s.into(),
+            EditValue::Bool(b) => b.into(),
+            EditValue::IslandMusic(enabled) => {
+                let mut tabs = toml_edit::Array::new();
+                if enabled {
+                    tabs.push("music");
+                }
+                toml_edit::Value::Array(tabs)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -331,6 +353,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::WallpaperPreset(p) => edit("wallpaper", "shader_preset", s(p.as_str())),
         Ctl::Rail(k) => edit("widgets.rail", k, EditValue::Bool(!st.on)),
         Ctl::WidgetsMaster => edit("widgets", "enabled", EditValue::Bool(!st.on)),
+        Ctl::IslandMusic => edit("island", "tabs", EditValue::IslandMusic(!st.on)),
         Ctl::AudioVisualizer => edit("widgets", "audio_visualizer", EditValue::Bool(!st.on)),
         Ctl::Widget(k) => edit(format!("widgets.{k}"), "enabled", EditValue::Bool(!st.on)),
         Ctl::HideTaskbar => edit("dock", "hide_windows_taskbar", EditValue::Bool(!st.on)),
@@ -345,7 +368,7 @@ pub fn text_value(ctl: Ctl, cfg: &MarginConfig) -> String {
     match ctl {
         Ctl::EditHotkey => cfg.widgets.edit_hotkey.clone(),
         Ctl::LauncherHotkey => cfg.launcher.hotkey.clone(),
-        Ctl::DockHotkey => cfg.dock.hotkey.clone(),
+        Ctl::DockHotkey => cfg.summon_hotkey().to_owned(),
         Ctl::City => cfg.widgets.weather.city.clone().unwrap_or_default(),
         _ => String::new(),
     }
@@ -368,7 +391,7 @@ pub fn text_edit(
                 "Use a modifier and a key, such as Alt+E, Alt+Space or Alt+Grave.".to_string()
             })?;
             let (section, key) = match ctl {
-                Ctl::DockHotkey => ("dock", "hotkey"),
+                Ctl::DockHotkey => ("overlay", "summon_hotkey"),
                 Ctl::LauncherHotkey => ("launcher", "hotkey"),
                 _ => ("widgets", "edit_hotkey"),
             };
@@ -493,8 +516,9 @@ const AUTO_W: f32 = 88.0;
 pub fn layout_settings(page: Page, width: f32, height: f32) -> SettingsLayout {
     let left = SIDEBAR_W + PAD;
     let content_w = (width - left - PAD).max(1.0);
-    let field_x = left + LABEL_W;
-    let field_w = (content_w - LABEL_W).max(1.0);
+    let label_w = if page == Page::Shortcuts { 144.0 } else { LABEL_W };
+    let field_x = left + label_w;
+    let field_w = (content_w - label_w).max(1.0);
     let mut out = SettingsLayout {
         page,
         size: Rect::from_size(width, height),
@@ -520,7 +544,7 @@ pub fn layout_settings(page: Page, width: f32, height: f32) -> SettingsLayout {
     let row = |out: &mut SettingsLayout, y: &mut f32, ctls: &[Ctl]| {
         out.labels.push((
             row_label(ctls[0]),
-            Rect::new(left, *y, LABEL_W - RING, ROW_H),
+            Rect::new(left, *y, label_w - RING, ROW_H),
         ));
         let count = ctls.len() as f32;
         let w = (field_w - SEG_GAP * (count - 1.0)) / count;
@@ -618,6 +642,8 @@ pub fn layout_settings(page: Page, width: f32, height: f32) -> SettingsLayout {
                 .filter(|ctl| matches!(ctl, Ctl::Widget(_) | Ctl::AudioVisualizer))
                 .collect();
             tiles(&mut out, &mut y, &widget_toggles, 2);
+            heading(&mut out, &mut y, "Island tabs");
+            tiles(&mut out, &mut y, &[Ctl::IslandMusic], 2);
             heading(&mut out, &mut y, "Zen Rail chips");
             tiles(
                 &mut out,
@@ -1473,7 +1499,7 @@ pub fn weather_changed() {
 fn suspend_hotkeys(suspended: bool) {
     crate::edit_mode::suspend_hotkey(suspended);
     crate::launcher::suspend_hotkey(suspended);
-    crate::dock::suspend_hotkey(suspended);
+    crate::overlay::suspend_hotkey(suspended);
 }
 
 /// Starts recording a shortcut: Margin's three hotkeys are released and a keyboard hook (only
@@ -1691,10 +1717,7 @@ fn set_status(text: String) {
 }
 
 fn write(edit: ConfigEdit) -> bool {
-    let value: toml_edit::Value = match edit.value {
-        EditValue::Str(s) => s.into(),
-        EditValue::Bool(b) => b.into(),
-    };
+    let value = toml_edit::Value::from(edit.value);
     match config::update_config_key(&edit.section, edit.key, value) {
         Ok(()) => {
             set_status(STATUS_IDLE.to_string());
@@ -2277,7 +2300,7 @@ mod tests {
 
     #[test]
     fn all_settings_have_unique_ids_and_a_page() {
-        assert_eq!(controls().len(), 47);
+        assert_eq!(controls().len(), 48);
         for (ctl, label) in controls() {
             assert!(!label.is_empty());
             assert_eq!(ctl_from_id(ctl_id(*ctl)), Some(*ctl));
@@ -2449,10 +2472,7 @@ mod tests {
         let cfg = MarginConfig::default();
         for (ctl, _) in controls() {
             if let Some(e) = click_edit(*ctl, &cfg) {
-                let v: toml_edit::Value = match e.value {
-                    EditValue::Str(s) => s.into(),
-                    EditValue::Bool(b) => b.into(),
-                };
+                let v = toml_edit::Value::from(e.value);
                 raw = config::patch_toml_value(&raw, &e.section, e.key, v)
                     .unwrap_or_else(|err| panic!("{ctl:?}: {err}"));
             }
@@ -2471,7 +2491,7 @@ mod tests {
             Ok(edit("launcher", "hotkey", EditValue::Str("Win+Space".into())))
         );
         assert_eq!(text_edit(Ctl::DockHotkey, "Alt+Grave", &cfg),
-            Ok(edit("dock", "hotkey", EditValue::Str("Alt+Grave".into()))));
+            Ok(edit("overlay", "summon_hotkey", EditValue::Str("Alt+Grave".into()))));
         assert!(text_edit(Ctl::DockHotkey, "Grave", &cfg).is_err());
         assert!(text_edit(Ctl::EditHotkey, "E", &cfg).is_err());
         assert_eq!(
@@ -2498,7 +2518,7 @@ mod tests {
         assert_eq!(shortcut_edit(Ctl::EditHotkey, alt, 0x45, &cfg), Ok(None), "Alt+E is current");
         assert_eq!(
             shortcut_edit(Ctl::EditHotkey, alt, 0x20, &cfg),
-            Err("Alt+Space is already the App launcher shortcut.".into())
+            Err("Alt+Space is already the Search shortcut.".into())
         );
         assert_eq!(shortcut_edit(Ctl::DockHotkey, 0, 0x57, &cfg), Err(SHORTCUT_HINT.into()));
         assert_eq!(shortcut_edit(Ctl::DockHotkey, alt, 0x09, &cfg), Err(SHORTCUT_HINT.into()));

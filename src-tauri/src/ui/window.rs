@@ -810,6 +810,14 @@ impl LayeredWindow {
         }
     }
 
+    pub fn progress(&self, id: u32, now: Instant) -> f32 {
+        unsafe {
+            inner_mut(self.hwnd)
+                .map(|inner| inner.animations.progress(id, now))
+                .unwrap_or(1.0)
+        }
+    }
+
     /// Clears hover tracking state (e.g. when hiding the window for fullscreen).
     pub fn cancel_hover(&self) {
         unsafe {
@@ -1152,7 +1160,9 @@ unsafe extern "system" fn wnd_proc(
             return LRESULT(0);
         }
         WM_SETTINGCHANGE => {
+            super::tokens::refresh_transparency();
             if let Some(inner) = inner_mut(hwnd) {
+                inner.schedule_redraw(hwnd);
                 let enabled = system_animations_enabled();
                 if enabled != inner.animations.animations_enabled() {
                     inner.animations.set_animations_enabled(enabled);

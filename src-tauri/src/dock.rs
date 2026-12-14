@@ -53,9 +53,6 @@ use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, MonitorFromPoint, ScreenToClient, MONITOR_DEFAULTTONULL};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT, VK_ESCAPE,
-};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DeregisterShellHookWindow,
@@ -122,11 +119,6 @@ const HIT_PILL: u32 = 1;
 const HIT_LAUNCHER: u32 = 2;
 const HIT_ITEM_BASE: u32 = 100;
 const SLIDE_ANIM: u32 = 1;
-const PULSE_ANIM: u32 = 2;
-const PULSE: Duration = Duration::from_millis(120);
-const DOCK_KEY_IDS: [i32; 2] = [0x44, 0x45];
-const DOCK_ESCAPE: i32 = 0x46;
-const PULSE_TIMER: usize = 2;
 
 // ---------------------------------------------------------------------------
 // Pure geometry: monitor choice and placement
@@ -263,7 +255,6 @@ pub struct Sample {
     pub cursor: Option<POINT>,
     pub strip: RECT,
     pub hot: RECT,
-    pub pill: RECT,
     pub needs_dwell: bool,
     /// The dock is on screen now (the pointer on a visible dock keeps it).
     pub was_shown: bool,
@@ -276,113 +267,14 @@ pub struct Decision {
     pub poll_ms: Option<u32>,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
-enum ManualVisibility {
-    #[default]
-    Automatic,
-    Revealed {
-        entered: bool,
-    },
-    Hidden {
-        edge_armed: bool,
-    },
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum HotkeyAction {
-    Ignore,
-    Reevaluate,
-    Pulse,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct FullscreenReveal {
-    window: isize,
-    monitor: String,
-}
-
 #[derive(Debug, Default)]
 pub struct AutoHide {
     in_strip_since: Option<Instant>,
     revealed: bool,
-    manual: ManualVisibility,
-    fullscreen_reveal: Option<FullscreenReveal>,
 }
 
 impl AutoHide {
-    fn toggle(
-        &mut self,
-        mode: DockVisibility,
-        shown: bool,
-        exclusive: bool,
-        fullscreen: bool,
-    ) -> HotkeyAction {
-        if exclusive || fullscreen {
-            return HotkeyAction::Ignore;
-        }
-        if mode == DockVisibility::AlwaysShow {
-            return HotkeyAction::Pulse;
-        }
-        if shown {
-            self.hide_manually();
-        } else {
-            *self = Self {
-                manual: ManualVisibility::Revealed { entered: false },
-                ..Self::default()
-            };
-        }
-        HotkeyAction::Reevaluate
-    }
-
-    fn toggle_fullscreen(&mut self, reveal: FullscreenReveal) {
-        let opening = self.fullscreen_reveal.as_ref() != Some(&reveal);
-        *self = Self {
-            fullscreen_reveal: opening.then_some(reveal),
-            ..Self::default()
-        };
-    }
-
-    fn retain_fullscreen_reveal(
-        &mut self,
-        foreground: isize,
-        menu_open: bool,
-        exclusive: bool,
-        covering_window: impl FnOnce(&str) -> Option<isize>,
-    ) {
-        if self.fullscreen_reveal.as_ref().is_some_and(|reveal| {
-            exclusive || (!menu_open && foreground != reveal.window)
-                || covering_window(&reveal.monitor) != Some(reveal.window)
-        }) {
-            self.fullscreen_reveal = None;
-        }
-    }
-
-    fn has_keyboard_reveal(&self) -> bool {
-        self.fullscreen_reveal.is_some() || matches!(self.manual, ManualVisibility::Revealed { .. })
-    }
-
-    fn hide_manually(&mut self) {
-        *self = Self {
-            manual: ManualVisibility::Hidden { edge_armed: false },
-            ..Self::default()
-        };
-    }
-
-    fn dismiss_reveal(&mut self) -> bool {
-        if self.fullscreen_reveal.take().is_some() {
-            true
-        } else if matches!(self.manual, ManualVisibility::Revealed { .. }) {
-            self.hide_manually();
-            true
-        } else {
-            false
-        }
-    }
-
     pub fn update(&mut self, s: &Sample, now: Instant) -> Decision {
-        if self.fullscreen_reveal.is_some() {
-            return Decision { shown: true, poll_ms: None };
-        }
         if s.fullscreen || s.mode == DockVisibility::AlwaysShow {
             *self = Self::default();
             return Decision {
@@ -391,37 +283,6 @@ impl AutoHide {
             };
         }
         let in_strip = s.cursor.is_some_and(|p| contains(s.strip, p));
-        match &mut self.manual {
-            ManualVisibility::Revealed { entered } => {
-                if let Some(cursor) = s.cursor {
-                    if contains(s.pill, cursor) {
-                        *entered = true;
-                    } else if *entered {
-                        self.hide_manually();
-                        return Decision {
-                            shown: false,
-                            poll_ms: Some(POLL_MS),
-                        };
-                    }
-                }
-                return Decision {
-                    shown: true,
-                    poll_ms: Some(POLL_MS),
-                };
-            }
-            ManualVisibility::Hidden { edge_armed } => {
-                if *edge_armed && in_strip {
-                    self.manual = ManualVisibility::Automatic;
-                } else {
-                    *edge_armed |= s.cursor.is_some() && !in_strip;
-                    return Decision {
-                        shown: false,
-                        poll_ms: Some(POLL_MS),
-                    };
-                }
-            }
-            ManualVisibility::Automatic => {}
-        }
         let in_hot = s
             .cursor
             .is_some_and(|p| contains(s.hot, p) || contains(s.strip, p));
@@ -589,7 +450,7 @@ fn paint_layout(
 ) -> Result<()> {
     let pal = &theme.palette;
     let pill = Rect::new(0.0, 0.0, layout.width, DOCK_H);
-    p.fill_rounded_rect(pill, DOCK_RADIUS, pal.surface)?;
+    p.fill_rounded_rect(pill, DOCK_RADIUS, pal.surface())?;
     for x in &layout.dividers {
         p.draw_line(Point::new(x + 0.5, 12.0), Point::new(x + 0.5, DOCK_H - 12.0), DIVIDER_W, pal.line)?;
     }
@@ -1365,7 +1226,6 @@ struct Model {
     shown: bool,
     /// Slide offset at the start of the running transition (0 = in place, 1 = hidden).
     from: f32,
-    static_pulse: bool,
     border_cursor: Option<Point>,
 }
 
@@ -1411,26 +1271,12 @@ impl WindowHandler for DockHandler {
             })
             .collect();
         let rise = ctx.animations.animations_enabled();
-        let pulse = ctx.animations.eased_progress(PULSE_ANIM, Instant::now());
-        p.with_offset_scale(Point::new(0.0, dy), 1.0, |p| {
+            p.with_offset_scale(Point::new(0.0, dy), 1.0, |p| {
             paint_layout(p, &m.theme, m.layout(), &views, m.hover, rise)?;
             if let Some(cursor) = m.border_cursor {
                 p.stroke_proximity_border(
                     Rect::new(0.0, 0.0, m.size().width, DOCK_H), DOCK_RADIUS, cursor, m.theme.palette.ink,
                 )?;
-            }
-            if m.static_pulse || pulse < 1.0 {
-                let layout = m.layout();
-                let progress = if m.static_pulse { 0.4 } else { pulse };
-                let color = crate::ui::tokens::with_alpha(m.theme.palette.accent, (1.0 - progress) * 0.75);
-                if let Some((slot, item)) = m.active.and_then(|i| layout.slots.get(i).zip(m.items.get(i))) {
-                    for center in indicator_dots(*slot, item.windows.len()) {
-                        p.stroke_circle(center, DOT / 2.0 + 0.5 + progress, 1.0, color)?;
-                    }
-                } else {
-                    let pill = Rect::new(0.0, 0.0, layout.width, DOCK_H).inset(0.5, 0.5);
-                    p.stroke_rounded_rect(pill, DOCK_RADIUS, 1.0, color)?;
-                }
             }
             Ok(())
         })?;
@@ -1467,9 +1313,6 @@ impl WindowHandler for DockHandler {
         }
         match event {
             PointerEvent::HoverEnter { id, .. } | PointerEvent::HoverMove { id, .. } => {
-                if matches!(event, PointerEvent::HoverEnter { .. }) {
-                    post(note_pointer_entered);
-                }
                 let idx = item(id);
                 let changed = {
                     let mut m = self.model.borrow_mut();
@@ -1485,7 +1328,7 @@ impl WindowHandler for DockHandler {
             PointerEvent::HoverLeave { .. } => {
                 self.model.borrow_mut().hover = None;
                 ctx.request_redraw();
-                post(|| { show_tooltip(None); reevaluate_manual_reveal(); });
+                post(|| show_tooltip(None));
             }
             PointerEvent::Click { id: HIT_LAUNCHER, .. } => launcher::request_open(),
             PointerEvent::Click { id, .. } => {
@@ -1548,10 +1391,6 @@ struct Dock {
     model: Rc<RefCell<Model>>,
     host: HWND,
     cfg: DockConfig,
-    hotkey_window: HWND,
-    hotkey: Option<(i32, (u32, u32))>,
-    escape_requested: bool,
-    escape_registered: bool,
     placement: Option<Placement>,
     active_display: Option<String>,
     edge_candidate: Option<(String, Instant)>,
@@ -1564,76 +1403,11 @@ struct Dock {
 }
 
 impl Dock {
-    fn rebind_hotkey(&mut self) {
-        if self.hotkey_window.is_invalid() {
-            return;
-        }
-        let spec = &self.cfg.hotkey;
-        let keys = match config::parse_hotkey(spec) {
-            Ok(keys) => keys,
-            Err(err) => {
-                logger::warn(format!("dock: {err}"));
-                return;
-            }
-        };
-        if self.hotkey.is_some_and(|(_, bound)| bound == keys) {
-            return;
-        }
-        // Reserve the new shortcut first. A conflicting shortcut leaves the last good binding usable.
-        let id = if self.hotkey.is_some_and(|(id, _)| id == DOCK_KEY_IDS[0]) {
-            DOCK_KEY_IDS[1]
-        } else {
-            DOCK_KEY_IDS[0]
-        };
-        let (mods, vk) = keys;
-        match unsafe {
-            RegisterHotKey(
-                self.hotkey_window,
-                id,
-                HOT_KEY_MODIFIERS(mods) | MOD_NOREPEAT,
-                vk,
-            )
-        } {
-            Ok(()) => {
-                if let Some((old, _)) = self.hotkey.replace((id, keys)) {
-                    let _ = unsafe { UnregisterHotKey(self.hotkey_window, old) };
-                }
-                logger::info(format!("dock: hotkey {spec} registered"));
-            }
-            Err(err) => logger::warn(format!("dock: hotkey {spec} unavailable: {err}")),
-        }
-    }
-
-    fn sync_escape(&mut self, wanted: bool) {
-        if self.escape_requested == wanted || self.hotkey_window.is_invalid() {
-            return;
-        }
-        self.escape_requested = wanted;
-        if wanted {
-            match unsafe {
-                RegisterHotKey(
-                    self.hotkey_window,
-                    DOCK_ESCAPE,
-                    MOD_NOREPEAT,
-                    u32::from(VK_ESCAPE.0),
-                )
-            } {
-                Ok(()) => self.escape_registered = true,
-                Err(err) => logger::warn(format!("dock: Esc hotkey unavailable: {err}")),
-            }
-        } else if std::mem::take(&mut self.escape_registered) {
-            let _ = unsafe { UnregisterHotKey(self.hotkey_window, DOCK_ESCAPE) };
-        }
-    }
 }
 
 impl Drop for Dock {
     fn drop(&mut self) {
-        self.sync_escape(false);
         unsafe {
-            if let Some((id, _)) = self.hotkey.take() {
-                let _ = UnregisterHotKey(self.hotkey_window, id);
-            }
             for h in self.taskbar_hooks.drain(..) {
                 let _ = UnhookWinEvent(h);
             }
@@ -1680,24 +1454,6 @@ pub fn reserved_bottom_dip(monitor_name: &str) -> f64 {
     }
 }
 
-/// Releases the Dock shortcut while Settings records a shortcut, and takes it back after (main
-/// thread). Nothing to do while the Dock is off.
-pub fn suspend_hotkey(suspended: bool) {
-    DOCK.with(|d| {
-        let Ok(mut guard) = d.try_borrow_mut() else {
-            return;
-        };
-        let Some(dock) = guard.as_mut() else {
-            return;
-        };
-        if !suspended {
-            dock.rebind_hotkey();
-        } else if let Some((id, _)) = dock.hotkey.take() {
-            let _ = unsafe { UnregisterHotKey(dock.hotkey_window, id) };
-        }
-    });
-}
-
 /// Main thread, once at startup.
 pub fn init(cfg: &DockConfig) {
     if cfg.enabled {
@@ -1723,7 +1479,6 @@ fn enable(cfg: DockConfig) {
         launcher: cfg.show_launcher_button,
         shown: false,
         from: 1.0,
-        static_pulse: false,
         border_cursor: None,
     }));
     let wcfg = WindowConfig {
@@ -1744,15 +1499,11 @@ fn enable(cfg: DockConfig) {
     let host = create_host().unwrap_or_default();
     let hide_taskbar = hides_taskbar(&cfg);
     DOCK.with(|d| {
-        let mut dock = Dock {
+        let dock = Dock {
             window,
             model,
             host,
             cfg,
-            hotkey_window: crate::app::dispatcher_window(),
-            hotkey: None,
-            escape_requested: false,
-            escape_registered: false,
             placement: None,
             active_display: None,
             edge_candidate: None,
@@ -1762,7 +1513,6 @@ fn enable(cfg: DockConfig) {
             taskbar_hooks: Vec::new(),
             taskbar_pid: 0,
         };
-        dock.rebind_hotkey();
         *d.borrow_mut() = Some(dock);
     });
     ENABLED.store(true, Ordering::SeqCst);
@@ -1784,7 +1534,6 @@ fn disable() {
         logger::info("dock: disabled");
     }
     drop(dock);
-    crate::appbar::show_fullscreen_topbar(None);
 }
 
 /// Exit cleanup.
@@ -1824,7 +1573,6 @@ pub fn apply_config(payload: &ConfigPayload) {
             dock.edge_candidate = None;
         }
         dock.cfg = cfg;
-        dock.rebind_hotkey();
         dock.window.request_redraw();
         (moved, pins_changed)
     });
@@ -1921,8 +1669,9 @@ fn replace_geometry() {
             dock.taskbar_pid = tray_pid;
         }
         let which = dock.cfg.monitor;
-        let index = dock.active_display.as_deref()
-            .filter(|_| which == DockMonitor::Active)
+        let summoned = crate::overlay::target();
+        let index = summoned.as_deref()
+            .or_else(|| dock.active_display.as_deref().filter(|_| which == DockMonitor::Active))
             .and_then(|name| monitors.iter().position(|m| m.name == name))
             .or_else(|| select_monitor(&monitors, which));
         let mon_w = index.map(|i| {
@@ -1950,128 +1699,24 @@ fn replace_geometry() {
     }
 }
 
-/// The launcher, Edit Widgets and modal menus have first claim on Escape.
-pub fn yield_escape() {
-    DOCK.with(|d| {
-        if let Some(dock) = d.borrow_mut().as_mut() {
-            dock.sync_escape(false);
+pub(crate) fn summon_changed() {
+    DOCK.with(|slot| {
+        if let Some(dock) = slot.borrow_mut().as_mut() {
+            dock.autohide = AutoHide::default();
         }
     });
-}
-
-fn note_pointer_entered() {
-    DOCK.with(|d| {
-        if let Some(dock) = d.borrow_mut().as_mut() {
-            if let ManualVisibility::Revealed { entered } = &mut dock.autohide.manual {
-                *entered = true;
-            }
-        }
-    });
-}
-
-fn reevaluate_manual_reveal() {
-    if DOCK.with(|d| {
-        d.borrow()
-            .as_ref()
-            .is_some_and(|dock| matches!(dock.autohide.manual, ManualVisibility::Revealed { .. }))
-    }) {
-        evaluate();
+    replace();
+    if crate::overlay::target().is_some() {
+        crate::overlay::refresh_z_order(crate::overlay::window(summon_hwnd()));
     }
 }
 
-fn dismiss_reveal() {
-    if DOCK.with(|d| {
-        d.borrow_mut()
-            .as_mut()
-            .is_some_and(|dock| dock.autohide.dismiss_reveal())
-    }) {
-        evaluate();
-    }
+pub(crate) fn summon_hwnd() -> isize {
+    DOCK.with(|slot| slot.borrow().as_ref().map_or(0, |dock| dock.window.hwnd().0 as isize))
 }
 
-/// Main dispatcher only. Validate the key data, since a queued event may predate a rebind.
-pub fn on_hotkey(id: i32, data: isize) -> bool {
-    if id == DOCK_ESCAPE {
-        post(|| {
-            if DOCK.with(|d| {
-                d.borrow()
-                    .as_ref()
-                    .is_some_and(|dock| dock.escape_registered)
-            }) {
-                dismiss_reveal();
-            }
-        });
-        return true;
-    }
-    if !DOCK_KEY_IDS.contains(&id) {
-        return false;
-    }
-    post(move || toggle_from_hotkey(id, ((data as u32) & 0xF, (data as u32) >> 16)));
-    true
-}
-
-fn toggle_from_hotkey(id: i32, keys: (u32, u32)) {
-    if launcher::game_running() {
-        return;
-    }
-    let valid = DOCK.with(|slot| slot.borrow().as_ref().is_some_and(|dock| dock.hotkey == Some((id, keys))));
-    if !valid {
-        return;
-    }
-    let fg = unsafe { GetForegroundWindow() };
-    let foreground = foreground_display(fg, crate::appbar::foreground_app_rect().is_some());
-    let fullscreen = foreground.as_ref().filter(|monitor| {
-        crate::appbar::fullscreen_window(monitor) == Some(fg.0 as isize)
-    });
-    let target = shortcut_display(foreground.as_deref(), fullscreen.is_some());
-    let moved = target.is_some_and(|name| move_active_display(name, None));
-    let action = DOCK.with(|d| {
-        let mut guard = d.borrow_mut();
-        let dock = guard.as_mut()?;
-        let placement = dock.placement.as_ref()?;
-        if let Some(monitor) = fullscreen {
-            dock.autohide.toggle_fullscreen(FullscreenReveal { window: fg.0 as isize, monitor: monitor.clone() });
-            return Some(HotkeyAction::Reevaluate);
-        }
-        let model = dock.model.borrow();
-        if model.items.is_empty() && !model.launcher {
-            return None;
-        }
-        let fullscreen = crate::appbar::is_monitor_fullscreen(&placement.monitor_name);
-        Some(
-            dock.autohide
-                .toggle(dock.cfg.visibility, model.shown && !moved, false, fullscreen),
-        )
-    });
-    match action {
-        Some(HotkeyAction::Reevaluate) => evaluate(),
-        Some(HotkeyAction::Pulse) => pulse_indicator(),
-        _ => {}
-    }
-}
-
-fn pulse_indicator() {
-    DOCK.with(|d| {
-        let guard = d.borrow();
-        let Some(dock) = guard.as_ref() else { return };
-        if dock.window.is_animations_enabled() {
-            dock.window
-                .start_transition(PULSE_ANIM, PULSE, Instant::now());
-        } else if unsafe { SetTimer(dock.host, PULSE_TIMER, PULSE.as_millis() as u32, None) } != 0 {
-            dock.model.borrow_mut().static_pulse = true;
-        }
-        dock.window.request_redraw();
-    });
-}
-
-fn finish_static_pulse() {
-    DOCK.with(|d| {
-        if let Some(dock) = d.borrow().as_ref() {
-            let _ = unsafe { KillTimer(dock.host, PULSE_TIMER) };
-            dock.model.borrow_mut().static_pulse = false;
-            dock.window.request_redraw();
-        }
-    });
+pub(crate) fn menu_open() -> bool {
+    MENU_OPEN.load(Ordering::Relaxed)
 }
 
 fn cursor_position() -> Option<POINT> {
@@ -2096,18 +1741,6 @@ fn foreground_display(hwnd: HWND, app: bool) -> Option<String> {
 
 fn foreground_sets_display(class: &str, real_app: bool) -> bool {
     real_app && !class.is_empty() && !crate::active_window::is_desktop_or_shell_surface(class)
-}
-
-fn shortcut_display(foreground: Option<&str>, fullscreen: bool) -> Option<String> {
-    let eligible = DOCK.with(|slot| slot.borrow().as_ref().is_some_and(|dock| {
-        dock.cfg.monitor == DockMonitor::Active
-            && (fullscreen || (dock.cfg.visibility != DockVisibility::AlwaysShow
-                && !dock.autohide.has_keyboard_reveal()))
-    }));
-    if !eligible {
-        return None;
-    }
-    foreground.map(str::to_owned).or_else(|| cursor_position().and_then(cursor_monitor).map(|m| m.name))
 }
 
 fn move_active_display(name: String, edge_start: Option<Instant>) -> bool {
@@ -2141,7 +1774,7 @@ fn update_active_display(fg: HWND, overlap: bool, cursor: Option<POINT>) {
         if dock.cfg.monitor != DockMonitor::Active || MENU_OPEN.load(Ordering::Relaxed) {
             return None;
         }
-        if dock.autohide.has_keyboard_reveal() {
+        if crate::overlay::target().is_some() {
             return None;
         }
         if dock.cfg.visibility == DockVisibility::AlwaysShow {
@@ -2183,20 +1816,29 @@ fn update_active_display(fg: HWND, overlap: bool, cursor: Option<POINT>) {
     }
 }
 
+fn dock_visibility(
+    auto_hide: &mut AutoHide,
+    sample: &Sample,
+    now: Instant,
+    summoned: bool,
+    empty: bool,
+) -> Decision {
+    if empty {
+        Decision { shown: false, poll_ms: None }
+    } else if summoned {
+        Decision { shown: true, poll_ms: None }
+    } else {
+        auto_hide.update(sample, now)
+    }
+}
+
 fn evaluate() {
     let fg = unsafe { GetForegroundWindow() };
     let root = unsafe { GetAncestor(fg, GA_ROOTOWNER) };
     let cursor = cursor_position();
     let overlap_rect = crate::appbar::foreground_app_rect();
     let menu_open = MENU_OPEN.load(Ordering::SeqCst);
-    DOCK.with(|slot| {
-        if let Some(dock) = slot.borrow_mut().as_mut() {
-            let exclusive = dock.autohide.fullscreen_reveal.is_some() && launcher::game_running();
-            dock.autohide.retain_fullscreen_reveal(
-                fg.0 as isize, menu_open, exclusive, crate::appbar::fullscreen_window,
-            );
-        }
-    });
+    let summoned = crate::overlay::target();
     update_active_display(fg, overlap_rect.is_some(), cursor);
     let action = DOCK.with(|d| {
         let mut guard = d.borrow_mut();
@@ -2219,31 +1861,17 @@ fn evaluate() {
             cursor: if menu_open { None } else { cursor },
             strip: p.strip,
             hot: p.hot,
-            pill: p.pill,
             needs_dwell: p.needs_dwell,
             was_shown: dock.visible,
         };
-        let mut decision = dock.autohide.update(&sample, Instant::now());
-        let reveal = dock.autohide.fullscreen_reveal.as_ref();
-        let reveal_on_dock = reveal.is_some_and(|reveal| {
-            !sample.fullscreen || p.monitor_name == reveal.monitor
-        });
-        if empty || (reveal.is_some() && !reveal_on_dock) {
-            decision = Decision { shown: false, poll_ms: None };
-        } else if menu_open && !sample.fullscreen {
+        let override_visibility = summoned.as_deref() == Some(p.monitor_name.as_str());
+        let mut decision = dock_visibility(&mut dock.autohide, &sample, Instant::now(), override_visibility, empty);
+        if !empty && menu_open && !sample.fullscreen {
             decision.shown = true;
         }
-        if !empty && dock.cfg.monitor == DockMonitor::Active && dock.cfg.visibility != DockVisibility::AlwaysShow {
+        if !override_visibility && !empty && dock.cfg.monitor == DockMonitor::Active && dock.cfg.visibility != DockVisibility::AlwaysShow {
             decision.poll_ms = Some(if dock.edge_candidate.is_some() { POLL_DWELL_MS } else { decision.poll_ms.unwrap_or(POLL_MS) });
         }
-        let monitor = reveal.map(|reveal| reveal.monitor.clone());
-        let raise = (reveal_on_dock && decision.shown && !dock.model.borrow().shown)
-            .then(|| dock.window.hwnd());
-        dock.sync_escape((decision.shown || monitor.is_some())
-            && dock.autohide.has_keyboard_reveal()
-            && !menu_open
-            && !crate::edit_mode::is_active()
-            && !crate::ui::launcher_panel::is_open());
         if decision.poll_ms != dock.poll_ms {
             unsafe {
                 match decision.poll_ms {
@@ -2257,16 +1885,10 @@ fn evaluate() {
             }
             dock.poll_ms = decision.poll_ms;
         }
-        Some((decision.shown, monitor, raise))
+        Some(decision.shown)
     });
-    if let Some((shown, monitor, raise)) = action {
+    if let Some(shown) = action {
         set_shown(shown);
-        if let Some(hwnd) = raise {
-            crate::appbar::raise_overlay(hwnd);
-        }
-        crate::appbar::show_fullscreen_topbar(monitor.as_deref());
-    } else {
-        crate::appbar::show_fullscreen_topbar(None);
     }
     crate::ui::visualizer::refresh();
 }
@@ -2425,7 +2047,7 @@ fn activate(key: &str) {
     let Some((item, _)) = item_by_key(key) else {
         return;
     };
-    dismiss_reveal();
+    crate::overlay::dismiss();
     let (fg, root) = foreground_pair();
     match click_action(&item.windows, fg, root, most_recent(&item.windows), item.entry.is_some()) {
         ClickAction::Focus(h) => {
@@ -2450,7 +2072,7 @@ fn activate(key: &str) {
 
 /// Middle click: a new instance or window, like the menu's New window.
 fn new_window(key: &str) {
-    dismiss_reveal();
+    crate::overlay::dismiss();
     if let Some(entry) = item_by_key(key).and_then(|(item, _)| item.entry) {
         launch_entry(entry);
     }
@@ -2541,7 +2163,6 @@ fn show_menu(key: String, pt: POINT) {
         return;
     }
     MENU_OPEN.store(true, Ordering::SeqCst);
-    yield_escape();
     show_tooltip(None);
     let picked = run_menu(host, dpi, theme, &rows, pt);
     MENU_OPEN.store(false, Ordering::SeqCst);
@@ -2557,7 +2178,7 @@ fn show_menu(key: String, pt: POINT) {
     }
     match cmd {
         Some(MenuCmd::Focus(h)) => {
-            dismiss_reveal();
+            crate::overlay::dismiss();
             if !focus_window(h) {
                 request_refresh();
             }
@@ -2831,10 +2452,6 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         post(evaluate);
         return LRESULT(0);
     }
-    if msg == WM_TIMER && wparam.0 == PULSE_TIMER {
-        post(finish_static_pulse);
-        return LRESULT(0);
-    }
     if msg == WM_MEASUREITEM {
         if let Some(mi) = (lparam.0 as *mut MeasureItem).as_mut().filter(|mi| mi.ctl_type == ODT_MENU) {
             measure_menu_item(mi);
@@ -2980,193 +2597,26 @@ mod tests {
     }
 
     fn sample(mode: DockVisibility, p: &Placement) -> Sample {
-        Sample { mode, fullscreen: false, overlapped: false, cursor: None, strip: p.strip, hot: p.hot, pill: p.pill, needs_dwell: p.needs_dwell, was_shown: false }
+        Sample { mode, fullscreen: false, overlapped: false, cursor: None, strip: p.strip, hot: p.hot, needs_dwell: p.needs_dwell, was_shown: false }
     }
 
     #[test]
-    fn manual_reveal_holds_until_pointer_leaves_the_pill_or_is_dismissed() {
-        let placement = place(&stacked(), DockMonitor::Primary, 320.0, &[]).unwrap();
-        let now = Instant::now();
-        for mode in [DockVisibility::SmartHide, DockVisibility::AutoHide] {
+    fn summon_takes_priority_in_each_mode_then_restores_fullscreen_hiding() {
+        let monitors = [MonitorSlot {
+            name: "TEST".into(),
+            bounds: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            work: RECT { left: 0, top: 38, right: 1920, bottom: 1040 },
+            dpi: 120,
+            primary: true,
+        }];
+        let placement = place_on(&monitors, 0, 200.0, &[]);
+        for mode in [DockVisibility::AlwaysShow, DockVisibility::SmartHide, DockVisibility::AutoHide] {
             let mut state = AutoHide::default();
-            let mut s = sample(mode, &placement);
-            s.overlapped = true;
-            assert!(!state.update(&s, now).shown);
-            assert_eq!(
-                state.toggle(mode, false, false, false),
-                HotkeyAction::Reevaluate
-            );
-            s.cursor = Some(POINT {
-                x: s.pill.left - 1,
-                y: s.pill.top,
-            });
-            assert!(
-                state.update(&s, now).shown,
-                "outside before the first entry"
-            );
-            s.cursor = Some(POINT {
-                x: s.pill.left + 4,
-                y: s.pill.top + 4,
-            });
-            assert!(state.update(&s, now).shown);
-            s.cursor = Some(POINT {
-                x: s.pill.right + 1,
-                y: s.pill.top,
-            });
-            assert!(!state.update(&s, now).shown);
-            assert_eq!(
-                state.toggle(mode, false, false, false),
-                HotkeyAction::Reevaluate
-            );
-            assert!(state.dismiss_reveal(), "click or Esc");
-            assert!(!state.update(&s, now).shown);
-        }
-    }
-
-    #[test]
-    fn toggle_hides_an_already_visible_dock_and_otherwise_gives_always_show_feedback() {
-        let placement = place(&stacked(), DockMonitor::Primary, 320.0, &[]).unwrap();
-        let now = Instant::now();
-        let mut state = AutoHide::default();
-        let mut s = sample(DockVisibility::SmartHide, &placement);
-        assert!(state.update(&s, now).shown);
-        assert_eq!(
-            state.toggle(s.mode, true, false, false),
-            HotkeyAction::Reevaluate
-        );
-        assert!(
-            !state.update(&s, now).shown,
-            "keyboard hiding persists even on an uncovered desktop"
-        );
-        s.cursor = Some(POINT {
-            x: s.strip.left + 1,
-            y: s.strip.top + 1,
-        });
-        state.update(&s, now);
-        s.cursor = Some(POINT {
-            x: s.strip.left - 1,
-            y: s.strip.top,
-        });
-        state.update(&s, now);
-        s.cursor = Some(POINT {
-            x: s.strip.left + 1,
-            y: s.strip.top + 1,
-        });
-        assert!(
-            state.update(&s, now + DWELL).shown,
-            "fresh edge entry restores automatic behavior"
-        );
-        assert_eq!(
-            state.toggle(s.mode, true, false, false),
-            HotkeyAction::Reevaluate
-        );
-        assert!(
-            !state.update(&s, now).shown,
-            "the cursor already in the strip cannot reopen the Dock"
-        );
-        assert_eq!(
-            state.toggle(s.mode, false, false, false),
-            HotkeyAction::Reevaluate
-        );
-        assert!(
-            state.update(&s, now).shown,
-            "the shortcut immediately reveals it again"
-        );
-        assert_eq!(
-            state.toggle(s.mode, true, false, false),
-            HotkeyAction::Reevaluate
-        );
-        assert!(!state.update(&s, now).shown);
-        assert_eq!(
-            state.toggle(DockVisibility::AlwaysShow, true, false, false),
-            HotkeyAction::Pulse
-        );
-    }
-
-    #[test]
-    fn fullscreen_guards_prevent_keyboard_reveal_and_clear_existing_holds() {
-        let placement = place(&stacked(), DockMonitor::Primary, 320.0, &[]).unwrap();
-        let now = Instant::now();
-        let mut state = AutoHide::default();
-        let mut s = sample(DockVisibility::AutoHide, &placement);
-        for (exclusive, fullscreen) in [(true, false), (false, true)] {
-            assert_eq!(
-                state.toggle(s.mode, false, exclusive, fullscreen),
-                HotkeyAction::Ignore
-            );
-            assert_eq!(
-                state.toggle(DockVisibility::AlwaysShow, true, exclusive, fullscreen),
-                HotkeyAction::Ignore
-            );
-            assert!(!state.update(&s, now).shown);
-        }
-        state.toggle(s.mode, false, false, false);
-        assert!(state.update(&s, now).shown);
-        s.fullscreen = true;
-        assert_eq!(
-            state.update(&s, now),
-            Decision {
-                shown: false,
-                poll_ms: None
-            }
-        );
-        s.fullscreen = false;
-        assert!(
-            !state.update(&s, now).shown,
-            "a manual reveal does not survive fullscreen"
-        );
-    }
-
-    #[test]
-    fn borderless_keyboard_reveal_overrides_all_dock_modes_until_dismissed() {
-        let placement = place(&stacked(), DockMonitor::Primary, 320.0, &[]).unwrap();
-        let new_reveal = || FullscreenReveal {
-            window: 42,
-            monitor: placement.monitor_name.clone(),
-        };
-        let now = Instant::now();
-        for mode in [DockVisibility::SmartHide, DockVisibility::AutoHide, DockVisibility::AlwaysShow] {
-            let mut state = AutoHide::default();
-            let mut s = sample(mode, &placement);
-            s.fullscreen = true;
-            s.cursor = Some(POINT { x: s.strip.left, y: s.strip.top });
-            assert!(!state.update(&s, now).shown, "the pointer cannot reveal it in fullscreen");
-
-            state.toggle_fullscreen(new_reveal());
-            assert!(state.has_keyboard_reveal());
-            assert!(state.update(&s, now).shown);
-            state.toggle_fullscreen(new_reveal());
-            assert!(!state.update(&s, now).shown);
-
-            state.toggle_fullscreen(new_reveal());
-            assert!(state.dismiss_reveal(), "Esc or choosing a Dock app");
-            assert!(!state.update(&s, now).shown);
-        }
-    }
-
-    #[test]
-    fn borderless_keyboard_reveal_ends_when_focus_or_coverage_changes() {
-        let mut state = AutoHide::default();
-        let reveal = || FullscreenReveal { window: 42, monitor: "DISPLAY1".into() };
-        state.toggle_fullscreen(reveal());
-        state.retain_fullscreen_reveal(42, false, false, |monitor| {
-            assert_eq!(monitor, "DISPLAY1");
-            Some(42)
-        });
-        assert!(state.has_keyboard_reveal());
-        state.retain_fullscreen_reveal(7, true, false, |_| Some(42));
-        assert!(state.has_keyboard_reveal(), "Dock menu owns focus");
-
-        for (foreground, exclusive, covering) in [
-            (7, false, Some(42)),
-            (42, false, None),
-            (42, false, Some(17)),
-            (42, true, Some(42)),
-        ] {
-            let mut state = AutoHide::default();
-            state.toggle_fullscreen(reveal());
-            state.retain_fullscreen_reveal(foreground, false, exclusive, |_| covering);
-            assert!(!state.has_keyboard_reveal());
+            let mut sample = sample(mode, &placement);
+            sample.fullscreen = true;
+            sample.overlapped = true;
+            assert!(dock_visibility(&mut state, &sample, Instant::now(), true, false).shown);
+            assert!(!dock_visibility(&mut state, &sample, Instant::now(), false, false).shown);
         }
     }
 

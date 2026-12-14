@@ -920,7 +920,7 @@ impl History {
             apps: self.records.iter().map(|(k, v)| (k.clone(), *v)).collect(),
         };
         let bytes = serde_json::to_vec(&file).map_err(|e| format!("serialize failed ({:?})", e.classify()))?;
-        crate::notes::write_bytes_atomic(path, &bytes)
+        crate::kept::write_bytes_atomic(path, &bytes)
     }
 }
 
@@ -1242,12 +1242,14 @@ fn spawn_open(entry: Arc<Entry>, raise: bool, done: impl FnOnce(Opened) + Send +
             let _com = com_init_sta();
             if let Some(hwnd) = raise.then(|| crate::dock::running_window_for(&entry)).flatten() {
                 record_launch(&entry);
+                let _ = AppHandle.run_on_main_thread(crate::overlay::dismiss);
                 done(Opened::Running(hwnd));
                 return;
             }
             let ok = shell_open(&entry.target);
             if ok {
                 record_launch(&entry);
+                let _ = AppHandle.run_on_main_thread(crate::overlay::dismiss);
             } else {
                 logger::warn("launcher: launch failed");
                 // The shortcut may have been removed since indexing.
@@ -1405,9 +1407,6 @@ pub fn suspend_hotkey(suspended: bool) {
 /// Esc is global only while the panel is open, so it closes even when the field lacks focus.
 /// Main thread.
 pub fn set_esc_hotkey(on: bool) {
-    if on {
-        crate::dock::yield_escape();
-    }
     let hwnd = HOTKEY.with(|h| h.borrow().as_ref().map(|st| st.hwnd).unwrap_or_default());
     if hwnd.is_invalid() {
         return;

@@ -16,7 +16,7 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, Lo
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, TranslateMessage, MSG, WM_APP, WM_ENDSESSION, WM_HOTKEY, WNDCLASSEXW,
+    RegisterClassExW, TranslateMessage, MSG, WM_APP, WM_ENDSESSION, WM_HOTKEY, WM_TIMER, WNDCLASSEXW,
     WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
@@ -216,13 +216,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             crate::wallpaper::session_changed(wparam.0);
         }
         windows::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE => {
-            let _ = AppHandle.run_on_main_thread(crate::wallpaper::display_changed);
+            let _ = AppHandle.run_on_main_thread(|| {
+                crate::overlay::dismiss();
+                crate::wallpaper::display_changed();
+            });
         }
         windows::Win32::UI::WindowsAndMessaging::WM_CLOSE => {
             PostQuitMessage(0);
             return LRESULT(0);
         }
-        WM_HOTKEY if crate::dock::on_hotkey(wparam.0 as i32, lparam.0) => return LRESULT(0),
+        WM_HOTKEY if crate::overlay::on_hotkey(wparam.0 as i32, lparam.0) => return LRESULT(0),
+        WM_TIMER if wparam.0 == crate::overlay::TIMER => {
+            crate::overlay::poll();
+            return LRESULT(0);
+        }
         WM_APP_TASK => {
             let task = Box::from_raw(wparam.0 as *mut Task);
             task();

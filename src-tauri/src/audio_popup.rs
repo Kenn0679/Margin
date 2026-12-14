@@ -40,7 +40,7 @@ pub fn pill(
     state: &Snapshot,
 ) -> Result<()> {
     let pal = &theme.palette;
-    p.fill_rounded_rect(rect, 10.0, pal.surface)?;
+    p.fill_rounded_rect(rect, 10.0, pal.surface())?;
     p.stroke_rounded_rect(rect, 10.0, 1.0, pal.line)?;
     let color = if state.muted { pal.accent } else { pal.ink };
     let icon = if vertical {
@@ -389,6 +389,10 @@ thread_local! {
     static OPEN: RefCell<Option<Open>> = const { RefCell::new(None) };
 }
 
+pub(crate) fn any_open() -> bool {
+    OPEN.with(|slot| slot.borrow().is_some())
+}
+
 pub fn is_open(source: Source) -> bool {
     OPEN.with(|slot| slot.borrow().as_ref().is_some_and(|o| o.source == source))
 }
@@ -439,7 +443,8 @@ pub fn toggle(source: Source, anchor: ChipAnchor, theme: Theme) {
         },
     ) {
         Ok(window) => {
-            let dismiss = DismissHooks::new(rect, anchor.chip_rect, close);
+            crate::overlay::refresh_z_order(window.hwnd());
+    let dismiss = DismissHooks::new(rect, anchor.chip_rect, close);
             OPEN.with(|slot| {
                 *slot.borrow_mut() = Some(Open {
                     source,
