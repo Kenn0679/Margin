@@ -2485,6 +2485,50 @@ fn draw_todo_tab_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
     Ok(out_path)
 }
 
+/// Clipboard and File Shelf tabs with content.
+fn draw_keep_tabs_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
+    use crate::ui::panels::{clipboard, shelf};
+    let out_path = gallery_dir().join(filename);
+    let card = |index, caption: &str, kind, pinned| clipboard::Card { index, caption: caption.into(), kind, pinned };
+    let clips = clipboard::Input {
+        cards: vec![
+            card(0, "Meeting moved to 3pm, bring the printed plan and the two sketches", clipboard::Kind::Text, true),
+            card(1, "https://github.com/Rover1218/PixelPerch", clipboard::Kind::Link, false),
+            card(2, "Image", clipboard::Kind::Image, false),
+            card(3, "cargo build --release", clipboard::Kind::Text, false),
+            card(4, "Xin chào, hẹn gặp lại vào thứ Sáu", clipboard::Kind::Text, false),
+        ],
+        kind: clipboard::Kind::All,
+        searching: false,
+        confirm: false,
+    };
+    let tile = |name: &str, folder, gone| shelf::Tile { name: name.into(), folder, gone };
+    let files = shelf::Input {
+        tiles: vec![tile("Quarterly report final.docx", false, false), tile("Screenshots", true, false), tile("old-build.zip", false, true)],
+        offset: 0,
+        count: 3,
+        moving: false,
+    };
+    DibSurface::render_to_png(gfx.clone(), 1100.0, 960.0, dpi, rgb(0x1E, 0x20, 0x24), &out_path, |p| {
+        for (column, mode) in [ColorMode::Dark, ColorMode::Light].into_iter().enumerate() {
+            let theme = Theme::new(mode, Material::Solid, 38);
+            for row in 0..2 {
+                p.with_offset_scale(Point::new(5.0 + 550.0 * column as f32, 5.0 + 478.0 * row as f32), 1.0, |p| {
+                    p.fill_rounded_rect(Rect::new(0.0, 0.0, 540.0, 470.0), 14.0, theme.palette.solid)?;
+                    let mut hits = crate::ui::window::HitMap::default();
+                    if row == 0 {
+                        clipboard::paint(p, &mut hits, &theme, &clips)
+                    } else {
+                        shelf::paint(p, &mut hits, &theme, &files)
+                    }
+                })?;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(out_path)
+}
+
 /// Widgets tab: forecast with an idle timer, and no city with a running one.
 fn draw_widgets_tab_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
     use crate::ui::panels::tiles;
@@ -2621,6 +2665,7 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
     draw_music_tab_gallery(&gfx, 120, "music-tab-125.png").expect("125% music tab PNG failed");
     draw_calendar_tab_gallery(&gfx, 96, "calendar-tab-100.png").expect("100% calendar tab PNG failed");
     draw_todo_tab_gallery(&gfx, 96, "todo-tab-100.png").expect("100% todo tab PNG failed");
+    draw_keep_tabs_gallery(&gfx, 96, "keep-tabs-100.png").expect("100% keep tabs PNG failed");
     draw_widgets_tab_gallery(&gfx, 96, "widgets-tab-100.png").expect("100% widgets tab PNG failed");
     draw_widgets_tab_gallery(&gfx, 120, "widgets-tab-125.png").expect("125% widgets tab PNG failed");
     let island_125 = draw_island_states_gallery(&gfx, 120, "island-states-125.png")

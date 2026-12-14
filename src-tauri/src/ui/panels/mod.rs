@@ -3,8 +3,8 @@ pub mod search;
 pub mod tiles;
 pub mod notes_todo;
 pub mod calendar;
-mod clipboard;
-mod shelf;
+pub mod clipboard;
+pub mod shelf;
 mod system;
 
 use super::{draw::Painter, fonts::{TextOptions, VertAlign}, panel::PanelId,
@@ -45,8 +45,8 @@ pub fn paint(tab: PanelId, painter: &Painter<'_>, hits: &mut HitMap, theme: &The
         // The island paints Music itself: it needs the live media state.
         PanelId::Music => Ok(()),
         PanelId::Calendar => calendar::paint_tab(painter, hits, theme),
-        PanelId::Clipboard => clipboard::paint(painter, hits, theme),
-        PanelId::FileShelf => shelf::paint(painter, hits, theme),
+        PanelId::Clipboard => clipboard::paint_tab(painter, hits, theme),
+        PanelId::FileShelf => shelf::paint_tab(painter, hits, theme),
         tab => system::paint(tab, painter, hits, theme),
     }
 }

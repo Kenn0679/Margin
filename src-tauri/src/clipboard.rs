@@ -50,6 +50,10 @@ pub fn configure() {
     });
 }
 
+impl Item {
+    pub fn is_image(&self) -> bool { self.format == DIB }
+}
+
 pub fn items() -> Vec<Item> { STATE.with(|slot| slot.borrow().history.entries.clone()) }
 
 struct Clipboard;
@@ -152,15 +156,29 @@ pub fn pin(index: usize) {
     });
 }
 
-pub fn delete_all() {
+/// Removes what `keep` refuses, once the shorter list is saved.
+fn retain(keep: impl Fn(usize, &Item) -> bool) {
     STATE.with(|s| {
         let mut state = s.borrow_mut();
-        let next = History { sequence: state.history.sequence, entries: Vec::new() };
+        let mut removed = Vec::new();
+        let mut entries = Vec::new();
+        for (index, item) in state.history.entries.iter().enumerate() {
+            if keep(index, item) { entries.push(item.clone()); } else { removed.push(item.id); }
+        }
+        let next = History { sequence: state.history.sequence, entries };
         if crate::dpapi::save(&manifest(), &next).is_ok() {
-            let old = std::mem::replace(&mut state.history, next);
-            for item in old.entries { let _ = std::fs::remove_file(data_path(item.id)); }
+            state.history = next;
+            for id in removed { let _ = std::fs::remove_file(data_path(id)); }
         }
     });
+}
+
+pub fn delete(index: usize) {
+    retain(|at, _| at != index);
+}
+
+pub fn clear_unpinned() {
+    retain(|_, item| item.pinned);
 }
 
 pub fn payload(index: usize) -> Option<(u32, Vec<u8>)> {

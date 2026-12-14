@@ -109,6 +109,10 @@ fn update(change: impl FnOnce(&mut Vec<PathBuf>)) -> bool {
     })
 }
 
+pub fn clear() {
+    update(Vec::clear);
+}
+
 pub fn remove(index: usize) {
     update(|list| { if index < list.len() { list.remove(index); } });
 }
@@ -159,11 +163,15 @@ pub fn drag_bytes(kind: u32, bytes: Vec<u8>, move_files: bool) {
     let _ = unsafe { DoDragDrop(&data, &source, allowed, &mut performed) };
 }
 
-pub fn drag_file(index: usize, move_files: bool) {
-    let Some(file) = items().get(index).filter(|path| path.exists()).cloned() else { return };
-    // DROPFILES with a UTF-16, doubly terminated absolute path list.
-    let mut bytes = Vec::with_capacity(20 + file.as_os_str().len() * 2 + 4);
+pub fn drag_files(files: &[PathBuf], move_files: bool) {
+    let files: Vec<&PathBuf> = files.iter().filter(|path| path.exists()).collect();
+    if files.is_empty() { return; }
+    // DROPFILES: a header, then the absolute paths, each and the list NUL terminated, in UTF-16.
+    let mut bytes = Vec::new();
     for word in [20u32, 0, 0, 0, 1] { bytes.extend(word.to_le_bytes()); }
-    bytes.extend(file.as_os_str().encode_wide().chain([0, 0]).flat_map(u16::to_le_bytes));
+    for file in files {
+        bytes.extend(file.as_os_str().encode_wide().chain([0]).flat_map(u16::to_le_bytes));
+    }
+    bytes.extend([0, 0]);
     drag_bytes(u32::from(HDROP_FORMAT), bytes, move_files);
 }
