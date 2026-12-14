@@ -51,35 +51,34 @@ use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
-use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, MonitorFromPoint, ScreenToClient, MONITOR_DEFAULTTONULL};
+use windows::Win32::Graphics::Gdi::{MonitorFromPoint, ScreenToClient, MONITOR_DEFAULTTONULL};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DeregisterShellHookWindow,
-    DestroyMenu, DestroyWindow, EnumWindows, FindWindowExW, FindWindowW, GetAncestor, GetClassNameW, GetCursorPos,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DeregisterShellHookWindow,
+    DestroyWindow, EnumWindows, FindWindowExW, FindWindowW, GetAncestor, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetPropW, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
     IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, KillTimer, PostMessageW, RegisterClassExW,
-    RegisterShellHookWindow, RegisterWindowMessageW, SetForegroundWindow, SetMenuInfo, SetTimer, ShowWindow,
-    ShowWindowAsync, SwitchToThisWindow, TrackPopupMenuEx, CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, GA_ROOTOWNER,
-    GWL_EXSTYLE, GW_OWNER, MENUINFO, MF_OWNERDRAW, MF_SEPARATOR, MIM_BACKGROUND, OBJID_WINDOW, SW_HIDE,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_DRAWITEM, WM_MEASUREITEM,
-    WM_NULL, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    RegisterShellHookWindow, RegisterWindowMessageW, SetForegroundWindow, SetTimer, ShowWindow,
+    ShowWindowAsync, SwitchToThisWindow, CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, GA_ROOTOWNER,
+    GWL_EXSTYLE, GW_OWNER, OBJID_WINDOW, SW_HIDE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    WINEVENT_OUTOFCONTEXT, WM_CLOSE,
+    WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::app::AppHandle;
 use crate::config::{self, BarEdge, ConfigPayload, DockConfig, DockMonitor, DockVisibility, DockWidth, MAX_DOCK_PINNED};
 use crate::dock_drop;
+use crate::dock_menu::{self, FlyoutItem, FlyoutRow, MenuAnchor, PickOutcome};
 use crate::dock_preview;
 use crate::launcher::{self, Entry, History, Target};
 use crate::logger;
 use crate::monitor;
 use crate::ui::draw::Painter;
-use crate::ui::fonts::{TextOptions, VertAlign};
-use crate::ui::notes_card::colorref;
-use crate::ui::surface::{shared_graphics, DibSurface, ImageData};
+use crate::ui::surface::{shared_graphics, ImageData};
 use crate::ui::tokens::{spacing, Theme};
 use crate::ui::window::{CursorKind, HitMap, LayeredWindow, PointerEvent, WindowConfig, WindowCtx, WindowHandler, WindowMode};
 use crate::ui::{DpiScale, Point, Rect, Size};
@@ -2401,8 +2400,6 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static EVAL_PENDING: AtomicBool = AtomicBool::new(false);
 static PLACE_PENDING: AtomicBool = AtomicBool::new(false);
 static SHELLHOOK_MSG: AtomicU32 = AtomicU32::new(0);
-/// The right-click menu is open: the dock stays shown and keeps its active dot.
-static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 /// Where docks sit without an AppBar reservation (widgets keep their margin from them while
 /// editing): monitor name, edge and depth in px.
 static RESERVED: Mutex<Vec<(String, BarEdge, i32)>> = Mutex::new(Vec::new());
@@ -2554,6 +2551,7 @@ fn enable(cfg: DockConfig) {
 }
 
 fn disable() {
+    dock_menu::dismiss();
     dock_preview::dismiss();
     // Before the hooks go away with the dock.
     set_taskbar_suppressed(false);
@@ -2913,7 +2911,7 @@ pub(crate) fn summon_hwnd() -> isize {
 }
 
 pub(crate) fn menu_open() -> bool {
-    MENU_OPEN.load(Ordering::Relaxed)
+    dock_menu::is_open()
 }
 
 fn cursor_position() -> Option<POINT> {
@@ -2966,7 +2964,7 @@ fn move_active_display(id: u32, name: String, edge_start: Option<Instant>) -> bo
 fn update_active_display(id: u32, fg: HWND, overlap: bool, cursor: Option<POINT>) {
     let target = dock_mut(id, |dock| {
         let placement = dock.placement.as_ref()?;
-        if dock.cfg.monitor != DockMonitor::Active || MENU_OPEN.load(Ordering::Relaxed) {
+        if dock.cfg.monitor != DockMonitor::Active || dock_menu::is_open() {
             return None;
         }
         if crate::overlay::target().is_some() {
@@ -3087,7 +3085,7 @@ fn evaluate() {
     let root = unsafe { GetAncestor(fg, GA_ROOTOWNER) };
     let cursor = cursor_position();
     let overlap_rect = crate::appbar::foreground_app_rect();
-    let menu_open = MENU_OPEN.load(Ordering::SeqCst);
+    let menu_open = dock_menu::is_open();
     let summoned = crate::overlay::target();
     let ids = dock_ids();
     if let Some(&lead) = ids.first() {
@@ -3443,26 +3441,6 @@ fn window_title(h: isize) -> String {
     }
 }
 
-/// Paint state of the open menu (main thread; read by the host's owner-draw messages).
-struct MenuPaint {
-    rows: Vec<MenuRow>,
-    dpi: u32,
-    theme: Theme,
-}
-
-thread_local! {
-    static MENU_PAINT: RefCell<Option<MenuPaint>> = const { RefCell::new(None) };
-}
-
-const MENU_ROW_H: f32 = 28.0;
-const MENU_SEP_H: f32 = 9.0;
-const MENU_PAD_X: f32 = 11.0;
-const MENU_MIN_W: f32 = 168.0;
-const MENU_MAX_W: f32 = 320.0;
-/// Each menu row leads with a 14 DIP Fluent glyph in a 16 DIP box, 10 DIP before the label.
-const MENU_GLYPH: f32 = 14.0;
-const MENU_GLYPH_W: f32 = 16.0 + 10.0;
-
 // Adapted from PixelPerch (MIT, (c) Rover1218)
 /// The Segoe Fluent Icons (MDL2 fallback) glyph leading a dock menu row.
 fn menu_glyph(cmd: &MenuCmd) -> char {
@@ -3485,17 +3463,98 @@ fn menu_glyph(cmd: &MenuCmd) -> char {
     }
 }
 
-/// Right-click: the app's menu, run modally here with no `RefCell` borrow held; the result is
-/// applied to the app by key, so items changing while it is open are harmless.
-fn show_menu(id: u32, key: String, pt: POINT) {
+fn to_flyout_rows(rows: &[MenuRow], armed: Option<crate::dock_actions::PowerAction>) -> Vec<FlyoutRow> {
+    rows.iter()
+        .map(|row| match row {
+            MenuRow::Separator => FlyoutRow::Separator,
+            MenuRow::Item(label, cmd) => {
+                let danger = matches!(cmd, MenuCmd::EndTask | MenuCmd::Quit)
+                    || matches!(cmd, MenuCmd::Power(a) if armed == Some(*a));
+                FlyoutRow::Item(FlyoutItem {
+                    label: label.clone(),
+                    glyph: menu_glyph(cmd),
+                    danger,
+                })
+            }
+        })
+        .collect()
+}
+
+/// Builds a [`MenuAnchor`] aligned to `slot` (or `fallback_pt`) and flush with the Dock pill's edge.
+fn menu_anchor(id: u32, slot: Option<Rect>, fallback_pt: POINT) -> Option<MenuAnchor> {
+    dock_ref(id, |d| {
+        let place = d.placement.as_ref()?;
+        let theme = d.model.borrow().theme;
+        let info = monitor::resolve_monitor_by_name(&place.monitor_name, d.host)?;
+        let slot_px = slot
+            .and_then(|s| slot_screen_rect(d, s, false))
+            .unwrap_or(RECT {
+                left: fallback_pt.x,
+                top: fallback_pt.y,
+                right: fallback_pt.x + 1,
+                bottom: fallback_pt.y + 1,
+            });
+        // Span across the pill's thickness so the flyout's 8 DIP gap is from the pill's outer edge.
+        let anchor_px = match place.edge {
+            BarEdge::Top | BarEdge::Bottom => RECT { top: place.pill.top, bottom: place.pill.bottom, ..slot_px },
+            BarEdge::Left | BarEdge::Right => RECT { left: place.pill.left, right: place.pill.right, ..slot_px },
+        };
+        Some(MenuAnchor {
+            anchor_px,
+            monitor_px: info.bounds,
+            edge: place.edge,
+            dpi: place.dpi,
+            theme,
+        })
+    })
+}
+
+fn on_menu_closed() {
+    evaluate();
+}
+
+/// Opens a rounded Ink flyout menu anchored to `slot` on dock `id`.
+fn open_flyout(
+    id: u32,
+    tag: String,
+    slot: Option<Rect>,
+    fallback_pt: POINT,
+    rows: Vec<MenuRow>,
+    armed: Option<crate::dock_actions::PowerAction>,
+    mut on_cmd: impl FnMut(MenuCmd) -> Option<Vec<FlyoutRow>> + 'static,
+) {
     dock_preview::dismiss();
+    let Some(anchor) = menu_anchor(id, slot, fallback_pt) else {
+        return;
+    };
+    show_tooltip(id, None);
+    let flyout_rows = to_flyout_rows(&rows, armed);
+    dock_menu::open(
+        tag,
+        anchor,
+        flyout_rows,
+        Box::new(move |idx| match rows.get(idx) {
+            Some(MenuRow::Item(_, cmd)) => match on_cmd(cmd.clone()) {
+                Some(next_rows) => PickOutcome::KeepOpen(next_rows),
+                None => PickOutcome::Close,
+            },
+            _ => PickOutcome::Close,
+        }),
+        on_menu_closed,
+    );
+}
+
+/// Right-click: opens the app's rounded Ink flyout menu; the pick is applied by key so item
+/// refreshes while it is open are harmless.
+fn show_menu(id: u32, key: String, pt: POINT) {
     let Some((item, pinned)) = item_by_key(id, &key) else {
         return;
     };
-    let Some(ctx) = menu_context(id) else {
-        return;
-    };
-    let prev_fg = unsafe { GetForegroundWindow() };
+    let slot = dock_ref(id, |d| {
+        let m = d.model.borrow();
+        let idx = m.items.iter().position(|it| it.key == key)?;
+        m.layout.slots.get(idx).copied()
+    });
     let (fg, root) = foreground_pair();
     let front = item.windows.iter().copied().find(|&h| fg != 0 && (h == fg || h == root));
     let target = front.or_else(|| most_recent(&item.windows));
@@ -3505,37 +3564,28 @@ fn show_menu(id: u32, key: String, pt: POINT) {
     if rows.is_empty() {
         return;
     }
-    MENU_OPEN.store(true, Ordering::SeqCst);
-    show_tooltip(id, None);
-    let picked = run_menu(&ctx, &rows, pt);
-    MENU_OPEN.store(false, Ordering::SeqCst);
-    let cmd = picked.and_then(|i| match rows.get(i) {
-        Some(MenuRow::Item(_, c)) => Some(c.clone()),
-        _ => None,
-    });
-    // The host took the foreground for the menu; unless the pick brings a window up anyway
-    // (or an outside click already moved focus), give it back to the app that had it.
-    let brings_window = matches!(cmd, Some(MenuCmd::Focus(_) | MenuCmd::NewWindow));
-    if !brings_window && unsafe { GetForegroundWindow() } == ctx.host && !prev_fg.0.is_null() {
-        focus_window(prev_fg.0 as isize);
-    }
-    match cmd {
-        Some(MenuCmd::Focus(h)) => {
-            crate::overlay::dismiss();
-            if !focus_window(h) {
-                request_refresh();
+    let windows = item.windows.clone();
+    let name = item.name.clone();
+    let tag = format!("app:{id}:{key}");
+    open_flyout(id, tag, slot, pt, rows, None, move |cmd| {
+        match cmd {
+            MenuCmd::Focus(h) => {
+                crate::overlay::dismiss();
+                if !focus_window(h) {
+                    request_refresh();
+                }
             }
+            // Single-instance apps (most Store apps, Spotify, Teams...) only bring their window up.
+            MenuCmd::NewWindow => new_window(id, &key),
+            MenuCmd::Pin => set_pin(id, &key, true),
+            MenuCmd::Unpin => set_pin(id, &key, false),
+            MenuCmd::Close(h) => close_window(h),
+            MenuCmd::CloseAll => windows.iter().for_each(|&h| close_window(h)),
+            MenuCmd::EndTask => end_task(&name, &ends),
+            _ => {}
         }
-        // Single-instance apps (most Store apps, Spotify, Teams...) only bring their window up.
-        Some(MenuCmd::NewWindow) => new_window(id, &key),
-        Some(MenuCmd::Pin) => set_pin(id, &key, true),
-        Some(MenuCmd::Unpin) => set_pin(id, &key, false),
-        Some(MenuCmd::Close(h)) => close_window(h),
-        Some(MenuCmd::CloseAll) => item.windows.iter().for_each(|&h| close_window(h)),
-        Some(MenuCmd::EndTask) => end_task(&item.name, &ends),
-        Some(_) | None => {}
-    }
-    evaluate();
+        None
+    });
 }
 
 fn close_window(h: isize) {
@@ -3547,58 +3597,34 @@ fn close_window(h: isize) {
     }
 }
 
-/// What a dock menu needs: its owner, DPI, theme and the edge it opens away from.
-struct MenuCtx {
-    host: HWND,
-    dpi: u32,
-    theme: Theme,
-    edge: BarEdge,
-}
-
-fn menu_context(id: u32) -> Option<MenuCtx> {
-    dock_ref(id, |d| {
-        let edge = d.model.borrow().metrics.edge;
-        let theme = d.model.borrow().theme;
-        (!d.host.0.is_null()).then(|| MenuCtx { host: d.host, dpi: d.placement.as_ref().map_or(96, |p| p.dpi), theme, edge })
-    })
-}
-
 fn cursor_point() -> POINT {
     let mut pt = POINT::default();
     let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) };
     pt
 }
 
-/// Runs `rows` as dock `id`'s menu at the pointer and gives focus back as the other menus do.
-fn pick_row(id: u32, rows: &[MenuRow]) -> Option<MenuCmd> {
-    dock_preview::dismiss();
-    let ctx = menu_context(id)?;
-    let prev_fg = unsafe { GetForegroundWindow() };
-    MENU_OPEN.store(true, Ordering::SeqCst);
-    show_tooltip(id, None);
-    let picked = run_menu(&ctx, rows, cursor_point());
-    MENU_OPEN.store(false, Ordering::SeqCst);
-    let cmd = picked.and_then(|i| match rows.get(i) {
-        Some(MenuRow::Item(_, c)) => Some(c.clone()),
-        _ => None,
-    });
-    if !matches!(cmd, Some(MenuCmd::Focus(_))) && unsafe { GetForegroundWindow() } == ctx.host && !prev_fg.0.is_null() {
-        focus_window(prev_fg.0 as isize);
-    }
-    evaluate();
-    cmd
-}
-
 /// Ctrl+Click on an app with several windows: pick one.
 fn show_picker(id: u32, key: &str) {
     let Some((item, _)) = item_by_key(id, key) else { return };
+    let slot = dock_ref(id, |d| {
+        let m = d.model.borrow();
+        let idx = m.items.iter().position(|it| it.key == key)?;
+        m.layout.slots.get(idx).copied()
+    });
     let titles: Vec<(isize, String)> = item.windows.iter().map(|&h| (h, window_title(h))).collect();
-    if let Some(MenuCmd::Focus(h)) = pick_row(id, &picker_rows(&titles)) {
-        crate::overlay::dismiss();
-        if !focus_window(h) {
-            request_refresh();
-        }
+    let rows = picker_rows(&titles);
+    if rows.is_empty() {
+        return;
     }
+    open_flyout(id, format!("picker:{id}:{key}"), slot, cursor_point(), rows, None, move |cmd| {
+        if let MenuCmd::Focus(h) = cmd {
+            crate::overlay::dismiss();
+            if !focus_window(h) {
+                request_refresh();
+            }
+        }
+        None
+    });
 }
 
 thread_local! {
@@ -3615,7 +3641,7 @@ fn preview_hover(id: u32, idx: Option<usize>) {
     let Some(i) = idx else { return };
     let windows = dock_ref(id, |d| d.model.borrow().items.get(i).map(|it| it.windows.clone()));
     match windows {
-        Some(w) if !w.is_empty() && !MENU_OPEN.load(Ordering::SeqCst) => {
+        Some(w) if !w.is_empty() && !dock_menu::is_open() => {
             if dock_preview::showing().as_deref() != Some(&w[..w.len().min(dock_preview::MAX_WINDOWS)]) {
                 unsafe {
                     SetTimer(host, PREVIEW_TIMER, PREVIEW_REST_MS, None);
@@ -3634,7 +3660,7 @@ fn pick_preview_window(h: isize) {
 }
 
 fn open_hover_preview(id: u32) {
-    if MENU_OPEN.load(Ordering::SeqCst) || launcher::game_running() {
+    if dock_menu::is_open() || launcher::game_running() {
         return;
     }
     let args = dock_ref(id, |dock| {
@@ -3785,46 +3811,66 @@ fn drop_files(idx: Option<usize>, on_dock: bool, files: Vec<PathBuf>) {
 }
 
 fn show_overflow_menu(id: u32) {
-    let rows = dock_ref(id, |d| {
+    let (rows, slot) = match dock_ref(id, |d| {
         let m = d.model.borrow();
         let shown = m.layout.slots.len();
         let names: Vec<String> = m.items.iter().skip(shown).map(|i| i.name.clone()).collect();
-        Some(overflow_rows(&names, shown))
-    });
-    let Some(rows) = rows.filter(|r| !r.is_empty()) else { return };
-    if let Some(MenuCmd::Open(i)) = pick_row(id, &rows) {
-        let key = dock_ref(id, |d| d.model.borrow().items.get(i).map(|it| it.key.clone()));
-        if let Some(key) = key {
-            activate(id, &key);
+        Some((overflow_rows(&names, shown), m.layout.more))
+    }) {
+        Some((r, s)) if !r.is_empty() => (r, s),
+        _ => return,
+    };
+    open_flyout(id, format!("overflow:{id}"), slot, cursor_point(), rows, None, move |cmd| {
+        if let MenuCmd::Open(i) = cmd {
+            let key = dock_ref(id, |d| d.model.borrow().items.get(i).map(|it| it.key.clone()));
+            if let Some(key) = key {
+                activate(id, &key);
+            }
         }
-    }
+        None
+    });
 }
 
 fn show_dock_menu(id: u32) {
     let cfg = config::current_payload().config;
     let cards = cfg.widgets.cards_shown();
-    match pick_row(id, &dock_menu_rows(&cfg.dock, cards)) {
-        Some(MenuCmd::Settings) => crate::settings::request_open(),
-        Some(MenuCmd::EditWidgets) => crate::edit_mode::request_set(!crate::edit_mode::is_active()),
-        Some(MenuCmd::ToggleVisibility) => {
-            let next = if cfg.dock.visibility == DockVisibility::AlwaysShow { "smart_hide" } else { "always_show" };
-            let _ = config::update_config_key("dock", "visibility", next);
+    let slot = dock_ref(id, |d| d.model.borrow().layout.launcher);
+    let rows = dock_menu_rows(&cfg.dock, cards);
+    open_flyout(id, format!("dock:{id}"), slot, cursor_point(), rows, None, move |cmd| {
+        match cmd {
+            MenuCmd::Settings => crate::settings::request_open(),
+            MenuCmd::EditWidgets => crate::edit_mode::request_set(!crate::edit_mode::is_active()),
+            MenuCmd::ToggleVisibility => {
+                let next = if cfg.dock.visibility == DockVisibility::AlwaysShow { "smart_hide" } else { "always_show" };
+                let _ = config::update_config_key("dock", "visibility", next);
+            }
+            MenuCmd::ToggleTaskbar => {
+                let _ = config::update_config_key("dock", "hide_windows_taskbar", !cfg.dock.hide_windows_taskbar);
+            }
+            MenuCmd::Quit => crate::tray::quit("dock menu"),
+            _ => {}
         }
-        Some(MenuCmd::ToggleTaskbar) => {
-            let _ = config::update_config_key("dock", "hide_windows_taskbar", !cfg.dock.hide_windows_taskbar);
-        }
-        Some(MenuCmd::Quit) => crate::tray::quit("dock menu"),
-        _ => {}
-    }
+        None
+    });
 }
 
 fn show_power_menu(id: u32) {
+    let slot = dock_ref(id, |d| d.model.borrow().layout.power);
     let armed = POWER_GATE.with(|g| g.borrow().armed(Instant::now()));
-    if let Some(MenuCmd::Power(action)) = pick_row(id, &power_rows(armed)) {
-        if POWER_GATE.with(|g| g.borrow_mut().press(action, Instant::now())) {
-            crate::dock_actions::run_power(action);
+    let rows = power_rows(armed);
+    open_flyout(id, format!("power:{id}"), slot, cursor_point(), rows, armed, move |cmd| {
+        if let MenuCmd::Power(action) = cmd {
+            let now = Instant::now();
+            if POWER_GATE.with(|g| g.borrow_mut().press(action, now)) {
+                crate::dock_actions::run_power(action);
+                return None;
+            }
+            // Armed on 1st click: update the label and Ink Red highlight in place without closing.
+            let next_armed = POWER_GATE.with(|g| g.borrow().armed(now));
+            return Some(to_flyout_rows(&power_rows(next_armed), next_armed));
         }
-    }
+        None
+    });
 }
 
 /// The distinct processes behind `windows` that Margin may end (never itself or Explorer).
@@ -3859,120 +3905,6 @@ fn end_task(name: &str, rows: &[crate::task_manager::Row]) {
         });
         request_refresh();
     }
-}
-
-/// `TrackPopupMenuEx` alignment at the pointer: the menu opens away from the dock's edge.
-fn menu_align(edge: BarEdge) -> windows::Win32::UI::WindowsAndMessaging::TRACK_POPUP_MENU_FLAGS {
-    use windows::Win32::UI::WindowsAndMessaging::{TPM_RIGHTALIGN, TPM_TOPALIGN};
-    match edge {
-        BarEdge::Bottom => TPM_BOTTOMALIGN | TPM_LEFTALIGN,
-        BarEdge::Top | BarEdge::Left => TPM_TOPALIGN | TPM_LEFTALIGN,
-        BarEdge::Right => TPM_TOPALIGN | TPM_RIGHTALIGN,
-    }
-}
-
-fn run_menu(ctx: &MenuCtx, rows: &[MenuRow], pt: POINT) -> Option<usize> {
-    let (host, dpi, theme) = (ctx.host, ctx.dpi, ctx.theme);
-    unsafe {
-        let menu = CreatePopupMenu().ok()?;
-        let brush = CreateSolidBrush(colorref(theme.palette.solid));
-        let info = MENUINFO {
-            cbSize: std::mem::size_of::<MENUINFO>() as u32,
-            fMask: MIM_BACKGROUND,
-            hbrBack: brush,
-            ..Default::default()
-        };
-        let _ = SetMenuInfo(menu, &info);
-        for (i, row) in rows.iter().enumerate() {
-            let flags = match row {
-                MenuRow::Item(..) => MF_OWNERDRAW,
-                MenuRow::Separator => MF_OWNERDRAW | MF_SEPARATOR,
-            };
-            // Owner-drawn: the "string" is the item data, here the row index.
-            let _ = AppendMenuW(menu, flags, i + 1, PCWSTR(i as *const u16));
-        }
-        MENU_PAINT.with(|m| *m.borrow_mut() = Some(MenuPaint { rows: rows.to_vec(), dpi, theme }));
-        // Without the foreground the menu would not close on an outside click.
-        let _ = SetForegroundWindow(host);
-        let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON | menu_align(ctx.edge)).0, pt.x, pt.y, host, None);
-        let _ = PostMessageW(host, WM_NULL, WPARAM(0), LPARAM(0));
-        MENU_PAINT.with(|m| *m.borrow_mut() = None);
-        let _ = DestroyMenu(menu);
-        let _ = DeleteObject(brush);
-        (cmd.0 as usize).checked_sub(1)
-    }
-}
-
-/// `MEASUREITEMSTRUCT`.
-#[repr(C)]
-struct MeasureItem {
-    ctl_type: u32,
-    ctl_id: u32,
-    item_id: u32,
-    item_width: u32,
-    item_height: u32,
-    item_data: usize,
-}
-
-const ODT_MENU: u32 = 1;
-
-fn measure_menu_item(mi: &mut MeasureItem) {
-    MENU_PAINT.with(|m| {
-        let guard = m.borrow();
-        let Some(st) = guard.as_ref() else {
-            return;
-        };
-        let s = DpiScale::from_dpi(st.dpi);
-        let (w, h) = match st.rows.get(mi.item_data) {
-            Some(MenuRow::Item(label, _)) => {
-                let tw = shared_graphics()
-                    .and_then(|g| g.fonts.measure(label, st.theme.text.bar_module, TextOptions::single_line(), MENU_MAX_W, 32.0).ok())
-                    .map_or(MENU_MIN_W, |(w, _)| w.ceil() + MENU_PAD_X * 2.0 + MENU_GLYPH_W);
-                (tw.clamp(MENU_MIN_W, MENU_MAX_W), MENU_ROW_H)
-            }
-            _ => (MENU_MIN_W, MENU_SEP_H),
-        };
-        // Windows adds room for a check mark to owner-drawn items; leave it out of the width.
-        mi.item_width = s.dip_to_px(w).max(1) as u32;
-        mi.item_height = s.dip_to_px(h).max(1) as u32;
-    });
-}
-
-fn draw_menu_item(di: &crate::settings::DrawItem) {
-    const ODS_SELECTED: u32 = 0x0001;
-    let Some(gfx) = shared_graphics() else {
-        return;
-    };
-    MENU_PAINT.with(|m| {
-        let guard = m.borrow();
-        let Some(st) = guard.as_ref() else {
-            return;
-        };
-        let pal = &st.theme.palette;
-        let (w, h) = (di.rc_item.right - di.rc_item.left, di.rc_item.bottom - di.rc_item.top);
-        let s = DpiScale::from_dpi(st.dpi);
-        let (wd, hd) = (s.px_to_dip(w), s.px_to_dip(h));
-        let Ok(mut surf) = DibSurface::new_px(gfx, w.max(1), h.max(1), st.dpi) else {
-            return;
-        };
-        let row = st.rows.get(di.item_data).cloned();
-        let selected = di.item_state & ODS_SELECTED != 0;
-        let ok = surf.render(pal.solid, |p| match &row {
-            Some(MenuRow::Item(label, cmd)) => {
-                if selected {
-                    p.fill_rounded_rect(Rect::new(4.0, 1.0, wd - 8.0, hd - 2.0), 8.0, pal.line)?;
-                }
-                p.draw_glyph(menu_glyph(cmd), Rect::new(MENU_PAD_X, 0.0, 16.0, hd), MENU_GLYPH, pal.ink)?;
-                let x = MENU_PAD_X + MENU_GLYPH_W;
-                let opts = TextOptions { valign: VertAlign::Center, ellipsis: true, ..TextOptions::single_line() };
-                p.draw_text(label, Rect::new(x, 0.0, wd - x - MENU_PAD_X, hd), st.theme.text.bar_module, pal.ink, opts)
-            }
-            _ => p.draw_line(Point::new(MENU_PAD_X, (hd / 2.0).floor() + 0.5), Point::new(wd - MENU_PAD_X, (hd / 2.0).floor() + 0.5), 1.0, pal.line),
-        });
-        if ok.is_ok() {
-            let _ = surf.blit_to(di.hdc, di.rc_item.left, di.rc_item.top);
-        }
-    });
 }
 
 /// `shell`: the lead dock's host also takes the shell hook (one per process is enough).
@@ -4164,18 +4096,6 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
     if msg == WM_TIMER && wparam.0 == POLL_TIMER {
         post(evaluate);
         return LRESULT(0);
-    }
-    if msg == WM_MEASUREITEM {
-        if let Some(mi) = (lparam.0 as *mut MeasureItem).as_mut().filter(|mi| mi.ctl_type == ODT_MENU) {
-            measure_menu_item(mi);
-            return LRESULT(1);
-        }
-    }
-    if msg == WM_DRAWITEM {
-        if let Some(di) = (lparam.0 as *const crate::settings::DrawItem).as_ref().filter(|di| di.ctl_type == ODT_MENU) {
-            draw_menu_item(di);
-            return LRESULT(1);
-        }
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }

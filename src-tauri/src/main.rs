@@ -29,6 +29,7 @@ mod todo;
 mod dock;
 mod dock_actions;
 mod dock_drop;
+mod dock_menu;
 mod dock_preview;
 mod edit_mode;
 mod guard;
