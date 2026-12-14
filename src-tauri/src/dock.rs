@@ -812,30 +812,15 @@ impl IdentityKeys {
             return Self(keys);
         };
         let name = path.rsplit('\\').next().unwrap_or(&path);
-        let generic = matches!(
-            name,
-            "applicationframehost.exe"
-                | "wwahost.exe"
-                | "cmd.exe"
-                | "conhost.exe"
-                | "rundll32.exe"
-                | "dllhost.exe"
-                | "wscript.exe"
-                | "cscript.exe"
-                | "powershell.exe"
-                | "pwsh.exe"
-                | "svchost.exe"
-                | "mshta.exe"
-                | "java.exe"
-                | "javaw.exe"
-                | "chrome_proxy.exe"
-                | "msedge_proxy.exe"
-        );
+        let generic = is_generic_host(name);
         if !generic {
             keys.push(format!("exe_name:{name}"));
         }
         if !generic || aumid.is_none() {
             keys.push(format!("exe_path:{path}"));
+        }
+        if let Some(root) = squirrel_root(&path) {
+            keys.push(format!("squirrel:{root}"));
         }
         Self(keys)
     }
@@ -857,17 +842,56 @@ impl IdentityKeys {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum MatchStrength {
     ExeName,
     ExePath,
     Aumid,
 }
 
+fn is_generic_host(name: &str) -> bool {
+    matches!(
+        name,
+        "applicationframehost.exe"
+            | "wwahost.exe"
+            | "cmd.exe"
+            | "conhost.exe"
+            | "rundll32.exe"
+            | "dllhost.exe"
+            | "wscript.exe"
+            | "cscript.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "svchost.exe"
+            | "mshta.exe"
+            | "java.exe"
+            | "javaw.exe"
+            | "chrome_proxy.exe"
+            | "msedge_proxy.exe"
+            | "update.exe"
+    )
+}
+
+// Adapted from PixelPerch (MIT, (c) Rover1218)
+/// Install root of a Squirrel-style self-updating app (Discord, Slack, ...): matches both
+/// `<root>\update.exe` and `<root>\app-<ver>\<name>.exe` (excluding generic host names).
+fn squirrel_root(normalized_path: &str) -> Option<&str> {
+    let (parent, name) = normalized_path.rsplit_once('\\')?;
+    if name == "update.exe" && !parent.is_empty() {
+        return Some(parent);
+    }
+    if is_generic_host(name) {
+        return None;
+    }
+    let (root, dir) = parent.rsplit_once('\\')?;
+    let ver = dir.strip_prefix("app-")?;
+    (ver.starts_with(|c: char| c.is_ascii_digit()) && !root.is_empty()).then_some(root)
+}
+
 fn match_strength(key: &str) -> MatchStrength {
     if key.starts_with("aumid:") {
         MatchStrength::Aumid
-    } else if key.starts_with("exe_path:") {
+    } else if key.starts_with("exe_path:") || key.starts_with("squirrel:") {
         MatchStrength::ExePath
     } else {
         MatchStrength::ExeName
@@ -5260,6 +5284,24 @@ mod tests {
         assert_eq!(slots.next_expiry(t7), None);
         let cur = slots.reconcile(&cur, vec![run("a", &[1]), run("b", &[23]), run("c", &[30])], t7, |_| false);
         assert_eq!(keys(&cur), ["a", "b", "c"], "expired after destruction");
+    }
+
+    #[test]
+    fn squirrel_pins_match_versioned_app_folders_without_matching_generic_hosts() {
+        let discord_update = IdentityKeys::new(None, Some(r"C:\Users\me\AppData\Local\Discord\Update.exe"));
+        let discord_v1 = IdentityKeys::new(None, Some(r"C:\Users\me\AppData\Local\Discord\app-1.0.9164\Discord.exe"));
+        let discord_v2 = IdentityKeys::new(None, Some(r"C:\Users\me\AppData\Local\Discord\app-1.0.9165\Discord.exe"));
+        let slack_update = IdentityKeys::new(None, Some(r"C:\Users\me\AppData\Local\slack\Update.exe"));
+        let slack_v1 = IdentityKeys::new(None, Some(r"C:\Users\me\AppData\Local\slack\app-4.38.0\slack.exe"));
+        assert_eq!(discord_update.match_strength(&discord_v2), Some(MatchStrength::ExePath));
+        assert_eq!(discord_v1.match_strength(&discord_v2), Some(MatchStrength::ExePath));
+        assert_eq!(discord_update.match_strength(&slack_v1), None, "different Squirrel root");
+        assert_eq!(discord_update.match_strength(&slack_update), None, "Update.exe is generic and never matches by filename");
+        // Generic hosts inside a versioned folder or elsewhere never match on their own.
+        let versioned_cmd = IdentityKeys::new(None, Some(r"C:\Users\me\AppData\Local\Discord\app-1.0.9165\cmd.exe"));
+        assert_eq!(discord_update.match_strength(&versioned_cmd), None);
+        let other_cmd = IdentityKeys::new(None, Some(r"C:\Windows\System32\cmd.exe"));
+        assert_eq!(versioned_cmd.match_strength(&other_cmd), None);
     }
 }
 
