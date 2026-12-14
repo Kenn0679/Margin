@@ -289,12 +289,13 @@ pub struct OverlayConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct IslandConfig {
+    pub lyrics: bool,
     pub tabs: Vec<crate::ui::panel::PanelId>,
 }
 
 impl Default for IslandConfig {
     fn default() -> Self {
-        Self { tabs: crate::ui::panel::PanelId::ALL.to_vec() }
+        Self { lyrics: false, tabs: vec![crate::ui::panel::PanelId::Music, crate::ui::panel::PanelId::Widgets, crate::ui::panel::PanelId::NotesTodo] }
     }
 }
 
@@ -1842,7 +1843,7 @@ fn reload_from_disk(dir: &Path, started_at: Instant, allow_suppress: bool) {
         crate::rail::apply_config(&payload_for_main.config.widgets);
         crate::settings::apply_config(&payload_for_main);
         crate::launcher::apply_config(&payload_for_main.config.launcher);
-        crate::ui::launcher_panel::apply_config(&payload_for_main);
+        crate::ui::panels::search::apply_config(&payload_for_main);
         crate::overlay::apply_config(&payload_for_main.config);
         crate::dock::apply_config(&payload_for_main);
         crate::ui::visualizer::apply_config(&payload_for_main.config);

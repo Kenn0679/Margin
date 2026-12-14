@@ -1577,6 +1577,7 @@ impl Panel for MusicPanel {
 }
 
 pub(crate) fn dismiss_panel() {
+    close_tab();
     ISLAND_HOST.with(|slot| {
         if let Some(host) = slot.borrow().as_ref() {
             let mut state = host.state.borrow_mut();
@@ -2214,10 +2215,46 @@ impl WindowHandler for IslandWindowHandler {
             hovered_button: st.hovered_button_action(),
         };
 
-        paint_island_scene(painter, &st.theme, ctx.logical_size, &input, Some(hits))
+        if let Some(result) = paint_tab(painter, hits, &st) {
+            return result;
+        }
+        paint_island_scene(painter, &st.theme, ctx.logical_size, &input, Some(hits))?;
+        if matches!(view.kind, IslandViewKind::Date | IslandViewKind::Timer) {
+            let x = (ctx.logical_size.width - pill_geom.width) * 0.5;
+            hits.push_rounded(TAB_OPEN, Rect::new(x, 5.0, pill_geom.width, pill_geom.height),
+                pill_geom.radius, CursorKind::Hand);
+        }
+        Ok(())
+    }
+
+    fn on_wheel(&mut self, delta: i32, _hit: u32, _ctx: &mut WindowCtx<'_>) {
+        if let Some(tab) = tab_active() { crate::ui::panels::wheel(tab, delta); }
     }
 
     fn on_pointer(&mut self, event: PointerEvent, ctx: &mut WindowCtx<'_>) {
+        if let PointerEvent::Click { id, .. } = event {
+            if id >= TAB_ID || id == HIT_MUSIC_TAB {
+                let target = if id == HIT_MUSIC_TAB { TAB_ID } else { id };
+                let _ = AppHandle.run_on_main_thread(move || activate_tab(target));
+                return;
+            }
+        }
+        if let Some(tab) = tab_active() {
+            if tab == crate::ui::panel::PanelId::Music {
+                if let PointerEvent::MouseUp { id: 510, pos } = event {
+                    let st = self.state.borrow();
+                    let media = &st.controller.display_media;
+                    if media.controls.can_seek {
+                        let fraction = ((pos.x - 144.0) / 252.0).clamp(0.0, 1.0);
+                        let ms = (media.duration_ms as f64 * f64::from(fraction)).round() as u64;
+                        crate::media::send_control(MediaAction::Seek(ms), Some(media.source_app_id.clone()));
+                    }
+                    return;
+                }
+            }
+            crate::ui::panels::pointer(tab, event);
+            if tab != crate::ui::panel::PanelId::Music { return; }
+        }
         let now_ms = monotonic_now_ms();
         let now_inst = Instant::now();
         let mut control_to_send: Option<(MediaAction, Option<String>)> = None;
@@ -2459,7 +2496,7 @@ impl WindowHandler for IslandWindowHandler {
 fn sync_island_state_on_main_thread() {
     let now_ms = monotonic_now_ms();
     let now_inst = Instant::now();
-    let summoned = crate::overlay::target().is_some();
+    let summoned = crate::overlay::target().is_some() || tab_active() == Some(crate::ui::panel::PanelId::Search);
     let fullscreen = !summoned && appbar::primary_is_fullscreen();
 
     let (
@@ -2515,7 +2552,7 @@ fn sync_island_state_on_main_thread() {
         } else {
             st.music_panel.close();
         }
-        let content_visible = view.kind != IslandViewKind::Hidden;
+        let content_visible = tab_active().is_some() || view.kind != IslandViewKind::Hidden;
         let want_visible = should_island_be_visible(st.suspended && !summoned, fullscreen, content_visible);
         let was_visible = st.visible;
         st.visible = want_visible;
@@ -2788,6 +2825,7 @@ pub fn audio_popup_closed() {
 }
 
 pub fn destroy() {
+    close_tab();
     ISLAND_HWND.store(0, Ordering::SeqCst);
     EXPECTED_RECT.with(|r| r.set(RECT::default()));
     ISLAND_HOST.with(|slot| {
@@ -2808,6 +2846,171 @@ pub fn reposition_if_moved() {
     reposition_inner(false);
 }
 
+pub(crate) const TAB_HEADER: f32 = 34.0;
+const TAB_ID: u32 = 1000;
+const TAB_NEXT: u32 = 1099;
+const TAB_OPEN: u32 = 1098;
+const TAB_W: f32 = 540.0;
+const TAB_H: f32 = 470.0;
+
+struct TabSession {
+    id: crate::ui::panel::PanelId,
+    monitor: String,
+    page: usize,
+    dismiss: Option<crate::rail::DismissHooks>,
+}
+
+thread_local! {
+    static TAB_SESSION: RefCell<Option<TabSession>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn tab_active() -> Option<crate::ui::panel::PanelId> {
+    TAB_SESSION.with(|s| s.borrow().as_ref().map(|tab| tab.id))
+}
+
+pub(crate) fn tab_origin() -> Option<(POINT, u32)> {
+    ISLAND_HOST.with(|h| {
+        let h = h.borrow();
+        let state = h.as_ref()?.state.borrow();
+        Some((POINT { x: state.window_rect.left, y: state.window_rect.top }, state.dpi))
+    })
+}
+
+pub(crate) fn redraw_tab() {
+    ISLAND_HOST.with(|h| {
+        if let Some(host) = h.borrow().as_ref() {
+            host.window.request_redraw();
+        }
+    });
+}
+
+pub(crate) fn show_tab(id: crate::ui::panel::PanelId, mon: &monitor::MonitorInfo) {
+    use crate::ui::panel::PanelId;
+    if id != PanelId::Search && !crate::config::current_payload().config.island.tabs.contains(&id) {
+        return;
+    }
+    if tab_active() != Some(id) {
+        crate::ui::panels::close(tab_active());
+    }
+    let page = active_tabs().iter().position(|tab| *tab == id).unwrap_or(0) / 4;
+    TAB_SESSION.with(|s| *s.borrow_mut() = Some(TabSession {
+        id, monitor: mon.name.clone(), page, dismiss: None,
+    }));
+    reposition_inner(true);
+    if let Some(rect) = get_window_rect(HWND(hwnd() as *mut c_void)) {
+        let dismiss = if id == PanelId::Search {
+            crate::rail::DismissHooks::pointer_only(rect, close_tab)
+        } else {
+            crate::rail::DismissHooks::new(rect, rect, close_tab)
+        };
+        TAB_SESSION.with(|s| {
+            if let Some(tab) = s.borrow_mut().as_mut() { tab.dismiss = Some(dismiss); }
+        });
+    }
+    crate::ui::panels::open(id);
+    redraw_tab();
+}
+
+pub(crate) fn close_tab() {
+    let prev = TAB_SESSION.with(|s| s.borrow_mut().take());
+    if let Some(tab) = prev {
+        crate::ui::panels::close(Some(tab.id));
+        reposition_inner(true);
+        sync_island_state_on_main_thread();
+    }
+}
+
+fn active_tabs() -> Vec<crate::ui::panel::PanelId> {
+    use crate::ui::panel::PanelId;
+    let config = crate::config::current_payload();
+    PanelId::ALL.iter().copied().filter(|id| {
+        *id == PanelId::Search || config.config.island.tabs.contains(id)
+    }).collect()
+}
+
+fn activate_tab(id: u32) {
+    use crate::ui::panel::PanelId;
+    if id == TAB_NEXT {
+        let count = active_tabs().len().div_ceil(4);
+        TAB_SESSION.with(|s| {
+            if let Some(tab) = s.borrow_mut().as_mut() { tab.page = (tab.page + 1) % count; }
+        });
+        redraw_tab();
+        return;
+    }
+    let tab = if id == TAB_OPEN {
+        active_tabs().first().copied()
+    } else {
+        PanelId::ALL.get((id - TAB_ID) as usize).copied()
+    };
+    let Some(tab) = tab else { return };
+    let name = TAB_SESSION.with(|s| s.borrow().as_ref().map(|t| t.monitor.clone()));
+    let owner = HWND(hwnd() as *mut c_void);
+    let Some(mon) = name.and_then(|name| monitor::resolve_monitor_by_name(&name, owner))
+        .or_else(crate::edit_mode::target_monitor) else { return };
+    if tab == PanelId::Search {
+        let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        show_tab(tab, &mon);
+        crate::ui::panels::search::start(fg);
+    } else {
+        show_tab(tab, &mon);
+    }
+}
+
+fn paint_tab(painter: &Painter<'_>, hits: &mut HitMap, state: &IslandRuntimeState) -> Option<Result<()>> {
+    let (id, page) = TAB_SESSION.with(|slot| slot.borrow().as_ref().map(|s| (s.id, s.page)))?;
+    let tabs = active_tabs();
+    let theme = &state.theme;
+    let paint = || -> Result<()> {
+        let fill = crate::ui::panels::search::launcher_fill(&theme.palette);
+        let background = Rect::new(0.0, 0.0, TAB_W, TAB_H);
+        painter.fill_rounded_rect(background, 14.0, fill)?;
+        painter.stroke_rounded_rect(background, 14.0, 1.0, theme.palette.line)?;
+        let options = TextOptions { align: TextAlign::Center, valign: VertAlign::Center,
+            tracking: 0.8, ..TextOptions::single_line() };
+        let text = TypeStyle::inter(crate::ui::tokens::FontWeight::SemiBold, 11.0, 1.2);
+        for (slot, tab) in tabs.iter().skip(page * 4).take(4).enumerate() {
+            let rect = Rect::new(8.0 + 122.0 * slot as f32, 4.0, 114.0, 28.0);
+            painter.draw_text(&tab.label().to_uppercase(), rect, text, theme.palette.ink, options)?;
+            if *tab == id {
+                painter.fill_rect(Rect::new(rect.x, rect.bottom()-1.0, rect.width, 1.0), theme.palette.accent)?;
+            }
+        }
+        if tabs.len() > 4 {
+            painter.draw_text("?", Rect::new(500.0, 4.0, 32.0, 28.0), text, theme.palette.ink, options)?;
+        }
+        Ok(())
+    };
+    Some(paint().and_then(|()| {
+        hits.push_rounded(0, Rect::new(0.0, 0.0, TAB_W, TAB_H), 14.0, CursorKind::Arrow);
+        for (slot, tab) in tabs.iter().skip(page * 4).take(4).enumerate() {
+            let index = crate::ui::panel::PanelId::ALL.iter().position(|x| x == tab).unwrap();
+            hits.push_rect(TAB_ID + index as u32, Rect::new(8.0 + 122.0 * slot as f32, 4.0, 114.0, 28.0), CursorKind::Hand);
+        }
+        if tabs.len() > 4 {
+            hits.push_rect(TAB_NEXT, Rect::new(500.0, 4.0, 32.0, 28.0), CursorKind::Hand);
+        }
+        if id == crate::ui::panel::PanelId::Music {
+            let media = &state.controller.display_media;
+            let input = IslandPaintInput {
+                view: IslandViewState { kind: IslandViewKind::Open, status: media.status },
+                pill_geom: PillGeometry::for_view(IslandViewKind::Open, state.config.bar.height as f64),
+                is_animating_size: false, hover_backing_open: false, short_date: &state.short_date,
+                media, cover_art: state.controller.display_cover_art.as_deref(),
+                display_position_ms: state.current_display_position_ms(monotonic_now_ms()),
+                pomodoro: &state.pomodoro, eq_elapsed_secs: None, hovered_button: state.hovered_button_action(),
+            };
+            if media.controls.can_seek && media.duration_ms > 0 {
+                hits.push_rect(510, Rect::new(144.0, 105.0, 252.0, 22.0), CursorKind::Hand);
+            }
+            for (hit, rect, enabled) in paint_open_content(painter, theme, Rect::new(90.0, 8.0, 360.0, 160.0), &input)? {
+                if enabled { hits.push_rect(hit, rect, CursorKind::Hand); }
+            }
+        }
+        crate::ui::panels::paint(id, painter, hits, theme)
+    }))
+}
+
 fn reposition_inner(force: bool) {
     let raw = ISLAND_HWND.load(Ordering::SeqCst);
     if raw == 0 {
@@ -2815,14 +3018,15 @@ fn reposition_inner(force: bool) {
     }
     let hwnd = HWND(raw as *mut c_void);
 
-    let Some(mon) = crate::overlay::target().and_then(|name| monitor::resolve_monitor_by_name(&name, hwnd))
+    let tab_monitor = TAB_SESSION.with(|s| s.borrow().as_ref().map(|tab| tab.monitor.clone()));
+    let Some(mon) = tab_monitor.clone().or_else(crate::overlay::target).and_then(|name| monitor::resolve_monitor_by_name(&name, hwnd))
         .or_else(|| monitor::resolve_primary_monitor(hwnd)) else {
         logger::warn("island::reposition: primary monitor unavailable");
         return;
     };
 
     let now_ms = monotonic_now_ms();
-    let summoned = crate::overlay::target().is_some();
+    let summoned = crate::overlay::target().is_some() || tab_active() == Some(crate::ui::panel::PanelId::Search);
     let fullscreen = !summoned && appbar::primary_is_fullscreen();
 
     let (prev_rect, prev_dpi, prev_visible, want_visible) = ISLAND_HOST.with(|slot| {
@@ -2834,7 +3038,7 @@ fn reposition_inner(force: bool) {
         let was_vis = st.visible;
         st.controller = advance_island_timers(st.controller.clone(), now_ms);
         let view = st.current_view(now_ms);
-        let content_visible = view.kind != IslandViewKind::Hidden;
+        let content_visible = tab_active().is_some() || view.kind != IslandViewKind::Hidden;
         let want = should_island_be_visible(st.suspended && !summoned, fullscreen, content_visible);
         st.visible = want;
         (st.window_rect, st.dpi, was_vis, want)
@@ -2859,7 +3063,15 @@ fn reposition_inner(force: bool) {
         });
     }
 
-    let new_rect = compute_island_rect(&mon);
+    let new_rect = if tab_monitor.is_some() {
+        let scale = crate::ui::DpiScale::from_dpi(mon.dpi);
+        let width = scale.dip_to_px(TAB_W);
+        let left = mon.bounds.left + (mon.bounds.right - mon.bounds.left - width) / 2;
+        RECT { left, top: mon.bounds.top + scale.dip_to_px(5.0), right: left + width,
+            bottom: mon.bounds.top + scale.dip_to_px(TAB_H + 5.0) }
+    } else {
+        compute_island_rect(&mon)
+    };
     let actual_rect = get_window_rect(hwnd);
     let currently_visible = unsafe { IsWindowVisible(hwnd).as_bool() };
     let needs_reposition =
@@ -2947,6 +3159,7 @@ pub(crate) fn summon_changed() {
 }
 
 pub(crate) fn panel_latched() -> bool {
+    if tab_active().is_some() { return true; }
     ISLAND_HOST.with(|slot| slot.borrow().as_ref()
         .is_some_and(|host| host.state.borrow().music_panel.holds_open()))
 }
@@ -2954,6 +3167,12 @@ pub(crate) fn panel_latched() -> bool {
 /// Suspends (hides and stops all animations/timers) while a fullscreen app covers the primary
 /// monitor; restores cleanly on exit. Called on the main UI thread by `appbar.rs`.
 pub fn set_suspended(suspend: bool) {
+    if suspend && tab_active().is_some_and(|id| id != crate::ui::panel::PanelId::Search)
+        && crate::overlay::target().is_none()
+    {
+        close_tab();
+    }
+
     let changed = ISLAND_HOST.with(|slot| {
         let borrow = slot.borrow();
         let Some(host) = borrow.as_ref() else {
@@ -2973,6 +3192,10 @@ pub fn set_suspended(suspend: bool) {
 
 /// Applies hot-reloaded config or primary monitor edge changes on the main UI thread.
 pub fn apply_config(payload: &ConfigPayload) {
+    if tab_active().is_some_and(|id| id != crate::ui::panel::PanelId::Search && !payload.config.island.tabs.contains(&id)) {
+        close_tab();
+    }
+
     let theme = Theme::from_config(&payload.config);
     let changed = ISLAND_HOST.with(|slot| {
         let borrow = slot.borrow();
@@ -3004,6 +3227,7 @@ pub fn notify_media_updated(snapshot: NativeMediaSnapshot) {
         return;
     };
     if let Err(e) = app.run_on_main_thread(move || {
+        crate::lyrics::refresh(&snapshot.payload);
         let now_ms = monotonic_now_ms();
         ISLAND_HOST.with(|slot| {
             if let Some(host) = slot.borrow().as_ref() {
@@ -3210,6 +3434,7 @@ mod tests {
                 can_previous: true,
                 can_play_pause: true,
                 can_next: true,
+                can_seek: false,
             },
             art_revision,
             cover_art: None,

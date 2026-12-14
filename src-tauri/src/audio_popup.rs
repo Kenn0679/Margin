@@ -186,7 +186,7 @@ impl Popup {
     ) -> Result<()> {
         let pal = &self.theme.palette;
         let panel = Rect::from_size(size.width, size.height);
-        p.fill_rounded_rect(panel, 14.0, crate::ui::launcher_panel::launcher_fill(pal))?;
+        p.fill_rounded_rect(panel, 14.0, crate::ui::panels::search::launcher_fill(pal))?;
         p.stroke_rounded_rect(panel, 14.0, 1.0, pal.line)?;
         hits.push_rounded(1, panel, 14.0, CursorKind::Arrow);
 

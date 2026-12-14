@@ -432,6 +432,7 @@ struct Watch {
     active: std::sync::Arc<AtomicBool>,
     close: fn(),
     escape_only: bool,
+    pointer_only: bool,
 }
 
 /// Outside-click and Escape handling shared by the bar's non-activating popovers.
@@ -443,17 +444,21 @@ pub(crate) struct DismissHooks {
 
 impl DismissHooks {
     pub(crate) fn new(card: RECT, anchor: RECT, close: fn()) -> Self {
-        Self::install(card, anchor, close, false)
+        Self::install(card, anchor, close, false, false)
     }
 
     pub(crate) fn escape_only(close: fn()) -> Self {
-        Self::install(RECT::default(), RECT::default(), close, true)
+        Self::install(RECT::default(), RECT::default(), close, true, false)
     }
 
-    fn install(card: RECT, anchor: RECT, close: fn(), escape_only: bool) -> Self {
+    pub(crate) fn pointer_only(card: RECT, close: fn()) -> Self {
+        Self::install(card, card, close, false, true)
+    }
+
+    fn install(card: RECT, anchor: RECT, close: fn(), escape_only: bool, pointer_only: bool) -> Self {
         let rects = std::sync::Arc::new(Mutex::new((card, anchor)));
         let active = std::sync::Arc::new(AtomicBool::new(true));
-        let thread = spawn_hook_thread(Watch { rects: rects.clone(), active: active.clone(), close, escape_only });
+        let thread = spawn_hook_thread(Watch { rects: rects.clone(), active: active.clone(), close, escape_only, pointer_only });
         if thread == 0 {
             logger::warn("bar: popover input hooks unavailable");
         }
@@ -691,7 +696,7 @@ unsafe extern "system" fn key_hook_proc(code: i32, wparam: WPARAM, lparam: LPARA
             if info.vkCode == VK_ESCAPE.0 as u32 {
                 let handled = DISMISS_WATCH.with(|slot| {
                     slot.borrow().as_ref().is_some_and(|watch| {
-                        if !watch.active.load(Ordering::SeqCst) {
+                        if watch.pointer_only || !watch.active.load(Ordering::SeqCst) {
                             return false;
                         }
                         post_close(watch);

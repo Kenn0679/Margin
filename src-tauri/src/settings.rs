@@ -125,7 +125,8 @@ pub enum Ctl {
     EditHotkey,
     LauncherHotkey,
     DockHotkey,
-    IslandMusic,
+    IslandTab(crate::ui::panel::PanelId),
+    IslandLyrics,
     City,
     AutoLocation,
     Autostart,
@@ -186,7 +187,10 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::EditHotkey, "Edit widgets"),
     (Ctl::LauncherHotkey, "Search"),
     (Ctl::DockHotkey, "Show Dock & Topbar"),
-    (Ctl::IslandMusic, "Music"),
+    (Ctl::IslandTab(crate::ui::panel::PanelId::Music), "Music"),
+    (Ctl::IslandTab(crate::ui::panel::PanelId::Widgets), "Widgets"),
+    (Ctl::IslandTab(crate::ui::panel::PanelId::NotesTodo), "Notes & Todo"),
+    (Ctl::IslandLyrics, "Music lyrics"),
     (Ctl::City, "Weather city"),
     (Ctl::AutoLocation, "Auto"),
     (Ctl::Autostart, "Start with Windows"),
@@ -206,7 +210,8 @@ pub const fn kind(ctl: Ctl) -> Kind {
         Ctl::City => Kind::Text,
         Ctl::Rail(_)
         | Ctl::WidgetsMaster
-        | Ctl::IslandMusic
+        | Ctl::IslandTab(_)
+        | Ctl::IslandLyrics
         | Ctl::AudioVisualizer
         | Ctl::Widget(_)
         | Ctl::HideTaskbar
@@ -245,7 +250,8 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::EditWidgets => (editing, w.cards_shown()),
         Ctl::Rail(k) => (w.rail.chip_on(k), true),
         Ctl::WidgetsMaster => (w.enabled, true),
-        Ctl::IslandMusic => (cfg.island.tabs.contains(&crate::ui::panel::PanelId::Music), true),
+        Ctl::IslandTab(tab) => (cfg.island.tabs.contains(&tab), true),
+        Ctl::IslandLyrics => (cfg.island.lyrics, true),
         Ctl::AudioVisualizer => (w.audio_visualizer, w.enabled),
         Ctl::Widget(k) => (w.is_widget_enabled(k), w.enabled),
         Ctl::Material(m) => (cfg.appearance.material == m, true),
@@ -277,7 +283,7 @@ pub fn accessible_name(ctl: Ctl, state: CtlState) -> String {
             format!("{group}: {l}{}", if state.on { ", selected" } else { "" })
         }
         Ctl::Rail(_) => format!("{l} chip, {}", if state.on { "on" } else { "off" }),
-        Ctl::IslandMusic => format!("{l} Island tab, {}", if state.on { "on" } else { "off" }),
+        Ctl::IslandTab(_) => format!("{l} Island tab, {}", if state.on { "on" } else { "off" }),
         Ctl::Widget(_) => format!("{l} widget, {}", if state.on { "on" } else { "off" }),
         Ctl::WidgetsMaster | Ctl::AudioVisualizer | Ctl::HideTaskbar | Ctl::Autostart => {
             format!("{l}, {}", if state.on { "on" } else { "off" })
@@ -296,7 +302,7 @@ pub fn accessible_name(ctl: Ctl, state: CtlState) -> String {
 pub enum EditValue {
     Str(String),
     Bool(bool),
-    IslandMusic(bool),
+    IslandTabs(Vec<crate::ui::panel::PanelId>),
 }
 
 impl From<EditValue> for toml_edit::Value {
@@ -304,11 +310,9 @@ impl From<EditValue> for toml_edit::Value {
         match value {
             EditValue::Str(s) => s.into(),
             EditValue::Bool(b) => b.into(),
-            EditValue::IslandMusic(enabled) => {
+            EditValue::IslandTabs(enabled) => {
                 let mut tabs = toml_edit::Array::new();
-                if enabled {
-                    tabs.push("music");
-                }
+                for tab in enabled { tabs.push(tab.key()); }
                 toml_edit::Value::Array(tabs)
             }
         }
@@ -353,7 +357,13 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::WallpaperPreset(p) => edit("wallpaper", "shader_preset", s(p.as_str())),
         Ctl::Rail(k) => edit("widgets.rail", k, EditValue::Bool(!st.on)),
         Ctl::WidgetsMaster => edit("widgets", "enabled", EditValue::Bool(!st.on)),
-        Ctl::IslandMusic => edit("island", "tabs", EditValue::IslandMusic(!st.on)),
+        Ctl::IslandTab(tab) => {
+            let mut tabs = cfg.island.tabs.clone();
+            if st.on { tabs.retain(|current| *current != tab); }
+            else { tabs.push(tab); }
+            edit("island", "tabs", EditValue::IslandTabs(tabs))
+        }
+        Ctl::IslandLyrics => edit("island", "lyrics", EditValue::Bool(!st.on)),
         Ctl::AudioVisualizer => edit("widgets", "audio_visualizer", EditValue::Bool(!st.on)),
         Ctl::Widget(k) => edit(format!("widgets.{k}"), "enabled", EditValue::Bool(!st.on)),
         Ctl::HideTaskbar => edit("dock", "hide_windows_taskbar", EditValue::Bool(!st.on)),
@@ -643,7 +653,9 @@ pub fn layout_settings(page: Page, width: f32, height: f32) -> SettingsLayout {
                 .collect();
             tiles(&mut out, &mut y, &widget_toggles, 2);
             heading(&mut out, &mut y, "Island tabs");
-            tiles(&mut out, &mut y, &[Ctl::IslandMusic], 2);
+            let tab_switches: Vec<_> = controls().iter().map(|(ctl, _)| *ctl)
+                .filter(|ctl| matches!(ctl, Ctl::IslandTab(_) | Ctl::IslandLyrics)).collect();
+            tiles(&mut out, &mut y, &tab_switches, 2);
             heading(&mut out, &mut y, "Zen Rail chips");
             tiles(
                 &mut out,
@@ -2300,7 +2312,7 @@ mod tests {
 
     #[test]
     fn all_settings_have_unique_ids_and_a_page() {
-        assert_eq!(controls().len(), 48);
+        assert_eq!(controls().len(), 51);
         for (ctl, label) in controls() {
             assert!(!label.is_empty());
             assert_eq!(ctl_from_id(ctl_id(*ctl)), Some(*ctl));

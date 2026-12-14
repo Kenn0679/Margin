@@ -59,6 +59,7 @@ pub enum PlaybackState {
 pub enum MediaAction {
     Previous,
     PlayPause,
+    Seek(u64),
     Next,
 }
 
@@ -67,6 +68,7 @@ pub struct MediaControls {
     pub can_previous: bool,
     pub can_play_pause: bool,
     pub can_next: bool,
+    pub can_seek: bool,
 }
 
 /// Observable identity of the currently playing track.
@@ -872,6 +874,7 @@ fn read_playback_info(
                 can_previous,
                 can_play_pause,
                 can_next,
+                can_seek: c.IsPlaybackPositionEnabled().unwrap_or(false),
             }
         }
         Err(_) => MediaControls::default(),
@@ -929,6 +932,17 @@ fn execute_control(session: &GlobalSystemMediaTransportControlsSession, action: 
         .unwrap_or(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed);
 
     match action {
+        MediaAction::Seek(ms) => {
+            if !controls.IsPlaybackPositionEnabled().unwrap_or(false) { return; }
+            let Ok(timeline) = session.GetTimelineProperties() else { return };
+            let start = timeline.StartTime().map(|value| value.Duration).unwrap_or(0);
+            let end = timeline.EndTime().map(|value| value.Duration).unwrap_or(start);
+            if end > start {
+                let relative = i64::try_from(ms.saturating_mul(10_000)).unwrap_or(i64::MAX);
+                let ticks = start.saturating_add(relative).min(end);
+                let _ = session.TryChangePlaybackPositionAsync(ticks).and_then(|action| action.get());
+            }
+        }
         MediaAction::Previous => {
             if controls.IsPreviousEnabled().unwrap_or(false) {
                 if let Err(e) = session.TrySkipPreviousAsync().and_then(|op| op.get()) {
@@ -1564,6 +1578,7 @@ mod tests {
                 can_previous: true,
                 can_play_pause: true,
                 can_next: true,
+                can_seek: false,
             },
             art_revision: 2,
             cover_art: None,

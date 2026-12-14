@@ -8,10 +8,30 @@ use windows::core::Result;
 #[serde(rename_all = "snake_case")]
 pub enum PanelId {
     Music,
+    Search,
+    Widgets,
+    NotesTodo,
 }
 
 impl PanelId {
-    pub const ALL: [Self; 1] = [Self::Music];
+    pub const ALL: &[Self] = &[Self::Music, Self::Search, Self::Widgets, Self::NotesTodo];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Music => "music", Self::Search => "search", Self::Widgets => "widgets",
+            Self::NotesTodo => "notes_todo",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Music => "Music",
+            Self::Search => "Search",
+            Self::Widgets => "Widgets",
+            Self::NotesTodo => "Notes & Todo",
+        }
+    }
+
 }
 
 pub trait Panel {

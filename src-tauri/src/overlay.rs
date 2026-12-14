@@ -158,7 +158,7 @@ pub fn poll() {
         || crate::rail::open_chip().is_some()
         || crate::audio_popup::any_open()
         || crate::systray::any_open()
-        || crate::ui::launcher_panel::is_open();
+        || crate::ui::panels::search::is_open();
     let should_dismiss = STATE.with(|slot| {
         let mut state = slot.borrow_mut();
         let Some(hold) = state.hold.as_mut() else {

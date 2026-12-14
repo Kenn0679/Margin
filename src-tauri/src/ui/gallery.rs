@@ -840,6 +840,7 @@ fn draw_island_states_gallery(
             can_previous: true,
             can_play_pause: true,
             can_next: true,
+            can_seek: false,
         },
         art_revision: 1,
         cover_art: None,
@@ -857,6 +858,7 @@ fn draw_island_states_gallery(
             can_previous: false,
             can_play_pause: true,
             can_next: true,
+            can_seek: false,
         },
         art_revision: 2,
         cover_art: None,
@@ -1612,6 +1614,7 @@ fn draw_widgets2_states_gallery(
             can_previous: true,
             can_play_pause: true,
             can_next: true,
+            can_seek: false,
         },
         art_revision: 1,
         cover_art: None,
@@ -1629,6 +1632,7 @@ fn draw_widgets2_states_gallery(
             can_previous: false,
             can_play_pause: true,
             can_next: true,
+            can_seek: false,
         },
         art_revision: 2,
         cover_art: None,
@@ -1646,6 +1650,7 @@ fn draw_widgets2_states_gallery(
             can_previous: true,
             can_play_pause: true,
             can_next: false,
+            can_seek: false,
         },
         art_revision: 3,
         cover_art: None,
@@ -1663,6 +1668,7 @@ fn draw_widgets2_states_gallery(
             can_previous: false,
             can_play_pause: false,
             can_next: false,
+            can_seek: false,
         },
         art_revision: 4,
         cover_art: None,
@@ -2240,7 +2246,7 @@ fn draw_settings_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
 }
 
 fn draw_launcher_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
-    use crate::ui::launcher_panel::{paint_launcher_panel, PanelView, RowView, INDEXING, NO_MATCH, PANEL_W};
+    use crate::ui::panels::search::{paint_launcher_panel, PanelView, RowView, INDEXING, NO_MATCH, PANEL_W};
     let out_path = gallery_dir().join(filename);
     let icons = [
         sample_app_icon(32, 0x3B, 0x82, 0xF6),

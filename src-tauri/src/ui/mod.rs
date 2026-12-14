@@ -15,7 +15,8 @@
 
 pub mod draw;
 pub mod fonts;
-pub mod launcher_panel;
+pub mod edit_host;
+pub mod panels;
 pub mod notes_card;
 pub mod surface;
 pub mod tokens;

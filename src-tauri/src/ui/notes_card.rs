@@ -32,13 +32,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetForegroundWindow, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindow,
     IsWindowVisible, MoveWindow, RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, EN_CHANGE, ES_AUTOHSCROLL,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, EN_CHANGE,
     GWLP_USERDATA, GW_HWNDPREV, GW_OWNER, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, USER_TIMER_MINIMUM, WA_INACTIVE, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_ACTIVATE, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, USER_TIMER_MINIMUM, WA_INACTIVE,
+    WM_ACTIVATE, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND,
     WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_MOUSEACTIVATE, WM_NCDESTROY,
-    WM_SETFOCUS, WM_SETFONT, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_POPUP,
-    WS_VISIBLE,
+    WM_SETFOCUS, WM_SETFONT, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::logger;
@@ -1064,20 +1063,7 @@ impl NotesFieldHost {
             shared.host.set(host);
             SetWindowLongPtrW(host, GWLP_USERDATA, Rc::into_raw(shared.clone()) as isize);
 
-            let edit = match CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("EDIT"),
-                w!(""),
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                0,
-                0,
-                1,
-                1,
-                host,
-                None,
-                hinst,
-                None,
-            ) {
+            let edit = match crate::ui::edit_host::create_edit_control(host, hinst) {
                 Ok(h) => h,
                 Err(e) => {
                     logger::error(format!("notes field: EDIT creation failed: {e}"));

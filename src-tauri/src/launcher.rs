@@ -10,7 +10,7 @@
 //! - **Launching:** only entries from the index, by shortcut path or AppUserModelID, through
 //!   `ShellExecuteW` on a worker thread. Typed text is never executed.
 //!
-//! The panel itself lives in [`crate::ui::launcher_panel`]. Locks here are only held for short
+//! The panel itself lives in [`crate::ui::panels::search`]. Locks here are only held for short
 //! copies and never across a call to the main thread.
 
 use std::cell::RefCell;
@@ -96,6 +96,7 @@ pub enum Target {
     Shortcut(PathBuf),
     /// An explicit local executable from the Dock configuration.
     Executable(PathBuf),
+    DesktopFolder(PathBuf),
     /// A validated game or app protocol from an Internet Shortcut or AppsFolder.
     Protocol {
         path: Option<PathBuf>,
@@ -119,6 +120,7 @@ impl Target {
     pub fn tag(&self) -> &'static str {
         match self {
             Self::Store(_) => "Store",
+            Self::DesktopFolder(_) => "Folder",
             _ => "App",
         }
     }
@@ -127,6 +129,7 @@ impl Target {
     pub fn history_id(&self) -> String {
         match self {
             Self::Shortcut(p) => format!("lnk:{}", p.to_string_lossy().to_lowercase()),
+            Self::DesktopFolder(p) => format!("folder:{}", p.to_string_lossy().to_lowercase()),
             Self::Executable(p) => format!("exe:{}", p.to_string_lossy().to_lowercase()),
             Self::Protocol {
                 path: Some(path), ..
@@ -140,7 +143,7 @@ impl Target {
 
     fn parsing_name(&self) -> String {
         match self {
-            Self::Shortcut(p) | Self::Executable(p) => p.to_string_lossy().into_owned(),
+            Self::Shortcut(p) | Self::Executable(p) | Self::DesktopFolder(p) => p.to_string_lossy().into_owned(),
             Self::Protocol { url, .. } => url.clone(),
             Self::Store(id) | Self::FolderApp(id) => format!("shell:AppsFolder\\{id}"),
         }
@@ -943,6 +946,49 @@ fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+pub fn recent(index: &Index, history: &History) -> Vec<usize> {
+    let mut entries: Vec<_> = index.iter().enumerate().filter_map(|(i, entry)| {
+        history.get(&entry.id).map(|record| (i, record.last))
+    }).collect();
+    entries.sort_by_key(|&(i, timestamp)| (std::cmp::Reverse(timestamp), i));
+    entries.into_iter().take(10).map(|(i, _)| i).collect()
+}
+
+pub fn search_web(query: &str) -> bool {
+    let mut url = String::from("https://www.google.com/search?q=");
+    for byte in query.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+            url.push(char::from(byte));
+        } else {
+            use std::fmt::Write;
+            let _ = write!(url, "%{byte:02X}");
+        }
+    }
+    open_search_uri(&url)
+}
+
+pub const SETTINGS_PAGES: &[(&str, &str)] = &[
+    ("Display settings", "ms-settings:display"),
+    ("Sound settings", "ms-settings:sound"),
+    ("Wi-Fi settings", "ms-settings:network-wifi"),
+    ("Bluetooth settings", "ms-settings:bluetooth"),
+    ("Windows Update", "ms-settings:windowsupdate"),
+    ("Installed apps", "ms-settings:appsfeatures"),
+    ("Power & battery settings", "ms-settings:powersleep"),
+];
+
+pub fn open_settings_page(index: usize) -> bool {
+    SETTINGS_PAGES.get(index).is_some_and(|(_, uri)| open_search_uri(uri))
+}
+
+fn open_search_uri(uri: &str) -> bool {
+    let wide: Vec<_> = uri.encode_utf16().chain([0]).collect();
+    unsafe {
+        ShellExecuteW(HWND::default(), w!("open"), PCWSTR(wide.as_ptr()),
+            PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL).0 as isize > 32
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Shared index and the indexer thread
 // ---------------------------------------------------------------------------
@@ -977,7 +1023,7 @@ pub fn reindex_if_stale() {
 fn publish(entries: Vec<Arc<Entry>>, app: AppHandle) {
     *INDEX.lock().unwrap_or_else(|p| p.into_inner()) = Some((Arc::new(entries), Instant::now()));
     let _ = app.run_on_main_thread(|| {
-        crate::ui::launcher_panel::index_updated();
+        crate::ui::panels::search::index_updated();
         crate::dock::index_updated();
     });
 }
@@ -1132,7 +1178,17 @@ fn com_init_sta() -> ComGuard {
 
 fn discover_entries() -> Vec<Entry> {
     let mut shortcuts = collect_shortcuts(&start_menu_roots());
-    shortcuts.extend(collect_shortcuts(&desktop_roots()));
+    let roots = desktop_roots();
+    shortcuts.extend(collect_shortcuts(&roots));
+    for root in roots {
+        let Ok(children) = std::fs::read_dir(root) else { continue };
+        use std::os::windows::fs::MetadataExt;
+        for child in children.flatten().take(MAX_SHORTCUT_FILES) {
+            if child.metadata().is_ok_and(|meta| meta.is_dir() && meta.file_attributes() & 0x406 == 0) {
+                shortcuts.push((child.file_name().to_string_lossy().into_owned(), Target::DesktopFolder(child.path())));
+            }
+        }
+    }
     merge_entries(shortcuts, enumerate_apps_folder())
 }
 
@@ -1272,6 +1328,7 @@ fn record_launch(entry: &Entry) {
 fn shell_open(target: &Target) -> bool {
     match target {
         Target::Shortcut(p) if !p.is_file() => return false,
+        Target::DesktopFolder(p) if !p.is_dir() => return false,
         Target::Executable(path)
             if !is_local_absolute(path)
                 || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
@@ -1293,7 +1350,7 @@ fn shell_open(target: &Target) -> bool {
     }
     let _com = com_init_sta();
     let file: Vec<u16> = match target {
-        Target::Shortcut(path) | Target::Executable(path) => {
+        Target::Shortcut(path) | Target::Executable(path) | Target::DesktopFolder(path) => {
             path.as_os_str().encode_wide().chain([0]).collect()
         }
         _ => target.parsing_name().encode_utf16().chain([0]).collect(),
@@ -1484,16 +1541,12 @@ fn create_hotkey_window() -> windows::core::Result<HWND> {
 unsafe extern "system" fn hotkey_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_HOTKEY && wparam.0 as i32 == HOTKEY_ID {
         let _ = AppHandle.run_on_main_thread(|| {
-            if !crate::ui::launcher_panel::is_open() && game_running() {
-                logger::info("launcher: hotkey ignored while a fullscreen game runs");
-                return;
-            }
-            crate::ui::launcher_panel::toggle();
+            crate::ui::panels::search::toggle();
         });
         return LRESULT(0);
     }
     if msg == WM_HOTKEY && wparam.0 as i32 == HOTKEY_ESC {
-        let _ = AppHandle.run_on_main_thread(|| crate::ui::launcher_panel::close(true));
+        let _ = AppHandle.run_on_main_thread(|| crate::ui::panels::search::close(true));
         return LRESULT(0);
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1501,7 +1554,7 @@ unsafe extern "system" fn hotkey_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
 
 /// Opens the launcher from the bar button or tray (any thread).
 pub fn request_open() {
-    let _ = AppHandle.run_on_main_thread(crate::ui::launcher_panel::open);
+    let _ = AppHandle.run_on_main_thread(crate::ui::panels::search::open);
 }
 
 #[cfg(test)]
@@ -1936,6 +1989,7 @@ mod tests {
                 Target::Store(_) => "Store app",
                 Target::FolderApp(_) => "AppsFolder desktop app",
                 Target::Executable(_) => "Dock executable",
+                Target::DesktopFolder(_) => "Desktop folder",
             };
             println!("Found exactly one {expected} entry via {kind}");
             let wic: IWICImagingFactory =

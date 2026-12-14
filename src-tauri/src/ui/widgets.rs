@@ -1846,6 +1846,7 @@ impl WindowHandler for NativeWidgetHandler {
                                 controller.display_media.controls.can_play_pause
                             }
                             MediaAction::Next => controller.display_media.controls.can_next,
+                            MediaAction::Seek(_) => false,
                         };
                         if visible
                             && control_allowed
@@ -3199,6 +3200,7 @@ mod tests {
                 can_previous: true,
                 can_play_pause: true,
                 can_next: true,
+                can_seek: false,
             },
             art_revision,
             cover_art: None,
@@ -3460,6 +3462,7 @@ mod tests {
             can_previous: false,
             can_play_pause: true,
             can_next: true,
+            can_seek: false,
         };
         let prev_center = Point::new(
             layout.prev_btn.x + layout.prev_btn.width * 0.5,

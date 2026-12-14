@@ -1127,7 +1127,7 @@ fn entry_keys(target: &Target) -> IdentityKeys {
             let identity = launcher::ShortcutIdentity::from_target(target, Some(id.clone()));
             IdentityKeys::new(identity.aumid.as_deref(), identity.executable.as_deref())
         }
-        Target::Protocol { .. } => IdentityKeys::default(),
+        Target::Protocol { .. } | Target::DesktopFolder(_) => IdentityKeys::default(),
         Target::Shortcut(path) => {
             let identity = launcher::shortcut_identity(path).unwrap_or_default();
             IdentityKeys::new(identity.aumid.as_deref(), identity.executable.as_deref())

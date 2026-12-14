@@ -189,7 +189,7 @@ fn paint(p: &Painter<'_>, theme: &Theme, view: &View, mut hits: Option<&mut HitM
     let size = view.size();
     let panel = Rect::from_size(size.width, size.height);
     let pal = &theme.palette;
-    p.fill_rounded_rect(panel, RADIUS, crate::ui::launcher_panel::launcher_fill(pal))?;
+    p.fill_rounded_rect(panel, RADIUS, crate::ui::panels::search::launcher_fill(pal))?;
     p.stroke_rounded_rect(panel, RADIUS, 1.0, pal.line)?;
     if let Some(hits) = hits.as_deref_mut() {
         hits.push_rounded(1, panel, RADIUS, CursorKind::Arrow);

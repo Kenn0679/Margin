@@ -53,6 +53,10 @@ Settings, launcher, dock, D3D11 wallpaper). See `NATIVE_UI_HANDOVER_REPORT.md`.
    - [ ] one clean git commit (spec files included when rule 2 applies).
    Never claim a check that was not run. Live checks that were not run are listed as such.
 
+### N13?N17 checkpoint cadence
+
+For N13?N17, add the milestone's tests, pass `cargo check --workspace --all-targets`, freeze the design and mirror, and commit the implementation before continuing. Run the aggregate release checks, inspect both gallery scales, update the handover, and restart after N17. The progress table records implementation through compile check. Final verification is recorded separately.
+
 ### Stop-and-ask items (ask before building, not after)
 
 - Any config key, data file, or network endpoint **not named in this plan**.
@@ -75,7 +79,7 @@ Settings, launcher, dock, D3D11 wallpaper). See `NATIVE_UI_HANDOVER_REPORT.md`.
 
 | Item | Milestone | Where |
 |---|---|---|
-| LRCLIB lyrics lookup (title + artist), optional, off by default | N13 | network |
+| LRCLIB lyrics (`https://lrclib.net/api/get-cached`, optional, off by default) and explicit Google fallback (`https://www.google.com/search`) | N13 | network |
 | ICS calendar feeds (user-pasted secret links) every 30 min | N14 | network |
 | Wallhaven, Bing Daily, Picsum | N16 | network |
 | `%USERPROFILE%\.margin\`: `todo.json`, `reminders.json`, `calendars.json` (DPAPI), `clipboard\`, `shelf.json`, `screentime.json`, `screenshots\` | N13-N15 | disk |
@@ -149,32 +153,32 @@ Goal: the Island's hover state becomes a tabbed panel that later milestones fill
 
 ## Milestone N13 (P1): reuse tabs and full game search
 
-- [ ] **Music tab:** seek bar (drag and click, only when the player allows it), volume, optional
+- [x] **Music tab:** seek bar (drag and click, only when the player allows it), volume, optional
       LRCLIB synced lyrics (`[island] lyrics`, default off), with an offline fallback: no network
       or no match shows the track info only, never an error banner; short timeout, one request per
       track, results cached in memory.
-- [ ] **Search tab:** reuse the launcher index and fuzzy ranking.
-  - [ ] Route all launcher entry points to Island Search, including the tray action. Override
+- [x] **Search tab:** reuse the launcher index and fuzzy ranking.
+  - [x] Route all launcher entry points to Island Search, including the tray action. Override
         fullscreen hiding on the active monitor and focus the native field. Retire the
         standalone `launcher_panel.rs` window in the same milestone.
-  - [ ] Index Internet Shortcut (`.url`) game protocols (`uplay:`, `steam:`,
+  - [x] Index Internet Shortcut (`.url`) game protocols (`uplay:`, `steam:`,
         `com.epicgames.launcher:` and the existing fixed allowlist) from Start Menu and Desktop.
-  - [ ] Desktop folders (user and public) and `shell:AppsFolder` entries that are **not** `!`
+  - [x] Desktop folders (user and public) and `shell:AppsFolder` entries that are **not** `!`
         package entries (registered desktop apps), deduplicated by the existing priority order.
-  - [ ] Inline calculator (pure parser, no `eval`, tested).
-  - [ ] Settings pages (`ms-settings:` allowlist).
-  - [ ] Last 10 opened items when the query is empty.
-  - [ ] Web search fallback row ("Search the web for ..."), opened in the default browser, never
+  - [x] Inline calculator (pure parser, no `eval`, tested).
+  - [x] Settings pages (`ms-settings:` allowlist).
+  - [x] Last 10 opened items when the query is empty.
+  - [x] Web search fallback row ("Search the web for ..."), opened in the default browser, never
         automatic.
-  - [ ] Text field is the native `EDIT` host.
-- [ ] **Widgets tab:** weather summary, drives (used/total bars, Ink Red fill), and a quick link
+  - [x] Text field is the native `EDIT` host.
+- [x] **Widgets tab:** weather summary, drives (used/total bars, Ink Red fill), and a quick link
       that opens or starts the Focus Timer.
-- [ ] **Notes and Todo tab:** Notes reuse `notes.json`; Todo adds tasks with natural-language
+- [x] **Notes and Todo tab:** Notes reuse `notes.json`; Todo adds tasks with natural-language
       dates (`"pay rent friday"`, tested pure parser), overdue in Ink Red, done items folded under
       "N done". Input through native `EDIT` only.
-- [ ] Spec: Music seek, launcher extras (replace "No web search ..."), new tabs, new files and the
+- [x] Spec: Music seek, launcher extras (replace "No web search ..."), new tabs, new files and the
       LRCLIB endpoint. Refresh `DESIGN.md`.
-- [ ] Milestone checkpoint and commit.
+- [x] Milestone checkpoint and commit.
 
 ## Milestone N14 (P2): Calendar, Clipboard History, File Shelf
 
@@ -274,7 +278,7 @@ Goal: the Island's hover state becomes a tabbed panel that later milestones fill
 | Milestone | Scope | State |
 |---|---|---|
 | N12 | Island Panel shell, motion polish, unified Dock and Topbar summon | [x] |
-| N13 | Music, Search, Widgets, Notes and Todo | [ ] |
+| N13 | Music, Search, Widgets, Notes and Todo | [x] |
 | N14 | Calendar, Clipboard, File Shelf | [ ] |
 | N15 | Quick Controls, OSD, Task Manager, Screen Time, Tools, Preview | [ ] |
 | N16 | Online wallpaper feeds | [ ] |

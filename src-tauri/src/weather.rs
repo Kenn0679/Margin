@@ -1234,6 +1234,14 @@ fn winhttp_https_get(host: &str, path_and_query: &str) -> Result<Vec<u8>, FetchE
         return Err(FetchError::DisallowedHost);
     }
 
+    https_get(host, path_and_query, MAX_RESPONSE_BYTES, false)
+}
+
+pub(crate) fn https_get(host: &str, path_and_query: &str, max_bytes: usize, short: bool) -> Result<Vec<u8>, FetchError> {
+    if host.is_empty() || !host.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-')
+        || !path_and_query.starts_with('/') || path_and_query.chars().any(char::is_control) {
+        return Err(FetchError::DisallowedHost);
+    }
     let session_raw = unsafe {
         WinHttpOpen(
             w!("Margin/0.1"),
@@ -1265,10 +1273,10 @@ fn winhttp_https_get(host: &str, path_and_query: &str) -> Result<Vec<u8>, FetchE
     let _ = unsafe {
         WinHttpSetTimeouts(
             session.as_ptr(),
-            HTTP_RESOLVE_TIMEOUT_MS,
-            HTTP_CONNECT_TIMEOUT_MS,
-            HTTP_SEND_TIMEOUT_MS,
-            HTTP_RECEIVE_TIMEOUT_MS,
+            if short { 1800 } else { HTTP_RESOLVE_TIMEOUT_MS },
+            if short { 1800 } else { HTTP_CONNECT_TIMEOUT_MS },
+            if short { 1800 } else { HTTP_SEND_TIMEOUT_MS },
+            if short { 1800 } else { HTTP_RECEIVE_TIMEOUT_MS },
         )
     };
 
@@ -1416,7 +1424,7 @@ fn winhttp_https_get(host: &str, path_and_query: &str) -> Result<Vec<u8>, FetchE
         }
 
         let n = bytes_read as usize;
-        if body.len().saturating_add(n) > MAX_RESPONSE_BYTES {
+        if body.len().saturating_add(n) > max_bytes {
             return Err(FetchError::ResponseTooLarge);
         }
         body.extend_from_slice(&buf[..n]);
