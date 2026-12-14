@@ -86,6 +86,10 @@ current_monitor_only = false # list only apps whose windows are on the dock's mo
 visibility = "smart_hide" # always_show | smart_hide | auto_hide
 monitor = "primary"       # primary | bottom_most | active | all (one dock per monitor)
 edge = "bottom"           # bottom | top | left | right
+height = 52               # logical px, 32..=72 (dock thickness; width on left/right)
+icons = 100               # icon scale in percent, 100..=150
+gap = 8                   # logical px from the screen edge, 0..=24 (0 when width = "full")
+width = "fit"             # fit | full (full lies flat on the edge with square corners)
 # Pinned apps by their name in the App Launcher. Without this key the dock pins your most
 # launched apps. Right-click a dock icon to pin or unpin it (this list is then written here).
 # pinned = ["Firefox", "Visual Studio Code"]
@@ -267,6 +271,25 @@ impl DockSpeed {
     }
 }
 
+/// Whether the Dock fits its contents or spans its screen edge.
+// Adapted from PixelPerch (MIT, (c) Rover1218)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DockWidth {
+    #[default]
+    Fit,
+    Full,
+}
+
+impl DockWidth {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fit => "fit",
+            Self::Full => "full",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DockMonitor {
@@ -321,6 +344,14 @@ pub struct DockConfig {
     pub reserve_space: bool,
     /// Show only the apps whose windows are on the dock's monitor.
     pub current_monitor_only: bool,
+    /// Dock thickness in logical px (`32..=72`, default `52`; width on left/right edges).
+    pub height: u32,
+    /// Icon scale in percent (`100..=150`, default `100`).
+    pub icons: u32,
+    /// Gap between the Dock and the work-area edge in logical px (`0..=24`, default `8`; `0` when `full`).
+    pub gap: u32,
+    /// Fitted pill or full-width flat edge bar (`fit` | `full`).
+    pub width: DockWidth,
 }
 
 impl Default for DockConfig {
@@ -340,6 +371,10 @@ impl Default for DockConfig {
             speed: DockSpeed::default(),
             reserve_space: false,
             current_monitor_only: false,
+            height: 52,
+            icons: 100,
+            gap: 8,
+            width: DockWidth::default(),
         }
     }
 }
@@ -1349,6 +1384,15 @@ pub fn parse_and_validate_with_warnings(
     parse_hotkey(&cfg.dock.hotkey).map_err(|e| format!("dock.hotkey: {e}"))?;
     if let Some(hotkey) = &cfg.overlay.summon_hotkey {
         parse_hotkey(hotkey).map_err(|e| format!("overlay.summon_hotkey: {e}"))?;
+    }
+    if !(32..=72).contains(&cfg.dock.height) {
+        return Err(format!("dock.height must be in 32..=72 (got {})", cfg.dock.height));
+    }
+    if !(100..=150).contains(&cfg.dock.icons) {
+        return Err(format!("dock.icons must be in 100..=150 (got {})", cfg.dock.icons));
+    }
+    if cfg.dock.gap > 24 {
+        return Err(format!("dock.gap must be in 0..=24 (got {})", cfg.dock.gap));
     }
     if let Some(pinned) = &cfg.dock.pinned {
         if pinned.len() > MAX_DOCK_PINNED {
@@ -3547,6 +3591,9 @@ mod tests {
         let keys = parse_and_validate("[dock]\nshow_power_button = false\nnumber_hotkeys = true\n").unwrap();
         assert!(!keys.dock.show_power_button && keys.dock.number_hotkeys);
         assert_eq!((c.dock.edge, c.dock.wheel_volume), (BarEdge::Bottom, false), "bottom edge, wheel off by default");
+        assert_eq!((c.dock.height, c.dock.icons, c.dock.gap, c.dock.width), (52, 100, 8, DockWidth::Fit));
+        let sized = parse_and_validate("[dock]\nheight = 64\nicons = 125\ngap = 16\nwidth = \"full\"\n").unwrap();
+        assert_eq!((sized.dock.height, sized.dock.icons, sized.dock.gap, sized.dock.width), (64, 125, 16, DockWidth::Full));
         let side = parse_and_validate("[dock]\nedge = \"left\"\nmonitor = \"all\"\nwheel_volume = true\n").unwrap();
         assert_eq!((side.dock.edge, side.dock.monitor, side.dock.wheel_volume), (BarEdge::Left, DockMonitor::All, true));
         let off = parse_and_validate("[dock]\nhide_windows_taskbar = false\nshow_launcher_button = false\n").unwrap();
@@ -3556,6 +3603,12 @@ mod tests {
         for bad in [
             "[dock]\nvisibility = \"smart\"\n",
             "[dock]\nmonitor = \"secondary\"\n",
+            "[dock]\nwidth = \"wide\"\n",
+            "[dock]\nheight = 31\n",
+            "[dock]\nheight = 73\n",
+            "[dock]\nicons = 99\n",
+            "[dock]\nicons = 151\n",
+            "[dock]\ngap = 25\n",
             "[dock]\npinned = [\"\"]\n",
             "[dock]\npinned = [\"a\\tb\"]\n",
             "[dock]\nother = 1\n",
@@ -3567,12 +3620,17 @@ mod tests {
 
         let p = patch_toml_value(DEFAULT_CONFIG_TOML, "dock", "visibility", "always_show").expect("patch");
         let p = patch_toml_value(&p, "dock", "monitor", "bottom_most").expect("patch");
+        let p = patch_toml_value(&p, "dock", "height", 60).expect("patch height");
+        let p = patch_toml_value(&p, "dock", "icons", 125).expect("patch icons");
+        let p = patch_toml_value(&p, "dock", "gap", 0).expect("patch gap");
+        let p = patch_toml_value(&p, "dock", "width", "full").expect("patch width");
         let list: toml_edit::Array = ["Firefox", "Tiếng Việt"].into_iter().collect();
         let p = patch_toml_value(&p, "dock", "pinned", list).expect("patch list");
         assert!(p.contains("# always_show | smart_hide | auto_hide"));
         let back = parse_and_validate(&p).expect("round trip");
         assert_eq!(back.dock.visibility, DockVisibility::AlwaysShow);
         assert_eq!(back.dock.monitor, DockMonitor::BottomMost);
+        assert_eq!((back.dock.height, back.dock.icons, back.dock.gap, back.dock.width), (60, 125, 0, DockWidth::Full));
         assert_eq!(back.dock.pinned, Some(vec!["Firefox".to_string(), "Tiếng Việt".to_string()]));
     }
 

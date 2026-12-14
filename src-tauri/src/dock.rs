@@ -70,7 +70,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::app::AppHandle;
-use crate::config::{self, BarEdge, ConfigPayload, DockConfig, DockMonitor, DockVisibility, MAX_DOCK_PINNED};
+use crate::config::{self, BarEdge, ConfigPayload, DockConfig, DockMonitor, DockVisibility, DockWidth, MAX_DOCK_PINNED};
 use crate::dock_drop;
 use crate::dock_preview;
 use crate::launcher::{self, Entry, History, Target};
@@ -149,8 +149,14 @@ impl Default for Metrics {
 }
 
 impl Metrics {
+    // Adapted from PixelPerch (MIT, (c) Rover1218)
     pub fn from_config(cfg: &DockConfig) -> Self {
-        Self { edge: cfg.edge, ..Self::default() }
+        let thick = cfg.height.clamp(32, 72) as f32;
+        let scale = cfg.icons.clamp(100, 150) as f32 / 100.0;
+        let icon = (ICON * scale * (thick / DOCK_H)).min(thick - 16.0).round();
+        let full = cfg.width == DockWidth::Full;
+        let gap = if full { 0.0 } else { cfg.gap.clamp(0, 24) as f32 };
+        Self { edge: cfg.edge, thick, icon, gap, full }
     }
 
     pub fn vertical(&self) -> bool {
@@ -581,6 +587,34 @@ fn fit_layout_with_power(width: f32, launcher: bool, pinned: usize, running: usi
     }
     let fitted = fit_layout(budget(f32::from(u8::from(power)) + 1.0), launcher, pinned, running, m);
     add_trailing(fitted, true, power)
+}
+
+// Adapted from PixelPerch (MIT, (c) Rover1218)
+/// Stretches a fitted layout to `span` (DIPs) for `width = "full"`, centring all elements
+/// along the dock. Leaves an empty layout or one already at least `span` wide untouched.
+fn stretch_layout(mut layout: DockLayout, span: f32) -> DockLayout {
+    if layout.width <= 0.0 || span <= layout.width {
+        return layout;
+    }
+    let dx = (span - layout.width) / 2.0;
+    let shift = |r: &mut Rect| r.x += dx;
+    if let Some(r) = &mut layout.launcher {
+        shift(r);
+    }
+    for r in &mut layout.slots {
+        shift(r);
+    }
+    for x in &mut layout.dividers {
+        *x += dx;
+    }
+    if let Some(r) = &mut layout.more {
+        shift(r);
+    }
+    if let Some(r) = &mut layout.power {
+        shift(r);
+    }
+    layout.width = span;
+    layout
 }
 
 fn fit_layout(width: f32, launcher: bool, pinned: usize, running: usize, m: &Metrics) -> DockLayout {
@@ -2385,7 +2419,7 @@ pub fn apply_config(payload: &ConfigPayload) {
             return (false, false);
         };
         let moved = old.monitor != cfg.monitor
-            || old.edge != cfg.edge
+            || Metrics::from_config(&old) != metrics
             || old.visibility != cfg.visibility
             || old.hide_windows_taskbar != cfg.hide_windows_taskbar
             || old.show_launcher_button != cfg.show_launcher_button
@@ -2637,7 +2671,13 @@ fn place_dock(dock: &mut Dock, monitors: &[MonitorSlot], taskbars: &[RECT]) {
             DpiScale::from_dpi(monitors[i].dpi).px_to_dip(w.right - w.left)
         });
         let running = m.items.len() - m.pinned;
-        m.layout = fit_layout_with_power(len.unwrap_or(f32::INFINITY), m.launcher, m.pinned, running, m.power, &metrics);
+        let mut layout = fit_layout_with_power(len.unwrap_or(f32::INFINITY), m.launcher, m.pinned, running, m.power, &metrics);
+        if metrics.full {
+            if let Some(span) = len {
+                layout = stretch_layout(layout, span);
+            }
+        }
+        m.layout = layout;
         (m.size(), metrics)
     };
     let placement = index.map(|i| place_on(&monitors, i, if metrics.vertical() { size.height } else { size.width }, &metrics, taskbars));
@@ -4902,6 +4942,50 @@ mod tests {
         let merged = merge_pin_specs(&current, &["C:\\Apps\\spotify.exe".to_string()], MAX_DOCK_PINNED);
         assert_eq!(merged.len(), 2);
         assert_eq!(merge_pin_specs(&merged, &["c:\\apps\\SPOTIFY.exe".to_string()], MAX_DOCK_PINNED), merged);
+    }
+
+    #[test]
+    fn dock_sizing_metrics_and_full_width_stretch() {
+        assert_eq!(Metrics::from_config(&DockConfig::default()), Metrics::default());
+        let tall = Metrics::from_config(&DockConfig { height: 72, icons: 150, gap: 16, width: DockWidth::Fit, ..DockConfig::default() });
+        assert_eq!((tall.thick, tall.icon, tall.gap, tall.full, tall.radius()), (72.0, 56.0, 16.0, false, DOCK_RADIUS));
+        let compact = Metrics::from_config(&DockConfig { height: 32, icons: 100, gap: 12, width: DockWidth::Full, ..DockConfig::default() });
+        assert_eq!((compact.thick, compact.icon, compact.gap, compact.full, compact.radius()), (32.0, 16.0, 0.0, true, 0.0));
+        // Stretching centres launcher, slots, dividers, more and power across the span.
+        let fitted = fit_layout_with_power(420.0, true, 2, 12, true, &tall);
+        assert!(fitted.launcher.is_some() && fitted.more.is_some() && fitted.power.is_some());
+        let span = 1920.0;
+        let dx = (span - fitted.width) / 2.0;
+        let stretched = stretch_layout(fitted.clone(), span);
+        assert_eq!(stretched.width, span);
+        assert!((stretched.launcher.unwrap().x - (fitted.launcher.unwrap().x + dx)).abs() < 0.01);
+        assert!((stretched.slots[0].x - (fitted.slots[0].x + dx)).abs() < 0.01);
+        assert!((stretched.dividers[0] - (fitted.dividers[0] + dx)).abs() < 0.01);
+        assert!((stretched.more.unwrap().x - (fitted.more.unwrap().x + dx)).abs() < 0.01);
+        assert!((stretched.power.unwrap().x - (fitted.power.unwrap().x + dx)).abs() < 0.01);
+        // Empty or already-full layouts stay untouched.
+        assert_eq!(stretch_layout(fitted.clone(), fitted.width), fitted);
+        let empty = layout_dock(false, 0, 0);
+        assert_eq!(stretch_layout(empty.clone(), span), empty);
+        // Full width spans the work area with zero gap on every screen edge.
+        let mons = [MonitorSlot {
+            name: "DISPLAY1".into(),
+            bounds: r(0, 0, 1920, 1080),
+            work: r(0, 38, 1920, 1080),
+            dpi: 96,
+            primary: true,
+        }];
+        for (edge, expected_pill) in [
+            (BarEdge::Bottom, r(0, 1048, 1920, 1080)),
+            (BarEdge::Top, r(0, 38, 1920, 70)),
+            (BarEdge::Left, r(0, 38, 32, 1080)),
+            (BarEdge::Right, r(1888, 38, 1920, 1080)),
+        ] {
+            let m = Metrics { edge, ..compact };
+            let p = place_on(&mons, 0, 200.0, &m, &[]);
+            assert_eq!(p.pill, expected_pill, "{edge:?}");
+            assert_eq!(p.window, expected_pill, "gap is 0 when full on {edge:?}");
+        }
     }
 }
 

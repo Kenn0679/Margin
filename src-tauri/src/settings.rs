@@ -52,7 +52,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{
     WallpaperMode, WallpaperPreset, WallpaperSection, WallpaperSource,
-    self, parse_hotkey, BarEdge, ColorMode, ConfigPayload, DockMonitor, DockSpeed, DockVisibility, LayoutMode, MarginConfig,
+    self, parse_hotkey, BarEdge, ColorMode, ConfigPayload, DockMonitor, DockSpeed, DockVisibility, DockWidth, LayoutMode, MarginConfig,
     Material,
     MAX_WEATHER_CITY_CHARS, format_hotkey,
 };
@@ -123,6 +123,10 @@ pub enum Ctl {
     DockVisibility(DockVisibility),
     DockMonitor(DockMonitor),
     DockEdge(BarEdge),
+    DockWidth(DockWidth),
+    DockHeight(u32),
+    DockIcons(u32),
+    DockGap(u32),
     DockSpeed(DockSpeed),
     DockReserve,
     DockThisScreen,
@@ -199,6 +203,19 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::DockEdge(BarEdge::Top), "Top"),
     (Ctl::DockEdge(BarEdge::Left), "Left"),
     (Ctl::DockEdge(BarEdge::Right), "Right"),
+    (Ctl::DockWidth(DockWidth::Fit), "Fit"),
+    (Ctl::DockWidth(DockWidth::Full), "Full"),
+    (Ctl::DockHeight(40), "40 px"),
+    (Ctl::DockHeight(52), "52 px"),
+    (Ctl::DockHeight(60), "60 px"),
+    (Ctl::DockHeight(72), "72 px"),
+    (Ctl::DockIcons(100), "100%"),
+    (Ctl::DockIcons(125), "125%"),
+    (Ctl::DockIcons(150), "150%"),
+    (Ctl::DockGap(0), "0 px"),
+    (Ctl::DockGap(8), "8 px"),
+    (Ctl::DockGap(16), "16 px"),
+    (Ctl::DockGap(24), "24 px"),
     (Ctl::DockSpeed(DockSpeed::Calm), "Calm"),
     (Ctl::DockSpeed(DockSpeed::Normal), "Normal"),
     (Ctl::DockSpeed(DockSpeed::Quick), "Quick"),
@@ -253,7 +270,7 @@ pub fn controls() -> &'static [(Ctl, &'static str)] {
 
 pub const fn kind(ctl: Ctl) -> Kind {
     match ctl {
-        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::DockEdge(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
+        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
             Kind::Segment
         }
         Ctl::Page(_) | Ctl::EditWidgets | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::DockImportPins => Kind::Button,
@@ -326,6 +343,10 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::DockVisibility(v) => (cfg.dock.visibility == v, cfg.dock.enabled),
         Ctl::DockMonitor(m) => (cfg.dock.monitor == m, cfg.dock.enabled),
         Ctl::DockEdge(e) => (cfg.dock.edge == e, cfg.dock.enabled),
+        Ctl::DockWidth(v) => (cfg.dock.width == v, cfg.dock.enabled),
+        Ctl::DockHeight(v) => (cfg.dock.height == v, cfg.dock.enabled),
+        Ctl::DockIcons(v) => (cfg.dock.icons == v, cfg.dock.enabled),
+        Ctl::DockGap(v) => (cfg.dock.gap == v, cfg.dock.enabled && cfg.dock.width == DockWidth::Fit),
         Ctl::DockSpeed(v) => (cfg.dock.speed == v, cfg.dock.enabled),
         Ctl::DockReserve => (cfg.dock.reserve_space, cfg.dock.enabled && cfg.dock.visibility == DockVisibility::AlwaysShow),
         Ctl::DockThisScreen => (cfg.dock.current_monitor_only, cfg.dock.enabled),
@@ -355,11 +376,15 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
 pub fn accessible_name(ctl: Ctl, state: CtlState) -> String {
     let l = label(ctl);
     match ctl {
-        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::DockEdge(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
+        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
             let group = match ctl {
                 Ctl::DockVisibility(_) => "Dock visibility",
                 Ctl::DockMonitor(_) => "Dock monitor",
                 Ctl::DockEdge(_) => "Dock position",
+                Ctl::DockWidth(_) => "Dock width",
+                Ctl::DockHeight(_) => "Dock height",
+                Ctl::DockIcons(_) => "Dock icons",
+                Ctl::DockGap(_) => "Dock edge gap",
                 Ctl::DockSpeed(_) => "Dock speed",
                 _ => row_label(ctl),
             };
@@ -385,6 +410,7 @@ pub fn accessible_name(ctl: Ctl, state: CtlState) -> String {
 pub enum EditValue {
     Str(String),
     Bool(bool),
+    Int(i64),
     IslandTabs(Vec<crate::ui::panel::PanelId>),
 }
 
@@ -393,6 +419,7 @@ impl From<EditValue> for toml_edit::Value {
         match value {
             EditValue::Str(s) => s.into(),
             EditValue::Bool(b) => b.into(),
+            EditValue::Int(n) => n.into(),
             EditValue::IslandTabs(enabled) => {
                 let mut tabs = toml_edit::Array::new();
                 for tab in enabled { tabs.push(tab.key()); }
@@ -425,7 +452,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
     }
     let s = |v: &str| EditValue::Str(v.to_string());
     match ctl {
-        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::DockEdge(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_)
+        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_)
             if st.on =>
         {
             None
@@ -437,6 +464,10 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::DockVisibility(v) => edit("dock", "visibility", s(v.as_str())),
         Ctl::DockMonitor(m) => edit("dock", "monitor", s(m.as_str())),
         Ctl::DockEdge(e) => edit("dock", "edge", s(e.as_str())),
+        Ctl::DockWidth(v) => edit("dock", "width", s(v.as_str())),
+        Ctl::DockHeight(v) => edit("dock", "height", EditValue::Int(i64::from(v))),
+        Ctl::DockIcons(v) => edit("dock", "icons", EditValue::Int(i64::from(v))),
+        Ctl::DockGap(v) => edit("dock", "gap", EditValue::Int(i64::from(v))),
         Ctl::DockSpeed(v) => edit("dock", "speed", s(v.as_str())),
         Ctl::DockReserve => edit("dock", "reserve_space", EditValue::Bool(!st.on)),
         Ctl::DockThisScreen => edit("dock", "current_monitor_only", EditValue::Bool(!st.on)),
@@ -609,6 +640,10 @@ pub fn row_label(ctl: Ctl) -> &'static str {
         Ctl::DockVisibility(_) => "Dock visibility",
         Ctl::DockMonitor(_) => "Dock monitor",
         Ctl::DockEdge(_) => "Position",
+        Ctl::DockWidth(_) => "Width",
+        Ctl::DockHeight(_) => "Height",
+        Ctl::DockIcons(_) => "Icons",
+        Ctl::DockGap(_) => "Edge gap",
         Ctl::DockSpeed(_) => "Dock speed",
         Ctl::WallpaperMode(_) => "Mode",
         Ctl::WallpaperPreset(_) => "Shader preset",
@@ -767,6 +802,27 @@ pub fn layout_settings(page: Page, width: f32, height: f32) -> SettingsLayout {
                     Ctl::DockEdge(BarEdge::Right),
                 ],
             );
+            row(&mut out, &mut y, &[
+                Ctl::DockWidth(DockWidth::Fit),
+                Ctl::DockWidth(DockWidth::Full),
+            ]);
+            row(&mut out, &mut y, &[
+                Ctl::DockHeight(40),
+                Ctl::DockHeight(52),
+                Ctl::DockHeight(60),
+                Ctl::DockHeight(72),
+            ]);
+            row(&mut out, &mut y, &[
+                Ctl::DockIcons(100),
+                Ctl::DockIcons(125),
+                Ctl::DockIcons(150),
+            ]);
+            row(&mut out, &mut y, &[
+                Ctl::DockGap(0),
+                Ctl::DockGap(8),
+                Ctl::DockGap(16),
+                Ctl::DockGap(24),
+            ]);
             tiles(&mut out, &mut y, &[Ctl::HideTaskbar], 1);
             tiles(&mut out, &mut y, &[Ctl::DockPowerButton, Ctl::DockNumberKeys], 2);
             row(&mut out, &mut y, &[
@@ -2454,7 +2510,7 @@ mod tests {
 
     #[test]
     fn all_settings_have_unique_ids_and_a_page() {
-        assert_eq!(controls().len(), 84);
+        assert_eq!(controls().len(), 97);
         for (ctl, label) in controls() {
             assert!(!label.is_empty());
             assert_eq!(ctl_from_id(ctl_id(*ctl)), Some(*ctl));
@@ -2616,6 +2672,14 @@ mod tests {
             click_edit(Ctl::DockMonitor(DockMonitor::BottomMost), &cfg),
             edit("dock", "monitor", EditValue::Str("bottom_most".into()))
         );
+        assert_eq!(click_edit(Ctl::DockHeight(52), &cfg), None, "default height");
+        assert_eq!(click_edit(Ctl::DockHeight(60), &cfg), edit("dock", "height", EditValue::Int(60)));
+        assert_eq!(click_edit(Ctl::DockIcons(125), &cfg), edit("dock", "icons", EditValue::Int(125)));
+        assert_eq!(click_edit(Ctl::DockGap(16), &cfg), edit("dock", "gap", EditValue::Int(16)));
+        assert_eq!(click_edit(Ctl::DockWidth(DockWidth::Full), &cfg), edit("dock", "width", EditValue::Str("full".into())));
+        let mut full = cfg.clone();
+        full.dock.width = DockWidth::Full;
+        assert_eq!(click_edit(Ctl::DockGap(16), &full), None, "edge gap disabled when width is full");
         let mut off = cfg.clone();
         off.dock.enabled = false;
         assert_eq!(click_edit(Ctl::DockMonitor(DockMonitor::BottomMost), &off), None, "dock off: greyed");
