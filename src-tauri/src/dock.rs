@@ -99,7 +99,6 @@ const DOT_TOP_GAP: f32 = 4.0;
 const DOT_GAP: f32 = 2.0;
 const MAX_DOTS: usize = 3;
 const RISE: f32 = 2.0;
-pub const SLIDE: Duration = Duration::from_millis(160);
 pub const DWELL: Duration = Duration::from_millis(150);
 /// Trigger strip height without a monitor below (the pointer stops at the edge).
 const STRIP_EDGE_DIP: f32 = 2.0;
@@ -119,6 +118,7 @@ pub const FALLBACK_PINS: usize = 6;
 const HIT_PILL: u32 = 1;
 const HIT_LAUNCHER: u32 = 2;
 const HIT_POWER: u32 = 3;
+const HIT_MORE: u32 = 4;
 const HIT_ITEM_BASE: u32 = 100;
 const SLIDE_ANIM: u32 = 1;
 
@@ -338,6 +338,8 @@ pub struct DockLayout {
     pub dividers: Vec<f32>,
     /// The trailing Power button (`[dock] show_power_button`), after its own divider.
     pub power: Option<Rect>,
+    /// The "more" button for running apps that did not fit, before the Power button.
+    pub more: Option<Rect>,
 }
 
 /// An optional launcher button, then icon slots for `pinned` + `running` items; each divider
@@ -365,7 +367,7 @@ fn layout_slots(launcher: bool, pinned: usize, running: usize, icon: f32, gap: f
         x += icon + gap;
     }
     let width = if slots.is_empty() && !launcher { 0.0 } else { x - gap + PAD_X };
-    DockLayout { width, gap, launcher: launcher_slot, slots, dividers, power: None }
+    DockLayout { width, gap, launcher: launcher_slot, slots, dividers, power: None, more: None }
 }
 
 /// Width the Power button adds: its divider, a gap and one icon slot, plus the gap before it.
@@ -373,27 +375,41 @@ fn power_extra(icon: f32, gap: f32) -> f32 {
     gap + DIVIDER_W + gap + icon
 }
 
-/// Appends the Power button (and its divider) to a laid-out dock that has something on it.
-pub fn add_power(mut layout: DockLayout) -> DockLayout {
+/// Appends the "more" and Power buttons, each after its own divider, to a laid-out dock that
+/// has something on it.
+pub fn add_trailing(mut layout: DockLayout, more: bool, power: bool) -> DockLayout {
     let Some(icon) = layout.slots.first().or(layout.launcher.as_ref()).map(|r| r.width) else {
         return layout;
     };
     let top = (DOCK_H - icon) / 2.0;
-    let x = layout.width - PAD_X + layout.gap;
-    layout.dividers.push(x);
-    let slot = x + DIVIDER_W + layout.gap;
-    layout.power = Some(Rect::new(slot, top, icon, icon));
-    layout.width = slot + icon + PAD_X;
+    for (wanted, is_more) in [(more, true), (power, false)] {
+        if !wanted {
+            continue;
+        }
+        let x = layout.width - PAD_X + layout.gap;
+        layout.dividers.push(x);
+        let slot = Rect::new(x + DIVIDER_W + layout.gap, top, icon, icon);
+        layout.width = slot.right() + PAD_X;
+        if is_more {
+            layout.more = Some(slot);
+        } else {
+            layout.power = Some(slot);
+        }
+    }
     layout
 }
 
-/// [`fit_layout`] with the Power button counted in the width budget and appended.
+/// [`fit_layout`] with the trailing buttons counted in the width budget: the Power button, and
+/// a "more" button when running apps do not fit.
 fn fit_layout_with_power(width: f32, launcher: bool, pinned: usize, running: usize, power: bool) -> DockLayout {
-    if !power {
-        return fit_layout(width, launcher, pinned, running);
+    let extra = power_extra(ICON, ICON_GAP);
+    let budget = |buttons: f32| width - extra * buttons;
+    let first = fit_layout(budget(f32::from(u8::from(power))), launcher, pinned, running);
+    if first.slots.len() >= pinned + running {
+        return add_trailing(first, false, power);
     }
-    // The widest case (32px icons, 6px gaps) is the safe reservation; narrower layouts leave slack.
-    add_power(fit_layout(width - power_extra(ICON, ICON_GAP), launcher, pinned, running))
+    let fitted = fit_layout(budget(f32::from(u8::from(power)) + 1.0), launcher, pinned, running);
+    add_trailing(fitted, true, power)
 }
 
 fn fit_layout(width: f32, launcher: bool, pinned: usize, running: usize) -> DockLayout {
@@ -424,6 +440,8 @@ pub struct ItemView<'a> {
     pub active: bool,
     /// Icon-tinted glow colour behind the active icon (the bar pill's glow).
     pub glow: Option<D2D1_COLOR_F>,
+    /// The app asked for attention (a flashing taskbar button): larger accent dots.
+    pub flash: bool,
 }
 
 /// Indicator dot centres under `slot`: none when not running, one per window up to three.
@@ -444,6 +462,11 @@ pub fn slot_at(layout: &DockLayout, pt: Point) -> Option<usize> {
 /// The point is on the launcher button (same hit area as an icon slot).
 pub fn launcher_at(layout: &DockLayout, pt: Point) -> bool {
     layout.launcher.is_some_and(|s| in_slot(s, layout.gap, pt))
+}
+
+/// The point is on the "more" button.
+pub fn more_at(layout: &DockLayout, pt: Point) -> bool {
+    layout.more.is_some_and(|s| in_slot(s, layout.gap, pt))
 }
 
 /// The point is on the Power button.
@@ -496,6 +519,11 @@ fn paint_layout(
         let icon = Rect::new(slot.x + (slot.width - s) / 2.0, slot.y + (slot.height - s) / 2.0, s, s);
         p.draw_icon(crate::ui::draw::Icon::Search, icon, pal.ink)?;
     }
+    if let Some(slot) = layout.more {
+        let s = 16.0;
+        let icon = Rect::new(slot.x + (slot.width - s) / 2.0, slot.y + (slot.height - s) / 2.0, s, s);
+        p.draw_icon(crate::ui::draw::Icon::More, icon, pal.ink)?;
+    }
     if let Some(slot) = layout.power {
         let s = 16.0;
         let icon = Rect::new(slot.x + (slot.width - s) / 2.0, slot.y + (slot.height - s) / 2.0, s, s);
@@ -513,9 +541,10 @@ fn paint_layout(
             Some(img) => p.draw_image(img, r, 0.0)?,
             None => p.fill_rounded_rect(r.inset(3.0, 3.0), 7.0, pal.line)?,
         }
-        let dot = if item.active { pal.accent } else { pal.muted };
-        for c in indicator_dots(*slot, item.windows) {
-            p.fill_circle(c, DOT / 2.0, dot)?;
+        let dot = if item.active || item.flash { pal.accent } else { pal.muted };
+        let radius = if item.flash { DOT * 0.75 } else { DOT / 2.0 };
+        for c in indicator_dots(*slot, item.windows.max(usize::from(item.flash))) {
+            p.fill_circle(c, radius, dot)?;
         }
     }
     p.stroke_rounded_rect(pill, DOCK_RADIUS, spacing::BORDER_WIDTH, pal.line)
@@ -883,6 +912,111 @@ fn merge_items(
 /// Keeps the running apps of `prev` in their slots (dropping closed ones), appends newly seen
 /// apps on the right, and orders each app's windows first-seen. `fresh` comes in Z-order, which
 /// changes on every focus change, so without this the dock would shuffle.
+/// "Apps on this screen only": keeps each window `keep` accepts. A pinned app stays (with no
+/// windows it is just a launcher); a running-only app with no window left goes.
+pub fn filter_items(raw: &[DockItem], pinned: usize, keep: impl Fn(isize) -> bool) -> (Vec<DockItem>, usize) {
+    let mut out = Vec::new();
+    let mut kept_pinned = 0;
+    for (i, item) in raw.iter().enumerate() {
+        let mut item = item.clone();
+        item.windows.retain(|&h| keep(h));
+        if i < pinned {
+            kept_pinned += 1;
+        } else if item.windows.is_empty() {
+            continue;
+        }
+        out.push(item);
+    }
+    (out, kept_pinned)
+}
+
+/// Pin specs found in the taskbar that the Dock does not pin yet, appended in order and capped.
+pub fn merge_pin_specs(current: &[String], found: &[String], max: usize) -> Vec<String> {
+    let mut out = current.to_vec();
+    for spec in found {
+        let dup = out.iter().any(|c| c.eq_ignore_ascii_case(spec) || same_name(c, spec));
+        if !dup && out.len() < max {
+            out.push(spec.clone());
+        }
+    }
+    out
+}
+
+/// Executables pinned to the Windows taskbar, from its shortcut folder (the folder keeps no
+/// order, so they come sorted by shortcut name). Explorer and store-app shortcuts are skipped:
+/// the Dock pins by executable.
+fn taskbar_pin_specs() -> Vec<String> {
+    let Some(appdata) = std::env::var_os("APPDATA") else {
+        return Vec::new();
+    };
+    let dir = Path::new(&appdata).join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut links: Vec<PathBuf> = read
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")))
+        .collect();
+    links.sort();
+    let mut out = Vec::new();
+    for link in links {
+        let Some(exe) = launcher::shortcut_identity(&link).and_then(|i| i.executable) else {
+            continue;
+        };
+        let path = PathBuf::from(&exe);
+        let explorer = path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe"));
+        if !explorer && local_executable(&path) && !out.contains(&exe) {
+            out.push(exe);
+        }
+    }
+    out
+}
+
+/// Settings action: adds the taskbar's pinned apps to the Dock.
+pub fn import_taskbar_pins() {
+    let found = taskbar_pin_specs();
+    if found.is_empty() {
+        logger::info("dock: no Windows taskbar pins to import");
+        return;
+    }
+    let current: Vec<String> = DOCK
+        .with(|d| {
+            let guard = d.borrow();
+            let dock = guard.as_ref()?;
+            let m = dock.model.borrow();
+            Some(match &dock.cfg.pinned {
+                Some(list) => list.clone(),
+                None => m.items[..m.pinned.min(m.items.len())].iter().map(|it| it.name.clone()).collect(),
+            })
+        })
+        .or_else(|| config::current_payload().config.dock.pinned)
+        .unwrap_or_default();
+    let merged = merge_pin_specs(&current, &found, MAX_DOCK_PINNED);
+    let array: toml_edit::Array = merged.iter().map(String::as_str).collect();
+    match config::update_config_key("dock", "pinned", array) {
+        Ok(_) => logger::info(format!("dock: imported {} taskbar pin(s)", merged.len().saturating_sub(current.len()))),
+        Err(e) => logger::warn(format!("dock: could not save imported pins: {e}")),
+    }
+}
+
+/// First run with no `[dock] pinned` key: take the Windows taskbar's pins once. Writing the key
+/// is what makes it one-time; a user with no taskbar pins keeps the starter set.
+fn auto_import_pins(cfg: &DockConfig) {
+    if cfg.pinned.is_none() {
+        post(|| {
+            if config::current_payload().config.dock.pinned.is_none() {
+                let found = taskbar_pin_specs();
+                if !found.is_empty() {
+                    let list = merge_pin_specs(&[], &found, MAX_DOCK_PINNED);
+                    let array: toml_edit::Array = list.iter().map(String::as_str).collect();
+                    let _ = config::update_config_key("dock", "pinned", array);
+                    logger::info("dock: imported the Windows taskbar pins once");
+                }
+            }
+        });
+    }
+}
+
 pub fn stable_running(prev: &[Running], mut fresh: Vec<Running>) -> Vec<Running> {
     let mut out = Vec::with_capacity(fresh.len());
     for old in prev {
@@ -978,6 +1112,13 @@ pub enum MenuCmd {
     /// End the app's processes after a confirmation.
     EndTask,
     Power(crate::dock_actions::PowerAction),
+    /// The Nth item of the Dock (the "more" menu).
+    Open(usize),
+    Settings,
+    EditWidgets,
+    ToggleVisibility,
+    ToggleTaskbar,
+    Quit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1021,6 +1162,32 @@ pub fn menu_rows(windows: &[(isize, String)], target: Option<isize>, pinned: boo
 /// The window picker: one row per open window (a click on an app with several windows).
 pub fn picker_rows(windows: &[(isize, String)]) -> Vec<MenuRow> {
     windows.iter().map(|(h, t)| MenuRow::Item(t.clone(), MenuCmd::Focus(*h))).collect()
+}
+
+/// The Dock menu on the App Launcher button.
+pub fn dock_menu_rows(cfg: &DockConfig, cards: bool) -> Vec<MenuRow> {
+    let item = |l: &str, c| MenuRow::Item(l.to_owned(), c);
+    let mut rows = vec![item("Settings…", MenuCmd::Settings)];
+    if cards {
+        rows.push(item("Edit widgets", MenuCmd::EditWidgets));
+    }
+    rows.push(MenuRow::Separator);
+    rows.push(item(
+        if cfg.visibility == DockVisibility::AlwaysShow { "Hide Dock when not needed" } else { "Always show Dock" },
+        MenuCmd::ToggleVisibility,
+    ));
+    rows.push(item(
+        if cfg.hide_windows_taskbar { "Show Windows taskbar" } else { "Hide Windows taskbar" },
+        MenuCmd::ToggleTaskbar,
+    ));
+    rows.push(MenuRow::Separator);
+    rows.push(item("Quit Margin", MenuCmd::Quit));
+    rows
+}
+
+/// The "more" menu: the apps that did not fit on the Dock.
+pub fn overflow_rows(names: &[String], first: usize) -> Vec<MenuRow> {
+    names.iter().enumerate().map(|(i, n)| MenuRow::Item(n.clone(), MenuCmd::Open(first + i))).collect()
 }
 
 /// The Power button's menu; a Restart or Shut down that was already picked asks for a second pick.
@@ -1290,6 +1457,9 @@ struct Model {
     theme: Theme,
     items: Vec<DockItem>,
     pinned: usize,
+    /// Every item before the "this screen only" filter, as the worker built them.
+    raw: Vec<DockItem>,
+    raw_pinned: usize,
     layout: DockLayout,
     active: Option<usize>,
     hover: Option<usize>,
@@ -1343,6 +1513,7 @@ impl WindowHandler for DockHandler {
                 windows: it.windows.len(),
                 active: m.active == Some(i),
                 glow: it.glow,
+                flash: flashing(&it.windows),
             })
             .collect();
         let rise = ctx.animations.animations_enabled();
@@ -1360,6 +1531,9 @@ impl WindowHandler for DockHandler {
             hits.push_rounded(HIT_PILL, Rect::new(0.0, 0.0, layout.width, DOCK_H), DOCK_RADIUS, CursorKind::Arrow);
             if let Some(slot) = layout.launcher {
                 hits.push_rect(HIT_LAUNCHER, slot_hit_rect(slot, layout.gap), CursorKind::Hand);
+            }
+            if let Some(slot) = layout.more {
+                hits.push_rect(HIT_MORE, slot_hit_rect(slot, layout.gap), CursorKind::Hand);
             }
             if let Some(slot) = layout.power {
                 hits.push_rect(HIT_POWER, slot_hit_rect(slot, layout.gap), CursorKind::Hand);
@@ -1410,6 +1584,7 @@ impl WindowHandler for DockHandler {
             }
             PointerEvent::Click { id: HIT_LAUNCHER, .. } => launcher::request_open(),
             PointerEvent::Click { id: HIT_POWER, .. } => post(show_power_menu),
+            PointerEvent::Click { id: HIT_MORE, .. } => post(show_overflow_menu),
             PointerEvent::Click { id, .. } => {
                 if let Some(key) = item(id).and_then(|i| self.model.borrow().items.get(i).map(|it| it.key.clone())) {
                     post(move || activate(&key));
@@ -1433,13 +1608,13 @@ impl WindowHandler for DockHandler {
             post(show_power_menu);
             return;
         }
+        if more_at(layout, dip) {
+            post(show_overflow_menu);
+            return;
+        }
         if launcher_at(layout, dip) {
             // The launcher button gets the bar's menu (Edit widgets, Settings, Quit Margin).
-            post(move || {
-                if let Some(host) = DOCK.with(|d| d.borrow().as_ref().map(|d| d.host)) {
-                    crate::edit_mode::show_bar_menu(host, screen_pt);
-                }
-            });
+            post(show_dock_menu);
             return;
         }
         if let Some(key) = slot_at(layout, dip).and_then(|i| m.items.get(i)).map(|it| it.key.clone()) {
@@ -1557,6 +1732,8 @@ fn enable(cfg: DockConfig) {
         theme,
         items: Vec::new(),
         pinned: 0,
+        raw: Vec::new(),
+        raw_pinned: 0,
         layout: layout_dock(cfg.show_launcher_button, 0, 0),
         active: None,
         hover: None,
@@ -1603,6 +1780,7 @@ fn enable(cfg: DockConfig) {
     ENABLED.store(true, Ordering::SeqCst);
     start_worker();
     request_refresh();
+    auto_import_pins(&config::current_payload().config.dock);
     set_taskbar_suppressed(hide_taskbar);
     replace();
     logger::info("dock: enabled");
@@ -1721,6 +1899,8 @@ fn set_items(items: Vec<DockItem>, pinned: usize) {
             return false;
         };
         let mut m = dock.model.borrow_mut();
+        m.raw = items.clone();
+        m.raw_pinned = pinned;
         m.items = items;
         m.pinned = pinned;
         m.hover = None;
@@ -1782,6 +1962,16 @@ fn replace_geometry() {
         });
         let size = {
             let mut m = dock.model.borrow_mut();
+            let only = dock.cfg.current_monitor_only;
+            let name = index.map(|i| monitors[i].name.clone());
+            let (items, pinned) = match name.filter(|_| only) {
+                Some(name) => filter_items(&m.raw, m.raw_pinned, |h| {
+                    monitor::monitor_for_window(HWND(h as *mut c_void)).is_none_or(|w| w.name == name)
+                }),
+                None => (m.raw.clone(), m.raw_pinned),
+            };
+            m.items = items;
+            m.pinned = pinned;
             m.layout = fit_layout_with_power(mon_w.unwrap_or(f32::INFINITY), m.launcher, m.pinned, m.items.len() - m.pinned, m.power);
             m.size()
         };
@@ -2022,7 +2212,7 @@ fn set_shown(shown: bool) {
             dock.window.set_visible(true);
         }
         dock.window.cancel_hover();
-        dock.window.start_transition(SLIDE_ANIM, SLIDE, Instant::now());
+        dock.window.start_transition(SLIDE_ANIM, Duration::from_millis(dock.cfg.speed.slide_ms()), Instant::now());
         dock.window.request_redraw();
         Some(!shown)
     });
@@ -2299,7 +2489,7 @@ fn show_menu(key: String, pt: POINT) {
         Some(MenuCmd::Close(h)) => close_window(h),
         Some(MenuCmd::CloseAll) => item.windows.iter().for_each(|&h| close_window(h)),
         Some(MenuCmd::EndTask) => end_task(&item.name, &ends),
-        Some(MenuCmd::Power(_)) | None => {}
+        Some(_) | None => {}
     }
     evaluate();
 }
@@ -2359,6 +2549,41 @@ fn show_picker(key: &str) {
 
 thread_local! {
     static POWER_GATE: RefCell<crate::dock_actions::PowerGate> = RefCell::new(crate::dock_actions::PowerGate::default());
+}
+
+fn show_overflow_menu() {
+    let rows = DOCK.with(|d| {
+        let guard = d.borrow();
+        let m = guard.as_ref()?.model.borrow();
+        let shown = m.layout.slots.len();
+        let names: Vec<String> = m.items.iter().skip(shown).map(|i| i.name.clone()).collect();
+        Some(overflow_rows(&names, shown))
+    });
+    let Some(rows) = rows.filter(|r| !r.is_empty()) else { return };
+    if let Some(MenuCmd::Open(i)) = pick_row(&rows) {
+        let key = DOCK.with(|d| d.borrow().as_ref().and_then(|d| d.model.borrow().items.get(i).map(|it| it.key.clone())));
+        if let Some(key) = key {
+            activate(&key);
+        }
+    }
+}
+
+fn show_dock_menu() {
+    let cfg = config::current_payload().config;
+    let cards = cfg.widgets.cards_shown();
+    match pick_row(&dock_menu_rows(&cfg.dock, cards)) {
+        Some(MenuCmd::Settings) => crate::settings::request_open(),
+        Some(MenuCmd::EditWidgets) => crate::edit_mode::request_set(!crate::edit_mode::is_active()),
+        Some(MenuCmd::ToggleVisibility) => {
+            let next = if cfg.dock.visibility == DockVisibility::AlwaysShow { "smart_hide" } else { "always_show" };
+            let _ = config::update_config_key("dock", "visibility", next);
+        }
+        Some(MenuCmd::ToggleTaskbar) => {
+            let _ = config::update_config_key("dock", "hide_windows_taskbar", !cfg.dock.hide_windows_taskbar);
+        }
+        Some(MenuCmd::Quit) => crate::tray::quit("dock menu"),
+        _ => {}
+    }
 }
 
 fn show_power_menu() {
@@ -2637,10 +2862,42 @@ unsafe extern "system" fn taskbar_event_proc(_hook: HWINEVENTHOOK, event: u32, h
 const HSHELL_WINDOWCREATED: usize = 1;
 const HSHELL_WINDOWDESTROYED: usize = 2;
 const HSHELL_WINDOWREPLACED: usize = 13;
+const HSHELL_WINDOWACTIVATED: usize = 4;
+/// `HSHELL_FLASH` is `HSHELL_REDRAW | HSHELL_HIGHBIT`: the window's taskbar button flashes.
+const HSHELL_FLASH: usize = 0x8006;
+const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
+
+/// Windows whose taskbar button is flashing (a window asking for attention), by handle.
+static FLASHING: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
+fn flashing(windows: &[isize]) -> bool {
+    let set = FLASHING.lock().unwrap_or_else(|p| p.into_inner());
+    windows.iter().any(|w| set.contains(w))
+}
+
+/// Tracks a shell-hook flash event. True when the flashing set changed.
+fn track_flash(code: usize, hwnd: isize) -> bool {
+    let mut set = FLASHING.lock().unwrap_or_else(|p| p.into_inner());
+    match code {
+        HSHELL_FLASH if !set.contains(&hwnd) => {
+            set.push(hwnd);
+            true
+        }
+        HSHELL_WINDOWACTIVATED | HSHELL_RUDEAPPACTIVATED | HSHELL_WINDOWDESTROYED => {
+            let before = set.len();
+            set.retain(|w| *w != hwnd);
+            set.len() != before
+        }
+        _ => false,
+    }
+}
 
 unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let shell = SHELLHOOK_MSG.load(Ordering::Relaxed);
     if shell != 0 && msg == shell {
+        if matches!(wparam.0, HSHELL_FLASH | HSHELL_WINDOWACTIVATED | HSHELL_RUDEAPPACTIVATED) && track_flash(wparam.0, lparam.0) {
+            post(|| DOCK.with(|d| d.borrow().as_ref().map(|d| d.window.request_redraw())).unwrap_or_default());
+        }
         match wparam.0 & 0x7FFF {
             HSHELL_WINDOWCREATED | HSHELL_WINDOWDESTROYED | HSHELL_WINDOWREPLACED => request_refresh(),
             _ => {}
@@ -3133,6 +3390,65 @@ mod tests {
     }
 
     #[test]
+    fn a_full_dock_gets_a_more_button_and_still_fits() {
+        let roomy = fit_layout_with_power(1920.0, true, 3, 5, true);
+        assert!(roomy.more.is_none() && roomy.power.is_some(), "everything fits: no more button");
+        let tight = fit_layout_with_power(520.0, true, 3, 20, true);
+        let (more, power) = (tight.more.expect("more"), tight.power.expect("power"));
+        assert!(tight.slots.len() < 23 && more.x < power.x, "more sits before power");
+        assert!(tight.width <= 520.0 - 2.0 * SIDE_MARGIN_DIP + 0.01, "{}", tight.width);
+        assert!(more_at(&tight, Point::new(more.x + 4.0, DOCK_H / 2.0)));
+        let names: Vec<String> = vec!["Zed".into(), "Vim".into()];
+        assert_eq!(overflow_rows(&names, 7)[1], MenuRow::Item("Vim".into(), MenuCmd::Open(8)));
+    }
+
+    #[test]
+    fn flashing_windows_are_tracked_until_activated_or_closed() {
+        assert!(track_flash(HSHELL_FLASH, 4242));
+        assert!(!track_flash(HSHELL_FLASH, 4242), "already flashing");
+        assert!(flashing(&[1, 4242]));
+        assert!(track_flash(HSHELL_WINDOWACTIVATED, 4242));
+        assert!(!flashing(&[4242]));
+        assert!(track_flash(HSHELL_FLASH, 4243) && track_flash(HSHELL_WINDOWDESTROYED, 4243));
+        assert!(!track_flash(HSHELL_WINDOWACTIVATED, 99), "nothing to clear");
+    }
+
+    #[test]
+    fn dock_menu_follows_the_visibility_and_taskbar_settings() {
+        let label = |r: &MenuRow| match r { MenuRow::Item(l, _) => l.clone(), MenuRow::Separator => "-".into() };
+        let mut cfg = DockConfig::default();
+        let rows: Vec<_> = dock_menu_rows(&cfg, true).iter().map(label).collect();
+        assert_eq!(rows, ["Settings…", "Edit widgets", "-", "Always show Dock", "Show Windows taskbar", "-", "Quit Margin"]);
+        cfg.visibility = DockVisibility::AlwaysShow;
+        cfg.hide_windows_taskbar = false;
+        let rows: Vec<_> = dock_menu_rows(&cfg, false).iter().map(label).collect();
+        assert_eq!(rows, ["Settings…", "-", "Hide Dock when not needed", "Hide Windows taskbar", "-", "Quit Margin"]);
+    }
+
+    #[test]
+    fn this_screen_filter_keeps_pins_and_drops_running_apps_elsewhere() {
+        let item = |k: &str, w: &[isize]| DockItem {
+            key: k.into(), name: k.into(), icon: None, entry: None, pin_specs: Vec::new(), windows: w.to_vec(), glow: None,
+        };
+        let raw = vec![item("pin_here", &[1, 9]), item("pin_away", &[8]), item("run_here", &[2]), item("run_away", &[7])];
+        let (out, pinned) = filter_items(&raw, 2, |h| h < 5);
+        let keys: Vec<_> = out.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, ["pin_here", "pin_away", "run_here"]);
+        assert_eq!(pinned, 2);
+        assert_eq!(out[0].windows, [1], "only this screen's windows");
+        assert!(out[1].windows.is_empty(), "pinned stays as a launcher");
+    }
+
+    #[test]
+    fn imported_pins_are_appended_once_without_duplicates_and_capped() {
+        let cur = vec!["Firefox".to_string(), r"C:\Apps\Code.exe".to_string()];
+        let found = vec![r"c:\apps\code.exe".to_string(), r"C:\Apps\Notes.exe".to_string(), r"C:\Apps\Zed.exe".to_string()];
+        assert_eq!(merge_pin_specs(&cur, &found, 32), [r"Firefox", r"C:\Apps\Code.exe", r"C:\Apps\Notes.exe", r"C:\Apps\Zed.exe"]);
+        assert_eq!(merge_pin_specs(&cur, &found, 3).len(), 3, "capped");
+        assert_eq!(merge_pin_specs(&[], &[], 32), Vec::<String>::new());
+    }
+
+    #[test]
     fn picker_end_task_and_power_rows() {
         let two = vec![(3, "Doc A".to_string()), (4, "Doc B".to_string())];
         assert_eq!(
@@ -3155,12 +3471,12 @@ mod tests {
     #[test]
     fn power_button_is_appended_after_its_own_divider_and_counted_in_the_fit() {
         let base = layout_dock(true, 2, 3);
-        let with = add_power(base.clone());
+        let with = add_trailing(base.clone(), false, true);
         let slot = with.power.expect("power slot");
         assert_eq!(with.dividers.len(), base.dividers.len() + 1);
         assert!(slot.x > base.slots.last().unwrap().right(), "after the last app");
         assert_eq!(with.width, slot.right() + PAD_X);
-        assert_eq!(add_power(layout_dock(false, 0, 0)).power, None, "an empty dock stays empty");
+        assert_eq!(add_trailing(layout_dock(false, 0, 0), false, true).power, None, "an empty dock stays empty");
         assert!(power_at(&with, Point::new(slot.x + 4.0, DOCK_H / 2.0)));
         assert!(!power_at(&base, Point::new(slot.x + 4.0, DOCK_H / 2.0)));
         for width in [400.0, 760.0, 1200.0, 1920.0] {

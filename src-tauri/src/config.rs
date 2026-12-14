@@ -76,6 +76,9 @@ hide_windows_taskbar = true
 show_launcher_button = true # App Launcher button at the start of the dock
 show_power_button = true    # Power button at the end: Lock, Sleep, Restart, Shut down (confirmed)
 number_hotkeys = false      # Alt+1..9 open the first nine dock apps (Alt+Shift: new window)
+speed = "normal"           # calm | normal | quick (slide time)
+reserve_space = false       # keep windows clear of the dock (only with visibility = "always_show")
+current_monitor_only = false # list only apps whose windows are on the dock's monitor
 # always_show: stays visible (hidden only by a fullscreen app on its monitor).
 # smart_hide: hides while the active window covers it; push the pointer to the bottom edge.
 # auto_hide: hidden until you push the pointer to the bottom edge.
@@ -233,6 +236,35 @@ impl DockVisibility {
     }
 }
 
+/// How fast the Dock slides in and out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockSpeed {
+    Calm,
+    #[default]
+    Normal,
+    Quick,
+}
+
+impl DockSpeed {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Calm => "calm",
+            Self::Normal => "normal",
+            Self::Quick => "quick",
+        }
+    }
+
+    /// Slide time in milliseconds.
+    pub const fn slide_ms(self) -> u64 {
+        match self {
+            Self::Calm => 260,
+            Self::Normal => 160,
+            Self::Quick => 90,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DockMonitor {
@@ -274,6 +306,12 @@ pub struct DockConfig {
     pub show_power_button: bool,
     /// `Alt+1..9` open the first nine Dock apps (`Shift` for a new window). Off by default.
     pub number_hotkeys: bool,
+    /// Slide speed.
+    pub speed: DockSpeed,
+    /// Reserve screen space under the dock like a taskbar (only in `always_show`).
+    pub reserve_space: bool,
+    /// Show only the apps whose windows are on the dock's monitor.
+    pub current_monitor_only: bool,
 }
 
 impl Default for DockConfig {
@@ -288,6 +326,9 @@ impl Default for DockConfig {
             show_launcher_button: true,
             show_power_button: true,
             number_hotkeys: false,
+            speed: DockSpeed::default(),
+            reserve_space: false,
+            current_monitor_only: false,
         }
     }
 }
@@ -3489,6 +3530,9 @@ mod tests {
         assert_eq!(c.dock.pinned, Some(vec![]));
         assert!(c.dock.hide_windows_taskbar && c.dock.show_launcher_button, "absent keys default to on");
         assert!(c.dock.show_power_button && !c.dock.number_hotkeys, "power button on, number keys opt-in");
+        assert_eq!((c.dock.speed, c.dock.reserve_space, c.dock.current_monitor_only), (DockSpeed::Normal, false, false));
+        let quick = parse_and_validate("[dock]\nspeed = \"quick\"\nreserve_space = true\n").unwrap();
+        assert_eq!((quick.dock.speed.slide_ms(), quick.dock.reserve_space), (90, true));
         let keys = parse_and_validate("[dock]\nshow_power_button = false\nnumber_hotkeys = true\n").unwrap();
         assert!(!keys.dock.show_power_button && keys.dock.number_hotkeys);
         let off = parse_and_validate("[dock]\nhide_windows_taskbar = false\nshow_launcher_button = false\n").unwrap();

@@ -43,6 +43,8 @@ pub enum Icon {
     Search,
     // Dock power button
     Power,
+    // Dock overflow (more) button
+    More,
     // Notes checklist
     Check,
     Close,
@@ -873,6 +875,12 @@ impl<'a> Painter<'a> {
                 self.vb_stroke_circle(7.2, 7.2, 4.4, 1.6, brush);
                 self.vb_stroke_line(10.5, 10.5, 13.8, 13.8, 1.6, brush, round);
             }
+            // 16x16 more: three dots
+            Icon::More => {
+                for x in [3.5_f32, 8.0, 12.5] {
+                    self.vb_stroke_line(x, 8.0, x + 0.01, 8.0, 2.4, brush, round);
+                }
+            }
             // 16x16 power: an open ring and the stem
             Icon::Power => {
                 self.vb_stroke_arc((4.79, 4.77), (11.21, 4.77), 5.0, true, false, 1.6, brush, round)?;
@@ -1383,7 +1391,7 @@ impl<'a> Painter<'a> {
 
 fn icon_viewbox(icon: Icon) -> f32 {
     match icon {
-        Icon::Prev | Icon::Play | Icon::Pause | Icon::Next | Icon::Reset | Icon::Search | Icon::Power => 16.0,
+        Icon::Prev | Icon::Play | Icon::Pause | Icon::Next | Icon::Reset | Icon::Search | Icon::Power | Icon::More => 16.0,
         Icon::Check | Icon::Close | Icon::Bolt | Icon::Plug => 12.0,
         Icon::DevicePc
         | Icon::DeviceHeadphones
@@ -1496,6 +1504,7 @@ mod tests {
             Icon::Reset,
             Icon::Search,
             Icon::Power,
+            Icon::More,
             Icon::Check,
             Icon::Close,
             Icon::Bolt,

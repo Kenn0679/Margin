@@ -2336,6 +2336,7 @@ fn draw_dock_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> R
                 windows: if active == Some(i) { 2 } else { [0, 1, 0, 1, 3, 1, 2][i % 7] },
                 active: active == Some(i),
                 glow: Some(crate::active_window::extract_dominant_color(&icons[i % icons.len()])),
+                flash: false,
             })
             .collect()
     };

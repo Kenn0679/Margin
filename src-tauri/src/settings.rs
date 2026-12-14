@@ -52,7 +52,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{
     WallpaperMode, WallpaperPreset, WallpaperSection, WallpaperSource,
-    self, parse_hotkey, BarEdge, ColorMode, ConfigPayload, DockMonitor, DockVisibility, LayoutMode, MarginConfig,
+    self, parse_hotkey, BarEdge, ColorMode, ConfigPayload, DockMonitor, DockSpeed, DockVisibility, LayoutMode, MarginConfig,
     Material,
     MAX_WEATHER_CITY_CHARS, format_hotkey,
 };
@@ -71,14 +71,16 @@ use crate::ui::{DpiScale, Point, Rect};
 pub enum Page {
     #[default]
     Appearance,
+    Dock,
     Widgets,
     Shortcuts,
     About,
 }
 
 impl Page {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Appearance,
+        Self::Dock,
         Self::Widgets,
         Self::Shortcuts,
         Self::About,
@@ -87,6 +89,7 @@ impl Page {
     const fn name(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",
+            Self::Dock => "Dock",
             Self::Widgets => "Widgets",
             Self::Shortcuts => "Shortcuts & Location",
             Self::About => "About",
@@ -96,6 +99,7 @@ impl Page {
     const fn description(self) -> &'static str {
         match self {
             Self::Appearance => "Choose how Margin looks and where it sits.",
+            Self::Dock => "Choose how the app Dock shows, hides and behaves.",
             Self::Widgets => "Choose what appears on the desktop or in Zen Rail.",
             Self::Shortcuts => "Set your shortcuts, weather city, and startup preference.",
             Self::About => concat!("Margin ", env!("CARGO_PKG_VERSION"), " for Windows"),
@@ -118,6 +122,10 @@ pub enum Ctl {
     Edge(BarEdge),
     DockVisibility(DockVisibility),
     DockMonitor(DockMonitor),
+    DockSpeed(DockSpeed),
+    DockReserve,
+    DockThisScreen,
+    DockImportPins,
     HideTaskbar,
     DockPowerButton,
     DockNumberKeys,
@@ -184,6 +192,12 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::DockMonitor(DockMonitor::Primary), "Primary"),
     (Ctl::DockMonitor(DockMonitor::BottomMost), "Bottom-most"),
     (Ctl::DockMonitor(DockMonitor::Active), "Active"),
+    (Ctl::DockSpeed(DockSpeed::Calm), "Calm"),
+    (Ctl::DockSpeed(DockSpeed::Normal), "Normal"),
+    (Ctl::DockSpeed(DockSpeed::Quick), "Quick"),
+    (Ctl::DockReserve, "Reserve screen space"),
+    (Ctl::DockThisScreen, "Apps on this screen only"),
+    (Ctl::DockImportPins, "Import Windows taskbar pins"),
     (Ctl::HideTaskbar, "Hide Windows Taskbar while Margin runs"),
     (Ctl::DockPowerButton, "Power button on the Dock"),
     (Ctl::DockNumberKeys, "Alt+1..9 open Dock apps"),
@@ -231,10 +245,10 @@ pub fn controls() -> &'static [(Ctl, &'static str)] {
 
 pub const fn kind(ctl: Ctl) -> Kind {
     match ctl {
-        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
+        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
             Kind::Segment
         }
-        Ctl::Page(_) | Ctl::EditWidgets | Ctl::WallpaperVideo | Ctl::WallpaperRefresh => Kind::Button,
+        Ctl::Page(_) | Ctl::EditWidgets | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::DockImportPins => Kind::Button,
         Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey => Kind::Shortcut,
         Ctl::City => Kind::Text,
         Ctl::Rail(_)
@@ -248,6 +262,8 @@ pub const fn kind(ctl: Ctl) -> Kind {
         | Ctl::HideTaskbar
         | Ctl::DockPowerButton
         | Ctl::DockNumberKeys
+        | Ctl::DockReserve
+        | Ctl::DockThisScreen
         | Ctl::WallpaperDaily
         | Ctl::AutoLocation
         | Ctl::Autostart => {
@@ -300,6 +316,10 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::Edge(e) => (cfg.bar.edge == e, true),
         Ctl::DockVisibility(v) => (cfg.dock.visibility == v, cfg.dock.enabled),
         Ctl::DockMonitor(m) => (cfg.dock.monitor == m, cfg.dock.enabled),
+        Ctl::DockSpeed(v) => (cfg.dock.speed == v, cfg.dock.enabled),
+        Ctl::DockReserve => (cfg.dock.reserve_space, cfg.dock.enabled && cfg.dock.visibility == DockVisibility::AlwaysShow),
+        Ctl::DockThisScreen => (cfg.dock.current_monitor_only, cfg.dock.enabled),
+        Ctl::DockImportPins => (false, cfg.dock.enabled),
         Ctl::HideTaskbar => (cfg.dock.hide_windows_taskbar, cfg.dock.enabled),
         Ctl::DockPowerButton => (cfg.dock.show_power_button, cfg.dock.enabled),
         Ctl::DockNumberKeys => (cfg.dock.number_hotkeys, cfg.dock.enabled),
@@ -324,10 +344,11 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
 pub fn accessible_name(ctl: Ctl, state: CtlState) -> String {
     let l = label(ctl);
     match ctl {
-        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
+        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
             let group = match ctl {
                 Ctl::DockVisibility(_) => "Dock visibility",
                 Ctl::DockMonitor(_) => "Dock monitor",
+                Ctl::DockSpeed(_) => "Dock speed",
                 _ => row_label(ctl),
             };
             format!("{group}: {l}{}", if state.on { ", selected" } else { "" })
@@ -335,7 +356,7 @@ pub fn accessible_name(ctl: Ctl, state: CtlState) -> String {
         Ctl::Rail(_) => format!("{l} chip, {}", if state.on { "on" } else { "off" }),
         Ctl::IslandTab(_) => format!("{l} Island tab, {}", if state.on { "on" } else { "off" }),
         Ctl::Widget(_) => format!("{l} widget, {}", if state.on { "on" } else { "off" }),
-        Ctl::WidgetsMaster | Ctl::AudioVisualizer | Ctl::HideTaskbar | Ctl::DockPowerButton | Ctl::DockNumberKeys | Ctl::WallpaperDaily | Ctl::Autostart => {
+        Ctl::WidgetsMaster | Ctl::AudioVisualizer | Ctl::HideTaskbar | Ctl::DockPowerButton | Ctl::DockNumberKeys | Ctl::DockReserve | Ctl::DockThisScreen | Ctl::WallpaperDaily | Ctl::Autostart => {
             format!("{l}, {}", if state.on { "on" } else { "off" })
         }
         Ctl::AutoLocation => format!(
@@ -392,7 +413,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
     }
     let s = |v: &str| EditValue::Str(v.to_string());
     match ctl {
-        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_)
+        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_)
             if st.on =>
         {
             None
@@ -403,6 +424,9 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::Edge(e) => edit("bar", "edge", s(e.as_str())),
         Ctl::DockVisibility(v) => edit("dock", "visibility", s(v.as_str())),
         Ctl::DockMonitor(m) => edit("dock", "monitor", s(m.as_str())),
+        Ctl::DockSpeed(v) => edit("dock", "speed", s(v.as_str())),
+        Ctl::DockReserve => edit("dock", "reserve_space", EditValue::Bool(!st.on)),
+        Ctl::DockThisScreen => edit("dock", "current_monitor_only", EditValue::Bool(!st.on)),
         Ctl::WallpaperMode(m) => edit("wallpaper", "mode", s(m.as_str())),
         Ctl::WallpaperPreset(p) => edit("wallpaper", "shader_preset", s(p.as_str())),
         Ctl::WallpaperSource(v) => edit("wallpaper", "source", s(v.as_str())),
@@ -426,7 +450,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::DockNumberKeys => edit("dock", "number_hotkeys", EditValue::Bool(!st.on)),
         Ctl::Autostart => edit("general", "autostart", EditValue::Bool(!st.on)),
         Ctl::AutoLocation => edit("weather", "auto_location", EditValue::Bool(!st.on)),
-        Ctl::Page(_) | Ctl::EditWidgets | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City | Ctl::WallpaperVideo | Ctl::WallpaperRefresh => None,
+        Ctl::Page(_) | Ctl::EditWidgets | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::DockImportPins => None,
     }
 }
 
@@ -570,6 +594,7 @@ pub fn row_label(ctl: Ctl) -> &'static str {
         Ctl::Edge(_) => "Bar position",
         Ctl::DockVisibility(_) => "Dock visibility",
         Ctl::DockMonitor(_) => "Dock monitor",
+        Ctl::DockSpeed(_) => "Dock speed",
         Ctl::WallpaperMode(_) => "Mode",
         Ctl::WallpaperPreset(_) => "Shader preset",
         Ctl::WallpaperVideo => "Video file",
@@ -671,26 +696,6 @@ pub fn layout_settings(page: Page, width: f32, height: f32) -> SettingsLayout {
                     Ctl::Edge(BarEdge::Right),
                 ],
             );
-            row(
-                &mut out,
-                &mut y,
-                &[
-                    Ctl::DockVisibility(DockVisibility::AlwaysShow),
-                    Ctl::DockVisibility(DockVisibility::SmartHide),
-                    Ctl::DockVisibility(DockVisibility::AutoHide),
-                ],
-            );
-            row(
-                &mut out,
-                &mut y,
-                &[
-                    Ctl::DockMonitor(DockMonitor::Primary),
-                    Ctl::DockMonitor(DockMonitor::BottomMost),
-                    Ctl::DockMonitor(DockMonitor::Active),
-                ],
-            );
-            tiles(&mut out, &mut y, &[Ctl::HideTaskbar], 1);
-            tiles(&mut out, &mut y, &[Ctl::DockPowerButton, Ctl::DockNumberKeys], 2);
             heading(&mut out, &mut y, "Wallpaper");
             row(&mut out, &mut y, &[
                 Ctl::WallpaperMode(WallpaperMode::Static),
@@ -716,6 +721,35 @@ pub fn layout_settings(page: Page, width: f32, height: f32) -> SettingsLayout {
                 Ctl::WallpaperSection(WallpaperSection::Space),
             ]);
             tiles(&mut out, &mut y, &[Ctl::WallpaperDaily, Ctl::WallpaperRefresh], 2);
+        }
+        Page::Dock => {
+            row(
+                &mut out,
+                &mut y,
+                &[
+                    Ctl::DockVisibility(DockVisibility::AlwaysShow),
+                    Ctl::DockVisibility(DockVisibility::SmartHide),
+                    Ctl::DockVisibility(DockVisibility::AutoHide),
+                ],
+            );
+            row(
+                &mut out,
+                &mut y,
+                &[
+                    Ctl::DockMonitor(DockMonitor::Primary),
+                    Ctl::DockMonitor(DockMonitor::BottomMost),
+                    Ctl::DockMonitor(DockMonitor::Active),
+                ],
+            );
+            tiles(&mut out, &mut y, &[Ctl::HideTaskbar], 1);
+            tiles(&mut out, &mut y, &[Ctl::DockPowerButton, Ctl::DockNumberKeys], 2);
+            row(&mut out, &mut y, &[
+                Ctl::DockSpeed(DockSpeed::Calm),
+                Ctl::DockSpeed(DockSpeed::Normal),
+                Ctl::DockSpeed(DockSpeed::Quick),
+            ]);
+            tiles(&mut out, &mut y, &[Ctl::DockReserve, Ctl::DockThisScreen], 2);
+            tiles(&mut out, &mut y, &[Ctl::DockImportPins], 1);
         }
         Page::Widgets => {
             tiles(&mut out, &mut y, &[Ctl::WidgetsMaster, Ctl::EditWidgets], 2);
@@ -947,6 +981,7 @@ pub fn paint_control(
                 match page {
                     Page::Appearance => p.draw_icon(Icon::WeatherClearDay, icon, color)?,
                     Page::Shortcuts => p.draw_icon(Icon::DeviceKeyboard, icon, color)?,
+                    Page::Dock => p.stroke_rounded_rect(Rect::new(icon.x, icon.y + 4.0, 15.0, 8.0), 3.0, 1.0, color)?,
                     Page::Widgets => {
                         for (dx, dy) in [(0.0, 0.0), (8.0, 0.0), (0.0, 8.0), (8.0, 8.0)] {
                             p.stroke_rounded_rect(
@@ -1847,6 +1882,10 @@ fn on_click(ctl: Ctl) {
         pick_wallpaper_video();
         return;
     }
+    if ctl == Ctl::DockImportPins {
+        crate::dock::import_taskbar_pins();
+        return;
+    }
     if ctl == Ctl::WallpaperRefresh {
         crate::wallpaper::feeds::request(true);
         return;
@@ -2389,7 +2428,7 @@ mod tests {
 
     #[test]
     fn all_settings_have_unique_ids_and_a_page() {
-        assert_eq!(controls().len(), 72);
+        assert_eq!(controls().len(), 78);
         for (ctl, label) in controls() {
             assert!(!label.is_empty());
             assert_eq!(ctl_from_id(ctl_id(*ctl)), Some(*ctl));
@@ -2399,7 +2438,7 @@ mod tests {
                 .count();
             assert_eq!(
                 visible_pages,
-                if matches!(ctl, Ctl::Page(_)) { 4 } else { 1 },
+                if matches!(ctl, Ctl::Page(_)) { 5 } else { 1 },
                 "{ctl:?}"
             );
         }
