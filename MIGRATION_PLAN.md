@@ -276,23 +276,27 @@ Locked defaults and guards:
       opt-in `Alt+1..9` (Shift for a new window), no keyboard hook; power button (Lock, Sleep,
       two-pick Restart / Shut down); adaptive compaction (existing 32-slot fit now counts the
       power button).
-- [ ] **D1b (deferred):** extended Dock menu (Settings, Pause, auto-hide toggle, bring Windows'
-      taskbar back, Restart), `HSHELL_GETMINRECT` minimise target (test on Windows 11), flash
-      indicator from the shell hook, and a "more" overflow button for running apps that do not fit.
-- [ ] **D2 previews:** DWM thumbnail popup (title and close button per window, panel glass
-      0.92 / 0.94, 1px hairline), 300 ms rest to open, 120 ms leave check, triangle aim test,
-      instant swap between buttons.
-- [ ] **D3 drag and drop:** drag-to-reorder (others make way; pinned order saved to `[dock]
-      pinned`, unpinned order kept until the app closes); drop files on an app to open with it;
-      resting on a running app raises its window; a program or shortcut dropped beside the apps is
-      pinned; one-time Windows pin import plus the manual Settings action.
-- [ ] **D4 placement:** any edge (bottom, top, left, right), all monitors or primary, optional
-      "apps on this screen only", hide while a window is snapped under the Dock, dock speed
-      (calm, normal, quick), opt-in AppBar `reserve_space`.
-- [ ] **D5 hardening:** watchdog and startup self-heal from the guard state file (including both
-      processes killed), the `ABS_AUTOHIDE` persistence above, tests for every exit path.
-- [ ] Spec: Dock click picker, previews, drag and drop, overflow, edges, speed, power button,
-      shortcuts. Refresh `DESIGN.md`.
+- [x] **D1b done:** Dock menu on the launcher button (Settings, Edit widgets, Always show toggle,
+      Show / Hide Windows taskbar, Quit), flash indicator from the shell hook, "more" overflow
+      button. Not done: Pause and Restart entries (Margin has no restart path), and the
+      `HSHELL_GETMINRECT` minimise target (needs a live Windows 11 test; skipped).
+- [x] **D2 previews done:** DWM thumbnail popup (title per card, Solid fill, 1px hairline), 300 ms
+      rest, 120 ms leave check over popup, Dock and gap, released on dismiss, hide and menu.
+      Deviations: no per-card close button (middle click closes), and the leave check uses a
+      bounding gap box instead of PixelPerch's triangle aim test.
+- [x] **D3 drag and drop done:** drag-to-reorder pinned icons, drop files on an app to open with it,
+      rest-to-raise (700 ms), program or shortcut dropped on the pill is pinned, one-time Windows
+      pin import (only when `[dock] pinned` is unset) plus the Settings > Dock action. Unpinned
+      order is kept by creation order as before.
+- [ ] **D4 placement (partial):** done: dock speed, "apps on this screen only", opt-in AppBar
+      `reserve_space` (always_show only, tracked by margin-guard). NOT done: any edge, all
+      monitors, hide while a window is snapped under the Dock.
+- [x] **D5 hardening done:** startup self-heal of a dead run's guard state file (taskbar shown, stale
+      AppBars removed), Dock AppBar HWND listed in the guard file before `ABM_NEW`. The
+      `ABS_AUTOHIDE` persistence has nothing to guard yet: Margin hides the taskbar window and
+      never toggles Windows' auto-hide setting.
+- [x] Spec: picker, previews, drag and drop, overflow, flash, Dock menu, speed, reserve space, this
+      screen, taskbar pins, power button, shortcuts, Dock Settings page. `DESIGN.md` refreshed.
 - [ ] Milestone checkpoint and commit.
 
 ---

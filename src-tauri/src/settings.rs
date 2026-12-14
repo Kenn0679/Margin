@@ -561,7 +561,7 @@ pub fn city_list_rect(field: Rect, rows: usize) -> Rect {
 // ---------------------------------------------------------------------------
 
 pub const WIDTH: f32 = 636.0;
-pub const HEIGHT: f32 = 730.0;
+pub const HEIGHT: f32 = 640.0;
 pub const MIN_WIDTH: f32 = 624.0;
 const SIDEBAR_W: f32 = 192.0;
 const PAD: f32 = 22.0;

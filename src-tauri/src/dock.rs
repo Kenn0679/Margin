@@ -39,6 +39,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -70,6 +71,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::app::AppHandle;
 use crate::config::{self, BarEdge, ConfigPayload, DockConfig, DockMonitor, DockVisibility, MAX_DOCK_PINNED};
+use crate::dock_drop;
 use crate::dock_preview;
 use crate::launcher::{self, Entry, History, Target};
 use crate::logger;
@@ -121,6 +123,8 @@ const HIT_LAUNCHER: u32 = 2;
 const HIT_POWER: u32 = 3;
 const HIT_MORE: u32 = 4;
 const HIT_ITEM_BASE: u32 = 100;
+/// A press must travel this far before releasing on another icon reorders.
+const DRAG_MIN_DIP: f32 = 10.0;
 const SLIDE_ANIM: u32 = 1;
 
 // ---------------------------------------------------------------------------
@@ -1018,6 +1022,97 @@ fn auto_import_pins(cfg: &DockConfig) {
     }
 }
 
+/// The AppBar reservation is opt-in and only meaningful while the Dock stays put.
+pub fn reserve_wanted(cfg: &DockConfig) -> bool {
+    cfg.enabled && cfg.reserve_space && cfg.visibility == DockVisibility::AlwaysShow
+}
+
+/// The strip at the bottom of `bounds` that the Dock reserves, `thickness` px tall.
+pub fn reserve_rect(bounds: RECT, thickness: i32) -> RECT {
+    RECT { left: bounds.left, right: bounds.right, top: bounds.bottom - thickness.max(0), bottom: bounds.bottom }
+}
+
+/// `work` with the Dock's own `reserved` px given back (never past the monitor's bottom).
+pub fn unreserved_work(work: RECT, bounds: RECT, reserved: i32) -> RECT {
+    RECT { bottom: (work.bottom + reserved).min(bounds.bottom), ..work }
+}
+
+const APPBAR_CALLBACK: u32 = 0x8007;
+
+/// Registers, moves or removes the Dock's AppBar so windows keep clear of it. The window is
+/// recorded in margin-guard's file BEFORE `ABM_NEW`, so a crash still releases the space.
+fn sync_reservation(dock: &mut Dock, placement: Option<&Placement>, bounds: Option<RECT>) {
+    use windows::Win32::UI::Shell::{SHAppBarMessage, ABE_BOTTOM, ABM_NEW, ABM_QUERYPOS, ABM_SETPOS, APPBARDATA};
+    let want = reserve_wanted(&dock.cfg).then_some(()).and(placement).zip(bounds);
+    let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: dock.host, ..Default::default() };
+    match want {
+        Some((p, bounds)) if !dock.host.0.is_null() => {
+            let mut rc = reserve_rect(bounds, p.window.bottom - p.window.top);
+            if dock.reserved.as_ref().is_some_and(|(n, r)| *n == p.monitor_name && *r == rc) {
+                return;
+            }
+            unsafe {
+                if dock.reserved.is_none() {
+                    crate::guard::set_dock_appbar(dock.host.0 as isize);
+                    abd.uCallbackMessage = APPBAR_CALLBACK;
+                    SHAppBarMessage(ABM_NEW, &mut abd);
+                }
+                abd.uEdge = ABE_BOTTOM;
+                abd.rc = rc;
+                SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+                // The query may move the strip up (another reservation below); the thickness stays.
+                abd.rc.top = abd.rc.bottom - (rc.bottom - rc.top);
+                SHAppBarMessage(ABM_SETPOS, &mut abd);
+                rc = abd.rc;
+            }
+            logger::info("dock: reserving screen space");
+            dock.reserved = Some((p.monitor_name.clone(), rc));
+        }
+        _ => release_reservation(dock),
+    }
+}
+
+fn release_reservation(dock: &mut Dock) {
+    use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_REMOVE, APPBARDATA};
+    if dock.reserved.take().is_some() {
+        let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: dock.host, ..Default::default() };
+        unsafe {
+            SHAppBarMessage(ABM_REMOVE, &mut abd);
+        }
+        crate::guard::set_dock_appbar(0);
+        logger::info("dock: screen space released");
+    }
+}
+
+/// Moves the element at `from` to `to` (the drop slot), shifting the ones between.
+pub fn move_to<T>(list: &mut Vec<T>, from: usize, to: usize) {
+    if from < list.len() && to < list.len() && from != to {
+        let item = list.remove(from);
+        list.insert(to, item);
+    }
+}
+
+/// Drag and drop on the Dock: pinned icon `from` dropped on pinned icon `to` takes its place.
+fn reorder_pins(from: usize, to: usize) {
+    let groups: Option<Vec<Vec<String>>> = DOCK.with(|d| {
+        let guard = d.borrow();
+        let m = guard.as_ref()?.model.borrow();
+        Some(
+            m.items[..m.pinned.min(m.items.len())]
+                .iter()
+                .map(|it| if it.pin_specs.is_empty() { vec![it.name.clone()] } else { it.pin_specs.clone() })
+                .collect(),
+        )
+    });
+    let Some(mut groups) = groups else { return };
+    move_to(&mut groups, from, to);
+    let list: Vec<String> = groups.into_iter().flatten().collect();
+    let array: toml_edit::Array = list.iter().map(String::as_str).collect();
+    if let Err(e) = config::update_config_key("dock", "pinned", array) {
+        logger::warn(format!("dock: could not save the new pin order: {e}"));
+    }
+}
+
 pub fn stable_running(prev: &[Running], mut fresh: Vec<Running>) -> Vec<Running> {
     let mut out = Vec::with_capacity(fresh.len());
     for old in prev {
@@ -1492,6 +1587,8 @@ fn slide_offset(from: f32, shown: bool, progress: f32) -> f32 {
 
 struct DockHandler {
     model: Rc<RefCell<Model>>,
+    /// A pinned icon held down: its slot index and where it was pressed.
+    drag: Option<(usize, Point)>,
 }
 
 impl WindowHandler for DockHandler {
@@ -1586,6 +1683,17 @@ impl WindowHandler for DockHandler {
                 ctx.request_redraw();
                 post(|| show_tooltip(None));
             }
+            PointerEvent::MouseDown { id, pos } => {
+                self.drag = item(id).filter(|&i| i < self.model.borrow().pinned).map(|i| (i, pos));
+            }
+            PointerEvent::MouseUp { id, pos } => {
+                if let (Some((from, start)), Some(to)) = (self.drag.take(), item(id)) {
+                    let moved = (pos.x - start.x).abs() > DRAG_MIN_DIP;
+                    if moved && from != to && to < self.model.borrow().pinned {
+                        post(move || reorder_pins(from, to));
+                    }
+                }
+            }
             PointerEvent::Click { id: HIT_LAUNCHER, .. } => launcher::request_open(),
             PointerEvent::Click { id: HIT_POWER, .. } => post(show_power_menu),
             PointerEvent::Click { id: HIT_MORE, .. } => post(show_overflow_menu),
@@ -1594,7 +1702,6 @@ impl WindowHandler for DockHandler {
                     post(move || activate(&key));
                 }
             }
-            _ => {}
         }
     }
 
@@ -1662,6 +1769,8 @@ struct Dock {
     /// Location-change and show hooks on the taskbar's process (Explorer) and that process id.
     taskbar_hooks: Vec<HWINEVENTHOOK>,
     taskbar_pid: u32,
+    /// The AppBar reservation in force: monitor name and the rectangle reserved (px).
+    reserved: Option<(String, RECT)>,
 }
 
 impl Dock {
@@ -1669,6 +1778,8 @@ impl Dock {
 
 impl Drop for Dock {
     fn drop(&mut self) {
+        release_reservation(self);
+        dock_drop::revoke(self.window.hwnd());
         unsafe {
             for h in self.taskbar_hooks.drain(..) {
                 let _ = UnhookWinEvent(h);
@@ -1758,13 +1869,16 @@ fn enable(cfg: DockConfig) {
         dpi: 96,
         visible: false,
     };
-    let window = match LayeredWindow::create(gfx, wcfg, DockHandler { model: model.clone() }) {
+    let window = match LayeredWindow::create(gfx, wcfg, DockHandler { model: model.clone(), drag: None }) {
         Ok(w) => w,
         Err(e) => {
             logger::error(format!("dock: window failed: {e}"));
             return;
         }
     };
+    if !dock_drop::register(window.hwnd(), drop_probe, drop_over, drop_files) {
+        logger::warn("dock: file drop unavailable (OLE could not start on this thread)");
+    }
     let host = create_host().unwrap_or_default();
     let hide_taskbar = hides_taskbar(&cfg);
     DOCK.with(|d| {
@@ -1781,6 +1895,7 @@ fn enable(cfg: DockConfig) {
             poll_ms: None,
             taskbar_hooks: Vec::new(),
             taskbar_pid: 0,
+            reserved: None,
         };
         *d.borrow_mut() = Some(dock);
     });
@@ -1847,7 +1962,9 @@ pub fn apply_config(payload: &ConfigPayload) {
             || dock.cfg.visibility != cfg.visibility
             || dock.cfg.hide_windows_taskbar != cfg.hide_windows_taskbar
             || dock.cfg.show_launcher_button != cfg.show_launcher_button
-            || dock.cfg.show_power_button != cfg.show_power_button;
+            || dock.cfg.show_power_button != cfg.show_power_button
+            || dock.cfg.reserve_space != cfg.reserve_space
+            || dock.cfg.current_monitor_only != cfg.current_monitor_only;
         let pins_changed = dock.cfg.pinned != cfg.pinned;
         {
             let mut m = dock.model.borrow_mut();
@@ -1926,7 +2043,7 @@ fn replace() {
 }
 
 fn replace_geometry() {
-    let monitors: Vec<MonitorSlot> = monitor::enumerate_monitors().iter().map(MonitorSlot::from).collect();
+    let mut monitors: Vec<MonitorSlot> = monitor::enumerate_monitors().iter().map(MonitorSlot::from).collect();
     let suppressed = TASKBAR_SUPPRESSED.load(Ordering::SeqCst);
     if suppressed {
         // Catches a taskbar Explorer re-created or showed while the show hook was not there yet.
@@ -1958,6 +2075,12 @@ fn replace_geometry() {
             }
             dock.taskbar_pid = tray_pid;
         }
+        if let Some((name, rect)) = &dock.reserved {
+            // Our own reservation is not space the Dock can be placed outside of.
+            if let Some(m) = monitors.iter_mut().find(|m| &m.name == name) {
+                m.work = unreserved_work(m.work, m.bounds, rect.bottom - rect.top);
+            }
+        }
         let which = dock.cfg.monitor;
         let summoned = crate::overlay::target();
         let index = summoned.as_deref()
@@ -1984,7 +2107,10 @@ fn replace_geometry() {
             m.size()
         };
         let placement = index.map(|i| place_on(&monitors, i, size.width, &taskbars));
-        *RESERVED.lock().unwrap_or_else(|p| p.into_inner()) = placement.as_ref().map(|p| p.monitor_name.clone());
+        sync_reservation(dock, placement.as_ref(), index.map(|i| monitors[i].bounds));
+        // A real reservation already shrinks the work area for everyone else.
+        *RESERVED.lock().unwrap_or_else(|p| p.into_inner()) =
+            placement.as_ref().filter(|_| dock.reserved.is_none()).map(|p| p.monitor_name.clone());
         if let Some(p) = &placement {
             dock.window.sync_bounds_dip(POINT { x: p.window.left, y: p.window.top }, size, p.dpi, true);
         }
@@ -2619,6 +2745,125 @@ fn open_hover_preview() {
         show_tooltip(None);
         dock_preview::show(windows, titles, anchor, pill, work, dpi, theme, pick_preview_window, close_window);
     }
+}
+
+thread_local! {
+    /// The app a drag has rested on: slot, since when, and whether it was raised already.
+    static DROP_REST: RefCell<Option<(usize, Instant, bool)>> = const { RefCell::new(None) };
+}
+
+/// Where a dragged file is: the app slot under it and whether it is over the Dock pill.
+fn drop_probe(screen: POINT) -> (Option<usize>, bool) {
+    DOCK.with(|d| {
+        let Ok(guard) = d.try_borrow() else { return (None, false) };
+        let Some(dock) = guard.as_ref() else { return (None, false) };
+        let Ok(m) = dock.model.try_borrow() else { return (None, false) };
+        let mut pt = screen;
+        if !unsafe { ScreenToClient(dock.window.hwnd(), &mut pt) }.as_bool() {
+            return (None, false);
+        }
+        let s = DpiScale::from_dpi(dock.placement.as_ref().map_or(96, |p| p.dpi));
+        let dip = Point::new(s.px_to_dip(pt.x), s.px_to_dip(pt.y));
+        let on_pill = dip.x >= 0.0 && dip.x < m.layout.width && dip.y >= 0.0 && dip.y < DOCK_H;
+        (slot_at(&m.layout, dip).filter(|&i| i < m.items.len()), on_pill)
+    })
+}
+
+/// A drag moved over `idx` (an app slot) or left: lifts the icon, and raises a running app the
+/// drag has rested on.
+fn drop_over(idx: Option<usize>) {
+    let raise = DROP_REST.with(|r| {
+        let mut rest = r.borrow_mut();
+        let Some(i) = idx else {
+            *rest = None;
+            return None;
+        };
+        let now = Instant::now();
+        match rest.as_mut() {
+            Some((cur, since, raised)) if *cur == i => {
+                if dock_drop::should_raise(*since, now, *raised) {
+                    *raised = true;
+                    return Some(i);
+                }
+            }
+            _ => *rest = Some((i, now, false)),
+        }
+        None
+    });
+    DOCK.with(|d| {
+        if let Ok(guard) = d.try_borrow() {
+            if let Some(dock) = guard.as_ref() {
+                if let Ok(mut m) = dock.model.try_borrow_mut() {
+                    if m.hover != idx {
+                        m.hover = idx;
+                        dock.window.request_redraw();
+                    }
+                }
+            }
+        }
+    });
+    if let Some(i) = raise {
+        post(move || {
+            let windows = DOCK.with(|d| d.borrow().as_ref().and_then(|d| d.model.borrow().items.get(i).map(|it| it.windows.clone())));
+            if let Some(h) = windows.as_deref().and_then(most_recent) {
+                focus_window(h);
+            }
+        });
+    }
+}
+
+/// Resolves a dropped program or shortcut to the executable the Dock pins.
+fn pin_target(path: &Path) -> Option<String> {
+    let exe = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+        PathBuf::from(launcher::shortcut_identity(path)?.executable?)
+    } else {
+        path.to_path_buf()
+    };
+    local_executable(&exe).then(|| exe.to_string_lossy().into_owned())
+}
+
+fn drop_files(idx: Option<usize>, on_dock: bool, files: Vec<PathBuf>) {
+    post(move || {
+        let target = idx.and_then(|i| {
+            DOCK.with(|d| d.borrow().as_ref().and_then(|d| d.model.borrow().items.get(i).map(|it| PathBuf::from(&it.key))))
+        });
+        let target = target.filter(|p| local_executable(p));
+        match dock_drop::plan(target.as_deref(), on_dock, &files) {
+            dock_drop::Plan::OpenWith { exe, files } => {
+                let exe: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+                let args: Vec<u16> = dock_drop::parameters(&files).encode_utf16().chain([0]).collect();
+                unsafe {
+                    windows::Win32::UI::Shell::ShellExecuteW(
+                        None,
+                        w!("open"),
+                        PCWSTR(exe.as_ptr()),
+                        PCWSTR(args.as_ptr()),
+                        PCWSTR::null(),
+                        windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+                    );
+                }
+            }
+            dock_drop::Plan::Pin(paths) => {
+                let found: Vec<String> = paths.iter().filter_map(|p| pin_target(p)).collect();
+                if found.is_empty() {
+                    return;
+                }
+                let current = config::current_payload().config.dock.pinned.unwrap_or_else(|| {
+                    DOCK.with(|d| {
+                        d.borrow().as_ref().map(|d| {
+                            let m = d.model.borrow();
+                            m.items[..m.pinned.min(m.items.len())].iter().map(|it| it.name.clone()).collect()
+                        })
+                    })
+                    .unwrap_or_default()
+                });
+                let merged = merge_pin_specs(&current, &found, MAX_DOCK_PINNED);
+                let array: toml_edit::Array = merged.iter().map(String::as_str).collect();
+                let _ = config::update_config_key("dock", "pinned", array);
+            }
+            dock_drop::Plan::Nothing => {}
+        }
+    });
 }
 
 fn show_overflow_menu() {
@@ -3498,6 +3743,40 @@ mod tests {
         cfg.hide_windows_taskbar = false;
         let rows: Vec<_> = dock_menu_rows(&cfg, false).iter().map(label).collect();
         assert_eq!(rows, ["Settings…", "-", "Hide Dock when not needed", "Hide Windows taskbar", "-", "Quit Margin"]);
+    }
+
+    #[test]
+    fn reservation_is_opt_in_and_only_for_always_show() {
+        let mut cfg = DockConfig::default();
+        assert!(!reserve_wanted(&cfg), "off by default");
+        cfg.reserve_space = true;
+        assert!(!reserve_wanted(&cfg), "smart_hide never reserves");
+        cfg.visibility = DockVisibility::AlwaysShow;
+        assert!(reserve_wanted(&cfg));
+        cfg.enabled = false;
+        assert!(!reserve_wanted(&cfg));
+    }
+
+    #[test]
+    fn the_reserved_strip_is_given_back_when_placing_the_dock() {
+        let bounds = r(0, 0, 1920, 1080);
+        let strip = reserve_rect(bounds, 60);
+        assert_eq!((strip.top, strip.bottom, strip.left, strip.right), (1020, 1080, 0, 1920));
+        let shrunk = r(0, 0, 1920, 1020);
+        assert_eq!(unreserved_work(shrunk, bounds, 60).bottom, 1080, "placement sees the space again");
+        assert_eq!(unreserved_work(r(0, 0, 1920, 1060), bounds, 60).bottom, 1080, "never past the monitor");
+    }
+
+    #[test]
+    fn a_dragged_pin_takes_the_drop_slot() {
+        let mut v = vec!["a", "b", "c", "d"];
+        move_to(&mut v, 0, 2);
+        assert_eq!(v, ["b", "c", "a", "d"]);
+        move_to(&mut v, 3, 0);
+        assert_eq!(v, ["d", "b", "c", "a"]);
+        move_to(&mut v, 1, 1);
+        move_to(&mut v, 9, 0);
+        assert_eq!(v, ["d", "b", "c", "a"], "same or out-of-range slot: unchanged");
     }
 
     #[test]

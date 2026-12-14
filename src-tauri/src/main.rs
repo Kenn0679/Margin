@@ -27,6 +27,7 @@ mod task_manager;
 mod todo;
 mod dock;
 mod dock_actions;
+mod dock_drop;
 mod dock_preview;
 mod edit_mode;
 mod guard;
@@ -96,6 +97,7 @@ fn main() {
     let initial_payload = config::current_payload();
     let island_hwnd = island::init(app, &initial_payload);
 
+    guard::heal_stale_state();
     guard::spawn();
     appbar::init(app, island_hwnd);
     widgets::init(app, initial_cfg.widgets.clone());
