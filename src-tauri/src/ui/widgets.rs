@@ -2348,6 +2348,19 @@ pub fn create_native_widget_on_main_thread(
     Some((hwnd, effective_owner, logical_w, logical_h, initial_visible))
 }
 
+/// Fast check on the UI thread: whether any desktop widget card is currently visible and not
+/// paused for fullscreen, so raw mouse input can skip syscalls in Zen Rail / fullscreen / idle.
+pub fn has_visible_cards() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    NATIVE_WIDGETS.with(|slot| {
+        let Ok(map) = slot.try_borrow() else { return false };
+        map.values().any(|handle| {
+            let Ok(state) = handle.state.try_borrow() else { return false };
+            !state.paused_for_fullscreen && unsafe { IsWindowVisible(handle.window.hwnd()).as_bool() }
+        })
+    })
+}
+
 /// Raw mouse movement also reaches click-through desktop cards without giving them a hit area.
 pub fn update_border_cursor(screen: windows::Win32::Foundation::POINT) {
     use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetClassNameW, GetWindowRect, IsWindowVisible, WindowFromPoint, GA_ROOT};

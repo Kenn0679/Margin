@@ -63,7 +63,7 @@ impl WindowHandler for Arc<Mutex<Strip>> {
         _: &mut HitMap,
         ctx: &mut WindowCtx<'_>,
     ) -> Result<()> {
-        let strip = self.lock().unwrap();
+        let strip = self.lock().unwrap_or_else(|p| p.into_inner());
         let now = Instant::now();
         let scale = if strip.sounding {
             ctx.animations.eased_progress(REVEAL, now)
@@ -77,7 +77,7 @@ impl WindowHandler for Arc<Mutex<Strip>> {
     }
 
     fn on_animation_tick(&mut self, now: Instant, ctx: &mut WindowCtx<'_>) {
-        if !self.lock().unwrap().sounding && ctx.animations.progress(FADE, now) >= 1.0 {
+        if !self.lock().unwrap_or_else(|p| p.into_inner()).sounding && ctx.animations.progress(FADE, now) >= 1.0 {
             // The layered window has no hit regions and will be hidden after this frame.
             let _ = AppHandle.run_on_main_thread(hide_if_silent);
         }
@@ -139,7 +139,7 @@ pub fn apply_config(cfg: &crate::config::MarginConfig) {
         viz.enabled = cfg.widgets.enabled;
         viz.theme = theme;
         if let Some((window, strip)) = &viz.visual {
-            strip.lock().unwrap().theme = theme;
+            strip.lock().unwrap_or_else(|p| p.into_inner()).theme = theme;
             window.request_redraw();
         }
     });
@@ -218,7 +218,7 @@ fn position(rect: RECT, dpi: u32) -> POINT {
 fn hide_if_silent() {
     STATE.with(|slot| {
         if let Some((window, strip)) = slot.borrow().as_ref().and_then(|viz| viz.visual.as_ref()) {
-            if !strip.lock().unwrap().sounding {
+            if !strip.lock().unwrap_or_else(|p| p.into_inner()).sounding {
                 window.set_visible(false);
             }
         }
@@ -227,7 +227,7 @@ fn hide_if_silent() {
 
 fn render(frames: &Arc<Mutex<Frame>>) {
     let phase = {
-        let mut frames = frames.lock().unwrap();
+        let mut frames = frames.lock().unwrap_or_else(|p| p.into_inner());
         frames.posted = false;
         frames.phase
     };
@@ -269,7 +269,7 @@ fn render(frames: &Arc<Mutex<Frame>>) {
         let Some((window, strip)) = &viz.visual else {
             return;
         };
-        let mut strip = strip.lock().unwrap();
+        let mut strip = strip.lock().unwrap_or_else(|p| p.into_inner());
         let was_sounding = strip.sounding;
         strip.sounding = phase.is_some();
         if let Some(levels) = phase {
@@ -294,7 +294,7 @@ fn render(frames: &Arc<Mutex<Frame>>) {
 }
 
 fn send_frame(frames: &Arc<Mutex<Frame>>, phase: Option<Levels>) {
-    let mut frame = frames.lock().unwrap();
+    let mut frame = frames.lock().unwrap_or_else(|p| p.into_inner());
     frame.phase = phase;
     if !frame.posted {
         frame.posted = true;
@@ -361,12 +361,22 @@ enum Encoding {
 impl Encoding {
     fn sample(self, bytes: &[u8]) -> f32 {
         match self {
-            Self::Float => f32::from_le_bytes(bytes[..4].try_into().unwrap()),
-            Self::I16 => f32::from(i16::from_le_bytes(bytes[..2].try_into().unwrap())) / 32768.0,
-            Self::I24 => {
-                i32::from_le_bytes([0, bytes[0], bytes[1], bytes[2]]) as f32 / 2147483648.0
-            }
-            Self::I32 => i32::from_le_bytes(bytes[..4].try_into().unwrap()) as f32 / 2147483648.0,
+            Self::Float => bytes
+                .get(..4)
+                .and_then(|s| s.try_into().ok())
+                .map_or(0.0, f32::from_le_bytes),
+            Self::I16 => bytes
+                .get(..2)
+                .and_then(|s| s.try_into().ok())
+                .map_or(0.0, |b| f32::from(i16::from_le_bytes(b)) / 32768.0),
+            Self::I24 => match bytes.get(..3) {
+                Some(&[b0, b1, b2]) => i32::from_le_bytes([0, b0, b1, b2]) as f32 / 2147483648.0,
+                _ => 0.0,
+            },
+            Self::I32 => bytes
+                .get(..4)
+                .and_then(|s| s.try_into().ok())
+                .map_or(0.0, |b| i32::from_le_bytes(b) as f32 / 2147483648.0),
         }
     }
 }

@@ -1597,6 +1597,29 @@ pub fn unregister_all() {
     guard::update_bar_hwnds(&[]);
 }
 
+/// Panic-hook variant of [`unregister_all`]: uses `try_lock()` so a panic while holding
+/// `bars_lock()` never deadlocks the process before `margin-guard` can take over.
+pub fn unregister_all_on_panic() {
+    SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    let entries: Vec<(isize, bool, BarEdge)> = match bars_lock().try_lock() {
+        Ok(mut map) => map
+            .drain()
+            .map(|(hwnd, e)| (hwnd, e.registered, e.registered_edge.unwrap_or(BarEdge::Top)))
+            .collect(),
+        Err(_) => return,
+    };
+    for (raw_hwnd, registered, edge) in entries {
+        if raw_hwnd == 0 || !registered {
+            continue;
+        }
+        let hwnd = HWND(raw_hwnd as *mut c_void);
+        let mut abd = make_abd(hwnd, edge);
+        unsafe {
+            SHAppBarMessage(ABM_REMOVE, &mut abd);
+        }
+    }
+}
+
 fn install_foreground_hook() {
     let hook = unsafe {
         SetWinEventHook(

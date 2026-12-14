@@ -3995,6 +3995,13 @@ fn hide_taskbars() {
 /// point after still gets the taskbar back.
 fn set_taskbar_suppressed(on: bool) {
     if on {
+        if !crate::guard::is_active() {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                logger::warn("dock: refusing to hide Windows taskbar because margin-guard.exe is not running");
+            }
+            return;
+        }
         if !TASKBAR_SUPPRESSED.load(Ordering::SeqCst) {
             crate::guard::set_taskbar_hidden(true);
             TASKBAR_SUPPRESSED.store(true, Ordering::SeqCst);

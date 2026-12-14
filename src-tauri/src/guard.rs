@@ -2,11 +2,19 @@ use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
 
 use crate::logger;
+
+static GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Whether `margin-guard.exe` was spawned for this run (required before hiding the Windows taskbar).
+pub fn is_active() -> bool {
+    GUARD_ACTIVE.load(Ordering::SeqCst)
+}
 
 /// Last written bar HWNDs and whether Margin hid the Windows taskbar (both go in one file).
 type WrittenState = (Vec<isize>, bool, Vec<isize>);
@@ -204,6 +212,7 @@ pub fn spawn() {
         .spawn()
     {
         Ok(child) => {
+            GUARD_ACTIVE.store(true, Ordering::SeqCst);
             logger::info(format!(
                 "Spawned margin-guard (guard_pid={}, path={}, core_pid={}, state_file={})",
                 child.id(),

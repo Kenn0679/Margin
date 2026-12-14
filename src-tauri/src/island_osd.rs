@@ -44,16 +44,8 @@ pub fn configure() {
     let _ = unsafe { RegisterRawInputDevices(&[keyboard], size_of::<RAWINPUTDEVICE>() as u32) };
 }
 
-pub fn raw_keyboard(raw: windows::Win32::Foundation::LPARAM) {
-    use windows::Win32::UI::Input::{GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEKEYBOARD};
-    let mut event = RAWINPUT::default();
-    let mut length = size_of::<RAWINPUT>() as u32;
-    let read = unsafe { GetRawInputData(HRAWINPUT(raw.0 as *mut _), RID_INPUT,
-        Some((&mut event as *mut RAWINPUT).cast()), &mut length, size_of::<RAWINPUTHEADER>() as u32) };
-    if read != u32::MAX && event.header.dwType == RIM_TYPEKEYBOARD.0 {
-        let keyboard = unsafe { event.data.keyboard };
-        if keyboard.VKey == VK_CAPITAL.0 && keyboard.Flags & 1 != 0 {
-            let _ = crate::app::AppHandle.run_on_main_thread(caps_key);
-        }
+pub fn handle_raw_keyboard(vkey: u16, flags: u16) {
+    if vkey == VK_CAPITAL.0 && flags & 1 != 0 {
+        let _ = crate::app::AppHandle.run_on_main_thread(caps_key);
     }
 }

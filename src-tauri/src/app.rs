@@ -182,7 +182,11 @@ fn ordinal(n: u16) -> PCSTR {
 thread_local! {
     static DESKTOP_CURSOR: std::cell::Cell<Option<windows::Win32::Foundation::POINT>> =
         const { std::cell::Cell::new(None) };
+    static LAST_MOUSE_SAMPLE: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
 }
+
+const MOUSE_BORDER_THROTTLE: std::time::Duration = std::time::Duration::from_millis(16);
 
 /// Observe movement over desktop cards while their hit areas remain click-through.
 pub fn register_desktop_mouse(hwnd: HWND) {
@@ -202,14 +206,45 @@ pub fn register_desktop_mouse(hwnd: HWND) {
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         windows::Win32::UI::WindowsAndMessaging::WM_INPUT => {
-            crate::island_osd::raw_keyboard(lparam);
-            let mut point = windows::Win32::Foundation::POINT::default();
-            if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point).is_ok() {
-                DESKTOP_CURSOR.with(|old| {
-                    if old.replace(Some(point)) != Some(point) {
-                        crate::ui::widgets::update_border_cursor(point);
+            use windows::Win32::UI::Input::{
+                GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEKEYBOARD,
+                RIM_TYPEMOUSE,
+            };
+            let mut event = RAWINPUT::default();
+            let mut length = std::mem::size_of::<RAWINPUT>() as u32;
+            let read = GetRawInputData(
+                HRAWINPUT(lparam.0 as *mut _),
+                RID_INPUT,
+                Some((&mut event as *mut RAWINPUT).cast()),
+                &mut length,
+                std::mem::size_of::<RAWINPUTHEADER>() as u32,
+            );
+            if read != u32::MAX {
+                if event.header.dwType == RIM_TYPEKEYBOARD.0 {
+                    let kb = event.data.keyboard;
+                    crate::island_osd::handle_raw_keyboard(kb.VKey, kb.Flags);
+                } else if event.header.dwType == RIM_TYPEMOUSE.0
+                    && crate::ui::widgets::has_visible_cards()
+                {
+                    let now = std::time::Instant::now();
+                    let due = LAST_MOUSE_SAMPLE.with(|last| match last.get() {
+                        Some(prev) if now.saturating_duration_since(prev) < MOUSE_BORDER_THROTTLE => false,
+                        _ => {
+                            last.set(Some(now));
+                            true
+                        }
+                    });
+                    if due {
+                        let mut point = windows::Win32::Foundation::POINT::default();
+                        if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point).is_ok() {
+                            DESKTOP_CURSOR.with(|old| {
+                                if old.replace(Some(point)) != Some(point) {
+                                    crate::ui::widgets::update_border_cursor(point);
+                                }
+                            });
+                        }
                     }
-                });
+                }
             }
         }
 

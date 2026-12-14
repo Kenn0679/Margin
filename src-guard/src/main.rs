@@ -31,6 +31,8 @@ struct GuardLogger {
     file: Option<std::fs::File>,
 }
 
+const MAX_GUARD_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
 impl GuardLogger {
     fn open() -> Self {
         let base = std::env::var_os("LOCALAPPDATA")
@@ -39,6 +41,13 @@ impl GuardLogger {
         let path = base.join("margin").join("logs").join("guard.log");
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
+        }
+        if fs::metadata(&path).is_ok_and(|m| m.len() >= MAX_GUARD_LOG_BYTES) {
+            let mut bak = path.as_os_str().to_os_string();
+            bak.push(".1");
+            let bak = PathBuf::from(bak);
+            let _ = fs::remove_file(&bak);
+            let _ = fs::rename(&path, &bak);
         }
         let file = OpenOptions::new().create(true).append(true).open(path).ok();
         Self { file }

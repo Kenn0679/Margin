@@ -63,7 +63,7 @@ fn main() {
         // First, before anything that could block: the taskbar must come back.
         dock::restore_windows_taskbar();
         logger::error(format!("PANIC: {info}"));
-        appbar::unregister_all();
+        appbar::unregister_all_on_panic();
     }));
     logger::info(format!("margin-core starting (pid={})", std::process::id()));
 
