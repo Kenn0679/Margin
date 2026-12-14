@@ -2254,6 +2254,28 @@ impl WindowHandler for IslandWindowHandler {
                 return;
             }
         }
+        if tab_active().is_some() {
+            let next_hover = match event {
+                PointerEvent::HoverEnter { id, .. } | PointerEvent::HoverMove { id, .. } => {
+                    Some(tab_from_hit(id))
+                }
+                PointerEvent::HoverLeave { .. } => Some(None),
+                _ => None,
+            };
+            if let Some(next) = next_hover {
+                let changed = HOVERED_TAB.with(|h| {
+                    if h.get() != next {
+                        h.set(next);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if changed {
+                    ctx.request_redraw();
+                }
+            }
+        }
         if let Some(tab) = tab_active() {
             crate::ui::panels::pointer(tab, event);
             if tab != crate::ui::panel::PanelId::Music { return; }
@@ -2892,6 +2914,12 @@ struct TabSession {
 
 thread_local! {
     static TAB_SESSION: RefCell<Option<TabSession>> = const { RefCell::new(None) };
+    static HOVERED_TAB: std::cell::Cell<Option<crate::ui::panel::PanelId>> = const { std::cell::Cell::new(None) };
+}
+
+fn tab_from_hit(id: u32) -> Option<crate::ui::panel::PanelId> {
+    let idx = id.checked_sub(TAB_ID)? as usize;
+    crate::ui::panel::PanelId::ALL.get(idx).copied()
 }
 
 pub(crate) fn tab_active() -> Option<crate::ui::panel::PanelId> {
@@ -2922,6 +2950,7 @@ pub(crate) fn show_tab(id: crate::ui::panel::PanelId, mon: &monitor::MonitorInfo
     if tab_active() != Some(id) {
         crate::ui::panels::close(tab_active());
     }
+    HOVERED_TAB.with(|h| h.set(None));
     TAB_SESSION.with(|s| *s.borrow_mut() = Some(TabSession {
         id, monitor: mon.name.clone(), dismiss: None,
     }));
@@ -2941,6 +2970,7 @@ pub(crate) fn show_tab(id: crate::ui::panel::PanelId, mon: &monitor::MonitorInfo
 }
 
 pub(crate) fn close_tab() {
+    HOVERED_TAB.with(|h| h.set(None));
     let prev = TAB_SESSION.with(|s| s.borrow_mut().take());
     if let Some(tab) = prev {
         crate::ui::panels::close(Some(tab.id));
@@ -2989,9 +3019,24 @@ fn step_tab(active: usize, count: usize, down: bool) -> usize {
     if down { (active + 1).min(count.saturating_sub(1)) } else { active.saturating_sub(1) }
 }
 
+/// Places the hover tooltip pill centred below `cell`, clamped inside the panel's horizontal bounds.
+pub(crate) fn tab_tooltip_rect(cell: Rect, text_w: f32, panel_w: f32) -> Rect {
+    const PAD_X: f32 = 8.0;
+    const H: f32 = 24.0;
+    const GAP: f32 = 4.0;
+    const MARGIN: f32 = 8.0;
+    let max_w = (panel_w - MARGIN * 2.0).max(0.0);
+    let w = (text_w.ceil() + PAD_X * 2.0).min(max_w);
+    let raw_x = cell.x + (cell.width - w) / 2.0;
+    let max_x = (panel_w - MARGIN - w).max(MARGIN);
+    let x = raw_x.clamp(MARGIN, max_x);
+    Rect::new(x, cell.bottom() + GAP, w, H)
+}
+
 fn paint_tab(painter: &Painter<'_>, hits: &mut HitMap, state: &IslandRuntimeState) -> Option<Result<()>> {
     let id = tab_active()?;
     let tabs = active_tabs();
+    let hovered = HOVERED_TAB.with(|h| h.get());
     let theme = &state.theme;
     let paint = || -> Result<()> {
         let fill = crate::ui::panels::search::launcher_fill(&theme.palette);
@@ -3001,8 +3046,13 @@ fn paint_tab(painter: &Painter<'_>, hits: &mut HitMap, state: &IslandRuntimeStat
         for (slot, tab) in tabs.iter().enumerate() {
             let cell = tab_cell(slot, tabs.len());
             let selected = *tab == id;
-            painter.draw_glyph(tab.glyph(), Rect::new(cell.x, cell.y, cell.width, 24.0), 15.0,
-                if selected { theme.palette.ink } else { theme.palette.text_muted })?;
+            let is_hovered = hovered == Some(*tab);
+            painter.draw_glyph(
+                tab.glyph(),
+                Rect::new(cell.x, cell.y, cell.width, 24.0),
+                15.0,
+                if selected || is_hovered { theme.palette.ink } else { theme.palette.text_muted },
+            )?;
             if selected {
                 painter.fill_rounded_rect(Rect::new(cell.x + cell.width / 2.0 - 2.0, cell.bottom() - 4.0, 4.0, 4.0), 2.0, theme.palette.accent)?;
             }
@@ -3018,7 +3068,25 @@ fn paint_tab(painter: &Painter<'_>, hits: &mut HitMap, state: &IslandRuntimeStat
         if id == crate::ui::panel::PanelId::Music {
             paint_music_tab(painter, hits, state)?;
         }
-        crate::ui::panels::paint(id, painter, hits, theme)
+        crate::ui::panels::paint(id, painter, hits, theme)?;
+        if let Some(tab) = hovered {
+            if let Some(slot) = tabs.iter().position(|t| *t == tab) {
+                let label = tab.label();
+                let opts = TextOptions {
+                    align: TextAlign::Center,
+                    valign: VertAlign::Center,
+                    ..TextOptions::single_line()
+                };
+                let text_w = painter
+                    .measure_text(label, theme.text.tooltip, TextOptions::single_line(), TAB_W, 24.0)
+                    .map_or(72.0, |(w, _)| w);
+                let tip = tab_tooltip_rect(tab_cell(slot, tabs.len()), text_w, TAB_W);
+                painter.fill_rounded_rect(tip, 8.0, theme.palette.solid)?;
+                painter.stroke_rounded_rect(tip, 8.0, 1.0, theme.palette.line)?;
+                painter.draw_text(label, tip, theme.text.tooltip, theme.palette.ink, opts)?;
+            }
+        }
+        Ok(())
     }))
 }
 
@@ -4320,5 +4388,28 @@ mod tests {
         assert_eq!(open_rect.radius, 22.0);
         assert!(open_rect.expands_to_open);
         assert!(open_rect.is_open);
+    }
+
+    #[test]
+    fn tab_tooltip_rect_centres_under_cell_and_clamps_inside_panel() {
+        // Middle tab: centred directly under cell, 4px gap, 24px tall.
+        let mid = tab_tooltip_rect(Rect::new(252.0, 4.0, 36.0, 30.0), 60.0, TAB_W);
+        assert_eq!(mid.y, 38.0);
+        assert_eq!(mid.height, 24.0);
+        assert_eq!(mid.width, 76.0);
+        assert_eq!(mid.x, 252.0 + (36.0 - 76.0) / 2.0);
+
+        // Far-left tab: clamped to 8px left margin.
+        let left = tab_tooltip_rect(Rect::new(4.0, 4.0, 36.0, 30.0), 80.0, TAB_W);
+        assert_eq!(left.x, 8.0);
+
+        // Far-right tab: clamped to 8px right margin.
+        let right = tab_tooltip_rect(Rect::new(TAB_W - 40.0, 4.0, 36.0, 30.0), 90.0, TAB_W);
+        assert_eq!(right.right(), TAB_W - 8.0);
+
+        // Hit id mapping.
+        assert_eq!(tab_from_hit(TAB_ID), Some(crate::ui::panel::PanelId::Music));
+        assert_eq!(tab_from_hit(TAB_ID - 1), None);
+        assert_eq!(tab_from_hit(TAB_ID + 99), None);
     }
 }
