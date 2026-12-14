@@ -32,6 +32,10 @@ Use **Apply to display** to choose one screen or **All displays**. Each screen k
 
 Live wallpaper is optional. Choose **Static → Windows**, then **Apply**, to return to the Windows desktop picture and stop the wallpaper renderer. Margin renders live backgrounds under desktop icons with Direct3D 11 and pauses them when the session is locked or the desktop is covered.
 
+## Open Margin Settings
+
+Press **Ctrl+Alt+F10**, or press **Alt+Space**, type **Margin Settings**, and press **Enter**. You can also click the Margin tray icon or choose **Settings…** from the Topbar or Dock launcher context menu. Change the key in **Settings → Shortcuts & Location → Open Settings**. Config and log folders are under **About → Diagnostics**.
+
 ## Live test
 
 `NATIVE_UI_HANDOVER_REPORT.md`, Part 7: how to swap the new build in, roll back, measure RAM, processes and CPU, and the checklist.

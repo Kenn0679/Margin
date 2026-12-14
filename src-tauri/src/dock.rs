@@ -1781,7 +1781,8 @@ pub fn picker_rows(windows: &[(isize, String)]) -> Vec<MenuRow> {
 /// The Dock menu on the App Launcher button.
 pub fn dock_menu_rows(cfg: &DockConfig, cards: bool) -> Vec<MenuRow> {
     let item = |l: &str, c| MenuRow::Item(l.to_owned(), c);
-    let mut rows = vec![item("Settings…", MenuCmd::Settings)];
+    let settings = crate::settings::menu_label().replace('\t', " · ");
+    let mut rows = vec![item(&settings, MenuCmd::Settings)];
     if cards {
         rows.push(item("Edit widgets", MenuCmd::EditWidgets));
     }

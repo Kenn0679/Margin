@@ -16,6 +16,7 @@ pub const DEFAULT_CONFIG_TOML: &str = r##"# Margin configuration
 
 [general]
 autostart = false         # start Margin when you sign in to Windows
+settings_hotkey = "Ctrl+Alt+F10"
 
 [appearance]
 material = "glass"        # glass | solid
@@ -1053,10 +1054,17 @@ impl WidgetsConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GeneralConfig {
     pub autostart: bool,
+    pub settings_hotkey: String,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self { autostart: false, settings_hotkey: "Ctrl+Alt+F10".into() }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1415,6 +1423,7 @@ pub fn parse_and_validate_with_warnings(
     if let Some(hotkey) = &cfg.overlay.summon_hotkey {
         parse_hotkey(hotkey).map_err(|e| format!("overlay.summon_hotkey: {e}"))?;
     }
+    parse_hotkey(&cfg.general.settings_hotkey).map_err(|e| format!("general.settings_hotkey: {e}"))?;
     if !(32..=72).contains(&cfg.dock.height) {
         return Err(format!("dock.height must be in 32..=72 (got {})", cfg.dock.height));
     }

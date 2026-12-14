@@ -216,7 +216,8 @@ pub fn show_bar_menu(bar_hwnd: HWND, screen_pt: POINT) {
                 MF_STRING | MF_GRAYED
             };
             let _ = AppendMenuW(menu, flags, MENU_EDIT_WIDGETS, w!("Edit widgets"));
-            let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings…"));
+            let settings = windows::core::HSTRING::from(crate::settings::menu_label());
+            let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, &settings);
             // The tray icon is out of reach while the taskbar is hidden.
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit Margin"));

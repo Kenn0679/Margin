@@ -2694,8 +2694,19 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
     let gfx = Graphics::new().expect("Graphics::new failed");
     for (dpi, suffix) in [(96, "100"), (120, "125")] {
         use crate::config::{WallpaperMode, WallpaperPreset};
-        use crate::settings::{paint_wallpaper_sample, HEIGHT, WIDTH};
+        use crate::settings::{paint_compact_dock_sample, paint_wallpaper_sample, HEIGHT, MIN_WIDTH, WIDTH};
         use crate::wallpaper::VideoStatus;
+        let dock_sheet = gallery_dir().join(format!("settings-dock-layout-{suffix}.png"));
+        DibSurface::render_to_png(gfx.clone(), WIDTH + MIN_WIDTH + 48.0, HEIGHT + 32.0,
+            dpi, rgb(42, 42, 46), &dock_sheet, |p| {
+                let cfg = MarginConfig::default();
+                p.with_offset_scale(Point::new(16.0, 16.0), 1.0, |p| {
+                    paint_compact_dock_sample(p, &cfg, WIDTH, HEIGHT, false)
+                })?;
+                p.with_offset_scale(Point::new(WIDTH + 32.0, 16.0), 1.0, |p| {
+                    paint_compact_dock_sample(p, &cfg, MIN_WIDTH, 500.0, true)
+                })
+            }).expect("Dock Settings layout PNG failed");
         let output = gallery_dir().join(format!("settings-wallpaper-{suffix}.png"));
         DibSurface::render_to_png(gfx.clone(), WIDTH * 2.0 + 48.0, HEIGHT * 2.0 + 48.0,
             dpi, rgb(42, 42, 46), &output, |p| {
@@ -2811,8 +2822,8 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         (&edit_125, 1000u32, edit_sheet_h * 5 / 4),
         (&zen_100, 880u32, 636u32),
         (&zen_125, 1100u32, 795u32),
-        (&settings_100, 1320u32, settings_sheet_h),
-        (&settings_125, 1650u32, settings_sheet_h * 5 / 4),
+        (&settings_100, (crate::settings::WIDTH * 2.0 + 48.0) as u32, settings_sheet_h),
+        (&settings_125, ((crate::settings::WIDTH * 2.0 + 48.0) * 1.25) as u32, settings_sheet_h * 5 / 4),
         (&launcher_100, 1136u32, 684u32),
         (&launcher_125, 1420u32, 855u32),
         (&dock_100, 640u32, 564u32),

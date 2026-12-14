@@ -116,6 +116,7 @@ fn main() {
     explorer_preview::configure();
     island_osd::configure();
     overlay::apply_config(&initial_cfg);
+    settings::configure_shortcut(&initial_cfg);
     ui::visualizer::apply_config(&initial_cfg);
     wallpaper::init(dispatcher, &initial_cfg);
     // A broken config must not remove the user's autostart entry.

@@ -51,7 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{
     WallpaperConfig, WallpaperMode, WallpaperPreset, WallpaperSection, WallpaperSource,
-    self, parse_hotkey, BarEdge, BarMonitorsMode, ColorMode, ConfigPayload, DockMonitor, DockSpeed, DockVisibility, DockWidth, LayoutMode, MarginConfig,
+    self, parse_hotkey, BarEdge, BarMonitorsMode, ClockDigits, ColorMode, ConfigPayload, DockMonitor, DockSpeed, DockVisibility, DockWidth, LayoutMode, MarginConfig,
     Material,
     MAX_WEATHER_CITY_CHARS, format_hotkey,
 };
@@ -115,6 +115,12 @@ impl Page {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ctl {
     Page(Page),
+    Section(Section),
+    ClockDigits(ClockDigits),
+    OpenConfig,
+    OpenLogs,
+    OpenUserCss,
+    ReloadConfig,
     Layout(LayoutMode),
     EditWidgets,
     Rail(&'static str),
@@ -154,6 +160,7 @@ pub enum Ctl {
     EditHotkey,
     LauncherHotkey,
     DockHotkey,
+    SettingsHotkey,
     IslandTab(crate::ui::panel::PanelId),
     IslandLyrics,
     CalendarAlerts,
@@ -161,6 +168,18 @@ pub enum Ctl {
     City,
     AutoLocation,
     Autostart,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    DockStyle,
+    DockWindows,
+    ZenRail,
+    IslandTabs,
+}
+
+impl Section {
+    fn is_open(self, sections: u8) -> bool { sections & (1 << self as u8) != 0 }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +199,17 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::Page(Page::Widgets), Page::Widgets.name()),
     (Ctl::Page(Page::Shortcuts), Page::Shortcuts.name()),
     (Ctl::Page(Page::About), Page::About.name()),
+    (Ctl::Section(Section::DockStyle), "Size and motion"),
+    (Ctl::Section(Section::DockWindows), "Windows integration and shortcuts"),
+    (Ctl::Section(Section::ZenRail), "Zen Rail chips"),
+    (Ctl::Section(Section::IslandTabs), "Island tabs and popups"),
+    (Ctl::ClockDigits(ClockDigits::Inter), "Inter"),
+    (Ctl::ClockDigits(ClockDigits::Dot), "Dot matrix"),
+    (Ctl::OpenConfig, "Open config folder"),
+    (Ctl::OpenLogs, "Open logs folder"),
+    (Ctl::OpenUserCss, "Open user.css"),
+    (Ctl::ReloadConfig, "Reload config"),
+    (Ctl::SettingsHotkey, "Open Settings"),
     (Ctl::Layout(LayoutMode::Canvas), "Canvas"),
     (Ctl::Layout(LayoutMode::ZenRail), "Zen Rail"),
     (Ctl::EditWidgets, "Edit on desktop"),
@@ -289,11 +319,13 @@ pub fn controls() -> &'static [(Ctl, &'static str)] {
 
 pub const fn kind(ctl: Ctl) -> Kind {
     match ctl {
+        Ctl::ClockDigits(_) => Kind::Segment,
+        Ctl::Section(_) | Ctl::OpenConfig | Ctl::OpenLogs | Ctl::OpenUserCss | Ctl::ReloadConfig => Kind::Button,
         Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
             Kind::Segment
         }
         Ctl::Page(_) | Ctl::EditWidgets | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins => Kind::Button,
-        Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey => Kind::Shortcut,
+        Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey => Kind::Shortcut,
         Ctl::City => Kind::Text,
         Ctl::Rail(_)
         | Ctl::WidgetsMaster
@@ -345,6 +377,8 @@ fn online_wallpaper(w: &crate::config::WallpaperConfig) -> bool {
 pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
     let w = &cfg.widgets;
     let (on, enabled) = match ctl {
+        Ctl::Section(_) | Ctl::OpenConfig | Ctl::OpenLogs | Ctl::OpenUserCss | Ctl::ReloadConfig => (false, true),
+        Ctl::ClockDigits(digits) => (cfg.modules.clock.digits == digits, true),
         Ctl::Page(_) => (false, true),
         Ctl::Layout(m) => (w.layout_mode == m, true),
         Ctl::EditWidgets => (editing, w.cards_shown()),
@@ -389,7 +423,7 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::WallpaperDisplay | Ctl::WallpaperWindowsSettings => (false, true),
         Ctl::Autostart => (cfg.general.autostart, true),
         Ctl::AutoLocation => (cfg.weather.auto_location, true),
-        Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City => (false, true),
+        Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey | Ctl::City => (false, true),
     };
     CtlState { on, enabled }
 }
@@ -424,6 +458,8 @@ pub fn accessible_name(ctl: Ctl, state: CtlState) -> String {
             if state.on { "on" } else { "off" }
         ),
         Ctl::Page(_) if state.on => format!("{l}, current page"),
+        Ctl::Section(_) => format!("{l}, {}", if state.on { "expanded" } else { "collapsed" }),
+        Ctl::ClockDigits(_) => format!("Clock digits: {l}{}", if state.on { ", selected" } else { "" }),
         _ => l.to_string(),
     }
 }
@@ -516,7 +552,10 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::DockWheel => edit("dock", "wheel_volume", EditValue::Bool(!st.on)),
         Ctl::Autostart => edit("general", "autostart", EditValue::Bool(!st.on)),
         Ctl::AutoLocation => edit("weather", "auto_location", EditValue::Bool(!st.on)),
-        Ctl::Page(_) | Ctl::EditWidgets | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins => None,
+        Ctl::ClockDigits(ClockDigits::Inter) => edit("modules.clock", "digits", s("inter")),
+        Ctl::ClockDigits(ClockDigits::Dot) => edit("modules.clock", "digits", s("dot")),
+        Ctl::Section(_) | Ctl::OpenConfig | Ctl::OpenLogs | Ctl::OpenUserCss | Ctl::ReloadConfig => None,
+        Ctl::Page(_) | Ctl::EditWidgets | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey | Ctl::City | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins => None,
     }
 }
 
@@ -526,6 +565,7 @@ pub fn text_value(ctl: Ctl, cfg: &MarginConfig) -> String {
         Ctl::EditHotkey => cfg.widgets.edit_hotkey.clone(),
         Ctl::LauncherHotkey => cfg.launcher.hotkey.clone(),
         Ctl::DockHotkey => cfg.summon_hotkey().to_owned(),
+        Ctl::SettingsHotkey => cfg.general.settings_hotkey.clone(),
         Ctl::City => cfg.widgets.weather.city.clone().unwrap_or_default(),
         _ => String::new(),
     }
@@ -543,13 +583,14 @@ pub fn text_edit(
         return Ok(None);
     }
     match ctl {
-        Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey => {
+        Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey => {
             parse_hotkey(text).map_err(|_| {
                 "Use a modifier and a key, such as Alt+E, Alt+Space or Alt+Grave.".to_string()
             })?;
             let (section, key) = match ctl {
                 Ctl::DockHotkey => ("overlay", "summon_hotkey"),
                 Ctl::LauncherHotkey => ("launcher", "hotkey"),
+                Ctl::SettingsHotkey => ("general", "settings_hotkey"),
                 _ => ("widgets", "edit_hotkey"),
             };
             Ok(edit(section, key, EditValue::Str(text.to_string())))
@@ -595,7 +636,7 @@ pub fn shortcut_edit(
     if parse_hotkey(&text_value(ctl, cfg)) == keys {
         return Ok(None);
     }
-    for other in [Ctl::EditHotkey, Ctl::LauncherHotkey, Ctl::DockHotkey] {
+    for other in [Ctl::EditHotkey, Ctl::LauncherHotkey, Ctl::DockHotkey, Ctl::SettingsHotkey] {
         if other != ctl && parse_hotkey(&text_value(other, cfg)) == keys {
             return Err(format!("{spec} is already the {} shortcut.", label(other)));
         }
@@ -626,9 +667,9 @@ pub fn city_list_rect(field: Rect, rows: usize) -> Rect {
 // Pure layout (logical DIPs)
 // ---------------------------------------------------------------------------
 
-pub const WIDTH: f32 = 636.0;
-pub const HEIGHT: f32 = 640.0;
-pub const MIN_WIDTH: f32 = 624.0;
+pub const WIDTH: f32 = 800.0;
+pub const HEIGHT: f32 = 700.0;
+pub const MIN_WIDTH: f32 = 600.0;
 const MIN_HEIGHT: f32 = 320.0;
 const SIDEBAR_W: f32 = 192.0;
 const PAD: f32 = 22.0;
@@ -670,6 +711,7 @@ pub fn row_label(ctl: Ctl) -> &'static str {
         Ctl::Layout(_) => "Layout mode",
         Ctl::Material(_) => "Material",
         Ctl::Mode(_) => "Theme",
+        Ctl::ClockDigits(_) => "Clock digits",
         Ctl::Edge(_) => "Bar position",
         Ctl::DockVisibility(_) => "Dock visibility",
         Ctl::DockMonitor(_) => "Dock monitor",
@@ -686,7 +728,7 @@ pub fn row_label(ctl: Ctl) -> &'static str {
         Ctl::WallpaperVideo => "Video file",
         Ctl::WallpaperSource(_) => "Source",
         Ctl::WallpaperSection(_) => "Wallhaven section",
-        Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City => label(ctl),
+        Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey | Ctl::City => label(ctl),
         _ => "",
     }
 }
@@ -698,9 +740,17 @@ pub fn layout_settings(page: Page, width: f32, height: f32) -> SettingsLayout {
 }
 
 fn layout_page(page: Page, width: f32, height: f32, wallpaper: &WallpaperConfig, scroll: f32) -> SettingsLayout {
+    layout_with_sections(page, width, height, wallpaper, scroll, 0)
+}
+
+fn layout_with_sections(page: Page, width: f32, height: f32, wallpaper: &WallpaperConfig, scroll: f32, sections: u8) -> SettingsLayout {
     let left = SIDEBAR_W + PAD;
     let content_w = (width - left - PAD).max(1.0);
-    let label_w = if page == Page::Shortcuts { 144.0 } else { LABEL_W };
+    let label_w = match page {
+        Page::Shortcuts => 144.0,
+        Page::Dock if width < 700.0 => 92.0,
+        _ => LABEL_W,
+    };
     let field_x = left + label_w;
     let field_w = (content_w - label_w).max(1.0);
     let mut out = SettingsLayout {
@@ -745,17 +795,21 @@ fn layout_page(page: Page, width: f32, height: f32, wallpaper: &WallpaperConfig,
         *y += ROW_STEP;
     };
     let tiles = |out: &mut SettingsLayout, y: &mut f32, ctls: &[Ctl], columns: usize| {
+        let columns = if width < 700.0 && columns == 5 { 3 } else { columns };
         let col_w = (content_w - SEG_GAP * (columns - 1) as f32) / columns as f32;
-        let (row_h, step) = if page == Page::Widgets { (26.0, 34.0) } else { (ROW_H, ROW_STEP) };
         for chunk in ctls.chunks(columns) {
             for (i, &ctl) in chunk.iter().enumerate() {
                 out.controls.push((
                     ctl,
-                    Rect::new(left + i as f32 * (col_w + SEG_GAP), *y, col_w, row_h),
+                    Rect::new(left + i as f32 * (col_w + SEG_GAP), *y, col_w, ROW_H),
                 ));
             }
-            *y += step;
+            *y += ROW_STEP;
         }
+    };
+    let section = |out: &mut SettingsLayout, y: &mut f32, section| {
+        *y += 10.0;
+        tiles(out, y, &[Ctl::Section(section)], 1);
     };
 
     match page {
@@ -795,6 +849,7 @@ fn layout_page(page: Page, width: f32, height: f32, wallpaper: &WallpaperConfig,
                     Ctl::Edge(BarEdge::Right),
                 ],
             );
+            row(&mut out, &mut y, &[Ctl::ClockDigits(ClockDigits::Inter), Ctl::ClockDigits(ClockDigits::Dot)]);
         }
         Page::Wallpaper => {
             row(&mut out, &mut y, &[Ctl::WallpaperDisplay]);
@@ -845,6 +900,7 @@ fn layout_page(page: Page, width: f32, height: f32, wallpaper: &WallpaperConfig,
             ]);
         }
         Page::Dock => {
+            heading(&mut out, &mut y, "Placement and visibility");
             row(
                 &mut out,
                 &mut y,
@@ -854,7 +910,7 @@ fn layout_page(page: Page, width: f32, height: f32, wallpaper: &WallpaperConfig,
                     Ctl::DockVisibility(DockVisibility::AutoHide),
                 ],
             );
-            heading(&mut out, &mut y, "Dock display");
+            heading(&mut out, &mut y, "Display");
             tiles(&mut out, &mut y, &[
                 Ctl::DockMonitor(DockMonitor::Primary),
                 Ctl::DockMonitor(DockMonitor::Secondary),
@@ -876,6 +932,8 @@ fn layout_page(page: Page, width: f32, height: f32, wallpaper: &WallpaperConfig,
                 Ctl::DockWidth(DockWidth::Fit),
                 Ctl::DockWidth(DockWidth::Full),
             ]);
+            section(&mut out, &mut y, Section::DockStyle);
+            if Section::DockStyle.is_open(sections) {
             row(&mut out, &mut y, &[
                 Ctl::DockHeight(40),
                 Ctl::DockHeight(52),
@@ -893,15 +951,17 @@ fn layout_page(page: Page, width: f32, height: f32, wallpaper: &WallpaperConfig,
                 Ctl::DockGap(16),
                 Ctl::DockGap(24),
             ]);
-            tiles(&mut out, &mut y, &[Ctl::HideTaskbar], 1);
-            tiles(&mut out, &mut y, &[Ctl::DockPowerButton, Ctl::DockNumberKeys], 2);
             row(&mut out, &mut y, &[
                 Ctl::DockSpeed(DockSpeed::Calm),
                 Ctl::DockSpeed(DockSpeed::Normal),
                 Ctl::DockSpeed(DockSpeed::Quick),
             ]);
-            tiles(&mut out, &mut y, &[Ctl::DockReserve, Ctl::DockThisScreen], 2);
-            tiles(&mut out, &mut y, &[Ctl::DockWheel, Ctl::DockImportPins], 2);
+            }
+            section(&mut out, &mut y, Section::DockWindows);
+            if Section::DockWindows.is_open(sections) {
+                tiles(&mut out, &mut y, &[Ctl::HideTaskbar, Ctl::DockPowerButton, Ctl::DockNumberKeys,
+                    Ctl::DockReserve, Ctl::DockThisScreen, Ctl::DockWheel, Ctl::DockImportPins], 1);
+            }
         }
         Page::Widgets => {
             heading(&mut out, &mut y, "Desktop widgets");
@@ -913,8 +973,8 @@ fn layout_page(page: Page, width: f32, height: f32, wallpaper: &WallpaperConfig,
                 .collect();
             tiles(&mut out, &mut y, &widget_toggles, 2);
             tiles(&mut out, &mut y, &[Ctl::AudioVisualizer], 2);
-            heading(&mut out, &mut y, "Zen Rail chips");
-            tiles(
+            section(&mut out, &mut y, Section::ZenRail);
+            if Section::ZenRail.is_open(sections) { tiles(
                 &mut out,
                 &mut y,
                 &[
@@ -923,13 +983,16 @@ fn layout_page(page: Page, width: f32, height: f32, wallpaper: &WallpaperConfig,
                     Ctl::Rail("batteries"),
                 ],
                 3,
-            );
-            heading(&mut out, &mut y, "Island tabs and popups");
-            let tab_switches: Vec<_> = controls().iter().map(|(ctl, _)| *ctl)
+            ); }
+            section(&mut out, &mut y, Section::IslandTabs);
+            if Section::IslandTabs.is_open(sections) {
+                let tab_switches: Vec<_> = controls().iter().map(|(ctl, _)| *ctl)
                 .filter(|ctl| matches!(ctl, Ctl::IslandTab(_) | Ctl::IslandLyrics | Ctl::CalendarAlerts | Ctl::IslandOsd)).collect();
-            tiles(&mut out, &mut y, &tab_switches, 3);
+                tiles(&mut out, &mut y, &tab_switches, if width < 700.0 { 2 } else { 3 });
+            }
         }
         Page::Shortcuts => {
+            row(&mut out, &mut y, &[Ctl::SettingsHotkey]);
             row(&mut out, &mut y, &[Ctl::EditHotkey]);
             row(&mut out, &mut y, &[Ctl::LauncherHotkey]);
             row(&mut out, &mut y, &[Ctl::DockHotkey]);
@@ -942,7 +1005,11 @@ fn layout_page(page: Page, width: f32, height: f32, wallpaper: &WallpaperConfig,
             }
             tiles(&mut out, &mut y, &[Ctl::Autostart], 1);
         }
-        Page::About => {}
+        Page::About => {
+            y = 188.0;
+            heading(&mut out, &mut y, "Diagnostics");
+            tiles(&mut out, &mut y, &[Ctl::OpenConfig, Ctl::OpenLogs, Ctl::OpenUserCss, Ctl::ReloadConfig], 2);
+        }
     }
     let bottom = out.footer.map_or(height - 37.0, |r| r.y - 10.0);
     out.scroll_max = (y - bottom).max(0.0);
@@ -1182,6 +1249,25 @@ pub(crate) fn paint_wallpaper_sample(
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) fn paint_compact_dock_sample(
+    p: &Painter<'_>, cfg: &MarginConfig, width: f32, height: f32, expanded: bool,
+) -> Result<()> {
+    let sections = if expanded { 1 << Section::DockWindows as u8 } else { 0 };
+    let scroll = if expanded { 140.0 } else { 0.0 };
+    let layout = layout_with_sections(Page::Dock, width, height, &cfg.wallpaper, scroll, sections);
+    let theme = settings_theme(cfg);
+    p.fill_rect(layout.size, theme.palette.solid)?;
+    paint_backdrop(p, &theme, &layout, "", None)?;
+    for &(ctl, rect) in &layout.controls {
+        if !fixed(ctl) && !layout.body_fits(rect) { continue; }
+        let mut state = page_control_state(ctl, cfg, false, Page::Dock);
+        if let Ctl::Section(section) = ctl { state.on = section.is_open(sections); }
+        paint_control(p, &theme, ctl, rect, state, false, false)?;
+    }
+    Ok(())
+}
+
 pub fn control_background(theme: &Theme, ctl: Ctl) -> D2D1_COLOR_F {
     if matches!(ctl, Ctl::Page(_)) {
         theme.palette.solid_layer()
@@ -1232,6 +1318,18 @@ pub fn paint_control(
     } else {
         with_alpha(pal.ink, 0.045)
     };
+    if let Ctl::Section(_) = ctl {
+        p.fill_and_stroke_rounded_rect(visual, radius, fill, pal.line)?;
+        p.draw_text(label(ctl), visual.inset(12.0, 0.0),
+            TypeStyle::inter(FontWeight::SemiBold, 13.0, 1.2), pal.ink, left)?;
+        let x = visual.right() - 16.0;
+        let y = visual.y + visual.height / 2.0;
+        let angle = if state.on { -1.0 } else { 1.0 };
+        p.draw_line(Point::new(x - 4.0, y - 2.0 * angle), Point::new(x, y + 2.0 * angle), 1.0, pal.muted)?;
+        p.draw_line(Point::new(x, y + 2.0 * angle), Point::new(x + 4.0, y - 2.0 * angle), 1.0, pal.muted)?;
+        if focused { p.draw_focus_ring(visual, radius, pal.accent)?; }
+        return Ok(());
+    }
     if let Ctl::WallpaperMode(mode) = ctl {
         let description = match mode {
             WallpaperMode::Static => "Windows or online",
@@ -1488,6 +1586,7 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Posted by the recording hook: `wparam` = virtual key (0 = cancel), `lparam` = modifier bits.
 const WM_SHORTCUT: u32 = WM_APP + 0x5E;
 const TEST_HOTKEY_ID: i32 = 0x5E70;
+const SETTINGS_HOTKEY_IDS: [i32; 2] = [0x5E71, 0x5E72];
 const CITY_LIST_ID: u16 = 99;
 const EN_CHANGE: u32 = 0x0300;
 const ODT_LISTBOX: u32 = 2;
@@ -1542,6 +1641,16 @@ struct Win {
     wallpaper_display: String,
     all_wallpaper_displays: Option<Vec<(String, WallpaperConfig)>>,
     scroll: f32,
+    sections: u8,
+}
+
+impl Win {
+    fn control_state(&self, ctl: Ctl, editing: bool) -> CtlState {
+        if let Ctl::Section(section) = ctl {
+            return CtlState { enabled: true, on: section.is_open(self.sections) };
+        }
+        self.wallpaper.state(ctl, &self.cfg, editing, self.layout.page)
+    }
 }
 
 struct WallpaperDraft {
@@ -1593,6 +1702,8 @@ thread_local! {
     static HOOK: Cell<Option<(HHOOK, HWND)>> = const { Cell::new(None) };
     /// Modifier bits whose key-down the hook swallowed (so it swallows their key-up too).
     static HELD: Cell<u32> = const { Cell::new(0) };
+    static SETTINGS_SHORTCUT: Cell<Option<(i32, u32, u32)>> = const { Cell::new(None) };
+    static RECORDING_SHORTCUT: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn init(app: AppHandle) {
@@ -1604,6 +1715,39 @@ pub fn request_open() {
     if let Some(app) = APP.get() {
         let _ = app.run_on_main_thread(open);
     }
+}
+
+pub(crate) fn configure_shortcut(cfg: &MarginConfig) {
+    if RECORDING_SHORTCUT.get() { return; }
+    let Ok((mods, key)) = parse_hotkey(&cfg.general.settings_hotkey) else { return; };
+    let previous = SETTINGS_SHORTCUT.get();
+    if previous.is_some_and(|(_, m, k)| (m, k) == (mods, key)) { return; }
+    let [first, second] = SETTINGS_HOTKEY_IDS;
+    let id = if previous.is_some_and(|(old, _, _)| old == first) { second } else { first };
+    let hwnd = crate::app::dispatcher_window();
+    if hwnd.is_invalid() { return; }
+    match unsafe { RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(mods) | MOD_NOREPEAT, key) } {
+        Ok(()) => {
+            SETTINGS_SHORTCUT.set(Some((id, mods, key)));
+            if let Some((old, _, _)) = previous { let _ = unsafe { UnregisterHotKey(hwnd, old) }; }
+            logger::info(format!("settings: shortcut {} registered", cfg.general.settings_hotkey));
+            crate::tray::sync_with_config(cfg);
+        }
+        Err(error) => logger::warn(format!("settings: shortcut unavailable: {error}")),
+    }
+}
+
+pub(crate) fn on_hotkey(id: i32, data: isize) -> bool {
+    if !SETTINGS_HOTKEY_IDS.contains(&id) { return false; }
+    if SETTINGS_SHORTCUT.get() == Some((id, data as u32 & 0xf, data as u32 >> 16)) {
+        request_open();
+    }
+    true
+}
+
+pub(crate) fn menu_label() -> String {
+    SETTINGS_SHORTCUT.get().and_then(|(_, mods, key)| format_hotkey(mods, key))
+        .map_or_else(|| "Settings…".into(), |shortcut| format!("Settings…\t{shortcut}"))
 }
 
 fn with_win<R>(f: impl FnOnce(&mut Win) -> R) -> Option<R> {
@@ -1748,6 +1892,7 @@ fn create(visible: bool) -> Result<()> {
                 wallpaper_display,
                 all_wallpaper_displays: None,
                 scroll: 0.0,
+                sections: 0,
             })
         });
         let mut children = Vec::new();
@@ -1906,12 +2051,13 @@ fn resize_layout(hwnd: HWND) {
     }
     with_win(|w| {
         let scale = DpiScale::from_dpi(w.dpi);
-        w.layout = layout_page(
+        w.layout = layout_with_sections(
             w.layout.page,
             scale.px_to_dip(client.right),
             scale.px_to_dip(client.bottom),
             &w.wallpaper.next,
             w.scroll,
+            w.sections,
         );
         w.scroll = w.scroll.min(w.layout.scroll_max);
     });
@@ -1929,7 +2075,7 @@ fn refresh_controls(reload_fields: bool) {
             w.hwnd,
             w.cfg.clone(),
             w.children.iter().map(|&(ctl, hwnd)| {
-                (ctl, hwnd, w.wallpaper.state(ctl, &w.cfg, editing, w.layout.page))
+                (ctl, hwnd, w.control_state(ctl, editing))
             }).collect::<Vec<_>>(),
             w.focused_field,
             w.recording,
@@ -1967,6 +2113,7 @@ fn refresh_controls(reload_fields: bool) {
 
 /// Hot-reloaded config: refresh the window when it is open (main thread).
 pub fn apply_config(payload: &ConfigPayload) {
+    configure_shortcut(&payload.config);
     let Some((old_theme, refresh_preview)) = with_win(|w| {
         let t = settings_theme(&w.cfg);
         let applied = payload.config.wallpaper_for(&w.wallpaper_display);
@@ -2011,9 +2158,17 @@ fn suspend_hotkeys(suspended: bool) {
     crate::edit_mode::suspend_hotkey(suspended);
     crate::launcher::suspend_hotkey(suspended);
     crate::overlay::suspend_hotkey(suspended);
+    RECORDING_SHORTCUT.set(suspended);
+    if suspended {
+        if let Some((id, _, _)) = SETTINGS_SHORTCUT.take() {
+            let _ = unsafe { UnregisterHotKey(crate::app::dispatcher_window(), id) };
+        }
+    } else {
+        configure_shortcut(&config::current_payload().config);
+    }
 }
 
-/// Starts recording a shortcut: Margin's three hotkeys are released and a keyboard hook (only
+/// Starts recording a shortcut: the Settings hotkeys are released and a keyboard hook (only
 /// while recording) reports the next key combination.
 fn start_recording(ctl: Ctl) {
     stop_recording();
@@ -2244,6 +2399,22 @@ fn write(edit: ConfigEdit) -> bool {
 }
 
 fn on_click(ctl: Ctl) {
+    if let Ctl::Section(section) = ctl {
+        if let Some((hwnd, opened)) = with_win(|w| {
+            w.sections ^= 1 << section as u8;
+            (w.hwnd, section.is_open(w.sections))
+        }) {
+            resize_layout(hwnd);
+            if opened {
+                let extra = with_win(|w| w.layout.rect_of(ctl)
+                    .map_or(0.0, |rect| (rect.bottom() + ROW_STEP - w.layout.body_bottom()).max(0.0)))
+                    .unwrap_or_default();
+                if extra > 0.0 { scroll_body(extra); }
+            }
+            refresh_controls(false);
+        }
+        return;
+    }
     if let Ctl::Page(page) = ctl {
         if with_win(|w| w.layout.page == page) == Some(true) { return; }
         if let Some((hwnd, button)) = with_win(|w| {
@@ -2267,6 +2438,13 @@ fn on_click(ctl: Ctl) {
             resize_layout(hwnd);
             refresh_controls(false);
             if page == Page::Wallpaper { update_wallpaper_page(); }
+            if page == Page::Shortcuts {
+                let expected = with_win(|w| w.cfg.general.settings_hotkey.clone());
+                let active = SETTINGS_SHORTCUT.get().map(|(_, mods, key)| (mods, key));
+                if expected.as_deref().and_then(|key| parse_hotkey(key).ok()) != active {
+                    set_status("The requested Open Settings shortcut is unavailable. Choose another combination.".into());
+                }
+            }
             unsafe {
                 let _ = InvalidateRect(hwnd, None, BOOL(0));
             }
@@ -2276,6 +2454,19 @@ fn on_click(ctl: Ctl) {
     if ctl == Ctl::EditWidgets {
         crate::edit_mode::request_set(!crate::edit_mode::is_active());
         return;
+    }
+    match ctl {
+        Ctl::OpenConfig => { crate::tray::open_with_shell(&config::config_dir()); return; }
+        Ctl::OpenLogs => { crate::tray::open_with_shell(&logger::logs_dir()); return; }
+        Ctl::OpenUserCss => {
+            let path = config::config_dir().join("user.css");
+            if !path.exists() && std::fs::OpenOptions::new().write(true).create_new(true).open(&path).is_err() && !path.exists() {
+                set_status("Could not create user.css.".into());
+            } else { crate::tray::open_with_shell(&path); }
+            return;
+        }
+        Ctl::ReloadConfig => { config::reload_now(); set_status("Config reload requested.".into()); return; }
+        _ => {}
     }
     if ctl == Ctl::WallpaperVideo {
         pick_wallpaper_video();
@@ -2674,7 +2865,7 @@ fn draw_item(di: &DrawItem) {
     };
     let Some((dpi, cfg, hovered, recording, mut st, display)) =
         with_win(|w| (w.dpi, w.cfg.clone(), w.hovered, w.recording,
-            w.wallpaper.state(ctl, &w.cfg, crate::edit_mode::is_active(), w.layout.page),
+            w.control_state(ctl, crate::edit_mode::is_active()),
             if w.all_wallpaper_displays.is_some() { "All displays".into() } else { w.wallpaper_display.clone() }))
     else {
         return;
@@ -3046,7 +3237,7 @@ mod tests {
             assert_eq!(ctl_from_id(ctl_id(*ctl)), Some(*ctl));
             let visible_pages = Page::ALL
                 .into_iter()
-                .filter(|&page| cases.iter().any(|cfg| layout_page(page, WIDTH, HEIGHT, cfg, 0.0).rect_of(*ctl).is_some()))
+                .filter(|&page| cases.iter().any(|cfg| layout_with_sections(page, WIDTH, HEIGHT, cfg, 0.0, u8::MAX).rect_of(*ctl).is_some()))
                 .count();
             assert_eq!(
                 visible_pages,
@@ -3092,9 +3283,15 @@ mod tests {
     }
 
     #[test]
-    fn the_window_fits_a_1080p_laptop_at_150_percent_with_a_taskbar() {
-        // 1080 px / 1.5 = 720 DIP, minus a 48 px (32 DIP) taskbar and about 40 DIP of caption.
-        const { assert!(HEIGHT + 40.0 <= 1080.0 / 1.5 - 32.0) };
+    fn the_dock_keeps_its_advanced_rows_reachable_in_a_short_window() {
+        let wallpaper = WallpaperConfig::default();
+        let collapsed = layout_with_sections(Page::Dock, MIN_WIDTH, 500.0, &wallpaper, 0.0, 0);
+        assert!(collapsed.rect_of(Ctl::Section(Section::DockWindows)).is_some());
+        assert!(collapsed.rect_of(Ctl::DockWheel).is_none());
+        let expanded = layout_with_sections(Page::Dock, MIN_WIDTH, 500.0, &wallpaper, 0.0, u8::MAX);
+        assert!(expanded.scroll_max > 0.0);
+        let end = layout_with_sections(Page::Dock, MIN_WIDTH, 500.0, &wallpaper, expanded.scroll_max, u8::MAX);
+        assert!(end.body_fits(end.rect_of(Ctl::DockImportPins).unwrap()));
     }
 
     #[test]

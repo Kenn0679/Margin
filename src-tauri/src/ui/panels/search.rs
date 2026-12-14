@@ -220,7 +220,7 @@ pub fn paint_launcher_panel(p: &Painter<'_>, theme: &Theme, view: &PanelView<'_>
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-enum Extra { Calculator, Settings(usize), Web }
+enum Extra { Calculator, MarginSettings, Settings(usize), Web }
 
 struct Model {
     theme: Theme,
@@ -263,6 +263,12 @@ impl Model {
         }
         if !query.is_empty() {
             let normalized = query.to_lowercase();
+            if normalized == "margin settings" {
+                self.results.clear();
+                self.extra.push(("Margin Settings".into(), Extra::MarginSettings));
+            } else if normalized.starts_with("margin ") && "margin settings".starts_with(&normalized) {
+                self.extra.push(("Margin Settings".into(), Extra::MarginSettings));
+            }
             for (index, (label, _)) in launcher::SETTINGS_PAGES.iter().enumerate() {
                 if label.to_lowercase().contains(&normalized) {
                     self.extra.push(((*label).to_owned(), Extra::Settings(index)));
@@ -294,7 +300,7 @@ impl Model {
                 Some(RowView { name: &e.name, tag: e.target.tag(), icon: e.icon.as_deref() })
             } else {
                 let (name, extra) = self.extra.get(pos - self.results.len())?;
-                let tag = match extra { Extra::Calculator => "Calculator", Extra::Settings(_) => "Settings", Extra::Web => "Web" };
+                let tag = match extra { Extra::Calculator => "Calculator", Extra::MarginSettings | Extra::Settings(_) => "Settings", Extra::Web => "Web" };
                 Some(RowView { name, tag, icon: None })
             }
         }).collect();
@@ -514,6 +520,11 @@ fn activate(pos: usize) {
     if let Some((name, extra, query)) = extra {
         let success = match extra {
             Extra::Calculator => return,
+            Extra::MarginSettings => {
+                close(false);
+                crate::settings::request_open();
+                return;
+            }
             Extra::Settings(index) => launcher::open_settings_page(index),
             Extra::Web => launcher::search_web(&query),
         };
@@ -713,5 +724,9 @@ mod tests {
         m.refilter(None);
         assert_eq!((m.results.len(), m.selected), (0, 0));
         assert!(m.entry(0).is_none());
+        m.query = "Margin Settings".into();
+        m.refilter(None);
+        assert!(m.results.is_empty());
+        assert!(matches!(m.extra.as_slice(), [(_, Extra::MarginSettings)]));
     }
 }
