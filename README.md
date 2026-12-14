@@ -14,6 +14,7 @@
     <img alt="Language: Rust" src="https://img.shields.io/badge/Stack-Rust%20%C2%B7%20Win32%20%C2%B7%20Direct2D%20%C2%B7%20D3D11-121215?style=flat-square&logo=rust&logoColor=EF4444" />
     <img alt="Zero WebView2" src="https://img.shields.io/badge/Runtime-Zero%20WebView2%20%C2%B7%20Zero%20Electron-EF4444?style=flat-square" />
     <img alt="Tests" src="https://img.shields.io/badge/Unit%20Tests-340%2B%20passing-121215?style=flat-square" />
+    <img alt="License: PolyForm Noncommercial 1.0.0" src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-121215?style=flat-square" />
   </p>
 
   <p>
@@ -31,7 +32,7 @@
 
 > [!NOTE]
 > **Built openly by vibe-coding & real-world optimization.**
-> Margin is a personal, vibe-coded project built iteratively with AI coding agents and actively profiled for daily use on Windows 11. You are completely welcome to **clone, fork, and customize** it for your own desktop. If you run into a bug, multi-monitor quirk, or have an optimization idea, please **open an Issue or a Pull Request** — every fix and improvement is appreciated.
+> Margin is a personal, vibe-coded project built iteratively with AI coding agents and actively profiled for daily use on Windows 11. As long as your use is **non-commercial** (personal use, learning, research, open tinkering), you are completely free to **clone, fork, and customize** it for your own desktop. If you run into a bug, multi-monitor quirk, or have an optimization idea, please **open an Issue or a Pull Request** — every fix and improvement is appreciated.
 
 ---
 
@@ -236,6 +237,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\emergency-reset.ps
 Margin draws major inspiration from **[PixelPerch](https://github.com/Rover1218/PixelPerch)** (MIT, by Rover1218) — particularly the Island Panel tab workflows, Dock parity (sizing, full-width stretch, taskbar pin sync, slot retention, rounded flyout menus), and per-app audio control — and personalizes them into Margin's Ink design system and native Win32/Direct2D stack.
 
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full license text and adapted module details.
+
+---
+
+## License
+
+Margin is licensed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)** (`Copyright (c) 2026 Kenn0679`).
+
+- **Non-commercial use:** You are free to **clone, fork, modify, build, and use** Margin for any non-commercial purpose (personal desktop use, learning, research, open tinkering) and submit Pull Requests.
+- **Commercial use:** Selling, redistributing for profit, or using Margin for commercial purposes requires prior written permission.
+- **Third-party code:** Adapted components from PixelPerch remain under their original MIT license (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
 ---
 
