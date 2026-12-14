@@ -1088,9 +1088,6 @@ fn merge_items(
     (items, pinned_count)
 }
 
-/// Keeps the running apps of `prev` in their slots (dropping closed ones), appends newly seen
-/// apps on the right, and orders each app's windows first-seen. `fresh` comes in Z-order, which
-/// changes on every focus change, so without this the dock would shuffle.
 /// "Apps on this screen only": keeps each window `keep` accepts. A pinned app stays (with no
 /// windows it is just a launcher); a running-only app with no window left goes.
 pub fn filter_items(raw: &[DockItem], pinned: usize, keep: impl Fn(isize) -> bool) -> (Vec<DockItem>, usize) {
@@ -1298,6 +1295,23 @@ pub fn move_to<T>(list: &mut Vec<T>, from: usize, to: usize) {
     }
 }
 
+/// Running apps dragged onto another running app: (dragged key, drop key), applied by the
+/// worker to its running order, which then holds until the app closes.
+static PENDING_MOVES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// Moves the running app `from` into the slot of `to` (by key; unknown keys do nothing).
+pub fn move_running(list: &mut Vec<Running>, from: &str, to: &str) {
+    let at = |k: &str| list.iter().position(|r| r.key == k);
+    if let (Some(f), Some(t)) = (at(from), at(to)) {
+        move_to(list, f, t);
+    }
+}
+
+fn reorder_running(from: String, to: String) {
+    PENDING_MOVES.lock().unwrap_or_else(|p| p.into_inner()).push((from, to));
+    request_refresh();
+}
+
 /// Drag and drop on the Dock: pinned icon `from` dropped on pinned icon `to` takes its place.
 fn reorder_pins(id: u32, from: usize, to: usize) {
     let groups: Option<Vec<Vec<String>>> = dock_ref(id, |d| {
@@ -1318,6 +1332,9 @@ fn reorder_pins(id: u32, from: usize, to: usize) {
     }
 }
 
+/// Keeps the running apps of `prev` in their slots (dropping closed ones), appends newly seen
+/// apps on the right, and orders each app's windows first-seen. `fresh` comes in Z-order, which
+/// changes on every focus change, so without this the dock would shuffle.
 pub fn stable_running(prev: &[Running], mut fresh: Vec<Running>) -> Vec<Running> {
     let mut out = Vec::with_capacity(fresh.len());
     for old in prev {
@@ -1627,6 +1644,9 @@ fn build_items(st: &mut WorkerState) -> (Vec<DockItem>, usize) {
 
     let fresh = enumerate_running(&mut st.resolver, px);
     st.running = stable_running(&st.running, fresh);
+    for (from, to) in std::mem::take(&mut *PENDING_MOVES.lock().unwrap_or_else(|p| p.into_inner())) {
+        move_running(&mut st.running, &from, &to);
+    }
     let running = st.running.clone();
     let wic = st.resolver.wic().cloned();
     let pinned: Vec<PinnedItem> = pinned
@@ -1922,6 +1942,14 @@ impl WindowHandler for DockHandler {
                     let pinned = self.model.borrow().pinned;
                     if moved && from != to && to < pinned && from < pinned {
                         post(move || reorder_pins(id, from, to));
+                    } else if moved && from != to && to >= pinned && from >= pinned {
+                        let keys = {
+                            let m = self.model.borrow();
+                            m.items.get(from).zip(m.items.get(to)).map(|(a, b)| (a.key.clone(), b.key.clone()))
+                        };
+                        if let Some((a, b)) = keys {
+                            reorder_running(a, b);
+                        }
                     }
                 }
             }
@@ -4710,6 +4738,20 @@ mod tests {
         assert_eq!(assign_monitors(&o(&[Some("B"), Some("C")]), &s(&["A", "C"])), o(&[Some("A"), Some("C")]), "B unplugged: its dock takes A");
         assert_eq!(assign_monitors(&o(&[Some("A"), Some("B")]), &s(&["A"])), o(&[Some("A")]));
         assert_eq!(select_monitor(&stacked(), DockMonitor::All), Some(0));
+    }
+
+    #[test]
+    fn a_dragged_running_app_takes_the_drop_slot_and_keeps_it() {
+        let run = |k: &str| Running { key: k.into(), candidates: IdentityKeys::default(), name: k.into(), icon: None, windows: vec![1] };
+        let keys = |l: &[Running]| l.iter().map(|r| r.key.clone()).collect::<Vec<_>>();
+        let mut list = vec![run("a"), run("b"), run("c")];
+        move_running(&mut list, "c", "a");
+        assert_eq!(keys(&list), ["c", "a", "b"]);
+        move_running(&mut list, "c", "gone");
+        assert_eq!(keys(&list), ["c", "a", "b"], "a closed app: nothing moves");
+        // The next refresh keeps the dragged order; a closed app drops out, a new one appends.
+        let fresh = vec![run("b"), run("d"), run("c")];
+        assert_eq!(keys(&stable_running(&list, fresh)), ["c", "b", "d"]);
     }
 }
 
