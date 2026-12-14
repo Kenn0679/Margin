@@ -2621,7 +2621,7 @@ fn draw_widgets_tab_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &st
             for (row, (weather, timer)) in cases.iter().enumerate() {
                 let origin = Point::new(5.0 + 550.0 * column as f32, 5.0 + 478.0 * row as f32);
                 p.with_offset_scale(origin, 1.0, |p| {
-                    p.fill_rounded_rect(Rect::new(0.0, 0.0, 540.0, 470.0), 14.0, theme.palette.solid)?;
+                    p.fill_rounded_rect(Rect::new(0.0, 0.0, 540.0, crate::ui::panel::PanelId::Widgets.height()), 14.0, theme.palette.solid)?;
                     let mut hits = crate::ui::window::HitMap::default();
                     tiles::paint(p, &mut hits, &theme, &tiles::Input { weather, drives: &drives, timer: *timer, now_ms: 510_000 })
                 })?;
@@ -2667,7 +2667,7 @@ fn draw_music_tab_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str)
             for (row, (media, lyric, volume)) in cases.iter().enumerate() {
                 let origin = Point::new(5.0 + 550.0 * column as f32, 5.0 + 478.0 * row as f32);
                 p.with_offset_scale(origin, 1.0, |p| {
-                    p.fill_rounded_rect(Rect::new(0.0, 0.0, 540.0, 470.0), 14.0, theme.palette.solid)?;
+                    p.fill_rounded_rect(Rect::new(0.0, 0.0, 540.0, crate::ui::panel::PanelId::Music.height()), 14.0, theme.palette.solid)?;
                     let mut hits = crate::ui::window::HitMap::default();
                     music::paint(p, &mut hits, &theme, &music::Input {
                         media,

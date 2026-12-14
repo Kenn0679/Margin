@@ -26,7 +26,7 @@ const LEFT: f32 = 16.0;
 const WIDTH: f32 = 508.0;
 /// The content area under the tab strip.
 const AREA_TOP: f32 = 42.0;
-const AREA_H: f32 = 412.0;
+const AREA_H: f32 = 210.0;
 const ART: f32 = 88.0;
 const SEEK_GAP: f32 = 24.0;
 const CONTROLS_X: f32 = LEFT + WIDTH - 156.0;

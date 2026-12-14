@@ -2904,7 +2904,6 @@ pub(crate) const TAB_HEADER: f32 = 34.0;
 const TAB_ID: u32 = 1000;
 const TAB_OPEN: u32 = 1098;
 const TAB_W: f32 = 540.0;
-const TAB_H: f32 = 470.0;
 
 struct TabSession {
     id: crate::ui::panel::PanelId,
@@ -3040,7 +3039,7 @@ fn paint_tab(painter: &Painter<'_>, hits: &mut HitMap, state: &IslandRuntimeStat
     let theme = &state.theme;
     let paint = || -> Result<()> {
         let fill = crate::ui::panels::search::launcher_fill(&theme.palette);
-        let background = Rect::new(0.0, 0.0, TAB_W, TAB_H);
+        let background = Rect::new(0.0, 0.0, TAB_W, id.height());
         painter.fill_rounded_rect(background, 14.0, fill)?;
         painter.stroke_rounded_rect(background, 14.0, 1.0, theme.palette.line)?;
         for (slot, tab) in tabs.iter().enumerate() {
@@ -3060,7 +3059,7 @@ fn paint_tab(painter: &Painter<'_>, hits: &mut HitMap, state: &IslandRuntimeStat
         Ok(())
     };
     Some(paint().and_then(|()| {
-        hits.push_rounded(0, Rect::new(0.0, 0.0, TAB_W, TAB_H), 14.0, CursorKind::Arrow);
+        hits.push_rounded(0, Rect::new(0.0, 0.0, TAB_W, id.height()), 14.0, CursorKind::Arrow);
         for (slot, tab) in tabs.iter().enumerate() {
             let index = crate::ui::panel::PanelId::ALL.iter().position(|x| x == tab).unwrap();
             hits.push_rect(TAB_ID + index as u32, tab_cell(slot, tabs.len()), CursorKind::Hand);
@@ -3183,7 +3182,7 @@ fn reposition_inner(force: bool) {
         let width = scale.dip_to_px(TAB_W);
         let left = mon.bounds.left + (mon.bounds.right - mon.bounds.left - width) / 2;
         RECT { left, top: mon.bounds.top + scale.dip_to_px(5.0), right: left + width,
-            bottom: mon.bounds.top + scale.dip_to_px(TAB_H + 5.0) }
+            bottom: mon.bounds.top + scale.dip_to_px(tab_active().map_or(470.0, |id| id.height()) + 5.0) }
     } else {
         compute_island_rect(&mon)
     };
@@ -4411,5 +4410,14 @@ mod tests {
         assert_eq!(tab_from_hit(TAB_ID), Some(crate::ui::panel::PanelId::Music));
         assert_eq!(tab_from_hit(TAB_ID - 1), None);
         assert_eq!(tab_from_hit(TAB_ID + 99), None);
+    }
+
+    #[test]
+    fn short_tabs_are_shorter_and_every_tab_fits_a_laptop_screen() {
+        use crate::ui::panel::PanelId;
+        assert!(PanelId::Music.height() < PanelId::Widgets.height());
+        assert!(PanelId::Widgets.height() < 470.0);
+        // 1080p at 150%: 720 DIP minus the Topbar and the 5 DIP anchor.
+        assert!(PanelId::ALL.iter().all(|t| t.height() + 5.0 + 40.0 <= 720.0));
     }
 }

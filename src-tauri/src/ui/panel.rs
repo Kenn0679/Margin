@@ -42,6 +42,16 @@ impl PanelId {
         }
     }
 
+    /// Island Panel height in DIPs: the tab strip plus what the tab shows, so short tabs leave no
+    /// empty band under their content.
+    pub fn height(self) -> f32 {
+        match self {
+            Self::Music => 260.0,
+            Self::Widgets => 312.0,
+            _ => 470.0,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Music => "Music",

@@ -26,7 +26,7 @@ const HIT_FOCUS: u32 = 505;
 const HIT_MINUTES: u32 = 540;
 const MINUTES: [u32; 4] = [5, 15, 25, 60];
 
-const TOP: f32 = 123.0;
+const TOP: f32 = 46.0;
 const HEIGHT: f32 = 250.0;
 const WEATHER: Rect = Rect::new(16.0, TOP, 212.0, HEIGHT);
 const DRIVES: Rect = Rect::new(236.0, TOP, 148.0, HEIGHT);
