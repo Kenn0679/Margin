@@ -977,6 +977,10 @@ pub const SETTINGS_PAGES: &[(&str, &str)] = &[
     ("Power & battery settings", "ms-settings:powersleep"),
 ];
 
+pub(crate) fn open_settings_uri(uri: &'static str) -> bool {
+    open_search_uri(uri)
+}
+
 pub fn open_settings_page(index: usize) -> bool {
     SETTINGS_PAGES.get(index).is_some_and(|(_, uri)| open_search_uri(uri))
 }

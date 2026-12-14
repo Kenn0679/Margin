@@ -2917,7 +2917,7 @@ pub(crate) fn show_tab(id: crate::ui::panel::PanelId, mon: &monitor::MonitorInfo
     }));
     reposition_inner(true);
     if let Some(rect) = get_window_rect(HWND(hwnd() as *mut c_void)) {
-        let dismiss = if matches!(id, PanelId::Search | PanelId::NotesTodo | PanelId::Calendar | PanelId::Clipboard) {
+        let dismiss = if matches!(id, PanelId::Search | PanelId::NotesTodo | PanelId::Calendar | PanelId::Clipboard | PanelId::Tools) {
             crate::rail::DismissHooks::pointer_only(rect, close_tab)
         } else {
             crate::rail::DismissHooks::new(rect, rect, close_tab)

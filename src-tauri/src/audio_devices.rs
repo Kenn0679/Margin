@@ -324,7 +324,10 @@ impl Audio {
         if *latest != self.state {
             *latest = self.state.clone();
             drop(latest);
-            let _ = crate::app::AppHandle.run_on_main_thread(crate::audio_popup::refresh);
+            let _ = crate::app::AppHandle.run_on_main_thread(|| {
+                crate::audio_popup::refresh();
+                crate::island_osd::audio();
+            });
         }
     }
 }

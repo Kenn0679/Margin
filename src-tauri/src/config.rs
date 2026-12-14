@@ -291,15 +291,27 @@ pub struct OverlayConfig {
 pub struct IslandConfig {
     pub lyrics: bool,
     pub calendar_alerts: bool,
+    pub osd: bool,
     pub tabs: Vec<crate::ui::panel::PanelId>,
 }
 
 impl Default for IslandConfig {
     fn default() -> Self {
-        Self { lyrics: false, calendar_alerts: true, tabs: vec![crate::ui::panel::PanelId::Music, crate::ui::panel::PanelId::Widgets, crate::ui::panel::PanelId::NotesTodo, crate::ui::panel::PanelId::Calendar, crate::ui::panel::PanelId::FileShelf] }
+        Self { lyrics: false, calendar_alerts: true, osd: true, tabs: vec![crate::ui::panel::PanelId::Music, crate::ui::panel::PanelId::Widgets, crate::ui::panel::PanelId::NotesTodo, crate::ui::panel::PanelId::Calendar, crate::ui::panel::PanelId::FileShelf, crate::ui::panel::PanelId::QuickControls, crate::ui::panel::PanelId::TaskManager, crate::ui::panel::PanelId::Tools] }
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ToolsConfig {
+    pub screenshot_hotkey: String,
+    pub explorer_preview: bool,
+}
+impl Default for ToolsConfig {
+    fn default() -> Self {
+        Self { screenshot_hotkey: "Ctrl+Alt+F9".into(), explorer_preview: false }
+    }
+}
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MarginConfig {
@@ -312,6 +324,7 @@ pub struct MarginConfig {
     pub dock: DockConfig,
     pub overlay: OverlayConfig,
     pub island: IslandConfig,
+    pub tools: ToolsConfig,
     pub weather: WeatherConfig,
     pub wallpaper: WallpaperConfig,
 }
@@ -1841,6 +1854,10 @@ fn reload_from_disk(dir: &Path, started_at: Instant, allow_suppress: bool) {
         crate::island::apply_config(&payload_for_main);
         crate::clipboard::configure();
         crate::reminders::configure();
+        crate::screen_time::configure();
+        crate::screen_capture::configure();
+        crate::explorer_preview::configure();
+        crate::island_osd::configure();
         crate::ui::widgets::apply_config(&payload_for_main);
         crate::edit_mode::apply_config(&payload_for_main.config.widgets);
         crate::rail::apply_config(&payload_for_main.config.widgets);

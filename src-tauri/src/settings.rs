@@ -128,6 +128,7 @@ pub enum Ctl {
     IslandTab(crate::ui::panel::PanelId),
     IslandLyrics,
     CalendarAlerts,
+    IslandOsd,
     City,
     AutoLocation,
     Autostart,
@@ -196,6 +197,11 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::IslandTab(crate::ui::panel::PanelId::FileShelf), "File Shelf"),
     (Ctl::IslandLyrics, "Music lyrics"),
     (Ctl::CalendarAlerts, "Calendar alerts"),
+    (Ctl::IslandTab(crate::ui::panel::PanelId::QuickControls), "Quick Controls"),
+    (Ctl::IslandTab(crate::ui::panel::PanelId::TaskManager), "Task Manager"),
+    (Ctl::IslandTab(crate::ui::panel::PanelId::ScreenTime), "Screen Time"),
+    (Ctl::IslandTab(crate::ui::panel::PanelId::Tools), "Tools"),
+    (Ctl::IslandOsd, "Island status popups"),
     (Ctl::City, "Weather city"),
     (Ctl::AutoLocation, "Auto"),
     (Ctl::Autostart, "Start with Windows"),
@@ -218,6 +224,7 @@ pub const fn kind(ctl: Ctl) -> Kind {
         | Ctl::IslandTab(_)
         | Ctl::IslandLyrics
         | Ctl::CalendarAlerts
+        | Ctl::IslandOsd
         | Ctl::AudioVisualizer
         | Ctl::Widget(_)
         | Ctl::HideTaskbar
@@ -259,6 +266,7 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::IslandTab(tab) => (cfg.island.tabs.contains(&tab), true),
         Ctl::IslandLyrics => (cfg.island.lyrics, true),
         Ctl::CalendarAlerts => (cfg.island.calendar_alerts, true),
+        Ctl::IslandOsd => (cfg.island.osd, true),
         Ctl::AudioVisualizer => (w.audio_visualizer, w.enabled),
         Ctl::Widget(k) => (w.is_widget_enabled(k), w.enabled),
         Ctl::Material(m) => (cfg.appearance.material == m, true),
@@ -372,6 +380,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         }
         Ctl::IslandLyrics => edit("island", "lyrics", EditValue::Bool(!st.on)),
         Ctl::CalendarAlerts => edit("island", "calendar_alerts", EditValue::Bool(!st.on)),
+        Ctl::IslandOsd => edit("island", "osd", EditValue::Bool(!st.on)),
         Ctl::AudioVisualizer => edit("widgets", "audio_visualizer", EditValue::Bool(!st.on)),
         Ctl::Widget(k) => edit(format!("widgets.{k}"), "enabled", EditValue::Bool(!st.on)),
         Ctl::HideTaskbar => edit("dock", "hide_windows_taskbar", EditValue::Bool(!st.on)),
@@ -662,8 +671,8 @@ pub fn layout_settings(page: Page, width: f32, height: f32) -> SettingsLayout {
             tiles(&mut out, &mut y, &widget_toggles, 2);
             heading(&mut out, &mut y, "Island tabs");
             let tab_switches: Vec<_> = controls().iter().map(|(ctl, _)| *ctl)
-                .filter(|ctl| matches!(ctl, Ctl::IslandTab(_) | Ctl::IslandLyrics | Ctl::CalendarAlerts)).collect();
-            tiles(&mut out, &mut y, &tab_switches, 2);
+                .filter(|ctl| matches!(ctl, Ctl::IslandTab(_) | Ctl::IslandLyrics | Ctl::CalendarAlerts | Ctl::IslandOsd)).collect();
+            tiles(&mut out, &mut y, &tab_switches, 3);
             heading(&mut out, &mut y, "Zen Rail chips");
             tiles(
                 &mut out,
@@ -2320,7 +2329,7 @@ mod tests {
 
     #[test]
     fn all_settings_have_unique_ids_and_a_page() {
-        assert_eq!(controls().len(), 55);
+        assert_eq!(controls().len(), 60);
         for (ctl, label) in controls() {
             assert!(!label.is_empty());
             assert_eq!(ctl_from_id(ctl_id(*ctl)), Some(*ctl));

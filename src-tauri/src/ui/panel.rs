@@ -14,16 +14,21 @@ pub enum PanelId {
     Calendar,
     Clipboard,
     FileShelf,
+    QuickControls,
+    TaskManager,
+    ScreenTime,
+    Tools,
 }
 
 impl PanelId {
-    pub const ALL: &[Self] = &[Self::Music, Self::Search, Self::Widgets, Self::NotesTodo, Self::Calendar, Self::Clipboard, Self::FileShelf];
+    pub const ALL: &[Self] = &[Self::Music, Self::Search, Self::Widgets, Self::NotesTodo, Self::Calendar, Self::Clipboard, Self::FileShelf, Self::QuickControls, Self::TaskManager, Self::ScreenTime, Self::Tools];
 
     pub fn key(self) -> &'static str {
         match self {
             Self::Music => "music", Self::Search => "search", Self::Widgets => "widgets",
             Self::NotesTodo => "notes_todo", Self::Calendar => "calendar",
-            Self::Clipboard => "clipboard", Self::FileShelf => "file_shelf",
+            Self::Clipboard => "clipboard", Self::FileShelf => "file_shelf", Self::QuickControls => "quick_controls",
+            Self::TaskManager => "task_manager", Self::ScreenTime => "screen_time", Self::Tools => "tools",
         }
     }
 
@@ -33,7 +38,8 @@ impl PanelId {
             Self::Search => "Search",
             Self::Widgets => "Widgets",
             Self::NotesTodo => "Notes & Todo",
-            Self::Calendar => "Calendar", Self::Clipboard => "Clipboard", Self::FileShelf => "File Shelf",
+            Self::Calendar => "Calendar", Self::Clipboard => "Clipboard", Self::FileShelf => "File Shelf", Self::QuickControls => "Quick Controls",
+            Self::TaskManager => "Task Manager", Self::ScreenTime => "Screen Time", Self::Tools => "Tools",
         }
     }
 

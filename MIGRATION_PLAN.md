@@ -205,32 +205,32 @@ Goal: the Island's hover state becomes a tabbed panel that later milestones fill
 
 ## Milestone N15 (P3): system tabs, OSD popups, Space-to-Preview
 
-- [ ] **Quick Controls tab:** reuse `audio_devices.rs` for volume and devices. Add brightness
+- [x] **Quick Controls tab:** reuse `audio_devices.rs` for volume and devices. Add brightness
       (DDC/CI through `dxva2` for external monitors, WMI `WmiMonitorBrightness` for internal),
       Wi-Fi (`wlanapi`), Bluetooth and Airplane/radios (radio management), Night Light. Tiles that
       the PC lacks are greyed and sorted last. Night Light must use a safe documented gamma-ramp
       fallback or disable the tile if unsupported. Never write undocumented CloudStore binary
       blobs. Record which behavior is available in the handover report.
-- [ ] **Island OSD popups:** one Ink overlay in the Island for volume, brightness, mic mute, Caps
+- [x] **Island OSD popups:** one Ink overlay in the Island for volume, brightness, mic mute, Caps
       Lock and Bluetooth connect/disconnect; shows briefly, no polling when idle (event-driven:
       Core Audio callbacks, keyboard state on key events). Never shown over a fullscreen game
       unless the Island itself is allowed there.
-- [ ] **Task Manager tab:** lightweight process list sampled only while open, CPU/RAM per row,
+- [x] **Task Manager tab:** lightweight process list sampled only while open, CPU/RAM per row,
       end-task with a confirm, protected system processes excluded.
-- [ ] **Screen Time tab:** per-app foreground time, today and 7 days, persisted in
+- [x] **Screen Time tab:** per-app foreground time, today and 7 days, persisted in
       `screentime.json` (14-day cap), counted only while the tab is enabled, names and minutes
       only.
-- [ ] **Tools tab:** screenshot hotkey with region/window/screen capture saved to
+- [x] **Tools tab:** screenshot hotkey with region/window/screen capture saved to
       `%USERPROFILE%\.margin\screenshots\`; local file conversion limited to what Windows APIs do
       without Office (image formats via WIC, PDF out of scope until asked). No new third-party
       dependency without asking.
-- [ ] **Explorer Space-to-Preview:** a low-level hook or UI Automation on Explorer's selection only
+- [x] **Explorer Space-to-Preview:** a low-level hook or UI Automation on Explorer's selection only
       while enabled, `Space` opens a lightweight Win32/D2D preview popup (images, text, PDF/video
       shown as an icon plus metadata). Require focus on Explorer's file list (`DirectUIHWND` /
       `SysListView32`). Leave Space untouched in rename/search `Edit` controls and when file-list
       focus cannot be verified. Space or Esc closes the preview. Arrows move to the next file.
-- [ ] Spec: Quick Controls, OSD, Task Manager, Screen Time, Tools, Preview. Refresh `DESIGN.md`.
-- [ ] Milestone checkpoint and commit.
+- [x] Spec: Quick Controls, OSD, Task Manager, Screen Time, Tools, Preview. Refresh `DESIGN.md`.
+- [x] Milestone checkpoint and commit.
 
 ## Milestone N16 (P4): online wallpaper feeds
 
@@ -280,6 +280,6 @@ Goal: the Island's hover state becomes a tabbed panel that later milestones fill
 | N12 | Island Panel shell, motion polish, unified Dock and Topbar summon | [x] |
 | N13 | Music, Search, Widgets, Notes and Todo | [x] |
 | N14 | Calendar, Clipboard, File Shelf | [x] |
-| N15 | Quick Controls, OSD, Task Manager, Screen Time, Tools, Preview | [ ] |
+| N15 | Quick Controls, OSD, Task Manager, Screen Time, Tools, Preview | [x] |
 | N16 | Online wallpaper feeds | [ ] |
 | N17 | Dock extras, Power, watchdog | [ ] |

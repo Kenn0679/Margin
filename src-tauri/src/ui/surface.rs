@@ -196,6 +196,30 @@ impl Graphics {
         decode_wic_image(&self.wic, encoded)
     }
 
+    pub fn write_jpeg(&self, path: &Path, image: &ImageData) -> Result<()> {
+        use windows::Win32::Graphics::Imaging::{GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR, WICBitmapEncoderNoCache};
+        let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        let pixels: Vec<u8> = image.pbgra.chunks_exact(4)
+            .flat_map(|p| [p[0].saturating_add(255 - p[3]), p[1].saturating_add(255 - p[3]), p[2].saturating_add(255 - p[3])])
+            .collect();
+        unsafe {
+            let stream = self.wic.CreateStream()?;
+            stream.InitializeFromFilename(PCWSTR(wide.as_ptr()), GENERIC_WRITE.0)?;
+            let encoder = self.wic.CreateEncoder(&GUID_ContainerFormatJpeg, ptr::null())?;
+            encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+            let mut frame = None;
+            encoder.CreateNewFrame(&mut frame, ptr::null_mut())?;
+            let frame = frame.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+            frame.Initialize(None)?;
+            frame.SetSize(image.width, image.height)?;
+            let mut format = GUID_WICPixelFormat24bppBGR;
+            frame.SetPixelFormat(&mut format)?;
+            frame.WritePixels(image.height, image.width * 3, &pixels)?;
+            frame.Commit()?;
+            encoder.Commit()
+        }
+    }
+
     /// Encodes a premultiplied BGRA32 buffer as a standard straight-alpha PNG file via WIC.
     pub fn write_pbgra_png(
         &self,

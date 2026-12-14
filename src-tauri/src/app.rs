@@ -202,6 +202,7 @@ pub fn register_desktop_mouse(hwnd: HWND) {
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         windows::Win32::UI::WindowsAndMessaging::WM_INPUT => {
+            crate::island_osd::raw_keyboard(lparam);
             let mut point = windows::Win32::Foundation::POINT::default();
             if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point).is_ok() {
                 DESKTOP_CURSOR.with(|old| {
@@ -214,6 +215,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 
         windows::Win32::UI::WindowsAndMessaging::WM_WTSSESSION_CHANGE => {
             crate::wallpaper::session_changed(wparam.0);
+            match wparam.0 {
+                7 => crate::screen_time::session(true),
+                8 => crate::screen_time::session(false),
+                _ => {}
+            }
         }
         windows::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE => {
             let _ = AppHandle.run_on_main_thread(|| {
@@ -225,6 +231,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             PostQuitMessage(0);
             return LRESULT(0);
         }
+        WM_HOTKEY if crate::screen_capture::key(wparam.0 as i32, lparam.0) => return LRESULT(0),
+        WM_TIMER if wparam.0 == crate::task_manager::TIMER => { crate::task_manager::sample(); return LRESULT(0); }
+        WM_TIMER if wparam.0 == crate::screen_time::TIMER => { crate::screen_time::tick(); return LRESULT(0); }
+        WM_TIMER if wparam.0 == crate::explorer_preview::TIMER => { crate::explorer_preview::refresh(); return LRESULT(0); }
         WM_HOTKEY if crate::overlay::on_hotkey(wparam.0 as i32, lparam.0) => return LRESULT(0),
         windows::Win32::UI::WindowsAndMessaging::WM_CLIPBOARDUPDATE => {
             crate::clipboard::on_update();

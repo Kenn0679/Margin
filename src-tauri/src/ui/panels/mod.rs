@@ -3,12 +3,14 @@ mod notes_todo;
 mod calendar;
 mod clipboard;
 mod shelf;
+mod system;
 
 use super::{draw::Painter, fonts::{TextOptions, VertAlign}, panel::PanelId,
     tokens::{FontWeight, Theme, TypeStyle}, window::{CursorKind, HitMap, PointerEvent}, Rect};
 use windows::core::{PCWSTR, Result};
 
 pub fn close(tab: Option<PanelId>) {
+    if let Some(tab) = tab { system::close(tab); }
     if tab == Some(PanelId::Search) { search::stop(false); }
     if tab == Some(PanelId::NotesTodo) { notes_todo::close(); }
     if tab == Some(PanelId::Calendar) { calendar::close(); }
@@ -17,6 +19,7 @@ pub fn close(tab: Option<PanelId>) {
 }
 
 pub fn open(tab: PanelId) {
+    system::open(tab);
     match tab {
         PanelId::Music => crate::lyrics::refresh(&crate::media::current_native_snapshot().payload),
         PanelId::NotesTodo => notes_todo::open(),
@@ -36,6 +39,7 @@ pub fn paint(tab: PanelId, painter: &Painter<'_>, hits: &mut HitMap, theme: &The
         PanelId::Calendar => calendar::paint(painter, hits, theme),
         PanelId::Clipboard => clipboard::paint(painter, hits, theme),
         PanelId::FileShelf => shelf::paint(painter, hits, theme),
+        tab => system::paint(tab, painter, hits, theme),
     }
 }
 
@@ -58,6 +62,7 @@ pub fn pointer(tab: PanelId, event: PointerEvent) {
                 crate::island::redraw_tab();
             }
         }
+        tab => system::pointer(tab, event),
     }
 }
 
@@ -122,6 +127,6 @@ pub fn wheel(tab: PanelId, delta: i32) {
         PanelId::Search => search::wheel(delta),
         PanelId::Clipboard => clipboard::wheel(delta),
         PanelId::FileShelf => shelf::wheel(delta),
-        _ => {}
+        tab => system::wheel(tab, delta)
     }
 }

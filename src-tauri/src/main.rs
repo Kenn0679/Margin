@@ -17,6 +17,13 @@ mod dpapi;
 mod file_shelf;
 mod ics;
 mod reminders;
+mod explorer_preview;
+mod image_conversion;
+mod island_osd;
+mod quick_controls;
+mod screen_capture;
+mod screen_time;
+mod task_manager;
 mod todo;
 mod dock;
 mod edit_mode;
@@ -99,6 +106,10 @@ fn main() {
     dock::init(&initial_cfg.dock);
     clipboard::configure();
     reminders::configure();
+    screen_time::configure();
+    screen_capture::configure();
+    explorer_preview::configure();
+    island_osd::configure();
     overlay::apply_config(&initial_cfg);
     ui::visualizer::apply_config(&initial_cfg);
     wallpaper::init(dispatcher, &initial_cfg);
@@ -122,6 +133,9 @@ fn on_exit() {
     dock::restore_windows_taskbar();
     logger::info("App exiting; removing AppBars");
     overlay::dismiss();
+    explorer_preview::stop();
+    screen_time::shutdown();
+    screen_capture::cancel();
     overlay::suspend_hotkey(true);
     // Cards go back to the bottom band before anything else is torn down.
     edit_mode::set(false);
