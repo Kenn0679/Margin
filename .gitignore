@@ -17,3 +17,6 @@ src-tauri/gen/
 Thumbs.db
 .vscode/
 .idea/
+
+# Personal command notes
+commands.txt
