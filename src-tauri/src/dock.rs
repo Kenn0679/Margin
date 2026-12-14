@@ -1122,11 +1122,25 @@ pub fn merge_pin_specs(current: &[String], found: &[String], max: usize) -> Vec<
 /// order, so they come sorted by shortcut name). Explorer and store-app shortcuts are skipped:
 /// the Dock pins by executable.
 fn taskbar_pin_specs(launcher_names: &[String]) -> Vec<String> {
-    let Some(appdata) = std::env::var_os("APPDATA") else {
-        return Vec::new();
-    };
-    let dir = Path::new(&appdata).join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
-    let Ok(read) = std::fs::read_dir(dir) else {
+    let mut out = Vec::new();
+    for link in taskbar_pin_links() {
+        if let Some(Some(spec)) = link_spec(&link, launcher_names) {
+            if !out.contains(&spec) {
+                out.push(spec);
+            }
+        }
+    }
+    out
+}
+
+fn taskbar_pin_dir() -> Option<PathBuf> {
+    let appdata = std::env::var_os("APPDATA")?;
+    Some(Path::new(&appdata).join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"))
+}
+
+/// The taskbar's pinned shortcuts, sorted by name.
+fn taskbar_pin_links() -> Vec<PathBuf> {
+    let Some(read) = taskbar_pin_dir().and_then(|d| std::fs::read_dir(d).ok()) else {
         return Vec::new();
     };
     let mut links: Vec<PathBuf> = read
@@ -1134,18 +1148,101 @@ fn taskbar_pin_specs(launcher_names: &[String]) -> Vec<String> {
         .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")))
         .collect();
     links.sort();
-    let mut out = Vec::new();
-    for link in links {
-        let stem = link.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let Some(id) = launcher::shortcut_identity(&link) else { continue };
-        let exe = id.executable.filter(|e| local_executable(Path::new(e)));
-        if let Some(spec) = classify_pin(&stem, exe.as_deref(), launcher_names) {
-            if !out.contains(&spec) {
-                out.push(spec);
+    links
+}
+
+/// What one taskbar shortcut pins ([`classify_pin`]); `None` while it cannot be read yet.
+fn link_spec(link: &Path, launcher_names: &[String]) -> Option<Option<String>> {
+    let stem = link.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let id = launcher::shortcut_identity(link)?;
+    let exe = id.executable.filter(|e| local_executable(Path::new(e)));
+    Some(classify_pin(&stem, exe.as_deref(), launcher_names))
+}
+
+// Adapted from PixelPerch (MIT, (c) Rover1218)
+/// Taskbar shortcuts seen this session. It only grows, so a pin the user removed from the Dock
+/// comes back only if it is pinned to the Windows taskbar anew in a later session.
+/// shortcut: kept in memory, so pins made while Margin is not running are not picked up; a saved
+/// list would need a new config key or data file.
+static SEEN_PINS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// The shortcut names in `now` that `seen` has not had, in order.
+pub fn unseen_pins(seen: &HashSet<String>, now: &[String]) -> Vec<String> {
+    now.iter().filter(|n| !seen.contains(&n.to_lowercase())).cloned().collect()
+}
+
+fn link_name(link: &Path) -> String {
+    link.file_name().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+/// Takes the session's first look at the taskbar pins and starts watching the folder (once per
+/// process; a change notification, no polling).
+fn watch_taskbar_pins() {
+    {
+        let mut seen = SEEN_PINS.lock().unwrap_or_else(|p| p.into_inner());
+        if seen.is_some() {
+            return;
+        }
+        *seen = Some(taskbar_pin_links().iter().map(|l| link_name(l)).collect());
+    }
+    let Some(dir) = taskbar_pin_dir() else { return };
+    let spawned = std::thread::Builder::new().name("dock-pins".into()).spawn(move || {
+        use windows::Win32::Storage::FileSystem::{
+            FindFirstChangeNotificationW, FindNextChangeNotification, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+        };
+        use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        let Ok(h) = (unsafe { FindFirstChangeNotificationW(PCWSTR(wide.as_ptr()), false, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE) }) else {
+            logger::info("dock: the taskbar pin folder cannot be watched; new taskbar pins are not added");
+            return;
+        };
+        loop {
+            if unsafe { WaitForSingleObject(h, INFINITE) }.0 != 0 {
+                return;
+            }
+            post(sync_taskbar_pins);
+            if unsafe { FindNextChangeNotification(h) }.is_err() {
+                return;
             }
         }
+    });
+    if let Err(e) = spawned {
+        logger::warn(format!("dock: pin watcher failed: {e}"));
     }
-    out
+}
+
+/// The taskbar pin folder changed: pins that are new this session join the Dock's pins.
+fn sync_taskbar_pins() {
+    if !running() {
+        return;
+    }
+    let names = launcher_app_names().unwrap_or_default();
+    let links = taskbar_pin_links();
+    let found: Vec<String> = {
+        let mut guard = SEEN_PINS.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(seen) = guard.as_mut() else { return };
+        let now: Vec<String> = links.iter().map(|l| link_name(l)).collect();
+        let fresh = unseen_pins(seen, &now);
+        let mut found = Vec::new();
+        for link in links.iter().filter(|l| fresh.contains(&link_name(l))) {
+            // A shortcut still being written is left unseen for the next notification.
+            if let Some(spec) = link_spec(link, &names) {
+                seen.insert(link_name(link));
+                found.extend(spec);
+            }
+        }
+        found
+    };
+    // Without a `[dock] pinned` key the first-run import takes every taskbar pin anyway.
+    let Some(current) = config::current_payload().config.dock.pinned else { return };
+    let merged = merge_pin_specs(&current, &found, MAX_DOCK_PINNED);
+    if merged.len() > current.len() {
+        let array: toml_edit::Array = merged.iter().map(String::as_str).collect();
+        match config::update_config_key("dock", "pinned", array) {
+            Ok(_) => logger::info(format!("dock: added {} new taskbar pin(s)", merged.len() - current.len())),
+            Err(e) => logger::warn(format!("dock: could not save new taskbar pins: {e}")),
+        }
+    }
 }
 
 /// What to pin for one taskbar shortcut. A Chromium web app (Brave, Chrome, Edge) points at the
@@ -2232,6 +2329,7 @@ fn enable(cfg: DockConfig) {
     start_worker();
     request_refresh();
     auto_import_pins(&config::current_payload().config.dock);
+    watch_taskbar_pins();
     set_taskbar_suppressed(hide_taskbar);
     replace();
     logger::info("dock: enabled");
@@ -4790,6 +4888,20 @@ mod tests {
         // The next refresh keeps the dragged order; a closed app drops out, a new one appends.
         let fresh = vec![run("b"), run("d"), run("c")];
         assert_eq!(keys(&stable_running(&list, fresh)), ["c", "b", "d"]);
+    }
+
+    #[test]
+    fn only_taskbar_pins_new_this_session_are_added() {
+        let seen: HashSet<String> = ["firefox.lnk", "code.lnk"].iter().map(|s| s.to_string()).collect();
+        let now = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(unseen_pins(&seen, &now(&["code.lnk", "firefox.lnk"])).is_empty(), "nothing new");
+        assert_eq!(unseen_pins(&seen, &now(&["code.lnk", "spotify.lnk"])), ["spotify.lnk"], "a removed pin is not news");
+        // A pin the user took off the Dock is still in `seen`, so it is never added again;
+        // a new one is merged once, after the existing pins.
+        let current = vec!["C:\\Apps\\code.exe".to_string()];
+        let merged = merge_pin_specs(&current, &["C:\\Apps\\spotify.exe".to_string()], MAX_DOCK_PINNED);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merge_pin_specs(&merged, &["c:\\apps\\SPOTIFY.exe".to_string()], MAX_DOCK_PINNED), merged);
     }
 }
 
