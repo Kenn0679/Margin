@@ -182,26 +182,26 @@ Goal: the Island's hover state becomes a tabbed panel that later milestones fill
 
 ## Milestone N14 (P2): Calendar, Clipboard History, File Shelf
 
-- [ ] **Calendar and reminders:** month grid; natural-language reminder parser (`"call mum 6pm"`,
+- [x] **Calendar and reminders:** month grid; natural-language reminder parser (`"call mum 6pm"`,
       `"tea in 5 min"`, `"dentist tomorrow 9:30"`) with a live "understood as ..." line; reminders
       in `reminders.json` kept a week past due; Island toast when due; missed reminders (PC off or
       fullscreen) shown on next start/exit; a single wait timer that exists only while reminders
       exist. Input in native `EDIT`.
-- [ ] **ICS feeds:** read-only Google, Outlook and Todoist links; link validated on paste with an
+- [x] **ICS feeds:** read-only Google, Outlook and Todoist links; link validated on paste with an
       event count; stored DPAPI-encrypted in `calendars.json`; refresh every 30 minutes only while
       the tab is enabled; 10-minute-before alerts (switchable). Parser handles RRULE basics,
       all-day events, time zones; tested with fixtures. Network is HTTPS only, size-capped.
-- [ ] **Clipboard history:** up to 200 items (pictures capped at 200 MB total), pin, search (native
+- [x] **Clipboard history:** up to 200 items (pictures capped at 200 MB total), pin, search (native
       `EDIT`), paste, drag-out. Capture runs only while the tab is enabled, uses
       `AddClipboardFormatListener`. Password-manager formats
       (`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory`=0,
       `CanUploadToCloudClipboard`=0) are excluded by default; anything stored as text is
       DPAPI-encrypted. A delete-all action.
-- [ ] **File shelf:** OLE drop target on the Island panel and drag-out (`DoDragDrop`); Copy/Move
+- [x] **File shelf:** OLE drop target on the Island panel and drag-out (`DoDragDrop`); Copy/Move
       toggle; entries stored as paths in `%USERPROFILE%\.margin\shelf.json`, missing files shown
       as unavailable, never deleted by us; files are not copied on drop.
-- [ ] Spec: Calendar, Clipboard, Shelf layouts, files, ICS endpoint. Refresh `DESIGN.md`.
-- [ ] Milestone checkpoint and commit.
+- [x] Spec: Calendar, Clipboard, Shelf layouts, files, ICS endpoint. Refresh `DESIGN.md`.
+- [x] Milestone checkpoint and commit.
 
 ## Milestone N15 (P3): system tabs, OSD popups, Space-to-Preview
 
@@ -279,7 +279,7 @@ Goal: the Island's hover state becomes a tabbed panel that later milestones fill
 |---|---|---|
 | N12 | Island Panel shell, motion polish, unified Dock and Topbar summon | [x] |
 | N13 | Music, Search, Widgets, Notes and Todo | [x] |
-| N14 | Calendar, Clipboard, File Shelf | [ ] |
+| N14 | Calendar, Clipboard, File Shelf | [x] |
 | N15 | Quick Controls, OSD, Task Manager, Screen Time, Tools, Preview | [ ] |
 | N16 | Online wallpaper feeds | [ ] |
 | N17 | Dock extras, Power, watchdog | [ ] |

@@ -290,12 +290,13 @@ pub struct OverlayConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct IslandConfig {
     pub lyrics: bool,
+    pub calendar_alerts: bool,
     pub tabs: Vec<crate::ui::panel::PanelId>,
 }
 
 impl Default for IslandConfig {
     fn default() -> Self {
-        Self { lyrics: false, tabs: vec![crate::ui::panel::PanelId::Music, crate::ui::panel::PanelId::Widgets, crate::ui::panel::PanelId::NotesTodo] }
+        Self { lyrics: false, calendar_alerts: true, tabs: vec![crate::ui::panel::PanelId::Music, crate::ui::panel::PanelId::Widgets, crate::ui::panel::PanelId::NotesTodo, crate::ui::panel::PanelId::Calendar, crate::ui::panel::PanelId::FileShelf] }
     }
 }
 
@@ -1838,6 +1839,8 @@ fn reload_from_disk(dir: &Path, started_at: Instant, allow_suppress: bool) {
         tray::sync_with_config(&payload_for_main.config);
         crate::bar::apply_config_to_all_bars(&payload_for_main);
         crate::island::apply_config(&payload_for_main);
+        crate::clipboard::configure();
+        crate::reminders::configure();
         crate::ui::widgets::apply_config(&payload_for_main);
         crate::edit_mode::apply_config(&payload_for_main.config.widgets);
         crate::rail::apply_config(&payload_for_main.config.widgets);

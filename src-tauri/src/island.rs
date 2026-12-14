@@ -2179,10 +2179,14 @@ impl WindowHandler for IslandWindowHandler {
         let raw_size_prog = ctx.animations.progress(SIZE_ANIM_ID, now_inst);
         st.size_ease.finish_if_done(anim_enabled, raw_size_prog);
 
-        let view = st.current_view(now_ms);
+        let toast = TOAST.with(|toast| toast.borrow().clone());
+        let mut view = st.current_view(now_ms);
+        if toast.is_some() && tab_active().is_none() { view.kind = IslandViewKind::Date; }
         let target_geom = PillGeometry::for_view(view.kind, st.config.bar.height as f64);
         let eased_size_prog = ctx.animations.progress(SIZE_ANIM_ID, now_inst);
-        let pill_geom = if view.kind == IslandViewKind::Hidden {
+        let pill_geom = if toast.is_some() && tab_active().is_none() {
+            PillGeometry { width: 320.0, ..target_geom }
+        } else if view.kind == IslandViewKind::Hidden {
             target_geom
         } else {
             st.size_ease.current(anim_enabled, eased_size_prog)
@@ -2206,7 +2210,7 @@ impl WindowHandler for IslandWindowHandler {
             pill_geom,
             is_animating_size: st.size_ease.is_transitioning(),
             hover_backing_open: st.controller.hover_open_locked,
-            short_date: &st.short_date,
+            short_date: toast.as_deref().unwrap_or(&st.short_date),
             media: &st.controller.display_media,
             cover_art: st.controller.display_cover_art.as_deref(),
             display_position_ms: display_pos,
@@ -2552,7 +2556,7 @@ fn sync_island_state_on_main_thread() {
         } else {
             st.music_panel.close();
         }
-        let content_visible = tab_active().is_some() || view.kind != IslandViewKind::Hidden;
+        let content_visible = tab_active().is_some() || TOAST.with(|toast| toast.borrow().is_some()) || view.kind != IslandViewKind::Hidden;
         let want_visible = should_island_be_visible(st.suspended && !summoned, fullscreen, content_visible);
         let was_visible = st.visible;
         st.visible = want_visible;
@@ -2846,6 +2850,21 @@ pub fn reposition_if_moved() {
     reposition_inner(false);
 }
 
+pub(crate) const TOAST_TIMER: usize = 0x4e16;
+thread_local! { static TOAST: RefCell<Option<String>> = const { RefCell::new(None) }; }
+
+pub(crate) fn announce(message: String) {
+    TOAST.with(|toast| *toast.borrow_mut() = Some(message));
+    unsafe { SetTimer(crate::app::dispatcher_window(), TOAST_TIMER, 4500, None); }
+    sync_island_state_on_main_thread();
+}
+
+pub(crate) fn clear_toast() {
+    let _ = unsafe { KillTimer(crate::app::dispatcher_window(), TOAST_TIMER) };
+    TOAST.with(|toast| toast.borrow_mut().take());
+    sync_island_state_on_main_thread();
+}
+
 pub(crate) const TAB_HEADER: f32 = 34.0;
 const TAB_ID: u32 = 1000;
 const TAB_NEXT: u32 = 1099;
@@ -2898,7 +2917,7 @@ pub(crate) fn show_tab(id: crate::ui::panel::PanelId, mon: &monitor::MonitorInfo
     }));
     reposition_inner(true);
     if let Some(rect) = get_window_rect(HWND(hwnd() as *mut c_void)) {
-        let dismiss = if id == PanelId::Search {
+        let dismiss = if matches!(id, PanelId::Search | PanelId::NotesTodo | PanelId::Calendar | PanelId::Clipboard) {
             crate::rail::DismissHooks::pointer_only(rect, close_tab)
         } else {
             crate::rail::DismissHooks::new(rect, rect, close_tab)
@@ -3038,7 +3057,7 @@ fn reposition_inner(force: bool) {
         let was_vis = st.visible;
         st.controller = advance_island_timers(st.controller.clone(), now_ms);
         let view = st.current_view(now_ms);
-        let content_visible = tab_active().is_some() || view.kind != IslandViewKind::Hidden;
+        let content_visible = tab_active().is_some() || TOAST.with(|toast| toast.borrow().is_some()) || view.kind != IslandViewKind::Hidden;
         let want = should_island_be_visible(st.suspended && !summoned, fullscreen, content_visible);
         st.visible = want;
         (st.window_rect, st.dpi, was_vis, want)
@@ -3185,6 +3204,9 @@ pub fn set_suspended(suspend: bool) {
         st.suspended = suspend;
         true
     });
+    if !suspend {
+        let _ = AppHandle.run_on_main_thread(crate::reminders::poll);
+    }
     if changed {
         sync_island_state_on_main_thread();
     }

@@ -11,15 +11,19 @@ pub enum PanelId {
     Search,
     Widgets,
     NotesTodo,
+    Calendar,
+    Clipboard,
+    FileShelf,
 }
 
 impl PanelId {
-    pub const ALL: &[Self] = &[Self::Music, Self::Search, Self::Widgets, Self::NotesTodo];
+    pub const ALL: &[Self] = &[Self::Music, Self::Search, Self::Widgets, Self::NotesTodo, Self::Calendar, Self::Clipboard, Self::FileShelf];
 
     pub fn key(self) -> &'static str {
         match self {
             Self::Music => "music", Self::Search => "search", Self::Widgets => "widgets",
-            Self::NotesTodo => "notes_todo",
+            Self::NotesTodo => "notes_todo", Self::Calendar => "calendar",
+            Self::Clipboard => "clipboard", Self::FileShelf => "file_shelf",
         }
     }
 
@@ -29,6 +33,7 @@ impl PanelId {
             Self::Search => "Search",
             Self::Widgets => "Widgets",
             Self::NotesTodo => "Notes & Todo",
+            Self::Calendar => "Calendar", Self::Clipboard => "Clipboard", Self::FileShelf => "File Shelf",
         }
     }
 

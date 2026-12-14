@@ -1,0 +1,232 @@
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::path::PathBuf;
+
+use crate::ics::Event;
+
+pub const TIMER: usize = 0x4e14;
+const MAX_FEED: usize = 2 * 1024 * 1024;
+const REFRESH: u64 = 1800;
+
+#[derive(Deserialize, Serialize, Clone, Default)]
+struct Feed {
+    url: String,
+    fetched: u64,
+    events: Vec<Event>,
+}
+
+#[derive(Default)]
+struct State {
+    generation: u64,
+    feeds: Vec<Feed>,
+    candidate: Option<Feed>,
+    busy: bool,
+    message: String,
+}
+thread_local! { static STATE: RefCell<State> = RefCell::new(State::default()); }
+
+fn path() -> PathBuf { crate::config::config_dir().join("calendars.json") }
+pub fn events() -> Vec<Event> {
+    STATE.with(|s| s.borrow().feeds.iter().flat_map(|feed| feed.events.iter().cloned()).collect())
+}
+pub fn status() -> (String, bool) {
+    STATE.with(|s| {
+        let s = s.borrow();
+        (s.message.clone(), s.candidate.is_some())
+    })
+}
+
+pub fn open() {
+    let loaded = crate::dpapi::load(&path(), 16 * 1024 * 1024);
+    STATE.with(|slot| {
+        let mut state = slot.borrow_mut();
+        state.generation = state.generation.wrapping_add(1);
+        state.busy = false;
+        state.candidate = None;
+        match loaded {
+            Ok(feeds) => state.feeds = feeds,
+            Err(message) => state.message = message,
+        }
+    });
+    poll();
+}
+
+pub fn close() {
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::KillTimer(crate::app::dispatcher_window(), TIMER) };
+    STATE.with(|slot| {
+        let mut state = slot.borrow_mut();
+        state.generation = state.generation.wrapping_add(1);
+        state.candidate = None;
+        state.busy = false;
+        state.feeds.clear();
+        state.message.clear();
+    });
+}
+
+fn endpoint(url: &str) -> Option<(&str, &str)> {
+    let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
+    if host.is_empty() || !host.contains('.') || url.contains(['#', '\\']) || url.len() > 4096
+        || !host.bytes().all(|c| c.is_ascii_alphanumeric() || b".-".contains(&c))
+        || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    Some((host, path))
+}
+
+fn fetch(url: String) -> Result<Feed, String> {
+    let (host, path) = endpoint(&url).ok_or("Paste a complete HTTPS calendar URL")?;
+    let bytes = crate::weather::https_get(host, &format!("/{path}"), MAX_FEED, true)
+        .map_err(|_| "Calendar could not be downloaded")?;
+    let raw = std::str::from_utf8(&bytes).map_err(|_| "Calendar is not valid UTF-8")?;
+    let now = crate::date_input::local_seconds();
+    let events = crate::ics::parse(raw, now.saturating_sub(31 * 86_400), now + 90 * 86_400)?;
+    Ok(Feed { url, fetched: now, events })
+}
+
+pub fn validate(url: String) { request(url.trim().to_owned(), true); }
+
+fn request(url: String, validation: bool) {
+    if endpoint(&url).is_none() {
+        STATE.with(|s| s.borrow_mut().message = "Paste a complete HTTPS calendar URL".into());
+        crate::island::redraw_tab();
+        return;
+    }
+    let generation = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.busy { return None; }
+        s.busy = true;
+        s.message = "Checking calendar…".into();
+        Some(s.generation)
+    });
+    let Some(generation) = generation else { return };
+    let started = std::thread::Builder::new().name("margin-calendar".into()).spawn(move || {
+        let result = fetch(url);
+        let _ = crate::app::AppHandle.run_on_main_thread(move || {
+            STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                if s.generation != generation {
+                    return;
+                }
+                s.busy = false;
+                match result {
+                    Ok(feed) if validation => {
+                        s.message = format!("{} events in range", feed.events.len());
+                        s.candidate = Some(feed);
+                    }
+                    Ok(feed) => {
+                        s.message = if replace_feed(&mut s.feeds, feed).is_ok() {
+                            "Calendar refreshed".into()
+                        } else {
+                            "Could not save calendar".into()
+                        };
+                    }
+                    Err(message) => s.message = message,
+                }
+            });
+            crate::reminders::refresh_feed_alerts();
+            crate::island::redraw_tab();
+        });
+    });
+    if started.is_err() {
+        STATE.with(|s| { let mut s = s.borrow_mut(); s.busy = false; s.message = "Calendar is unavailable".into(); });
+    }
+}
+
+fn replace_feed(feeds: &mut Vec<Feed>, entry: Feed) -> Result<(), String> {
+    let mut next = feeds.clone();
+    if let Some(old) = next.iter_mut().find(|feed| feed.url == entry.url) {
+        *old = entry;
+    } else if next.len() < 8 {
+        next.push(entry);
+    } else {
+        return Err("Calendar limit reached".into());
+    }
+    crate::dpapi::save(&path(), &next)?;
+    *feeds = next;
+    Ok(())
+}
+
+pub fn save_candidate() {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        if let Some(feed) = s.candidate.take() {
+            s.message = match replace_feed(&mut s.feeds, feed) {
+                Ok(()) => "Calendar saved".into(),
+                Err(error) => error,
+            };
+        }
+    });
+    crate::reminders::refresh_feed_alerts();
+}
+
+pub fn poll() {
+    if crate::island::tab_active() != Some(crate::ui::panel::PanelId::Calendar) { return; }
+    let now = crate::date_input::local_seconds();
+    let refresh = STATE.with(|s| s.borrow().feeds.iter()
+        .min_by_key(|feed| feed.fetched).filter(|f| now.saturating_sub(f.fetched) >= REFRESH)
+        .map(|f| f.url.clone()));
+    if let Some(url) = refresh {
+        request(url, false);
+    }
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::SetTimer(crate::app::dispatcher_window(), TIMER, (REFRESH * 1000) as u32, None);
+    }
+}
+
+pub fn cached_events() -> Vec<Event> {
+    crate::dpapi::load::<Vec<Feed>>(&path(), 16 * 1024 * 1024).unwrap_or_default()
+        .into_iter().flat_map(|feed| feed.events).collect()
+}
+
+pub fn convert_timezone(seconds: u64, zone: &str) -> Option<u64> {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+    use windows::Win32::System::Time::{DYNAMIC_TIME_ZONE_INFORMATION, EnumDynamicTimeZoneInformation,
+        FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTimeEx, TzSpecificLocalTimeToSystemTimeEx};
+    let windows_zone = match zone {
+        "UTC" | "Etc/UTC" => "UTC",
+        "America/New_York" => "Eastern Standard Time",
+        "America/Chicago" => "Central Standard Time",
+        "America/Denver" => "Mountain Standard Time",
+        "America/Los_Angeles" => "Pacific Standard Time",
+        "Europe/London" => "GMT Standard Time",
+        "Europe/Berlin" => "W. Europe Standard Time",
+        "Europe/Paris" => "Romance Standard Time",
+        "Asia/Bangkok" | "Asia/Ho_Chi_Minh" => "SE Asia Standard Time",
+        "Asia/Tokyo" => "Tokyo Standard Time",
+        "Asia/Shanghai" => "China Standard Time",
+        other => other,
+    };
+    let mut info = DYNAMIC_TIME_ZONE_INFORMATION::default();
+    for index in 0..1024 {
+        let result = unsafe { EnumDynamicTimeZoneInformation(index, &mut info) };
+        if result == ERROR_NO_MORE_ITEMS.0 || result != ERROR_SUCCESS.0 { break; }
+        let length = info.TimeZoneKeyName.iter().position(|c| *c == 0).unwrap_or(info.TimeZoneKeyName.len());
+        if String::from_utf16_lossy(&info.TimeZoneKeyName[..length]) != windows_zone { continue; }
+        let ticks = seconds.checked_mul(10_000_000)?;
+        let file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+        let mut source = SYSTEMTIME::default();
+        let mut utc = SYSTEMTIME::default();
+        let mut local = SYSTEMTIME::default();
+        let mut output = FILETIME::default();
+        unsafe {
+            FileTimeToSystemTime(&file, &mut source).ok()?;
+            TzSpecificLocalTimeToSystemTimeEx(Some(&info), &source, &mut utc).ok()?;
+            SystemTimeToTzSpecificLocalTimeEx(None, &utc, &mut local).ok()?;
+            SystemTimeToFileTime(&local, &mut output).ok()?;
+        }
+        return Some(((u64::from(output.dwHighDateTime) << 32) | u64::from(output.dwLowDateTime)) / 10_000_000);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn validates_secret_feed_destinations_without_logging_them() {
+        assert_eq!(endpoint("https://calendar.example/feed?token=private"), Some(("calendar.example", "feed?token=private")));
+        assert!(endpoint("http://calendar.example/feed").is_none());
+        assert!(endpoint("https://calendar.example@other.example/feed").is_none());
+        assert!(endpoint("https://calendar.example/feed#part").is_none());
+    }
+}

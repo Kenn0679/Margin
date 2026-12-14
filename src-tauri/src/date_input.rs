@@ -4,11 +4,22 @@ use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToFileTime};
 
 const DAY: u64 = 864_000_000_000;
 
-pub fn today() -> u64 {
+pub fn local_seconds() -> u64 {
     let now = unsafe { GetLocalTime() };
     let mut file = FILETIME::default();
     let _ = unsafe { SystemTimeToFileTime(&now, &mut file) };
-    ((u64::from(file.dwHighDateTime) << 32) | u64::from(file.dwLowDateTime)) / DAY
+    ((u64::from(file.dwHighDateTime) << 32) | u64::from(file.dwLowDateTime)) / 10_000_000
+}
+
+pub fn today() -> u64 {
+    local_seconds() / 86_400
+}
+
+pub fn from_parts(year: u16, month: u16, day: u16, hour: u16, minute: u16) -> Option<u64> {
+    let date = SYSTEMTIME { wYear: year, wMonth: month, wDay: day, wHour: hour, wMinute: minute, ..SYSTEMTIME::default() };
+    let mut file = FILETIME::default();
+    unsafe { SystemTimeToFileTime(&date, &mut file) }.ok()?;
+    Some(((u64::from(file.dwHighDateTime) << 32) | u64::from(file.dwLowDateTime)) / 10_000_000)
 }
 
 pub fn label(day: u64) -> String {

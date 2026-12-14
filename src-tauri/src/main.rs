@@ -10,7 +10,13 @@ mod bar;
 mod batteries;
 mod config;
 mod calculator;
+mod calendar;
+mod clipboard;
 mod date_input;
+mod dpapi;
+mod file_shelf;
+mod ics;
+mod reminders;
 mod todo;
 mod dock;
 mod edit_mode;
@@ -66,6 +72,7 @@ fn main() {
     };
     let app = AppHandle;
     app::register_desktop_mouse(dispatcher);
+    file_shelf::init();
 
     active_window::init(app);
     audio_devices::init();
@@ -90,6 +97,8 @@ fn main() {
     settings::init(app);
     launcher::init(app, &initial_cfg.launcher);
     dock::init(&initial_cfg.dock);
+    clipboard::configure();
+    reminders::configure();
     overlay::apply_config(&initial_cfg);
     ui::visualizer::apply_config(&initial_cfg);
     wallpaper::init(dispatcher, &initial_cfg);
@@ -130,6 +139,7 @@ fn on_exit() {
     media::shutdown();
     appbar::unregister_all();
     island::destroy();
+    file_shelf::shutdown();
     rail::close();
     settings::close();
     ui::panels::search::destroy();

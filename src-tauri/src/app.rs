@@ -226,6 +226,22 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return LRESULT(0);
         }
         WM_HOTKEY if crate::overlay::on_hotkey(wparam.0 as i32, lparam.0) => return LRESULT(0),
+        windows::Win32::UI::WindowsAndMessaging::WM_CLIPBOARDUPDATE => {
+            crate::clipboard::on_update();
+            return LRESULT(0);
+        }
+        WM_TIMER if wparam.0 == crate::reminders::TIMER => {
+            crate::reminders::poll();
+            return LRESULT(0);
+        }
+        WM_TIMER if wparam.0 == crate::calendar::TIMER => {
+            crate::calendar::poll();
+            return LRESULT(0);
+        }
+        WM_TIMER if wparam.0 == crate::island::TOAST_TIMER => {
+            crate::island::clear_toast();
+            return LRESULT(0);
+        }
         WM_TIMER if wparam.0 == crate::overlay::TIMER => {
             crate::overlay::poll();
             return LRESULT(0);

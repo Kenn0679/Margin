@@ -1,5 +1,8 @@
 pub mod search;
 mod notes_todo;
+mod calendar;
+mod clipboard;
+mod shelf;
 
 use super::{draw::Painter, fonts::{TextOptions, VertAlign}, panel::PanelId,
     tokens::{FontWeight, Theme, TypeStyle}, window::{CursorKind, HitMap, PointerEvent}, Rect};
@@ -8,12 +11,18 @@ use windows::core::{PCWSTR, Result};
 pub fn close(tab: Option<PanelId>) {
     if tab == Some(PanelId::Search) { search::stop(false); }
     if tab == Some(PanelId::NotesTodo) { notes_todo::close(); }
+    if tab == Some(PanelId::Calendar) { calendar::close(); }
+    if tab == Some(PanelId::Clipboard) { clipboard::close(); }
+    if tab == Some(PanelId::FileShelf) { crate::file_shelf::close(); }
 }
 
 pub fn open(tab: PanelId) {
     match tab {
         PanelId::Music => crate::lyrics::refresh(&crate::media::current_native_snapshot().payload),
         PanelId::NotesTodo => notes_todo::open(),
+        PanelId::Calendar => calendar::open(),
+        PanelId::Clipboard => clipboard::open(),
+        PanelId::FileShelf => shelf::open(),
         _ => {}
     }
 }
@@ -24,6 +33,9 @@ pub fn paint(tab: PanelId, painter: &Painter<'_>, hits: &mut HitMap, theme: &The
         PanelId::NotesTodo => notes_todo::paint(painter, hits, theme),
         PanelId::Widgets => paint_widgets(painter, hits, theme),
         PanelId::Music => paint_music_controls(painter, hits, theme),
+        PanelId::Calendar => calendar::paint(painter, hits, theme),
+        PanelId::Clipboard => clipboard::paint(painter, hits, theme),
+        PanelId::FileShelf => shelf::paint(painter, hits, theme),
     }
 }
 
@@ -31,6 +43,9 @@ pub fn pointer(tab: PanelId, event: PointerEvent) {
     match tab {
         PanelId::Search => search::pointer(event),
         PanelId::NotesTodo => notes_todo::pointer(event),
+        PanelId::Calendar => calendar::pointer(event),
+        PanelId::Clipboard => clipboard::pointer(event),
+        PanelId::FileShelf => shelf::pointer(event),
         PanelId::Widgets => {
             if let PointerEvent::Click { id: 505, .. } = event {
                 crate::pomodoro::handle_action(crate::pomodoro::PomodoroAction::Start);
@@ -103,5 +118,10 @@ fn paint_music_controls(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme) -> Re
 }
 
 pub fn wheel(tab: PanelId, delta: i32) {
-    if tab == PanelId::Search { search::wheel(delta); }
+    match tab {
+        PanelId::Search => search::wheel(delta),
+        PanelId::Clipboard => clipboard::wheel(delta),
+        PanelId::FileShelf => shelf::wheel(delta),
+        _ => {}
+    }
 }
