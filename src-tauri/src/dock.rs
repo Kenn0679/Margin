@@ -70,6 +70,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::app::AppHandle;
 use crate::config::{self, BarEdge, ConfigPayload, DockConfig, DockMonitor, DockVisibility, MAX_DOCK_PINNED};
+use crate::dock_preview;
 use crate::launcher::{self, Entry, History, Target};
 use crate::logger;
 use crate::monitor;
@@ -1574,7 +1575,10 @@ impl WindowHandler for DockHandler {
                 };
                 if changed {
                     ctx.request_redraw();
-                    post(move || show_tooltip(idx));
+                    post(move || {
+                        show_tooltip(idx);
+                        preview_hover(idx);
+                    });
                 }
             }
             PointerEvent::HoverLeave { .. } => {
@@ -1691,6 +1695,9 @@ static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static RESERVED: Mutex<Option<String>> = Mutex::new(None);
 const HOST_CLASS: PCWSTR = w!("MarginDockHost");
 const POLL_TIMER: usize = 1;
+const PREVIEW_TIMER: usize = 2;
+/// How long the pointer rests on an app before its preview opens.
+const PREVIEW_REST_MS: u32 = 300;
 static REGISTER_HOST: Once = Once::new();
 
 /// Logical height kept free at the bottom of `monitor_name`'s work area for the dock.
@@ -1787,6 +1794,7 @@ fn enable(cfg: DockConfig) {
 }
 
 fn disable() {
+    dock_preview::dismiss();
     // Before the hooks go away with the dock.
     set_taskbar_suppressed(false);
     ENABLED.store(false, Ordering::SeqCst);
@@ -2187,6 +2195,9 @@ fn evaluate() {
 
 /// Starts the 160ms slide towards `shown` (instant with Windows animations off).
 fn set_shown(shown: bool) {
+    if !shown {
+        dock_preview::dismiss();
+    }
     let hide_tip = DOCK.with(|d| {
         let mut guard = d.borrow_mut();
         let dock = guard.as_mut()?;
@@ -2341,6 +2352,7 @@ fn activate(key: &str) {
 
 /// `cycle`: an app with several windows goes to its next window instead of opening the picker.
 fn activate_with(key: &str, cycle: bool) {
+    dock_preview::dismiss();
     let Some((item, _)) = item_by_key(key) else {
         return;
     };
@@ -2440,6 +2452,7 @@ const MENU_MAX_W: f32 = 320.0;
 /// Right-click: the app's menu, run modally here with no `RefCell` borrow held; the result is
 /// applied to the app by key, so items changing while it is open are harmless.
 fn show_menu(key: String, pt: POINT) {
+    dock_preview::dismiss();
     let Some((item, pinned)) = item_by_key(&key) else {
         return;
     };
@@ -2518,6 +2531,7 @@ fn cursor_point() -> POINT {
 
 /// Runs `rows` as the Dock's menu at the pointer and gives focus back as the other menus do.
 fn pick_row(rows: &[MenuRow]) -> Option<MenuCmd> {
+    dock_preview::dismiss();
     let (host, dpi, theme) = menu_context()?;
     let prev_fg = unsafe { GetForegroundWindow() };
     MENU_OPEN.store(true, Ordering::SeqCst);
@@ -2549,6 +2563,62 @@ fn show_picker(key: &str) {
 
 thread_local! {
     static POWER_GATE: RefCell<crate::dock_actions::PowerGate> = RefCell::new(crate::dock_actions::PowerGate::default());
+}
+
+/// The pointer is on item `idx` (or off the items): (re)starts the 300 ms rest timer, or drops a
+/// preview for an app that is not running.
+fn preview_hover(idx: Option<usize>) {
+    let Some(host) = DOCK.with(|d| d.borrow().as_ref().map(|d| d.host)).filter(|h| !h.0.is_null()) else { return };
+    unsafe {
+        let _ = KillTimer(host, PREVIEW_TIMER);
+    }
+    let Some(i) = idx else { return };
+    let windows = DOCK.with(|d| d.borrow().as_ref().and_then(|d| d.model.borrow().items.get(i).map(|it| it.windows.clone())));
+    match windows {
+        Some(w) if !w.is_empty() && !MENU_OPEN.load(Ordering::SeqCst) => {
+            if dock_preview::showing().as_deref() != Some(&w[..w.len().min(dock_preview::MAX_WINDOWS)]) {
+                unsafe {
+                    SetTimer(host, PREVIEW_TIMER, PREVIEW_REST_MS, None);
+                }
+            }
+        }
+        _ => dock_preview::dismiss(),
+    }
+}
+
+fn pick_preview_window(h: isize) {
+    crate::overlay::dismiss();
+    if !focus_window(h) {
+        request_refresh();
+    }
+}
+
+fn open_hover_preview() {
+    if MENU_OPEN.load(Ordering::SeqCst) || launcher::game_running() {
+        return;
+    }
+    let args = DOCK.with(|d| {
+        let guard = d.borrow();
+        let dock = guard.as_ref()?;
+        let place = dock.placement.as_ref()?;
+        let m = dock.model.borrow();
+        let i = m.hover?;
+        let item = m.items.get(i)?;
+        let slot = *m.layout.slots.get(i)?;
+        if item.windows.is_empty() || !m.shown {
+            return None;
+        }
+        let s = DpiScale::from_dpi(place.dpi);
+        let left = place.window.left + s.dip_to_px(slot.x);
+        let anchor = RECT { left, top: place.pill.top, right: left + s.dip_to_px(slot.width), bottom: place.pill.bottom };
+        let info = monitor::resolve_monitor_by_name(&place.monitor_name, dock.host)?;
+        Some((item.windows.clone(), anchor, place.pill, info.bounds, place.dpi, m.theme))
+    });
+    if let Some((windows, anchor, pill, work, dpi, theme)) = args {
+        let titles = windows.iter().map(|&h| window_title(h)).collect();
+        show_tooltip(None);
+        dock_preview::show(windows, titles, anchor, pill, work, dpi, theme, pick_preview_window, close_window);
+    }
 }
 
 fn show_overflow_menu() {
@@ -2902,6 +2972,11 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             HSHELL_WINDOWCREATED | HSHELL_WINDOWDESTROYED | HSHELL_WINDOWREPLACED => request_refresh(),
             _ => {}
         }
+        return LRESULT(0);
+    }
+    if msg == WM_TIMER && wparam.0 == PREVIEW_TIMER {
+        let _ = KillTimer(hwnd, PREVIEW_TIMER);
+        post(open_hover_preview);
         return LRESULT(0);
     }
     if msg == WM_TIMER && wparam.0 == POLL_TIMER {
