@@ -231,6 +231,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             PostQuitMessage(0);
             return LRESULT(0);
         }
+        WM_HOTKEY if crate::dock_actions::number_hotkey(wparam.0 as i32).is_some() => {
+            if let Some((digit, shift)) = crate::dock_actions::number_hotkey(wparam.0 as i32) {
+                crate::dock::open_number(digit, shift);
+            }
+            return LRESULT(0);
+        }
         WM_HOTKEY if crate::screen_capture::key(wparam.0 as i32, lparam.0) => return LRESULT(0),
         WM_TIMER if wparam.0 == crate::task_manager::TIMER => { crate::task_manager::sample(); return LRESULT(0); }
         WM_TIMER if wparam.0 == crate::screen_time::TIMER => { crate::screen_time::tick(); return LRESULT(0); }

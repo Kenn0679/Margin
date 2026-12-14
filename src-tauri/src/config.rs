@@ -74,6 +74,8 @@ enabled = true            # floating App Dock at the bottom of a monitor
 # Hide the Windows taskbar while Margin runs (shown again when Margin quits or the dock is off).
 hide_windows_taskbar = true
 show_launcher_button = true # App Launcher button at the start of the dock
+show_power_button = true    # Power button at the end: Lock, Sleep, Restart, Shut down (confirmed)
+number_hotkeys = false      # Alt+1..9 open the first nine dock apps (Alt+Shift: new window)
 # always_show: stays visible (hidden only by a fullscreen app on its monitor).
 # smart_hide: hides while the active window covers it; push the pointer to the bottom edge.
 # auto_hide: hidden until you push the pointer to the bottom edge.
@@ -268,6 +270,10 @@ pub struct DockConfig {
     pub hide_windows_taskbar: bool,
     /// A leading App Launcher button in the dock.
     pub show_launcher_button: bool,
+    /// A trailing Power button (Lock, Sleep, Restart, Shut down with a confirming second pick).
+    pub show_power_button: bool,
+    /// `Alt+1..9` open the first nine Dock apps (`Shift` for a new window). Off by default.
+    pub number_hotkeys: bool,
 }
 
 impl Default for DockConfig {
@@ -280,6 +286,8 @@ impl Default for DockConfig {
             pinned: None,
             hide_windows_taskbar: true,
             show_launcher_button: true,
+            show_power_button: true,
+            number_hotkeys: false,
         }
     }
 }
@@ -3480,6 +3488,9 @@ mod tests {
         assert_eq!((c.dock.visibility, c.dock.monitor), (DockVisibility::AutoHide, DockMonitor::BottomMost));
         assert_eq!(c.dock.pinned, Some(vec![]));
         assert!(c.dock.hide_windows_taskbar && c.dock.show_launcher_button, "absent keys default to on");
+        assert!(c.dock.show_power_button && !c.dock.number_hotkeys, "power button on, number keys opt-in");
+        let keys = parse_and_validate("[dock]\nshow_power_button = false\nnumber_hotkeys = true\n").unwrap();
+        assert!(!keys.dock.show_power_button && keys.dock.number_hotkeys);
         let off = parse_and_validate("[dock]\nhide_windows_taskbar = false\nshow_launcher_button = false\n").unwrap();
         assert!(!off.dock.hide_windows_taskbar && !off.dock.show_launcher_button);
         let p = patch_toml_value(DEFAULT_CONFIG_TOML, "dock", "hide_windows_taskbar", false).expect("patch");

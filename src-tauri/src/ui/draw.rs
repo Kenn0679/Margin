@@ -41,6 +41,8 @@ pub enum Icon {
     Reset,
     // Bar & App launcher
     Search,
+    // Dock power button
+    Power,
     // Notes checklist
     Check,
     Close,
@@ -871,6 +873,11 @@ impl<'a> Painter<'a> {
                 self.vb_stroke_circle(7.2, 7.2, 4.4, 1.6, brush);
                 self.vb_stroke_line(10.5, 10.5, 13.8, 13.8, 1.6, brush, round);
             }
+            // 16x16 power: an open ring and the stem
+            Icon::Power => {
+                self.vb_stroke_arc((4.79, 4.77), (11.21, 4.77), 5.0, true, false, 1.6, brush, round)?;
+                self.vb_stroke_line(8.0, 2.6, 8.0, 7.6, 1.6, brush, round);
+            }
             // 12x12 notes check & close
             Icon::Check => {
                 self.vb_stroke_poly(
@@ -1376,7 +1383,7 @@ impl<'a> Painter<'a> {
 
 fn icon_viewbox(icon: Icon) -> f32 {
     match icon {
-        Icon::Prev | Icon::Play | Icon::Pause | Icon::Next | Icon::Reset | Icon::Search => 16.0,
+        Icon::Prev | Icon::Play | Icon::Pause | Icon::Next | Icon::Reset | Icon::Search | Icon::Power => 16.0,
         Icon::Check | Icon::Close | Icon::Bolt | Icon::Plug => 12.0,
         Icon::DevicePc
         | Icon::DeviceHeadphones
@@ -1488,6 +1495,7 @@ mod tests {
             Icon::Next,
             Icon::Reset,
             Icon::Search,
+            Icon::Power,
             Icon::Check,
             Icon::Close,
             Icon::Bolt,

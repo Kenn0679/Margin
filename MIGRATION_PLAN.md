@@ -271,11 +271,14 @@ Locked defaults and guards:
 - `HSHELL_GETMINRECT` (minimise animation target) is tested on Windows 11 and skipped cleanly when
   Explorer wins.
 
-- [ ] **D1 clicks, menus, keys:** window picker on multi-window click (`Ctrl+Click` cycle, middle
-      click new window); End task; extended Dock menu (Settings, Pause, auto-hide toggle, bring
-      Windows' taskbar back, Restart, Quit); opt-in `Alt+1..9` (Shift for a new window);
-      `HSHELL_GETMINRECT`; flash indicator from the shell hook; "more" overflow button listing
-      running apps that do not fit; power button; adaptive compaction for 24+ pins.
+- [x] **D1 clicks, menus, keys (done):** window picker on multi-window click (`Ctrl+Click` cycle,
+      middle click new window); End task with confirmation and an id + creation-time check;
+      opt-in `Alt+1..9` (Shift for a new window), no keyboard hook; power button (Lock, Sleep,
+      two-pick Restart / Shut down); adaptive compaction (existing 32-slot fit now counts the
+      power button).
+- [ ] **D1b (deferred):** extended Dock menu (Settings, Pause, auto-hide toggle, bring Windows'
+      taskbar back, Restart), `HSHELL_GETMINRECT` minimise target (test on Windows 11), flash
+      indicator from the shell hook, and a "more" overflow button for running apps that do not fit.
 - [ ] **D2 previews:** DWM thumbnail popup (title and close button per window, panel glass
       0.92 / 0.94, 1px hairline), 300 ms rest to open, 120 ms leave check, triangle aim test,
       instant swap between buttons.

@@ -119,6 +119,8 @@ pub enum Ctl {
     DockVisibility(DockVisibility),
     DockMonitor(DockMonitor),
     HideTaskbar,
+    DockPowerButton,
+    DockNumberKeys,
     WallpaperMode(WallpaperMode),
     WallpaperPreset(WallpaperPreset),
     WallpaperVideo,
@@ -183,6 +185,8 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::DockMonitor(DockMonitor::BottomMost), "Bottom-most"),
     (Ctl::DockMonitor(DockMonitor::Active), "Active"),
     (Ctl::HideTaskbar, "Hide Windows Taskbar while Margin runs"),
+    (Ctl::DockPowerButton, "Power button on the Dock"),
+    (Ctl::DockNumberKeys, "Alt+1..9 open Dock apps"),
     (Ctl::WallpaperMode(WallpaperMode::Static), "Static"),
     (Ctl::WallpaperMode(WallpaperMode::InkShader), "Ink Shader"),
     (Ctl::WallpaperMode(WallpaperMode::Video), "Video Loop"),
@@ -242,6 +246,8 @@ pub const fn kind(ctl: Ctl) -> Kind {
         | Ctl::AudioVisualizer
         | Ctl::Widget(_)
         | Ctl::HideTaskbar
+        | Ctl::DockPowerButton
+        | Ctl::DockNumberKeys
         | Ctl::WallpaperDaily
         | Ctl::AutoLocation
         | Ctl::Autostart => {
@@ -295,6 +301,8 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::DockVisibility(v) => (cfg.dock.visibility == v, cfg.dock.enabled),
         Ctl::DockMonitor(m) => (cfg.dock.monitor == m, cfg.dock.enabled),
         Ctl::HideTaskbar => (cfg.dock.hide_windows_taskbar, cfg.dock.enabled),
+        Ctl::DockPowerButton => (cfg.dock.show_power_button, cfg.dock.enabled),
+        Ctl::DockNumberKeys => (cfg.dock.number_hotkeys, cfg.dock.enabled),
         Ctl::WallpaperMode(mode) => (cfg.wallpaper.mode == mode, true),
         Ctl::WallpaperPreset(preset) => (cfg.wallpaper.shader_preset == preset, cfg.wallpaper.mode == WallpaperMode::InkShader),
         Ctl::WallpaperVideo => (false, cfg.wallpaper.mode == WallpaperMode::Video),
@@ -327,7 +335,7 @@ pub fn accessible_name(ctl: Ctl, state: CtlState) -> String {
         Ctl::Rail(_) => format!("{l} chip, {}", if state.on { "on" } else { "off" }),
         Ctl::IslandTab(_) => format!("{l} Island tab, {}", if state.on { "on" } else { "off" }),
         Ctl::Widget(_) => format!("{l} widget, {}", if state.on { "on" } else { "off" }),
-        Ctl::WidgetsMaster | Ctl::AudioVisualizer | Ctl::HideTaskbar | Ctl::Autostart => {
+        Ctl::WidgetsMaster | Ctl::AudioVisualizer | Ctl::HideTaskbar | Ctl::DockPowerButton | Ctl::DockNumberKeys | Ctl::WallpaperDaily | Ctl::Autostart => {
             format!("{l}, {}", if state.on { "on" } else { "off" })
         }
         Ctl::AutoLocation => format!(
@@ -414,6 +422,8 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::AudioVisualizer => edit("widgets", "audio_visualizer", EditValue::Bool(!st.on)),
         Ctl::Widget(k) => edit(format!("widgets.{k}"), "enabled", EditValue::Bool(!st.on)),
         Ctl::HideTaskbar => edit("dock", "hide_windows_taskbar", EditValue::Bool(!st.on)),
+        Ctl::DockPowerButton => edit("dock", "show_power_button", EditValue::Bool(!st.on)),
+        Ctl::DockNumberKeys => edit("dock", "number_hotkeys", EditValue::Bool(!st.on)),
         Ctl::Autostart => edit("general", "autostart", EditValue::Bool(!st.on)),
         Ctl::AutoLocation => edit("weather", "auto_location", EditValue::Bool(!st.on)),
         Ctl::Page(_) | Ctl::EditWidgets | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City | Ctl::WallpaperVideo | Ctl::WallpaperRefresh => None,
@@ -527,7 +537,7 @@ pub fn city_list_rect(field: Rect, rows: usize) -> Rect {
 // ---------------------------------------------------------------------------
 
 pub const WIDTH: f32 = 636.0;
-pub const HEIGHT: f32 = 680.0;
+pub const HEIGHT: f32 = 730.0;
 pub const MIN_WIDTH: f32 = 624.0;
 const SIDEBAR_W: f32 = 192.0;
 const PAD: f32 = 22.0;
@@ -680,6 +690,7 @@ pub fn layout_settings(page: Page, width: f32, height: f32) -> SettingsLayout {
                 ],
             );
             tiles(&mut out, &mut y, &[Ctl::HideTaskbar], 1);
+            tiles(&mut out, &mut y, &[Ctl::DockPowerButton, Ctl::DockNumberKeys], 2);
             heading(&mut out, &mut y, "Wallpaper");
             row(&mut out, &mut y, &[
                 Ctl::WallpaperMode(WallpaperMode::Static),
@@ -2378,7 +2389,7 @@ mod tests {
 
     #[test]
     fn all_settings_have_unique_ids_and_a_page() {
-        assert_eq!(controls().len(), 70);
+        assert_eq!(controls().len(), 72);
         for (ctl, label) in controls() {
             assert!(!label.is_empty());
             assert_eq!(ctl_from_id(ctl_id(*ctl)), Some(*ctl));

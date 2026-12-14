@@ -112,6 +112,23 @@ pub fn close() {
 }
 pub fn rows() -> Vec<Row> { STATE.with(|s| s.borrow().rows.clone()) }
 
+/// A process by id, with the creation time that `end` checks again, so a reused id is never ended.
+pub fn identify(pid: u32) -> Option<Row> {
+    let process = Handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?);
+    let created = times(process.0)?.0;
+    let mut buffer = [0u16; 520];
+    let mut len = buffer.len() as u32;
+    unsafe { QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, windows::core::PWSTR(buffer.as_mut_ptr()), &mut len) }.ok()?;
+    let path = String::from_utf16_lossy(&buffer[..len as usize]);
+    let name = path.rsplit('\\').next()?.to_owned();
+    Some(Row { pid, created, name, cpu: 0.0, ram: 0, terminable: true })
+}
+
+/// Whether Margin would end this process: never itself, Explorer, or a core system process.
+pub fn endable(row: &Row) -> bool {
+    row.terminable && user_process(&row.name, row.pid)
+}
+
 pub fn end(row: &Row) -> bool {
     if !row.terminable || !user_process(&row.name, row.pid) { return false; }
     let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, false, row.pid) })

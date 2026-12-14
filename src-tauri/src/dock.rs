@@ -54,6 +54,7 @@ use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, MonitorFromP
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DeregisterShellHookWindow,
     DestroyMenu, DestroyWindow, EnumWindows, FindWindowExW, FindWindowW, GetAncestor, GetClassNameW, GetCursorPos,
@@ -117,6 +118,7 @@ pub const FALLBACK_PINS: usize = 6;
 
 const HIT_PILL: u32 = 1;
 const HIT_LAUNCHER: u32 = 2;
+const HIT_POWER: u32 = 3;
 const HIT_ITEM_BASE: u32 = 100;
 const SLIDE_ANIM: u32 = 1;
 
@@ -334,6 +336,8 @@ pub struct DockLayout {
     pub slots: Vec<Rect>,
     /// 1px dividers: after the launcher button, and between pinned and running apps.
     pub dividers: Vec<f32>,
+    /// The trailing Power button (`[dock] show_power_button`), after its own divider.
+    pub power: Option<Rect>,
 }
 
 /// An optional launcher button, then icon slots for `pinned` + `running` items; each divider
@@ -361,7 +365,35 @@ fn layout_slots(launcher: bool, pinned: usize, running: usize, icon: f32, gap: f
         x += icon + gap;
     }
     let width = if slots.is_empty() && !launcher { 0.0 } else { x - gap + PAD_X };
-    DockLayout { width, gap, launcher: launcher_slot, slots, dividers }
+    DockLayout { width, gap, launcher: launcher_slot, slots, dividers, power: None }
+}
+
+/// Width the Power button adds: its divider, a gap and one icon slot, plus the gap before it.
+fn power_extra(icon: f32, gap: f32) -> f32 {
+    gap + DIVIDER_W + gap + icon
+}
+
+/// Appends the Power button (and its divider) to a laid-out dock that has something on it.
+pub fn add_power(mut layout: DockLayout) -> DockLayout {
+    let Some(icon) = layout.slots.first().or(layout.launcher.as_ref()).map(|r| r.width) else {
+        return layout;
+    };
+    let top = (DOCK_H - icon) / 2.0;
+    let x = layout.width - PAD_X + layout.gap;
+    layout.dividers.push(x);
+    let slot = x + DIVIDER_W + layout.gap;
+    layout.power = Some(Rect::new(slot, top, icon, icon));
+    layout.width = slot + icon + PAD_X;
+    layout
+}
+
+/// [`fit_layout`] with the Power button counted in the width budget and appended.
+fn fit_layout_with_power(width: f32, launcher: bool, pinned: usize, running: usize, power: bool) -> DockLayout {
+    if !power {
+        return fit_layout(width, launcher, pinned, running);
+    }
+    // The widest case (32px icons, 6px gaps) is the safe reservation; narrower layouts leave slack.
+    add_power(fit_layout(width - power_extra(ICON, ICON_GAP), launcher, pinned, running))
 }
 
 fn fit_layout(width: f32, launcher: bool, pinned: usize, running: usize) -> DockLayout {
@@ -414,6 +446,11 @@ pub fn launcher_at(layout: &DockLayout, pt: Point) -> bool {
     layout.launcher.is_some_and(|s| in_slot(s, layout.gap, pt))
 }
 
+/// The point is on the Power button.
+pub fn power_at(layout: &DockLayout, pt: Point) -> bool {
+    layout.power.is_some_and(|s| in_slot(s, layout.gap, pt))
+}
+
 fn in_slot(slot: Rect, gap: f32, pt: Point) -> bool {
     let r = slot_hit_rect(slot, gap);
     pt.x >= r.x && pt.x < r.right() && pt.y >= r.y && pt.y < r.bottom()
@@ -458,6 +495,11 @@ fn paint_layout(
         let s = 16.0;
         let icon = Rect::new(slot.x + (slot.width - s) / 2.0, slot.y + (slot.height - s) / 2.0, s, s);
         p.draw_icon(crate::ui::draw::Icon::Search, icon, pal.ink)?;
+    }
+    if let Some(slot) = layout.power {
+        let s = 16.0;
+        let icon = Rect::new(slot.x + (slot.width - s) / 2.0, slot.y + (slot.height - s) / 2.0, s, s);
+        p.draw_icon(crate::ui::draw::Icon::Power, icon, pal.ink)?;
     }
     for (i, (item, slot)) in items.iter().zip(&layout.slots).enumerate() {
         let lift = if rise && hover == Some(i) { RISE } else { 0.0 };
@@ -892,15 +934,28 @@ pub enum ClickAction {
     /// Restore if minimised, then bring to the front.
     Focus(isize),
     Minimize(isize),
+    /// Several windows: let the person pick one (the window picker).
+    Choose,
     Nothing,
 }
 
 /// Windows taskbar left click. `windows` in dock order; `fg` / `fg_root` the foreground window
 /// and its root owner (pass 0 when there is none or it is minimised); `recent` the app's window
 /// highest in Z-order. Not running: launch (pinned). In the background or minimised: focus its
-/// most recent window. In front with one window: minimise. In front with more: the next one.
-pub fn click_action(windows: &[isize], fg: isize, fg_root: isize, recent: Option<isize>, launchable: bool) -> ClickAction {
+/// most recent window. In front with one window: minimise. With several windows: the window
+/// picker, or with `cycle` (Ctrl+Click) the next window in turn.
+pub fn click_action(
+    windows: &[isize],
+    fg: isize,
+    fg_root: isize,
+    recent: Option<isize>,
+    launchable: bool,
+    cycle: bool,
+) -> ClickAction {
     let front = if fg == 0 { None } else { windows.iter().position(|&h| h == fg || h == fg_root) };
+    if windows.len() > 1 && !cycle {
+        return ClickAction::Choose;
+    }
     match front {
         Some(i) if windows.len() == 1 => ClickAction::Minimize(windows[i]),
         Some(i) => ClickAction::Focus(windows[(i + 1) % windows.len()]),
@@ -920,6 +975,9 @@ pub enum MenuCmd {
     Unpin,
     Close(isize),
     CloseAll,
+    /// End the app's processes after a confirmation.
+    EndTask,
+    Power(crate::dock_actions::PowerAction),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -930,7 +988,7 @@ pub enum MenuRow {
 
 /// Right-click menu rows: open window titles, New window (Open when not running), Pin/Unpin,
 /// Close window (`target`: the app's active window, else its most recent) and Close all windows.
-pub fn menu_rows(windows: &[(isize, String)], target: Option<isize>, pinned: bool, launchable: bool) -> Vec<MenuRow> {
+pub fn menu_rows(windows: &[(isize, String)], target: Option<isize>, pinned: bool, launchable: bool, can_end: bool) -> Vec<MenuRow> {
     let mut rows: Vec<MenuRow> = windows.iter().map(|(h, t)| MenuRow::Item(t.clone(), MenuCmd::Focus(*h))).collect();
     let mut middle = Vec::new();
     if launchable {
@@ -953,8 +1011,23 @@ pub fn menu_rows(windows: &[(isize, String)], target: Option<isize>, pinned: boo
         if windows.len() > 1 {
             rows.push(MenuRow::Item("Close all windows".into(), MenuCmd::CloseAll));
         }
+        if can_end {
+            rows.push(MenuRow::Item("End task".into(), MenuCmd::EndTask));
+        }
     }
     rows
+}
+
+/// The window picker: one row per open window (a click on an app with several windows).
+pub fn picker_rows(windows: &[(isize, String)]) -> Vec<MenuRow> {
+    windows.iter().map(|(h, t)| MenuRow::Item(t.clone(), MenuCmd::Focus(*h))).collect()
+}
+
+/// The Power button's menu; a Restart or Shut down that was already picked asks for a second pick.
+pub fn power_rows(armed: Option<crate::dock_actions::PowerAction>) -> Vec<MenuRow> {
+    use crate::dock_actions::{power_label, PowerAction};
+    let row = |a: PowerAction| MenuRow::Item(power_label(a, armed), MenuCmd::Power(a));
+    vec![row(PowerAction::Lock), row(PowerAction::Sleep), MenuRow::Separator, row(PowerAction::Restart), row(PowerAction::Shutdown)]
 }
 
 // ---------------------------------------------------------------------------
@@ -1222,6 +1295,8 @@ struct Model {
     hover: Option<usize>,
     /// The leading App Launcher button (`[dock] show_launcher_button`).
     launcher: bool,
+    /// The trailing Power button (`[dock] show_power_button`).
+    power: bool,
     /// Slide target: on screen.
     shown: bool,
     /// Slide offset at the start of the running transition (0 = in place, 1 = hidden).
@@ -1286,6 +1361,9 @@ impl WindowHandler for DockHandler {
             if let Some(slot) = layout.launcher {
                 hits.push_rect(HIT_LAUNCHER, slot_hit_rect(slot, layout.gap), CursorKind::Hand);
             }
+            if let Some(slot) = layout.power {
+                hits.push_rect(HIT_POWER, slot_hit_rect(slot, layout.gap), CursorKind::Hand);
+            }
             for (i, slot) in layout.slots.iter().enumerate() {
                 hits.push_rect(HIT_ITEM_BASE + i as u32, slot_hit_rect(*slot, layout.gap), CursorKind::Hand);
             }
@@ -1331,6 +1409,7 @@ impl WindowHandler for DockHandler {
                 post(|| show_tooltip(None));
             }
             PointerEvent::Click { id: HIT_LAUNCHER, .. } => launcher::request_open(),
+            PointerEvent::Click { id: HIT_POWER, .. } => post(show_power_menu),
             PointerEvent::Click { id, .. } => {
                 if let Some(key) = item(id).and_then(|i| self.model.borrow().items.get(i).map(|it| it.key.clone())) {
                     post(move || activate(&key));
@@ -1350,6 +1429,10 @@ impl WindowHandler for DockHandler {
         let dip = Point::new(ctx.dpi.px_to_dip(pt.x), ctx.dpi.px_to_dip(pt.y));
         let m = self.model.borrow();
         let layout = m.layout();
+        if power_at(layout, dip) {
+            post(show_power_menu);
+            return;
+        }
         if launcher_at(layout, dip) {
             // The launcher button gets the bar's menu (Edit widgets, Settings, Quit Margin).
             post(move || {
@@ -1456,6 +1539,7 @@ pub fn reserved_bottom_dip(monitor_name: &str) -> f64 {
 
 /// Main thread, once at startup.
 pub fn init(cfg: &DockConfig) {
+    crate::dock_actions::configure_numbers(cfg.enabled && cfg.number_hotkeys);
     if cfg.enabled {
         enable(cfg.clone());
     }
@@ -1477,6 +1561,7 @@ fn enable(cfg: DockConfig) {
         active: None,
         hover: None,
         launcher: cfg.show_launcher_button,
+        power: cfg.show_power_button,
         shown: false,
         from: 1.0,
         border_cursor: None,
@@ -1538,11 +1623,26 @@ fn disable() {
 
 /// Exit cleanup.
 pub fn destroy() {
+    crate::dock_actions::configure_numbers(false);
     disable();
+}
+
+/// `Alt+<digit>` (`Shift`: new window): the Nth app on the Dock, pinned apps first.
+pub fn open_number(digit: u8, in_new_window: bool) {
+    let key = DOCK.with(|d| {
+        let d = d.borrow();
+        let m = d.as_ref()?.model.borrow();
+        let slot = crate::dock_actions::number_slot(digit, m.items.len())?;
+        m.items.get(slot).map(|it| it.key.clone())
+    });
+    if let Some(key) = key {
+        if in_new_window { new_window(&key) } else { activate_with(&key, true) }
+    }
 }
 
 /// Hot-reloaded config (main thread).
 pub fn apply_config(payload: &ConfigPayload) {
+    crate::dock_actions::configure_numbers(payload.config.dock.enabled && payload.config.dock.number_hotkeys);
     let cfg = payload.config.dock.clone();
     let running = DOCK.with(|d| d.borrow().is_some());
     match (running, cfg.enabled) {
@@ -1560,12 +1660,14 @@ pub fn apply_config(payload: &ConfigPayload) {
         let moved = dock.cfg.monitor != cfg.monitor
             || dock.cfg.visibility != cfg.visibility
             || dock.cfg.hide_windows_taskbar != cfg.hide_windows_taskbar
-            || dock.cfg.show_launcher_button != cfg.show_launcher_button;
+            || dock.cfg.show_launcher_button != cfg.show_launcher_button
+            || dock.cfg.show_power_button != cfg.show_power_button;
         let pins_changed = dock.cfg.pinned != cfg.pinned;
         {
             let mut m = dock.model.borrow_mut();
             m.theme = theme;
             m.launcher = cfg.show_launcher_button;
+            m.power = cfg.show_power_button;
         }
         if dock.cfg.monitor != cfg.monitor || dock.cfg.visibility != cfg.visibility {
             dock.autohide = AutoHide::default();
@@ -1680,7 +1782,7 @@ fn replace_geometry() {
         });
         let size = {
             let mut m = dock.model.borrow_mut();
-            m.layout = fit_layout(mon_w.unwrap_or(f32::INFINITY), m.launcher, m.pinned, m.items.len() - m.pinned);
+            m.layout = fit_layout_with_power(mon_w.unwrap_or(f32::INFINITY), m.launcher, m.pinned, m.items.len() - m.pinned, m.power);
             m.size()
         };
         let placement = index.map(|i| place_on(&monitors, i, size.width, &taskbars));
@@ -2044,12 +2146,18 @@ fn launch_entry(entry: Arc<Entry>) {
 
 /// Left click ([`click_action`]).
 fn activate(key: &str) {
+    activate_with(key, unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0);
+}
+
+/// `cycle`: an app with several windows goes to its next window instead of opening the picker.
+fn activate_with(key: &str, cycle: bool) {
     let Some((item, _)) = item_by_key(key) else {
         return;
     };
     crate::overlay::dismiss();
     let (fg, root) = foreground_pair();
-    match click_action(&item.windows, fg, root, most_recent(&item.windows), item.entry.is_some()) {
+    match click_action(&item.windows, fg, root, most_recent(&item.windows), item.entry.is_some(), cycle) {
+        ClickAction::Choose => show_picker(key),
         ClickAction::Focus(h) => {
             if !focus_window(h) {
                 request_refresh();
@@ -2158,7 +2266,8 @@ fn show_menu(key: String, pt: POINT) {
     let front = item.windows.iter().copied().find(|&h| fg != 0 && (h == fg || h == root));
     let target = front.or_else(|| most_recent(&item.windows));
     let titles: Vec<(isize, String)> = item.windows.iter().map(|&h| (h, window_title(h))).collect();
-    let rows = menu_rows(&titles, target, pinned, item.entry.is_some());
+    let ends = end_candidates(&item.windows);
+    let rows = menu_rows(&titles, target, pinned, item.entry.is_some(), !ends.is_empty());
     if rows.is_empty() {
         return;
     }
@@ -2189,7 +2298,8 @@ fn show_menu(key: String, pt: POINT) {
         Some(MenuCmd::Unpin) => set_pin(&key, false),
         Some(MenuCmd::Close(h)) => close_window(h),
         Some(MenuCmd::CloseAll) => item.windows.iter().for_each(|&h| close_window(h)),
-        None => {}
+        Some(MenuCmd::EndTask) => end_task(&item.name, &ends),
+        Some(MenuCmd::Power(_)) | None => {}
     }
     evaluate();
 }
@@ -2205,6 +2315,95 @@ fn close_window(h: isize) {
 
 /// Owner-drawn popup menu in Ink above `pt`; returns the picked row index. Windows supplies the
 /// modal loop, keyboard (arrows, Enter, Esc) and outside-click dismissal.
+fn menu_context() -> Option<(HWND, u32, Theme)> {
+    let ctx = DOCK.with(|d| d.borrow().as_ref().map(|d| (d.host, d.placement.as_ref().map_or(96, |p| p.dpi), d.model.borrow().theme)))?;
+    (!ctx.0 .0.is_null()).then_some(ctx)
+}
+
+fn cursor_point() -> POINT {
+    let mut pt = POINT::default();
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) };
+    pt
+}
+
+/// Runs `rows` as the Dock's menu at the pointer and gives focus back as the other menus do.
+fn pick_row(rows: &[MenuRow]) -> Option<MenuCmd> {
+    let (host, dpi, theme) = menu_context()?;
+    let prev_fg = unsafe { GetForegroundWindow() };
+    MENU_OPEN.store(true, Ordering::SeqCst);
+    show_tooltip(None);
+    let picked = run_menu(host, dpi, theme, rows, cursor_point());
+    MENU_OPEN.store(false, Ordering::SeqCst);
+    let cmd = picked.and_then(|i| match rows.get(i) {
+        Some(MenuRow::Item(_, c)) => Some(c.clone()),
+        _ => None,
+    });
+    if !matches!(cmd, Some(MenuCmd::Focus(_))) && unsafe { GetForegroundWindow() } == host && !prev_fg.0.is_null() {
+        focus_window(prev_fg.0 as isize);
+    }
+    evaluate();
+    cmd
+}
+
+/// Left click on an app with several windows: pick one.
+fn show_picker(key: &str) {
+    let Some((item, _)) = item_by_key(key) else { return };
+    let titles: Vec<(isize, String)> = item.windows.iter().map(|&h| (h, window_title(h))).collect();
+    if let Some(MenuCmd::Focus(h)) = pick_row(&picker_rows(&titles)) {
+        crate::overlay::dismiss();
+        if !focus_window(h) {
+            request_refresh();
+        }
+    }
+}
+
+thread_local! {
+    static POWER_GATE: RefCell<crate::dock_actions::PowerGate> = RefCell::new(crate::dock_actions::PowerGate::default());
+}
+
+fn show_power_menu() {
+    let armed = POWER_GATE.with(|g| g.borrow().armed(Instant::now()));
+    if let Some(MenuCmd::Power(action)) = pick_row(&power_rows(armed)) {
+        if POWER_GATE.with(|g| g.borrow_mut().press(action, Instant::now())) {
+            crate::dock_actions::run_power(action);
+        }
+    }
+}
+
+/// The distinct processes behind `windows` that Margin may end (never itself or Explorer).
+fn end_candidates(windows: &[isize]) -> Vec<crate::task_manager::Row> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for &h in windows {
+        let mut pid = 0u32;
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(HWND(h as *mut c_void), Some(&mut pid)) };
+        if pid != 0 && seen.insert(pid) {
+            if let Some(row) = crate::task_manager::identify(pid).filter(crate::task_manager::endable) {
+                out.push(row);
+            }
+        }
+    }
+    out
+}
+
+/// End task: confirmed first; each process is re-checked by id and creation time when it is ended.
+fn end_task(name: &str, rows: &[crate::task_manager::Row]) {
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_TOPMOST, MB_YESNO};
+    if rows.is_empty() {
+        return;
+    }
+    let text: Vec<u16> = format!("End {name}? Unsaved work in it will be lost.\0").encode_utf16().collect();
+    let answer = unsafe {
+        MessageBoxW(HWND::default(), PCWSTR(text.as_ptr()), w!("End task"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST)
+    };
+    if answer == IDYES {
+        rows.iter().for_each(|row| {
+            crate::task_manager::end(row);
+        });
+        request_refresh();
+    }
+}
+
 fn run_menu(host: HWND, dpi: u32, theme: Theme, rows: &[MenuRow], pt: POINT) -> Option<usize> {
     unsafe {
         let menu = CreatePopupMenu().ok()?;
@@ -2916,15 +3115,60 @@ mod tests {
     #[test]
     fn left_click_follows_the_taskbar() {
         use ClickAction::*;
-        assert_eq!(click_action(&[], 0, 0, None, true), Launch, "pinned, not running");
-        assert_eq!(click_action(&[], 0, 0, None, false), Nothing);
-        assert_eq!(click_action(&[3, 4], 9, 9, Some(4), true), Focus(4), "background: its most recent window");
-        assert_eq!(click_action(&[3, 4], 0, 0, None, true), Focus(3), "minimised (fg passed as 0)");
-        assert_eq!(click_action(&[3, 4], 9, 9, Some(77), true), Focus(3), "a stale recent window is ignored");
-        assert_eq!(click_action(&[3], 3, 3, Some(3), true), Minimize(3), "in front with one window");
-        assert_eq!(click_action(&[3], 55, 3, Some(3), true), Minimize(3), "its dialog in front counts");
-        assert_eq!(click_action(&[3, 4, 5], 4, 4, Some(4), true), Focus(5), "in front with more: the next");
-        assert_eq!(click_action(&[3, 4, 5], 5, 5, Some(5), true), Focus(3), "and around");
+        assert_eq!(click_action(&[], 0, 0, None, true, false), Launch, "pinned, not running");
+        assert_eq!(click_action(&[], 0, 0, None, false, false), Nothing);
+        assert_eq!(click_action(&[3], 9, 9, Some(3), true, false), Focus(3), "background, one window");
+        assert_eq!(click_action(&[3], 0, 0, None, true, false), Focus(3), "minimised (fg passed as 0)");
+        assert_eq!(click_action(&[3], 3, 3, Some(3), true, false), Minimize(3), "in front with one window");
+        assert_eq!(click_action(&[3], 55, 3, Some(3), true, false), Minimize(3), "its dialog in front counts");
+        // Several windows: the picker, whatever is in front.
+        assert_eq!(click_action(&[3, 4], 9, 9, Some(4), true, false), Choose);
+        assert_eq!(click_action(&[3, 4, 5], 4, 4, Some(4), true, false), Choose);
+        // Ctrl+Click keeps the taskbar's cycling.
+        assert_eq!(click_action(&[3, 4], 9, 9, Some(4), true, true), Focus(4), "background: its most recent window");
+        assert_eq!(click_action(&[3, 4], 0, 0, None, true, true), Focus(3), "minimised (fg passed as 0)");
+        assert_eq!(click_action(&[3, 4], 9, 9, Some(77), true, true), Focus(3), "a stale recent window is ignored");
+        assert_eq!(click_action(&[3, 4, 5], 4, 4, Some(4), true, true), Focus(5), "in front with more: the next");
+        assert_eq!(click_action(&[3, 4, 5], 5, 5, Some(5), true, true), Focus(3), "and around");
+    }
+
+    #[test]
+    fn picker_end_task_and_power_rows() {
+        let two = vec![(3, "Doc A".to_string()), (4, "Doc B".to_string())];
+        assert_eq!(
+            picker_rows(&two),
+            [MenuRow::Item("Doc A".into(), MenuCmd::Focus(3)), MenuRow::Item("Doc B".into(), MenuCmd::Focus(4))]
+        );
+        let ends = |rows: Vec<MenuRow>| rows.iter().any(|r| matches!(r, MenuRow::Item(_, MenuCmd::EndTask)));
+        assert!(ends(menu_rows(&two, None, false, true, true)), "offered when a process may be ended");
+        assert!(!ends(menu_rows(&two, None, false, true, false)), "never for Explorer or Margin");
+        assert!(!ends(menu_rows(&[], None, true, true, true)), "not running: nothing to end");
+        use crate::dock_actions::PowerAction::*;
+        let labels = |armed| power_rows(armed).iter().map(|r| match r {
+            MenuRow::Item(l, _) => l.clone(),
+            MenuRow::Separator => "-".into(),
+        }).collect::<Vec<_>>();
+        assert_eq!(labels(None), ["Lock", "Sleep", "-", "Restart", "Shut down"]);
+        assert_eq!(labels(Some(Shutdown)), ["Lock", "Sleep", "-", "Restart", "Click again to shut down"]);
+    }
+
+    #[test]
+    fn power_button_is_appended_after_its_own_divider_and_counted_in_the_fit() {
+        let base = layout_dock(true, 2, 3);
+        let with = add_power(base.clone());
+        let slot = with.power.expect("power slot");
+        assert_eq!(with.dividers.len(), base.dividers.len() + 1);
+        assert!(slot.x > base.slots.last().unwrap().right(), "after the last app");
+        assert_eq!(with.width, slot.right() + PAD_X);
+        assert_eq!(add_power(layout_dock(false, 0, 0)).power, None, "an empty dock stays empty");
+        assert!(power_at(&with, Point::new(slot.x + 4.0, DOCK_H / 2.0)));
+        assert!(!power_at(&base, Point::new(slot.x + 4.0, DOCK_H / 2.0)));
+        for width in [400.0, 760.0, 1200.0, 1920.0] {
+            let fitted = fit_layout_with_power(width, true, 6, 12, true);
+            assert!(fitted.width <= width - 2.0 * SIDE_MARGIN_DIP + 0.01, "{width}: {}", fitted.width);
+            assert!(fitted.power.is_some());
+        }
+        assert!(fit_layout_with_power(1920.0, true, 6, 12, false).power.is_none());
     }
 
     #[test]
@@ -2935,16 +3179,16 @@ mod tests {
         };
         let labels = |rows: Vec<MenuRow>| rows.iter().map(|r| item(r).0).collect::<Vec<_>>();
         let two = vec![(3, "Doc A".to_string()), (4, "Doc B".to_string())];
-        let rows = menu_rows(&two, Some(4), true, true);
+        let rows = menu_rows(&two, Some(4), true, true, false);
         assert_eq!(labels(rows.clone()), ["Doc A", "Doc B", "-", "New window", "Unpin from Dock", "-", "Close window", "Close all windows"]);
         assert_eq!(item(&rows[0]).1, Some(MenuCmd::Focus(3)));
         assert_eq!(item(&rows[6]).1, Some(MenuCmd::Close(4)), "closes the active window");
         let one = vec![(7, "Only".to_string())];
-        let rows = menu_rows(&one, None, false, true);
+        let rows = menu_rows(&one, None, false, true, false);
         assert_eq!(labels(rows.clone()), ["Only", "-", "New window", "Pin to Dock", "-", "Close window"]);
         assert_eq!(item(&rows[5]).1, Some(MenuCmd::Close(7)));
-        assert_eq!(labels(menu_rows(&[], None, true, true)), ["Open", "Unpin from Dock"], "pinned, not running");
-        assert_eq!(labels(menu_rows(&one, None, false, false)), ["Only", "-", "Close window"], "unknown to the launcher: no pin");
+        assert_eq!(labels(menu_rows(&[], None, true, true, false)), ["Open", "Unpin from Dock"], "pinned, not running");
+        assert_eq!(labels(menu_rows(&one, None, false, false, false)), ["Only", "-", "Close window"], "unknown to the launcher: no pin");
     }
 
     #[test]

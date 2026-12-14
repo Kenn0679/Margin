@@ -26,6 +26,7 @@ mod screen_time;
 mod task_manager;
 mod todo;
 mod dock;
+mod dock_actions;
 mod edit_mode;
 mod guard;
 mod island;
