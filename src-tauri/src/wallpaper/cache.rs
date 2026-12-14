@@ -97,7 +97,7 @@ pub(super) fn raster(path: &Path, desktop: RECT, monitors: &[RECT]) -> Result<Im
                 if let Some(slice) = output.get_mut(at..at + input.len()) { slice.copy_from_slice(input); }
             }
         }
-        for pixel in output.chunks_exact_mut(4) { pixel[3] = 255; }
+        for pixel in output.as_chunks_mut::<4>().0 { pixel[3] = 255; }
         Ok(ImageData { width, height, pbgra: output })
     }
 }

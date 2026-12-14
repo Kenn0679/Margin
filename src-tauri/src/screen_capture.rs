@@ -161,7 +161,7 @@ fn pixels(rect: RECT, window: Option<HWND>) -> Option<crate::ui::surface::ImageD
                 };
                 let result = if ok && !bits.is_null() {
                     let mut pbgra = std::slice::from_raw_parts(bits.cast::<u8>(), width as usize * height as usize * 4).to_vec();
-                    for pixel in pbgra.chunks_exact_mut(4) { pixel[3] = 255; }
+                    for pixel in pbgra.as_chunks_mut::<4>().0 { pixel[3] = 255; }
                     Some(crate::ui::surface::ImageData { width: width as u32, height: height as u32, pbgra })
                 } else { None };
                 if !previous.is_invalid() { SelectObject(target, previous); }

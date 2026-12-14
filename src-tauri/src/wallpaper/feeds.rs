@@ -89,7 +89,7 @@ fn json(host: &str, endpoint: &str) -> Option<Value> {
     serde_json::from_slice(&body).ok()
 }
 
-fn choose<'a>(data: &'a [Value], seed: u64) -> Option<&'a Value> {
+fn choose(data: &[Value], seed: u64) -> Option<&Value> {
     (!data.is_empty()).then(|| &data[seed as usize % data.len()])
 }
 

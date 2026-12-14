@@ -199,7 +199,7 @@ impl Graphics {
     pub fn write_jpeg(&self, path: &Path, image: &ImageData) -> Result<()> {
         use windows::Win32::Graphics::Imaging::{GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR, WICBitmapEncoderNoCache};
         let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-        let pixels: Vec<u8> = image.pbgra.chunks_exact(4)
+        let pixels: Vec<u8> = image.pbgra.as_chunks::<4>().0.iter()
             .flat_map(|p| [p[0].saturating_add(255 - p[3]), p[1].saturating_add(255 - p[3]), p[2].saturating_add(255 - p[3])])
             .collect();
         unsafe {

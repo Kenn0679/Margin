@@ -167,6 +167,7 @@ pub(crate) struct FieldHost {
 }
 
 impl FieldHost {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn create(
         panel: HWND, theme: &Theme, dpi: u32, placeholder: &str, limit: usize,
         key: fn(KeyAction), changed: fn(), inactive: fn(),

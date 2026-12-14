@@ -95,7 +95,7 @@ fn capture() -> Option<(u32, Vec<u8>, String)> {
         return None;
     }
     if let Some(bytes) = read(TEXT, MAX_TEXT) {
-        let text: Vec<_> = bytes.chunks_exact(2).map(|word| u16::from_le_bytes([word[0], word[1]]))
+        let text: Vec<_> = bytes.as_chunks::<2>().0.iter().map(|word| u16::from_le_bytes(*word))
             .take_while(|&word| word != 0).collect();
         let caption: String = String::from_utf16_lossy(&text).chars().take(200).collect();
         if !caption.trim().is_empty() {
