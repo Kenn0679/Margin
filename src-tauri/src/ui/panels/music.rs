@@ -19,6 +19,8 @@ use crate::ui::{Point, Rect};
 
 const HIT_VOLUME: u32 = 506;
 const HIT_MUTE: u32 = 507;
+const HIT_LYRICS: u32 = 508;
+const LYRIC_H: f32 = 44.0;
 const HIT_SEEK: u32 = 510;
 const HIT_PLACE: u32 = 520;
 
@@ -163,8 +165,7 @@ pub fn paint(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme, input: &Input<'_
     let pal = &theme.palette;
     let media = input.media;
     let playing = media.status == PlaybackState::Playing;
-    let lyric_h = if matches!(input.lyric, Lyric::Off) { 0.0 } else { 44.0 };
-    let top = (AREA_TOP + (AREA_H - (ART + SEEK_GAP + 27.0 + lyric_h)) / 2.0).round();
+    let top = (AREA_TOP + (AREA_H - (ART + SEEK_GAP + 27.0 + LYRIC_H)) / 2.0).round();
     let phase = (input.animate && playing)
         .then(|| (input.now_ms % WAVE_PERIOD_MS) as f32 / WAVE_PERIOD_MS as f32 * std::f32::consts::TAU);
 
@@ -293,7 +294,17 @@ pub fn paint(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme, input: &Input<'_
         }
         Lyric::Missing => p.draw_text("No lyrics for this track", Rect::new(LEFT, y + 8.0, WIDTH, 18.0),
             inter(FontWeight::Regular, 12.0), pal.text_muted, centered())?,
-        Lyric::Off | Lyric::Waiting => {}
+        Lyric::Waiting => p.draw_text("Looking for lyrics…", Rect::new(LEFT, y + 8.0, WIDTH, 18.0),
+            inter(FontWeight::Regular, 12.0), pal.text_muted, centered())?,
+        // Opt in: turning lyrics on sends the title and artist to a web service.
+        Lyric::Off => {
+            let button = Rect::new(LEFT + (WIDTH - 130.0) / 2.0, y + 2.0, 130.0, 24.0);
+            p.fill_rounded_rect(button, 12.0, pal.line)?;
+            p.draw_text("Show lyrics", button, inter(FontWeight::SemiBold, 12.0), pal.ink, centered())?;
+            hits.push_rounded(HIT_LYRICS, button, 12.0, CursorKind::Hand);
+            p.draw_text("Sends the song title and artist to lrclib.net", Rect::new(LEFT, y + 27.0, WIDTH, 16.0),
+                inter(FontWeight::Regular, 10.5), pal.text_muted, centered())?;
+        }
     }
     Ok(())
 }
@@ -385,6 +396,12 @@ pub fn pointer(event: PointerEvent, now_ms: u64) {
                     crate::media::send_control(MediaAction::Seek(ms), Some(media.source_app_id));
                 }
             }
+        }
+        PointerEvent::Click { id: HIT_LYRICS, .. } => {
+            if let Err(error) = crate::config::update_config_key("island", "lyrics", true) {
+                crate::logger::warn(error);
+            }
+            crate::lyrics::refresh(&crate::media::current_native_snapshot().payload);
         }
         PointerEvent::Click { id: HIT_MUTE, .. } => {
             let audio = crate::audio_devices::snapshot();
