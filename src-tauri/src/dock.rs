@@ -1450,6 +1450,31 @@ pub fn move_to<T>(list: &mut Vec<T>, from: usize, to: usize) {
     }
 }
 
+/// What a drag that ended at `pos` (window DIPs) does.
+#[derive(Debug, PartialEq)]
+enum DropPlan {
+    /// Pinned icon `from` takes pinned slot `to` (saved).
+    Pins(usize, usize),
+    /// Running app `from` takes running slot `to` (kept while the app runs).
+    Running(usize, usize),
+}
+
+/// The drop slot comes from the pointer's position, not from the pressed icon: the pointer
+/// event's id is always the icon the press began on. Pins and running apps never cross.
+fn drop_plan(layout: &DockLayout, metrics: &Metrics, pinned: usize, from: usize, start: Point, pos: Point) -> Option<DropPlan> {
+    let to = slot_at(layout, metrics.in_layout(pos))?;
+    let moved = (pos.x - start.x).hypot(pos.y - start.y) > DRAG_MIN_DIP;
+    if !moved || from == to {
+        None
+    } else if from < pinned && to < pinned {
+        Some(DropPlan::Pins(from, to))
+    } else if from >= pinned && to >= pinned {
+        Some(DropPlan::Running(from, to))
+    } else {
+        None
+    }
+}
+
 /// Running apps dragged onto another running app: (dragged key, drop key), applied by the
 /// worker to its running order, which then holds until the app closes.
 static PENDING_MOVES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
@@ -2099,6 +2124,8 @@ struct Model {
     metrics: Metrics,
     active: Option<usize>,
     hover: Option<usize>,
+    /// A drag in progress past the threshold: (dragged slot, slot under the pointer).
+    drag: Option<(usize, Option<usize>)>,
     /// The leading App Launcher button (`[dock] show_launcher_button`).
     launcher: bool,
     /// The trailing Power button (`[dock] show_power_button`).
@@ -2195,6 +2222,15 @@ impl WindowHandler for DockHandler {
             }
             Ok(())
         })?;
+        if let Some((from, over)) = m.drag {
+            let pal = m.theme.palette;
+            if let Some(slot) = m.layout.slots.get(from) {
+                p.fill_rounded_rect(m.hit_rect(*slot), 10.0, windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F { a: 0.55, ..pal.solid })?;
+            }
+            if let Some(slot) = over.filter(|o| *o != from).and_then(|o| m.layout.slots.get(o)) {
+                p.stroke_rounded_rect(m.hit_rect(*slot), 10.0, 1.5, pal.accent)?;
+            }
+        }
         if m.shown && progress >= 1.0 {
             let layout = m.layout();
             hits.push_rounded(HIT_PILL, pill, m.metrics.radius(), CursorKind::Arrow);
@@ -2243,6 +2279,16 @@ impl WindowHandler for DockHandler {
                     m.hover = idx;
                     changed
                 };
+                if let (Some((from, start)), PointerEvent::HoverMove { pos, .. } | PointerEvent::HoverEnter { pos, .. }) = (self.drag, event) {
+                    if (pos.x - start.x).hypot(pos.y - start.y) > DRAG_MIN_DIP {
+                        let mut m = self.model.borrow_mut();
+                        let next = Some((from, idx));
+                        if m.drag != next {
+                            m.drag = next;
+                            ctx.request_redraw();
+                        }
+                    }
+                }
                 if changed {
                     ctx.request_redraw();
                     post(move || {
@@ -2252,20 +2298,27 @@ impl WindowHandler for DockHandler {
                 }
             }
             PointerEvent::HoverLeave { .. } => {
+                self.drag = None;
                 self.model.borrow_mut().hover = None;
+                self.model.borrow_mut().drag = None;
                 ctx.request_redraw();
                 post(move || show_tooltip(id, None));
             }
             PointerEvent::MouseDown { id: hit, pos } => {
                 self.drag = item(hit).map(|i| (i, pos));
             }
-            PointerEvent::MouseUp { id: hit, pos } => {
-                if let (Some((from, start)), Some(to)) = (self.drag.take(), item(hit)) {
-                    let moved = (pos.x - start.x).hypot(pos.y - start.y) > DRAG_MIN_DIP;
-                    let pinned = self.model.borrow().pinned;
-                    if moved && from != to && to < pinned && from < pinned {
-                        post(move || reorder_pins(id, from, to));
-                    } else if moved && from != to && to >= pinned && from >= pinned {
+            PointerEvent::MouseUp { pos, .. } => {
+                // The event's id is the pressed icon; the drop slot comes from the pointer.
+                let down = self.drag.take();
+                self.model.borrow_mut().drag = None;
+                ctx.request_redraw();
+                let plan = down.and_then(|(from, start)| {
+                    let m = self.model.borrow();
+                    drop_plan(m.layout(), &m.metrics, m.pinned, from, start, pos)
+                });
+                match plan {
+                    Some(DropPlan::Pins(from, to)) => post(move || reorder_pins(id, from, to)),
+                    Some(DropPlan::Running(from, to)) => {
                         let keys = {
                             let m = self.model.borrow();
                             m.items.get(from).zip(m.items.get(to)).map(|(a, b)| (a.key.clone(), b.key.clone()))
@@ -2274,6 +2327,7 @@ impl WindowHandler for DockHandler {
                             reorder_running(a, b);
                         }
                     }
+                    None => {}
                 }
             }
             PointerEvent::Click { id: HIT_LAUNCHER, .. } => launcher::request_open(),
@@ -2491,6 +2545,7 @@ fn new_dock(cfg: &DockConfig, lead: bool) -> Option<Dock> {
         shown: false,
         from: 1.0,
         border_cursor: None,
+        drag: None,
     }));
     let wcfg = WindowConfig {
         title: "Margin Dock".to_string(),
@@ -5019,6 +5074,32 @@ mod tests {
         assert!(near_edge(BarEdge::Top, b, POINT { x: 5, y: 0 }, 2) && !near_edge(BarEdge::Top, b, POINT { x: 5, y: 2 }, 2));
         assert!(near_edge(BarEdge::Left, b, POINT { x: 1, y: 500 }, 2));
         assert!(near_edge(BarEdge::Bottom, b, POINT { x: 1, y: 1079 }, 2));
+    }
+
+    #[test]
+    fn a_drag_drops_where_the_pointer_is_not_where_it_began() {
+        for edge_side in [BarEdge::Bottom, BarEdge::Left] {
+            let m = edge(edge_side);
+            let l = add_trailing(layout_dock(true, 4, 0), false, true);
+            let o = m.pill_origin();
+            // The window point for the centre of slot `i`.
+            let at = |i: usize| {
+                let c = Point::new(l.slots[i].x + l.slots[i].width / 2.0, DOCK_H / 2.0);
+                let w = m.tr_pt(c);
+                Point::new(w.x + o.x, w.y + o.y)
+            };
+            // Two pins then two running apps (pinned = 2).
+            assert_eq!(drop_plan(&l, &m, 2, 0, at(0), at(1)), Some(DropPlan::Pins(0, 1)), "{edge_side:?}");
+            assert_eq!(drop_plan(&l, &m, 2, 3, at(3), at(2)), Some(DropPlan::Running(3, 2)), "{edge_side:?}");
+            // A pin never lands among running apps, nor the reverse.
+            assert_eq!(drop_plan(&l, &m, 2, 0, at(0), at(3)), None);
+            assert_eq!(drop_plan(&l, &m, 2, 2, at(2), at(1)), None);
+            // A click (no travel) or a drop on its own slot does nothing.
+            assert_eq!(drop_plan(&l, &m, 2, 0, at(0), at(0)), None);
+            assert_eq!(drop_plan(&l, &m, 2, 0, at(1), at(1)), None);
+            // Released off every icon: nothing moves.
+            assert_eq!(drop_plan(&l, &m, 2, 0, at(0), Point::new(-50.0, -50.0)), None);
+        }
     }
 
     #[test]
