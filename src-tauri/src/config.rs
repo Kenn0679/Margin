@@ -83,7 +83,8 @@ current_monitor_only = false # list only apps whose windows are on the dock's mo
 # smart_hide: hides while the active window covers it; push the pointer to the bottom edge.
 # auto_hide: hidden until you push the pointer to the bottom edge.
 visibility = "smart_hide" # always_show | smart_hide | auto_hide
-monitor = "primary"       # primary | bottom_most | active
+monitor = "primary"       # primary | bottom_most | active | all (one dock per monitor)
+edge = "bottom"           # bottom | top | left | right
 # Pinned apps by their name in the App Launcher. Without this key the dock pins your most
 # launched apps. Right-click a dock icon to pin or unpin it (this list is then written here).
 # pinned = ["Firefox", "Visual Studio Code"]
@@ -272,6 +273,8 @@ pub enum DockMonitor {
     Primary,
     BottomMost,
     Active,
+    /// One dock on every monitor.
+    All,
 }
 
 impl DockMonitor {
@@ -280,6 +283,7 @@ impl DockMonitor {
             Self::Primary => "primary",
             Self::BottomMost => "bottom_most",
             Self::Active => "active",
+            Self::All => "all",
         }
     }
 }
@@ -296,6 +300,8 @@ pub struct DockConfig {
     pub hotkey: String,
     pub visibility: DockVisibility,
     pub monitor: DockMonitor,
+    /// The screen edge the dock sits on (bottom by default).
+    pub edge: BarEdge,
     /// App Launcher names; `None` (key absent) pins the most launched apps instead.
     pub pinned: Option<Vec<String>>,
     /// Hide the Windows taskbar while the dock runs (restored on exit and by margin-guard).
@@ -321,6 +327,7 @@ impl Default for DockConfig {
             hotkey: DEFAULT_DOCK_HOTKEY.to_string(),
             visibility: DockVisibility::default(),
             monitor: DockMonitor::default(),
+            edge: BarEdge::Bottom,
             pinned: None,
             hide_windows_taskbar: true,
             show_launcher_button: true,

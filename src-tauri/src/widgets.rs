@@ -704,18 +704,20 @@ pub fn compute_drag_frame(
 ) -> Option<DragFrame> {
     let mon = monitor_at_point(monitors, pt)?;
     let area = effective_work_area(mon);
+    // Dropped cards keep their 12px margin from the Dock too, on whichever edge it is.
+    let clear = crate::dock::clear_of_dock(area, &mon.name);
     let scale = mon.dpi.max(1) as f64 / 96.0;
-    let work_w = ((area.right - area.left) as f64 / scale).max(0.0);
-    // Dropped cards keep their 12px margin from the Dock too.
-    let work_h = ((area.bottom - area.top) as f64 / scale - crate::dock::reserved_bottom_dip(&mon.name)).max(0.0);
+    let (lo_x, lo_y) = ((clear.left - area.left) as f64 / scale, (clear.top - area.top) as f64 / scale);
+    let work_w = ((clear.right - clear.left) as f64 / scale).max(0.0);
+    let work_h = ((clear.bottom - clear.top) as f64 / scale).max(0.0);
 
     let raw_x = (pt.x - area.left) as f64 / scale - anchor_logical_x;
     let raw_y = (pt.y - area.top) as f64 / scale - anchor_logical_y;
     let snap = !alt_held;
 
     if finalize {
-        let placed_x = place_on_axis(raw_x, card_w, work_w, snap);
-        let placed_y = place_on_axis(raw_y, card_h, work_h, snap);
+        let placed_x = lo_x + place_on_axis(raw_x - lo_x, card_w, work_w, snap);
+        let placed_y = lo_y + place_on_axis(raw_y - lo_y, card_h, work_h, snap);
         // Integer logical px, and a guard against fractional-DPI rounding past the work area.
         let (clamped_x, clamped_y) =
             clamp_logical_to_work_area(placed_x, placed_y, card_w, card_h, mon);
@@ -768,8 +770,9 @@ pub fn compute_resize_frame(
     let scale = mon.dpi.max(1) as f64 / 96.0;
     let x = ((origin.x - area.left) as f64 / scale).round().max(0.0);
     let y = ((origin.y - area.top) as f64 / scale).round().max(0.0);
-    let work_w = (area.right - area.left) as f64 / scale;
-    let work_h = (area.bottom - area.top) as f64 / scale - crate::dock::reserved_bottom_dip(&mon.name);
+    let clear = crate::dock::clear_of_dock(area, &mon.name);
+    let work_w = (clear.right - area.left) as f64 / scale;
+    let work_h = (clear.bottom - area.top) as f64 / scale;
     let avail_w = work_w - EDIT_SAFE_MARGIN_LOGICAL - x;
     let avail_h = work_h - EDIT_SAFE_MARGIN_LOGICAL - y;
     let raw_w = start.start_w + (pt.x - start_cursor.x) as f64 / scale;
@@ -1346,10 +1349,7 @@ impl WidgetsManagerState {
                 bottom: previous.top + mon.scale_logical(logical_h),
             };
         }
-        let mut area = effective_work_area(mon);
-        area.bottom = (area.bottom
-            - mon.scale_logical(crate::dock::reserved_bottom_dip(&mon.name)))
-        .max(area.top);
+        let area = crate::dock::clear_of_dock(effective_work_area(mon), &mon.name);
         let occupied = self.occupied_on(id, mon, saved.is_none());
         resolved.rect = avoid_widget_overlap(
             resolved.rect,
@@ -1991,15 +1991,13 @@ fn finish_widget_placement(
 ) -> RECT {
     let mut state = state_lock().lock().unwrap_or_else(|p| p.into_inner());
     let occupied = state.occupied_on(id, mon, false);
-    let work = effective_work_area(mon);
+    let work = crate::dock::clear_of_dock(effective_work_area(mon), &mon.name);
     let margin = mon.scale_logical(EDIT_SAFE_MARGIN_LOGICAL);
     let area = RECT {
         left: work.left + margin,
         top: work.top + margin,
         right: work.right - margin,
-        bottom: work.bottom
-            - margin
-            - mon.scale_logical(crate::dock::reserved_bottom_dip(&mon.name)),
+        bottom: work.bottom - margin,
     };
     let placed = avoid_widget_overlap(
         rect,

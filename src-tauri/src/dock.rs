@@ -90,10 +90,11 @@ use crate::ui::{DpiScale, Point, Rect, Size};
 
 pub const DOCK_H: f32 = 52.0;
 pub const DOCK_RADIUS: f32 = 14.0;
-/// Gap between the pill and the bottom of the work area.
+/// Gap between the pill and the edge of the work area.
 pub const EDGE_GAP: f32 = 8.0;
 pub const ICON: f32 = 32.0;
 pub const ICON_GAP: f32 = 6.0;
+#[cfg(test)]
 pub const PAD_X: f32 = (DOCK_H - ICON) / 2.0;
 const DIVIDER_W: f32 = 1.0;
 const DOT: f32 = 4.0;
@@ -127,6 +128,87 @@ const HIT_ITEM_BASE: u32 = 100;
 const DRAG_MIN_DIP: f32 = 10.0;
 const SLIDE_ANIM: u32 = 1;
 
+/// The Dock's edge and size (DIPs). The layout is worked out along the edge ("x") and across it
+/// ("y"); on a side edge it is transposed when painted and hit-tested.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Metrics {
+    pub edge: BarEdge,
+    /// Pill thickness: its height, or its width on a side edge.
+    pub thick: f32,
+    pub icon: f32,
+    /// Between the pill and the edge of the work area.
+    pub gap: f32,
+    /// Spans the whole edge, flat on it with square corners.
+    pub full: bool,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self { edge: BarEdge::Bottom, thick: DOCK_H, icon: ICON, gap: EDGE_GAP, full: false }
+    }
+}
+
+impl Metrics {
+    pub fn from_config(cfg: &DockConfig) -> Self {
+        Self { edge: cfg.edge, ..Self::default() }
+    }
+
+    pub fn vertical(&self) -> bool {
+        matches!(self.edge, BarEdge::Left | BarEdge::Right)
+    }
+
+    /// The screen edge is on the "+y" side of the layout frame (bottom, or right once transposed):
+    /// indicator dots go toward it and a hovered icon rises away from it.
+    fn edge_far(&self) -> bool {
+        matches!(self.edge, BarEdge::Bottom | BarEdge::Right)
+    }
+
+    fn radius(&self) -> f32 {
+        if self.full { 0.0 } else { DOCK_RADIUS }
+    }
+
+    /// Where the pill starts in the dock window (the gap is on the screen-edge side).
+    fn pill_origin(&self) -> Point {
+        match self.edge {
+            BarEdge::Top => Point::new(0.0, self.gap),
+            BarEdge::Left => Point::new(self.gap, 0.0),
+            _ => Point::new(0.0, 0.0),
+        }
+    }
+
+    /// Layout frame to pill frame.
+    fn tr(&self, r: Rect) -> Rect {
+        if self.vertical() { Rect::new(r.y, r.x, r.height, r.width) } else { r }
+    }
+
+    fn tr_pt(&self, p: Point) -> Point {
+        if self.vertical() { Point::new(p.y, p.x) } else { p }
+    }
+
+    /// A point in the dock window (DIPs) in the layout frame.
+    fn to_layout(&self, p: Point) -> Point {
+        let o = self.pill_origin();
+        self.tr_pt(Point::new(p.x - o.x, p.y - o.y))
+    }
+
+    /// The dock window's size for a layout `len` long: the pill plus the gap.
+    fn window_size(&self, len: f32) -> Size {
+        let across = self.thick + self.gap;
+        if self.vertical() { Size::new(across, len) } else { Size::new(len, across) }
+    }
+
+    /// The pill's displacement at slide `offset` (0 = in place, 1 = hidden past the edge).
+    fn slide(&self, offset: f32) -> Point {
+        let d = offset * (self.thick + self.gap);
+        match self.edge {
+            BarEdge::Bottom => Point::new(0.0, d),
+            BarEdge::Top => Point::new(0.0, -d),
+            BarEdge::Left => Point::new(-d, 0.0),
+            BarEdge::Right => Point::new(d, 0.0),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pure geometry: monitor choice and placement
 // ---------------------------------------------------------------------------
@@ -153,10 +235,12 @@ impl From<&monitor::MonitorInfo> for MonitorSlot {
 }
 
 /// The dock's monitor: the primary one, or the one reaching lowest on the desktop (ties: the
-/// primary, then the leftmost).
+/// primary, then the leftmost). `All` places one dock per monitor; this is its first one.
 pub fn select_monitor(mons: &[MonitorSlot], which: DockMonitor) -> Option<usize> {
     match which {
-        DockMonitor::Primary | DockMonitor::Active => mons.iter().position(|m| m.primary).or(if mons.is_empty() { None } else { Some(0) }),
+        DockMonitor::Primary | DockMonitor::Active | DockMonitor::All => {
+            mons.iter().position(|m| m.primary).or(if mons.is_empty() { None } else { Some(0) })
+        }
         DockMonitor::BottomMost => (0..mons.len()).max_by(|&a, &b| {
             let (ma, mb) = (&mons[a], &mons[b]);
             ma.bounds
@@ -165,6 +249,37 @@ pub fn select_monitor(mons: &[MonitorSlot], which: DockMonitor) -> Option<usize>
                 .then(ma.primary.cmp(&mb.primary))
                 .then(mb.bounds.left.cmp(&ma.bounds.left))
         }),
+    }
+}
+
+/// `r` in a frame where `edge` is the bottom: the placement maths is written for the bottom edge
+/// and every other edge is mapped onto it and back ([`from_bottom`]).
+pub fn to_bottom(edge: BarEdge, r: RECT) -> RECT {
+    match edge {
+        BarEdge::Bottom => r,
+        BarEdge::Top => RECT { left: r.left, top: -r.bottom, right: r.right, bottom: -r.top },
+        BarEdge::Left => RECT { left: r.top, top: -r.right, right: r.bottom, bottom: -r.left },
+        BarEdge::Right => RECT { left: r.top, top: r.left, right: r.bottom, bottom: r.right },
+    }
+}
+
+/// Inverse of [`to_bottom`].
+pub fn from_bottom(edge: BarEdge, r: RECT) -> RECT {
+    match edge {
+        BarEdge::Bottom => r,
+        BarEdge::Top => RECT { left: r.left, top: -r.bottom, right: r.right, bottom: -r.top },
+        BarEdge::Left => RECT { left: -r.bottom, top: r.left, right: -r.top, bottom: r.right },
+        BarEdge::Right => RECT { left: r.top, top: r.left, right: r.bottom, bottom: r.right },
+    }
+}
+
+/// The pointer is within `px` of `edge` of `bounds`.
+pub fn near_edge(edge: BarEdge, bounds: RECT, p: POINT, px: i32) -> bool {
+    match edge {
+        BarEdge::Bottom => p.y >= bounds.bottom - px,
+        BarEdge::Top => p.y < bounds.top + px,
+        BarEdge::Left => p.x < bounds.left + px,
+        BarEdge::Right => p.x >= bounds.right - px,
     }
 }
 
@@ -182,11 +297,14 @@ pub struct Placement {
     pub monitor: usize,
     pub monitor_name: String,
     pub dpi: u32,
-    /// The dock window: the pill plus the gap below it, ending at the work-area bottom, so a
-    /// slide-out is clipped there and never shows on a monitor below.
+    pub edge: BarEdge,
+    /// The monitor's work area the dock sits in.
+    pub work: RECT,
+    /// The dock window: the pill plus the gap toward the edge, ending at the work-area edge, so
+    /// a slide-out is clipped there and never shows on a neighbouring monitor.
     pub window: RECT,
     pub pill: RECT,
-    /// Bottom-edge strip that reveals a hidden dock.
+    /// Edge strip that reveals a hidden dock.
     pub strip: RECT,
     /// Area that keeps a revealed dock open (pill to the screen edge).
     pub hot: RECT,
@@ -212,18 +330,41 @@ pub fn taskbar_lift(m: &MonitorSlot, taskbars: &[RECT]) -> i32 {
 #[cfg(test)]
 pub fn place(mons: &[MonitorSlot], which: DockMonitor, width_dip: f32, taskbars: &[RECT]) -> Option<Placement> {
     let idx = select_monitor(mons, which)?;
-    Some(place_on(mons, idx, width_dip, taskbars))
+    Some(place_on(mons, idx, width_dip, &Metrics::default(), taskbars))
 }
 
-fn place_on(mons: &[MonitorSlot], idx: usize, width_dip: f32, taskbars: &[RECT]) -> Placement {
+/// The dock on `mons[idx]` at `m.edge`, `len_dip` long. Only a bottom dock follows an auto-hide
+/// taskbar (`taskbars`).
+fn place_on(mons: &[MonitorSlot], idx: usize, len_dip: f32, m: &Metrics, taskbars: &[RECT]) -> Placement {
+    let e = m.edge;
+    let canon: Vec<MonitorSlot> = mons
+        .iter()
+        .map(|x| MonitorSlot { bounds: to_bottom(e, x.bounds), work: to_bottom(e, x.work), ..x.clone() })
+        .collect();
+    let taskbars = if e == BarEdge::Bottom { taskbars } else { &[] };
+    let c = place_bottom(&canon, idx, len_dip, m, taskbars);
+    let back = |r| from_bottom(e, r);
+    Placement {
+        work: mons[idx].work,
+        window: back(c.window),
+        pill: back(c.pill),
+        strip: back(c.strip),
+        hot: back(c.hot),
+        edge: e,
+        ..c
+    }
+}
+
+fn place_bottom(mons: &[MonitorSlot], idx: usize, len_dip: f32, metrics: &Metrics, taskbars: &[RECT]) -> Placement {
     let m = &mons[idx];
     let s = DpiScale::from_dpi(m.dpi);
-    let w = s.dip_to_px(width_dip).min(m.work.right - m.work.left);
-    let h = s.dip_to_px(DOCK_H + EDGE_GAP);
+    let work_w = m.work.right - m.work.left;
+    let w = if metrics.full { work_w } else { s.dip_to_px(len_dip).min(work_w) };
+    let h = s.dip_to_px(metrics.thick + metrics.gap);
     let bottom = m.work.bottom - taskbar_lift(m, taskbars).min((m.work.bottom - m.work.top - h).max(0));
-    let left = m.work.left + (m.work.right - m.work.left - w) / 2;
+    let left = m.work.left + (work_w - w) / 2;
     let window = RECT { left, top: bottom - h, right: left + w, bottom };
-    let pill = RECT { bottom: window.top + s.dip_to_px(DOCK_H), ..window };
+    let pill = RECT { bottom: window.top + s.dip_to_px(metrics.thick), ..window };
     let reveal_w = s.dip_to_px(REVEAL_MIN_DIP).max(w);
     let strip_left = ((pill.left + pill.right) / 2 - reveal_w / 2).max(m.bounds.left);
     let strip_right = (strip_left + reveal_w).min(m.bounds.right);
@@ -237,7 +378,18 @@ fn place_on(mons: &[MonitorSlot], idx: usize, width_dip: f32, taskbars: &[RECT])
         right: (pill.right + margin).max(strip.right),
         bottom: m.bounds.bottom,
     };
-    Placement { monitor: idx, monitor_name: m.name.clone(), dpi: m.dpi, window, pill, strip, hot, needs_dwell }
+    Placement {
+        monitor: idx,
+        monitor_name: m.name.clone(),
+        dpi: m.dpi,
+        edge: BarEdge::Bottom,
+        work: m.work,
+        window,
+        pill,
+        strip,
+        hot,
+        needs_dwell,
+    }
 }
 
 pub fn contains(r: RECT, p: POINT) -> bool {
@@ -246,6 +398,15 @@ pub fn contains(r: RECT, p: POINT) -> bool {
 
 pub fn rects_overlap(a: RECT, b: RECT) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+/// Smart hide: a window (visible frame `win`) hides the dock when it is maximised or snapped
+/// under it, i.e. it overlaps the pill and is maximised or reaches the work-area edge the dock
+/// sits on. A floating window that merely overlaps does not, unless it is the active one.
+pub fn covers_dock(win: RECT, zoomed: bool, work: RECT, pill: RECT, edge: BarEdge) -> bool {
+    const SLACK: i32 = 2;
+    let (w, k) = (to_bottom(edge, win), to_bottom(edge, work));
+    rects_overlap(win, pill) && (zoomed || w.bottom >= k.bottom - SLACK)
 }
 
 // ---------------------------------------------------------------------------
@@ -331,10 +492,14 @@ impl AutoHide {
 // Pure layout and painting
 // ---------------------------------------------------------------------------
 
+/// Laid out along the dock ("x") and across it ("y", 0..`thick`), whatever its edge.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DockLayout {
     pub width: f32,
     gap: f32,
+    /// Pill thickness, and the padding before the first and after the last slot.
+    thick: f32,
+    pad: f32,
     /// The leading App Launcher button, when shown.
     pub launcher: Option<Rect>,
     /// Item slots (pinned, then running).
@@ -349,14 +514,15 @@ pub struct DockLayout {
 
 /// An optional launcher button, then icon slots for `pinned` + `running` items; each divider
 /// only when there is something on both sides of it.
+#[cfg(test)]
 pub fn layout_dock(launcher: bool, pinned: usize, running: usize) -> DockLayout {
-    layout_slots(launcher, pinned, running, ICON, ICON_GAP)
+    layout_slots(launcher, pinned, running, ICON, ICON_GAP, DOCK_H, PAD_X)
 }
 
-fn layout_slots(launcher: bool, pinned: usize, running: usize, icon: f32, gap: f32) -> DockLayout {
+fn layout_slots(launcher: bool, pinned: usize, running: usize, icon: f32, gap: f32, thick: f32, pad: f32) -> DockLayout {
     let mut slots = Vec::with_capacity(pinned + running);
-    let mut x = PAD_X;
-    let top = (DOCK_H - icon) / 2.0;
+    let mut x = pad;
+    let top = (thick - icon) / 2.0;
     let mut dividers = Vec::new();
     let mut launcher_slot = None;
     if launcher {
@@ -371,8 +537,8 @@ fn layout_slots(launcher: bool, pinned: usize, running: usize, icon: f32, gap: f
         slots.push(Rect::new(x, top, icon, icon));
         x += icon + gap;
     }
-    let width = if slots.is_empty() && !launcher { 0.0 } else { x - gap + PAD_X };
-    DockLayout { width, gap, launcher: launcher_slot, slots, dividers, power: None, more: None }
+    let width = if slots.is_empty() && !launcher { 0.0 } else { x - gap + pad };
+    DockLayout { width, gap, thick, pad, launcher: launcher_slot, slots, dividers, power: None, more: None }
 }
 
 /// Width the Power button adds: its divider, a gap and one icon slot, plus the gap before it.
@@ -386,15 +552,15 @@ pub fn add_trailing(mut layout: DockLayout, more: bool, power: bool) -> DockLayo
     let Some(icon) = layout.slots.first().or(layout.launcher.as_ref()).map(|r| r.width) else {
         return layout;
     };
-    let top = (DOCK_H - icon) / 2.0;
+    let top = (layout.thick - icon) / 2.0;
     for (wanted, is_more) in [(more, true), (power, false)] {
         if !wanted {
             continue;
         }
-        let x = layout.width - PAD_X + layout.gap;
+        let x = layout.width - layout.pad + layout.gap;
         layout.dividers.push(x);
         let slot = Rect::new(x + DIVIDER_W + layout.gap, top, icon, icon);
-        layout.width = slot.right() + PAD_X;
+        layout.width = slot.right() + layout.pad;
         if is_more {
             layout.more = Some(slot);
         } else {
@@ -406,24 +572,27 @@ pub fn add_trailing(mut layout: DockLayout, more: bool, power: bool) -> DockLayo
 
 /// [`fit_layout`] with the trailing buttons counted in the width budget: the Power button, and
 /// a "more" button when running apps do not fit.
-fn fit_layout_with_power(width: f32, launcher: bool, pinned: usize, running: usize, power: bool) -> DockLayout {
-    let extra = power_extra(ICON, ICON_GAP);
+fn fit_layout_with_power(width: f32, launcher: bool, pinned: usize, running: usize, power: bool, m: &Metrics) -> DockLayout {
+    let extra = power_extra(m.icon, ICON_GAP);
     let budget = |buttons: f32| width - extra * buttons;
-    let first = fit_layout(budget(f32::from(u8::from(power))), launcher, pinned, running);
+    let first = fit_layout(budget(f32::from(u8::from(power))), launcher, pinned, running, m);
     if first.slots.len() >= pinned + running {
         return add_trailing(first, false, power);
     }
-    let fitted = fit_layout(budget(f32::from(u8::from(power)) + 1.0), launcher, pinned, running);
+    let fitted = fit_layout(budget(f32::from(u8::from(power)) + 1.0), launcher, pinned, running, m);
     add_trailing(fitted, true, power)
 }
 
-fn fit_layout(width: f32, launcher: bool, pinned: usize, running: usize) -> DockLayout {
+fn fit_layout(width: f32, launcher: bool, pinned: usize, running: usize, m: &Metrics) -> DockLayout {
     let budget = (width - 2.0 * SIDE_MARGIN_DIP).max(0.0);
     let cap = MAX_ITEMS.saturating_sub(usize::from(launcher)).max(pinned);
     let count = (pinned + running).min(cap);
-    let layouts = [(ICON, ICON_GAP), (ICON, 4.0), (ICON, 2.0), (28.0, 2.0)];
+    let pad = (m.thick - m.icon) / 2.0;
+    // The last step shrinks icons by an eighth (32px -> 28px at the default size).
+    let small = (m.icon * 0.875).round();
+    let layouts = [(m.icon, ICON_GAP), (m.icon, 4.0), (m.icon, 2.0), (small, 2.0)];
     let layout_for = |count: usize, icon, gap| {
-        layout_slots(launcher, pinned.min(count), count.saturating_sub(pinned), icon, gap)
+        layout_slots(launcher, pinned.min(count), count.saturating_sub(pinned), icon, gap, m.thick, pad)
     };
     for (icon, gap) in layouts {
         let layout = layout_for(count, icon, gap);
@@ -433,9 +602,9 @@ fn fit_layout(width: f32, launcher: bool, pinned: usize, running: usize) -> Dock
     }
     (0..count)
         .rev()
-        .map(|count| layout_for(count, 28.0, 2.0))
+        .map(|count| layout_for(count, small, 2.0))
         .find(|layout| layout.width <= budget)
-        .unwrap_or_else(|| layout_dock(false, 0, 0))
+        .unwrap_or_else(|| layout_slots(false, 0, 0, m.icon, ICON_GAP, m.thick, pad))
 }
 
 pub struct ItemView<'a> {
@@ -449,43 +618,44 @@ pub struct ItemView<'a> {
     pub flash: bool,
 }
 
-/// Indicator dot centres under `slot`: none when not running, one per window up to three.
-pub fn indicator_dots(slot: Rect, windows: usize) -> Vec<Point> {
+/// Indicator dot centres beside `slot` on the screen-edge side (`far`: below it in the layout
+/// frame): none when not running, one per window up to three.
+pub fn indicator_dots(slot: Rect, windows: usize, far: bool) -> Vec<Point> {
     let n = windows.min(MAX_DOTS);
     let span = n as f32 * DOT + n.saturating_sub(1) as f32 * DOT_GAP;
-    let cy = slot.bottom() + DOT_TOP_GAP + DOT / 2.0;
+    let cy = if far { slot.bottom() + DOT_TOP_GAP + DOT / 2.0 } else { slot.y - DOT_TOP_GAP - DOT / 2.0 };
     let x0 = slot.x + (slot.width - span) / 2.0 + DOT / 2.0;
     (0..n).map(|k| Point::new(x0 + k as f32 * (DOT + DOT_GAP), cy)).collect()
 }
 
-/// The icon slot under a point (DIPs, pill origin): the slot plus half the gap on each side,
-/// the full pill height (the same area as its hit region).
+/// The icon slot under a point (DIPs, layout frame): the slot plus half the gap on each side,
+/// the full pill thickness (the same area as its hit region).
 pub fn slot_at(layout: &DockLayout, pt: Point) -> Option<usize> {
-    layout.slots.iter().position(|s| in_slot(*s, layout.gap, pt))
+    layout.slots.iter().position(|s| in_slot(layout, *s, pt))
 }
 
 /// The point is on the launcher button (same hit area as an icon slot).
 pub fn launcher_at(layout: &DockLayout, pt: Point) -> bool {
-    layout.launcher.is_some_and(|s| in_slot(s, layout.gap, pt))
+    layout.launcher.is_some_and(|s| in_slot(layout, s, pt))
 }
 
 /// The point is on the "more" button.
 pub fn more_at(layout: &DockLayout, pt: Point) -> bool {
-    layout.more.is_some_and(|s| in_slot(s, layout.gap, pt))
+    layout.more.is_some_and(|s| in_slot(layout, s, pt))
 }
 
 /// The point is on the Power button.
 pub fn power_at(layout: &DockLayout, pt: Point) -> bool {
-    layout.power.is_some_and(|s| in_slot(s, layout.gap, pt))
+    layout.power.is_some_and(|s| in_slot(layout, s, pt))
 }
 
-fn in_slot(slot: Rect, gap: f32, pt: Point) -> bool {
-    let r = slot_hit_rect(slot, gap);
+fn in_slot(layout: &DockLayout, slot: Rect, pt: Point) -> bool {
+    let r = slot_hit_rect(layout, slot);
     pt.x >= r.x && pt.x < r.right() && pt.y >= r.y && pt.y < r.bottom()
 }
 
-fn slot_hit_rect(slot: Rect, gap: f32) -> Rect {
-    slot.inset(-gap / 2.0, -(DOCK_H - slot.height) / 2.0)
+fn slot_hit_rect(layout: &DockLayout, slot: Rect) -> Rect {
+    slot.inset(-layout.gap / 2.0, -(layout.thick - slot.height) / 2.0)
 }
 
 /// Paints the pill at the origin (live window and gallery). `hover` raises that icon by 2px
@@ -503,57 +673,60 @@ pub fn paint_dock(
 ) -> Result<()> {
     // The sample sheets show the Dock as shipped: with its Power button.
     let layout = add_trailing(layout_dock(launcher, pinned.min(items.len()), items.len().saturating_sub(pinned)), false, true);
-    paint_layout(p, theme, &layout, items, hover, rise)
+    paint_layout(p, theme, &Metrics::default(), &layout, items, hover, rise)
 }
 
+/// Paints the pill at the origin in the pill frame (`m` transposes a side-edge dock).
 fn paint_layout(
     p: &Painter<'_>,
     theme: &Theme,
+    m: &Metrics,
     layout: &DockLayout,
     items: &[ItemView<'_>],
     hover: Option<usize>,
     rise: bool,
 ) -> Result<()> {
     let pal = &theme.palette;
-    let pill = Rect::new(0.0, 0.0, layout.width, DOCK_H);
-    p.fill_rounded_rect(pill, DOCK_RADIUS, pal.surface())?;
+    let radius = m.radius();
+    let pill = m.tr(Rect::new(0.0, 0.0, layout.width, layout.thick));
+    p.fill_rounded_rect(pill, radius, pal.surface())?;
     for x in &layout.dividers {
-        p.draw_line(Point::new(x + 0.5, 12.0), Point::new(x + 0.5, DOCK_H - 12.0), DIVIDER_W, pal.line)?;
+        let (a, b) = (Point::new(x + 0.5, 12.0), Point::new(x + 0.5, layout.thick - 12.0));
+        p.draw_line(m.tr_pt(a), m.tr_pt(b), DIVIDER_W, pal.line)?;
     }
-    if let Some(slot) = layout.launcher {
+    let glyph_rect = |slot: Rect| {
         let s = 16.0;
-        let icon = Rect::new(slot.x + (slot.width - s) / 2.0, slot.y + (slot.height - s) / 2.0, s, s);
-        p.draw_icon(crate::ui::draw::Icon::Search, icon, pal.ink)?;
+        m.tr(Rect::new(slot.x + (slot.width - s) / 2.0, slot.y + (slot.height - s) / 2.0, s, s))
+    };
+    if let Some(slot) = layout.launcher {
+        p.draw_icon(crate::ui::draw::Icon::Search, glyph_rect(slot), pal.ink)?;
     }
     if let Some(slot) = layout.more {
-        let s = 16.0;
-        let icon = Rect::new(slot.x + (slot.width - s) / 2.0, slot.y + (slot.height - s) / 2.0, s, s);
-        p.draw_icon(crate::ui::draw::Icon::More, icon, pal.ink)?;
+        p.draw_icon(crate::ui::draw::Icon::More, glyph_rect(slot), pal.ink)?;
     }
     if let Some(slot) = layout.power {
-        let s = 16.0;
-        let icon = Rect::new(slot.x + (slot.width - s) / 2.0, slot.y + (slot.height - s) / 2.0, s, s);
-        p.draw_icon(crate::ui::draw::Icon::Power, icon, pal.ink)?;
+        p.draw_icon(crate::ui::draw::Icon::Power, glyph_rect(slot), pal.ink)?;
     }
+    let lift = if m.edge_far() { -RISE } else { RISE };
     for (i, (item, slot)) in items.iter().zip(&layout.slots).enumerate() {
-        let lift = if rise && hover == Some(i) { RISE } else { 0.0 };
-        let r = Rect::new(slot.x, slot.y - lift, slot.width, slot.height);
+        let dy = if rise && hover == Some(i) { lift } else { 0.0 };
+        let r = m.tr(Rect::new(slot.x, slot.y + dy, slot.width, slot.height));
         if item.active {
             let glow = item.glow.unwrap_or(crate::active_window::FALLBACK_GLOW_COLOR);
             let centre = Point::new(r.x + r.width / 2.0, r.y + r.height / 2.0);
-            p.draw_radial_glow(pill, DOCK_RADIUS, centre, r.width * 1.1, glow, crate::bar::app_glow_peak(pal))?;
+            p.draw_radial_glow(pill, radius, centre, r.width * 1.1, glow, crate::bar::app_glow_peak(pal))?;
         }
         match item.icon {
             Some(img) => p.draw_image(img, r, 0.0)?,
             None => p.fill_rounded_rect(r.inset(3.0, 3.0), 7.0, pal.line)?,
         }
         let dot = if item.active || item.flash { pal.accent } else { pal.muted };
-        let radius = if item.flash { DOT * 0.75 } else { DOT / 2.0 };
-        for c in indicator_dots(*slot, item.windows.max(usize::from(item.flash))) {
-            p.fill_circle(c, radius, dot)?;
+        let dot_r = if item.flash { DOT * 0.75 } else { DOT / 2.0 };
+        for c in indicator_dots(*slot, item.windows.max(usize::from(item.flash)), m.edge_far()) {
+            p.fill_circle(m.tr_pt(c), dot_r, dot)?;
         }
     }
-    p.stroke_rounded_rect(pill, DOCK_RADIUS, spacing::BORDER_WIDTH, pal.line)
+    p.stroke_rounded_rect(pill, radius, spacing::BORDER_WIDTH, pal.line)
 }
 
 // ---------------------------------------------------------------------------
@@ -1007,16 +1180,8 @@ pub fn import_taskbar_pins() {
         logger::info("dock: no Windows taskbar pins to import");
         return;
     }
-    let current: Vec<String> = DOCK
-        .with(|d| {
-            let guard = d.borrow();
-            let dock = guard.as_ref()?;
-            let m = dock.model.borrow();
-            Some(match &dock.cfg.pinned {
-                Some(list) => list.clone(),
-                None => m.items[..m.pinned.min(m.items.len())].iter().map(|it| it.name.clone()).collect(),
-            })
-        })
+    let current: Vec<String> = lead_id()
+        .and_then(|id| dock_ref(id, |d| Some(current_pins(d))))
         .or_else(|| config::current_payload().config.dock.pinned)
         .unwrap_or_default();
     let merged = merge_pin_specs(&current, &found, MAX_DOCK_PINNED);
@@ -1053,46 +1218,60 @@ pub fn reserve_wanted(cfg: &DockConfig) -> bool {
     cfg.enabled && cfg.reserve_space && cfg.visibility == DockVisibility::AlwaysShow
 }
 
-/// The strip at the bottom of `bounds` that the Dock reserves, `thickness` px tall.
-pub fn reserve_rect(bounds: RECT, thickness: i32) -> RECT {
-    RECT { left: bounds.left, right: bounds.right, top: bounds.bottom - thickness.max(0), bottom: bounds.bottom }
+/// The strip along `edge` of `bounds` that the Dock reserves, `thickness` px deep.
+pub fn reserve_rect(bounds: RECT, thickness: i32, edge: BarEdge) -> RECT {
+    let b = to_bottom(edge, bounds);
+    from_bottom(edge, RECT { top: b.bottom - thickness.max(0), ..b })
 }
 
-/// `work` with the Dock's own `reserved` px given back (never past the monitor's bottom).
-pub fn unreserved_work(work: RECT, bounds: RECT, reserved: i32) -> RECT {
-    RECT { bottom: (work.bottom + reserved).min(bounds.bottom), ..work }
+/// `work` with the Dock's own `reserved` px on `edge` given back (never past the monitor).
+pub fn unreserved_work(work: RECT, bounds: RECT, reserved: i32, edge: BarEdge) -> RECT {
+    let (w, b) = (to_bottom(edge, work), to_bottom(edge, bounds));
+    from_bottom(edge, RECT { bottom: (w.bottom + reserved).min(b.bottom), ..w })
 }
 
 const APPBAR_CALLBACK: u32 = 0x8007;
 
-/// Registers, moves or removes the Dock's AppBar so windows keep clear of it. The window is
-/// recorded in margin-guard's file BEFORE `ABM_NEW`, so a crash still releases the space.
+/// Registers, moves or removes the Dock's AppBar (its host window) so windows keep clear of it.
+/// The host window is recorded in margin-guard's file BEFORE `ABM_NEW`, so a crash still releases the
+/// space; with one dock per monitor each AppBar is recorded.
 fn sync_reservation(dock: &mut Dock, placement: Option<&Placement>, bounds: Option<RECT>) {
-    use windows::Win32::UI::Shell::{SHAppBarMessage, ABE_BOTTOM, ABM_NEW, ABM_QUERYPOS, ABM_SETPOS, APPBARDATA};
+    use windows::Win32::UI::Shell::{SHAppBarMessage, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_SETPOS, APPBARDATA};
     let want = reserve_wanted(&dock.cfg).then_some(()).and(placement).zip(bounds);
-    let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: dock.host, ..Default::default() };
+    let hwnd = dock.host;
+    let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: hwnd, ..Default::default() };
     match want {
-        Some((p, bounds)) if !dock.host.0.is_null() => {
-            let mut rc = reserve_rect(bounds, p.window.bottom - p.window.top);
-            if dock.reserved.as_ref().is_some_and(|(n, r)| *n == p.monitor_name && *r == rc) {
+        Some((p, bounds)) if !hwnd.0.is_null() => {
+            let thickness = to_bottom(p.edge, p.window);
+            let thickness = thickness.bottom - thickness.top;
+            let mut rc = reserve_rect(bounds, thickness, p.edge);
+            if dock.reserved.as_ref().is_some_and(|(n, e, r)| *n == p.monitor_name && *e == p.edge && *r == rc) {
                 return;
             }
             unsafe {
                 if dock.reserved.is_none() {
-                    crate::guard::set_dock_appbar(dock.host.0 as isize);
+                    crate::guard::set_dock_appbar(hwnd.0 as isize, true);
                     abd.uCallbackMessage = APPBAR_CALLBACK;
                     SHAppBarMessage(ABM_NEW, &mut abd);
                 }
-                abd.uEdge = ABE_BOTTOM;
+                abd.uEdge = match p.edge {
+                    BarEdge::Bottom => ABE_BOTTOM,
+                    BarEdge::Top => ABE_TOP,
+                    BarEdge::Left => ABE_LEFT,
+                    BarEdge::Right => ABE_RIGHT,
+                };
                 abd.rc = rc;
                 SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-                // The query may move the strip up (another reservation below); the thickness stays.
-                abd.rc.top = abd.rc.bottom - (rc.bottom - rc.top);
+                // The query may move the strip inward (another reservation on that edge, such as
+                // the Topbar); the thickness stays.
+                let mut c = to_bottom(p.edge, abd.rc);
+                c.top = c.bottom - thickness;
+                abd.rc = from_bottom(p.edge, c);
                 SHAppBarMessage(ABM_SETPOS, &mut abd);
                 rc = abd.rc;
             }
             logger::info("dock: reserving screen space");
-            dock.reserved = Some((p.monitor_name.clone(), rc));
+            dock.reserved = Some((p.monitor_name.clone(), p.edge, rc));
         }
         _ => release_reservation(dock),
     }
@@ -1101,11 +1280,12 @@ fn sync_reservation(dock: &mut Dock, placement: Option<&Placement>, bounds: Opti
 fn release_reservation(dock: &mut Dock) {
     use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_REMOVE, APPBARDATA};
     if dock.reserved.take().is_some() {
-        let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: dock.host, ..Default::default() };
+        let hwnd = dock.host;
+        let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: hwnd, ..Default::default() };
         unsafe {
             SHAppBarMessage(ABM_REMOVE, &mut abd);
         }
-        crate::guard::set_dock_appbar(0);
+        crate::guard::set_dock_appbar(hwnd.0 as isize, false);
         logger::info("dock: screen space released");
     }
 }
@@ -1119,10 +1299,9 @@ pub fn move_to<T>(list: &mut Vec<T>, from: usize, to: usize) {
 }
 
 /// Drag and drop on the Dock: pinned icon `from` dropped on pinned icon `to` takes its place.
-fn reorder_pins(from: usize, to: usize) {
-    let groups: Option<Vec<Vec<String>>> = DOCK.with(|d| {
-        let guard = d.borrow();
-        let m = guard.as_ref()?.model.borrow();
+fn reorder_pins(id: u32, from: usize, to: usize) {
+    let groups: Option<Vec<Vec<String>>> = dock_ref(id, |d| {
+        let m = d.model.borrow();
         Some(
             m.items[..m.pinned.min(m.items.len())]
                 .iter()
@@ -1583,6 +1762,7 @@ struct Model {
     raw: Vec<DockItem>,
     raw_pinned: usize,
     layout: DockLayout,
+    metrics: Metrics,
     active: Option<usize>,
     hover: Option<usize>,
     /// The leading App Launcher button (`[dock] show_launcher_button`).
@@ -1602,7 +1782,21 @@ impl Model {
     }
 
     fn size(&self) -> Size {
-        Size::new(self.layout().width.max(1.0), DOCK_H + EDGE_GAP)
+        self.metrics.window_size(self.layout().width.max(1.0))
+    }
+
+    /// The pill in window DIPs.
+    fn pill(&self) -> Rect {
+        let o = self.metrics.pill_origin();
+        let r = self.metrics.tr(Rect::new(0.0, 0.0, self.layout.width, self.layout.thick));
+        Rect::new(o.x + r.x, o.y + r.y, r.width, r.height)
+    }
+
+    /// A slot's hit area in window DIPs.
+    fn hit_rect(&self, slot: Rect) -> Rect {
+        let o = self.metrics.pill_origin();
+        let r = self.metrics.tr(slot_hit_rect(&self.layout, slot));
+        Rect::new(o.x + r.x, o.y + r.y, r.width, r.height)
     }
 }
 
@@ -1612,8 +1806,10 @@ fn slide_offset(from: f32, shown: bool, progress: f32) -> f32 {
 }
 
 struct DockHandler {
+    /// The [`Dock`] this window belongs to.
+    id: u32,
     model: Rc<RefCell<Model>>,
-    /// A pinned icon held down: its slot index and where it was pressed.
+    /// An icon held down: its slot index and where it was pressed.
     drag: Option<(usize, Point)>,
 }
 
@@ -1623,10 +1819,10 @@ impl WindowHandler for DockHandler {
         let progress = ctx.animations.eased_progress(SLIDE_ANIM, Instant::now());
         let offset = slide_offset(m.from, m.shown, progress);
         if !m.shown && progress >= 1.0 {
-            post(hide_window_if_hidden);
+            let id = self.id;
+            post(move || hide_window_if_hidden(id));
             return Ok(());
         }
-        let dy = offset * (DOCK_H + EDGE_GAP);
         let views: Vec<ItemView<'_>> = m
             .items
             .iter()
@@ -1641,29 +1837,35 @@ impl WindowHandler for DockHandler {
             })
             .collect();
         let rise = ctx.animations.animations_enabled();
-            p.with_offset_scale(Point::new(0.0, dy), 1.0, |p| {
-            paint_layout(p, &m.theme, m.layout(), &views, m.hover, rise)?;
+        let origin = m.metrics.pill_origin();
+        let slide = m.metrics.slide(offset);
+        let pill = m.pill();
+        p.with_offset_scale(Point::new(origin.x + slide.x, origin.y + slide.y), 1.0, |p| {
+            paint_layout(p, &m.theme, &m.metrics, m.layout(), &views, m.hover, rise)?;
             if let Some(cursor) = m.border_cursor {
                 p.stroke_proximity_border(
-                    Rect::new(0.0, 0.0, m.size().width, DOCK_H), DOCK_RADIUS, cursor, m.theme.palette.ink,
+                    Rect::new(0.0, 0.0, pill.width, pill.height),
+                    m.metrics.radius(),
+                    Point::new(cursor.x - origin.x, cursor.y - origin.y),
+                    m.theme.palette.ink,
                 )?;
             }
             Ok(())
         })?;
         if m.shown && progress >= 1.0 {
             let layout = m.layout();
-            hits.push_rounded(HIT_PILL, Rect::new(0.0, 0.0, layout.width, DOCK_H), DOCK_RADIUS, CursorKind::Arrow);
+            hits.push_rounded(HIT_PILL, pill, m.metrics.radius(), CursorKind::Arrow);
             if let Some(slot) = layout.launcher {
-                hits.push_rect(HIT_LAUNCHER, slot_hit_rect(slot, layout.gap), CursorKind::Hand);
+                hits.push_rect(HIT_LAUNCHER, m.hit_rect(slot), CursorKind::Hand);
             }
             if let Some(slot) = layout.more {
-                hits.push_rect(HIT_MORE, slot_hit_rect(slot, layout.gap), CursorKind::Hand);
+                hits.push_rect(HIT_MORE, m.hit_rect(slot), CursorKind::Hand);
             }
             if let Some(slot) = layout.power {
-                hits.push_rect(HIT_POWER, slot_hit_rect(slot, layout.gap), CursorKind::Hand);
+                hits.push_rect(HIT_POWER, m.hit_rect(slot), CursorKind::Hand);
             }
             for (i, slot) in layout.slots.iter().enumerate() {
-                hits.push_rect(HIT_ITEM_BASE + i as u32, slot_hit_rect(*slot, layout.gap), CursorKind::Hand);
+                hits.push_rect(HIT_ITEM_BASE + i as u32, m.hit_rect(*slot), CursorKind::Hand);
             }
         }
         Ok(())
@@ -1671,10 +1873,12 @@ impl WindowHandler for DockHandler {
 
     fn on_pointer(&mut self, event: PointerEvent, ctx: &mut WindowCtx<'_>) {
         let item = |id: u32| id.checked_sub(HIT_ITEM_BASE).map(|i| i as usize);
+        let id = self.id;
         match event {
             PointerEvent::HoverEnter { pos, .. } | PointerEvent::HoverMove { pos, .. } => {
                 let mut model = self.model.borrow_mut();
-                let distance = pos.x.min(pos.y).min(model.size().width - pos.x).min(DOCK_H - pos.y);
+                let pill = model.pill();
+                let distance = (pos.x - pill.x).min(pos.y - pill.y).min(pill.right() - pos.x).min(pill.bottom() - pos.y);
                 let cursor = (distance < 42.0).then_some(pos);
                 if model.border_cursor != cursor {
                     model.border_cursor = cursor;
@@ -1688,8 +1892,8 @@ impl WindowHandler for DockHandler {
             _ => {}
         }
         match event {
-            PointerEvent::HoverEnter { id, .. } | PointerEvent::HoverMove { id, .. } => {
-                let idx = item(id);
+            PointerEvent::HoverEnter { id: hit, .. } | PointerEvent::HoverMove { id: hit, .. } => {
+                let idx = item(hit);
                 let changed = {
                     let mut m = self.model.borrow_mut();
                     let changed = m.hover != idx;
@@ -1699,33 +1903,34 @@ impl WindowHandler for DockHandler {
                 if changed {
                     ctx.request_redraw();
                     post(move || {
-                        show_tooltip(idx);
-                        preview_hover(idx);
+                        show_tooltip(id, idx);
+                        preview_hover(id, idx);
                     });
                 }
             }
             PointerEvent::HoverLeave { .. } => {
                 self.model.borrow_mut().hover = None;
                 ctx.request_redraw();
-                post(|| show_tooltip(None));
+                post(move || show_tooltip(id, None));
             }
-            PointerEvent::MouseDown { id, pos } => {
-                self.drag = item(id).filter(|&i| i < self.model.borrow().pinned).map(|i| (i, pos));
+            PointerEvent::MouseDown { id: hit, pos } => {
+                self.drag = item(hit).map(|i| (i, pos));
             }
-            PointerEvent::MouseUp { id, pos } => {
-                if let (Some((from, start)), Some(to)) = (self.drag.take(), item(id)) {
-                    let moved = (pos.x - start.x).abs() > DRAG_MIN_DIP;
-                    if moved && from != to && to < self.model.borrow().pinned {
-                        post(move || reorder_pins(from, to));
+            PointerEvent::MouseUp { id: hit, pos } => {
+                if let (Some((from, start)), Some(to)) = (self.drag.take(), item(hit)) {
+                    let moved = (pos.x - start.x).hypot(pos.y - start.y) > DRAG_MIN_DIP;
+                    let pinned = self.model.borrow().pinned;
+                    if moved && from != to && to < pinned && from < pinned {
+                        post(move || reorder_pins(id, from, to));
                     }
                 }
             }
             PointerEvent::Click { id: HIT_LAUNCHER, .. } => launcher::request_open(),
-            PointerEvent::Click { id: HIT_POWER, .. } => post(show_power_menu),
-            PointerEvent::Click { id: HIT_MORE, .. } => post(show_overflow_menu),
-            PointerEvent::Click { id, .. } => {
-                if let Some(key) = item(id).and_then(|i| self.model.borrow().items.get(i).map(|it| it.key.clone())) {
-                    post(move || activate(&key));
+            PointerEvent::Click { id: HIT_POWER, .. } => post(move || show_power_menu(id)),
+            PointerEvent::Click { id: HIT_MORE, .. } => post(move || show_overflow_menu(id)),
+            PointerEvent::Click { id: hit, .. } => {
+                if let Some(key) = item(hit).and_then(|i| self.model.borrow().items.get(i).map(|it| it.key.clone())) {
+                    post(move || activate(id, &key));
                 }
             }
         }
@@ -1738,24 +1943,25 @@ impl WindowHandler for DockHandler {
         if !unsafe { ScreenToClient(ctx.hwnd, &mut pt) }.as_bool() {
             return;
         }
-        let dip = Point::new(ctx.dpi.px_to_dip(pt.x), ctx.dpi.px_to_dip(pt.y));
+        let id = self.id;
         let m = self.model.borrow();
+        let dip = m.metrics.to_layout(Point::new(ctx.dpi.px_to_dip(pt.x), ctx.dpi.px_to_dip(pt.y)));
         let layout = m.layout();
         if power_at(layout, dip) {
-            post(show_power_menu);
+            post(move || show_power_menu(id));
             return;
         }
         if more_at(layout, dip) {
-            post(show_overflow_menu);
+            post(move || show_overflow_menu(id));
             return;
         }
         if launcher_at(layout, dip) {
             // The launcher button gets the bar's menu (Edit widgets, Settings, Quit Margin).
-            post(show_dock_menu);
+            post(move || show_dock_menu(id));
             return;
         }
         if let Some(key) = slot_at(layout, dip).and_then(|i| m.items.get(i)).map(|it| it.key.clone()) {
-            post(move || show_menu(key, screen_pt));
+            post(move || show_menu(id, key, screen_pt));
         }
     }
 
@@ -1763,8 +1969,9 @@ impl WindowHandler for DockHandler {
         let key = hit
             .checked_sub(HIT_ITEM_BASE)
             .and_then(|i| self.model.borrow().items.get(i as usize).map(|it| it.key.clone()));
+        let id = self.id;
         if let Some(key) = key {
-            post(move || new_window(&key));
+            post(move || new_window(id, &key));
         }
     }
 
@@ -1781,11 +1988,18 @@ fn post(f: impl FnOnce() + Send + 'static) {
 // Controller (main thread)
 // ---------------------------------------------------------------------------
 
+/// One dock window. With `[dock] monitor = "all"` there is one per monitor; the first ("lead")
+/// also owns the shell hook, the taskbar hooks and the cursor check timer.
 struct Dock {
+    id: u32,
     window: LayeredWindow,
     model: Rc<RefCell<Model>>,
+    /// Hidden tool window: menu owner, preview timer and AppBar (and, on the lead, the shell
+    /// hook and the cursor check timer).
     host: HWND,
     cfg: DockConfig,
+    /// `monitor = "all"`: the monitor this dock belongs to.
+    monitor: Option<String>,
     placement: Option<Placement>,
     active_display: Option<String>,
     edge_candidate: Option<(String, Instant)>,
@@ -1795,17 +2009,15 @@ struct Dock {
     /// Location-change and show hooks on the taskbar's process (Explorer) and that process id.
     taskbar_hooks: Vec<HWINEVENTHOOK>,
     taskbar_pid: u32,
-    /// The AppBar reservation in force: monitor name and the rectangle reserved (px).
-    reserved: Option<(String, RECT)>,
-}
-
-impl Dock {
+    /// The AppBar reservation in force: monitor name, edge and the rectangle reserved (px).
+    reserved: Option<(String, BarEdge, RECT)>,
 }
 
 impl Drop for Dock {
     fn drop(&mut self) {
         release_reservation(self);
         dock_drop::revoke(self.window.hwnd());
+        crate::bar::hide_tooltip_for_bar(self.window.hwnd().0 as isize);
         unsafe {
             for h in self.taskbar_hooks.drain(..) {
                 let _ = UnhookWinEvent(h);
@@ -1819,17 +2031,29 @@ impl Drop for Dock {
 }
 
 thread_local! {
-    static DOCK: RefCell<Option<Dock>> = const { RefCell::new(None) };
+    /// The docks; empty while the Dock is off. The first is the lead.
+    static DOCKS: RefCell<Vec<Dock>> = const { RefCell::new(Vec::new()) };
+    /// The dock a file drag is over (set by [`drop_probe`]).
+    static DROP_DOCK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The dock whose app preview is open (or was last).
+    static PREVIEW_DOCK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The dock window raised by the last summon, for putting it back afterwards.
+    static SUMMONED: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    /// Visible frames of app windows and whether each is maximised, for smart hide; refreshed
+    /// on the next window event ([`on_windows_changed`]), never by the cursor check.
+    static COVERS: RefCell<Option<Vec<(RECT, bool)>>> = const { RefCell::new(None) };
 }
 
+static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static EVAL_PENDING: AtomicBool = AtomicBool::new(false);
 static PLACE_PENDING: AtomicBool = AtomicBool::new(false);
 static SHELLHOOK_MSG: AtomicU32 = AtomicU32::new(0);
 /// The right-click menu is open: the dock stays shown and keeps its active dot.
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
-/// Monitor that has the dock (widgets keep their margin from it while editing).
-static RESERVED: Mutex<Option<String>> = Mutex::new(None);
+/// Where docks sit without an AppBar reservation (widgets keep their margin from them while
+/// editing): monitor name, edge and depth in px.
+static RESERVED: Mutex<Vec<(String, BarEdge, i32)>> = Mutex::new(Vec::new());
 const HOST_CLASS: PCWSTR = w!("MarginDockHost");
 const POLL_TIMER: usize = 1;
 const PREVIEW_TIMER: usize = 2;
@@ -1837,23 +2061,56 @@ const PREVIEW_TIMER: usize = 2;
 const PREVIEW_REST_MS: u32 = 300;
 static REGISTER_HOST: Once = Once::new();
 
-/// Logical height kept free at the bottom of `monitor_name`'s work area for the dock.
+/// `f` on dock `id`, borrowed shared; `None` when it is gone.
+fn dock_ref<R>(id: u32, f: impl FnOnce(&Dock) -> Option<R>) -> Option<R> {
+    DOCKS.with(|d| d.borrow().iter().find(|x| x.id == id).and_then(f))
+}
+
+/// `f` on dock `id`, borrowed mutably; `None` when it is gone.
+fn dock_mut<R>(id: u32, f: impl FnOnce(&mut Dock) -> Option<R>) -> Option<R> {
+    DOCKS.with(|d| d.borrow_mut().iter_mut().find(|x| x.id == id).and_then(f))
+}
+
+fn dock_ids() -> Vec<u32> {
+    DOCKS.with(|d| d.borrow().iter().map(|x| x.id).collect())
+}
+
+fn lead_id() -> Option<u32> {
+    DOCKS.with(|d| d.borrow().first().map(|x| x.id))
+}
+
+fn running() -> bool {
+    DOCKS.with(|d| !d.borrow().is_empty())
+}
+
+/// Where the audio visualizer sits: over a bottom dock, else at the bottom of the dock's work
+/// area (its strip is horizontal and never goes over a side or top dock).
 pub fn visualizer_anchor() -> Option<(RECT, u32)> {
-    DOCK.with(|slot| {
-        let slot = slot.borrow();
-        let placement = slot.as_ref()?.placement.as_ref()?;
-        (!crate::appbar::is_monitor_fullscreen(&placement.monitor_name))
-            .then_some((placement.pill, placement.dpi))
+    DOCKS.with(|d| {
+        let docks = d.borrow();
+        let placement = docks.first()?.placement.as_ref()?;
+        if crate::appbar::is_monitor_fullscreen(&placement.monitor_name) {
+            return None;
+        }
+        if placement.edge == BarEdge::Bottom {
+            return Some((placement.pill, placement.dpi));
+        }
+        let work = placement.work;
+        let top = work.bottom - DpiScale::from_dpi(placement.dpi).dip_to_px(60.0);
+        Some((RECT { top, ..work }, placement.dpi))
     })
 }
 
-pub fn reserved_bottom_dip(monitor_name: &str) -> f64 {
+/// `area` (px) on `monitor_name` without the strip a dock there keeps (widgets keep clear of it).
+pub fn clear_of_dock(area: RECT, monitor_name: &str) -> RECT {
     let guard = RESERVED.lock().unwrap_or_else(|p| p.into_inner());
-    if guard.as_deref() == Some(monitor_name) {
-        (DOCK_H + EDGE_GAP) as f64
-    } else {
-        0.0
-    }
+    guard
+        .iter()
+        .filter(|(name, ..)| name == monitor_name)
+        .fold(area, |a, &(_, edge, depth)| {
+            let c = to_bottom(edge, a);
+            from_bottom(edge, RECT { bottom: (c.bottom - depth).max(c.top), ..c })
+        })
 }
 
 /// Main thread, once at startup.
@@ -1864,21 +2121,19 @@ pub fn init(cfg: &DockConfig) {
     }
 }
 
-fn enable(cfg: DockConfig) {
-    if DOCK.with(|d| d.borrow().is_some()) {
-        return;
-    }
-    let Some(gfx) = shared_graphics() else {
-        return;
-    };
+/// A new dock window and host. `lead`: the host also gets the shell hook.
+fn new_dock(cfg: &DockConfig, lead: bool) -> Option<Dock> {
+    let gfx = shared_graphics()?;
     let theme = Theme::from_config(&config::current_payload().config);
+    let metrics = Metrics::from_config(cfg);
     let model = Rc::new(RefCell::new(Model {
         theme,
         items: Vec::new(),
         pinned: 0,
         raw: Vec::new(),
         raw_pinned: 0,
-        layout: layout_dock(cfg.show_launcher_button, 0, 0),
+        layout: fit_layout(f32::INFINITY, cfg.show_launcher_button, 0, 0, &metrics),
+        metrics,
         active: None,
         hover: None,
         launcher: cfg.show_launcher_button,
@@ -1895,36 +2150,46 @@ fn enable(cfg: DockConfig) {
         dpi: 96,
         visible: false,
     };
-    let window = match LayeredWindow::create(gfx, wcfg, DockHandler { model: model.clone(), drag: None }) {
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let window = match LayeredWindow::create(gfx, wcfg, DockHandler { id, model: model.clone(), drag: None }) {
         Ok(w) => w,
         Err(e) => {
             logger::error(format!("dock: window failed: {e}"));
-            return;
+            return None;
         }
     };
     if !dock_drop::register(window.hwnd(), drop_probe, drop_over, drop_files) {
         logger::warn("dock: file drop unavailable (OLE could not start on this thread)");
     }
-    let host = create_host().unwrap_or_default();
+    let host = create_host(lead).unwrap_or_default();
+    Some(Dock {
+        id,
+        window,
+        model,
+        host,
+        cfg: cfg.clone(),
+        monitor: None,
+        placement: None,
+        active_display: None,
+        edge_candidate: None,
+        autohide: AutoHide::default(),
+        visible: false,
+        poll_ms: None,
+        taskbar_hooks: Vec::new(),
+        taskbar_pid: 0,
+        reserved: None,
+    })
+}
+
+fn enable(cfg: DockConfig) {
+    if running() {
+        return;
+    }
+    let Some(dock) = new_dock(&cfg, true) else {
+        return;
+    };
     let hide_taskbar = hides_taskbar(&cfg);
-    DOCK.with(|d| {
-        let dock = Dock {
-            window,
-            model,
-            host,
-            cfg,
-            placement: None,
-            active_display: None,
-            edge_candidate: None,
-            autohide: AutoHide::default(),
-            visible: false,
-            poll_ms: None,
-            taskbar_hooks: Vec::new(),
-            taskbar_pid: 0,
-            reserved: None,
-        };
-        *d.borrow_mut() = Some(dock);
-    });
+    DOCKS.with(|d| d.borrow_mut().push(dock));
     ENABLED.store(true, Ordering::SeqCst);
     start_worker();
     request_refresh();
@@ -1939,13 +2204,12 @@ fn disable() {
     // Before the hooks go away with the dock.
     set_taskbar_suppressed(false);
     ENABLED.store(false, Ordering::SeqCst);
-    *RESERVED.lock().unwrap_or_else(|p| p.into_inner()) = None;
-    show_tooltip(None);
-    let dock = DOCK.with(|d| d.borrow_mut().take());
-    if dock.is_some() {
+    RESERVED.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    let docks: Vec<Dock> = DOCKS.with(|d| d.borrow_mut().drain(..).collect());
+    if !docks.is_empty() {
         logger::info("dock: disabled");
     }
-    drop(dock);
+    drop(docks);
 }
 
 /// Exit cleanup.
@@ -1956,14 +2220,14 @@ pub fn destroy() {
 
 /// `Alt+<digit>` (`Shift`: new window): the Nth app on the Dock, pinned apps first.
 pub fn open_number(digit: u8, in_new_window: bool) {
-    let key = DOCK.with(|d| {
-        let d = d.borrow();
-        let m = d.as_ref()?.model.borrow();
+    let Some(id) = lead_id() else { return };
+    let key = dock_ref(id, |d| {
+        let m = d.model.borrow();
         let slot = crate::dock_actions::number_slot(digit, m.items.len())?;
         m.items.get(slot).map(|it| it.key.clone())
     });
     if let Some(key) = key {
-        if in_new_window { new_window(&key) } else { activate_with(&key, true) }
+        if in_new_window { new_window(id, &key) } else { activate_with(id, &key, true) }
     }
 }
 
@@ -1971,40 +2235,44 @@ pub fn open_number(digit: u8, in_new_window: bool) {
 pub fn apply_config(payload: &ConfigPayload) {
     crate::dock_actions::configure_numbers(payload.config.dock.enabled && payload.config.dock.number_hotkeys);
     let cfg = payload.config.dock.clone();
-    let running = DOCK.with(|d| d.borrow().is_some());
-    match (running, cfg.enabled) {
+    match (running(), cfg.enabled) {
         (false, true) => return enable(cfg),
         (true, false) => return disable(),
         (false, false) => return,
         (true, true) => {}
     }
     let theme = Theme::from_config(&payload.config);
-    let (moved, pins_changed) = DOCK.with(|d| {
-        let mut guard = d.borrow_mut();
-        let Some(dock) = guard.as_mut() else {
+    let metrics = Metrics::from_config(&cfg);
+    let (moved, pins_changed) = DOCKS.with(|d| {
+        let mut docks = d.borrow_mut();
+        let Some(old) = docks.first().map(|x| x.cfg.clone()) else {
             return (false, false);
         };
-        let moved = dock.cfg.monitor != cfg.monitor
-            || dock.cfg.visibility != cfg.visibility
-            || dock.cfg.hide_windows_taskbar != cfg.hide_windows_taskbar
-            || dock.cfg.show_launcher_button != cfg.show_launcher_button
-            || dock.cfg.show_power_button != cfg.show_power_button
-            || dock.cfg.reserve_space != cfg.reserve_space
-            || dock.cfg.current_monitor_only != cfg.current_monitor_only;
-        let pins_changed = dock.cfg.pinned != cfg.pinned;
-        {
-            let mut m = dock.model.borrow_mut();
-            m.theme = theme;
-            m.launcher = cfg.show_launcher_button;
-            m.power = cfg.show_power_button;
+        let moved = old.monitor != cfg.monitor
+            || old.edge != cfg.edge
+            || old.visibility != cfg.visibility
+            || old.hide_windows_taskbar != cfg.hide_windows_taskbar
+            || old.show_launcher_button != cfg.show_launcher_button
+            || old.show_power_button != cfg.show_power_button
+            || old.reserve_space != cfg.reserve_space
+            || old.current_monitor_only != cfg.current_monitor_only;
+        let pins_changed = old.pinned != cfg.pinned;
+        for dock in docks.iter_mut() {
+            {
+                let mut m = dock.model.borrow_mut();
+                m.theme = theme;
+                m.launcher = cfg.show_launcher_button;
+                m.power = cfg.show_power_button;
+                m.metrics = metrics;
+            }
+            if old.monitor != cfg.monitor || old.visibility != cfg.visibility || old.edge != cfg.edge {
+                dock.autohide = AutoHide::default();
+                dock.active_display = None;
+                dock.edge_candidate = None;
+            }
+            dock.cfg = cfg.clone();
+            dock.window.request_redraw();
         }
-        if dock.cfg.monitor != cfg.monitor || dock.cfg.visibility != cfg.visibility {
-            dock.autohide = AutoHide::default();
-            dock.active_display = None;
-            dock.edge_candidate = None;
-        }
-        dock.cfg = cfg;
-        dock.window.request_redraw();
         (moved, pins_changed)
     });
     if pins_changed {
@@ -2021,6 +2289,7 @@ pub fn on_windows_changed() {
     if ENABLED.load(Ordering::Relaxed) && !EVAL_PENDING.swap(true, Ordering::SeqCst) {
         post(|| {
             EVAL_PENDING.store(false, Ordering::SeqCst);
+            COVERS.with(|c| *c.borrow_mut() = None);
             evaluate();
         });
     }
@@ -2031,6 +2300,7 @@ pub fn on_display_changed() {
     if ENABLED.load(Ordering::Relaxed) && !PLACE_PENDING.swap(true, Ordering::SeqCst) {
         post(|| {
             PLACE_PENDING.store(false, Ordering::SeqCst);
+            COVERS.with(|c| *c.borrow_mut() = None);
             replace();
         });
     }
@@ -2038,7 +2308,7 @@ pub fn on_display_changed() {
 
 /// A new launcher index was published (names and icons of pinned apps).
 pub fn index_updated() {
-    if let Some(cfg) = DOCK.with(|d| d.borrow().as_ref().map(|d| d.cfg.clone())) {
+    if let Some(cfg) = DOCKS.with(|d| d.borrow().first().map(|d| d.cfg.clone())) {
         auto_import_pins(&cfg);
     }
     if ENABLED.load(Ordering::Relaxed) {
@@ -2047,18 +2317,17 @@ pub fn index_updated() {
 }
 
 fn set_items(items: Vec<DockItem>, pinned: usize) {
-    let changed = DOCK.with(|d| {
-        let guard = d.borrow();
-        let Some(dock) = guard.as_ref() else {
-            return false;
-        };
-        let mut m = dock.model.borrow_mut();
-        m.raw = items.clone();
-        m.raw_pinned = pinned;
-        m.items = items;
-        m.pinned = pinned;
-        m.hover = None;
-        true
+    let changed = DOCKS.with(|d| {
+        let docks = d.borrow();
+        for dock in docks.iter() {
+            let mut m = dock.model.borrow_mut();
+            m.raw = items.clone();
+            m.raw_pinned = pinned;
+            m.items = items.clone();
+            m.pinned = pinned;
+            m.hover = None;
+        }
+        !docks.is_empty()
     });
     if changed {
         replace();
@@ -2071,8 +2340,64 @@ fn replace() {
     evaluate();
 }
 
+/// Which monitor each of `count` docks takes for `monitor = "all"`: a dock keeps its monitor
+/// while it is still there, the others take the rest in order.
+pub fn assign_monitors(current: &[Option<String>], names: &[String]) -> Vec<Option<String>> {
+    let mut free: Vec<&String> = names.iter().filter(|n| !current.contains(&Some((*n).clone()))).collect();
+    free.reverse();
+    (0..names.len())
+        .map(|i| match current.get(i).cloned().flatten() {
+            Some(n) if names.contains(&n) => Some(n),
+            _ => free.pop().cloned(),
+        })
+        .collect()
+}
+
+/// `monitor = "all"`: one dock per monitor (the lead is kept); otherwise the lead alone.
+fn sync_dock_count(monitors: &[MonitorSlot]) {
+    let Some((all, cfg, have)) = DOCKS.with(|d| {
+        let docks = d.borrow();
+        let lead = docks.first()?;
+        Some((lead.cfg.monitor == DockMonitor::All, lead.cfg.clone(), docks.len()))
+    }) else {
+        return;
+    };
+    let want = if all { monitors.len().max(1) } else { 1 };
+    let fresh: Vec<Dock> = (have..want).filter_map(|_| new_dock(&cfg, false)).collect();
+    let dropped: Vec<Dock> = DOCKS.with(|d| {
+        let mut docks = d.borrow_mut();
+        let (raw, raw_pinned, theme) = {
+            let m = docks[0].model.borrow();
+            (m.raw.clone(), m.raw_pinned, m.theme)
+        };
+        for dock in fresh {
+            {
+                let mut m = dock.model.borrow_mut();
+                m.raw = raw.clone();
+                m.items = raw.clone();
+                m.raw_pinned = raw_pinned;
+                m.pinned = raw_pinned;
+                m.theme = theme;
+            }
+            docks.push(dock);
+        }
+        let dropped = if docks.len() > want { docks.drain(want..).collect() } else { Vec::new() };
+        let names: Vec<String> = monitors.iter().map(|m| m.name.clone()).collect();
+        let current: Vec<Option<String>> = docks.iter().map(|x| x.monitor.clone()).collect();
+        let assigned = if all { assign_monitors(&current, &names) } else { vec![None] };
+        for (dock, name) in docks.iter_mut().zip(assigned) {
+            dock.monitor = name;
+        }
+        dropped
+    });
+    if !dropped.is_empty() {
+        logger::info(format!("dock: {} dock(s) removed with their monitors", dropped.len()));
+    }
+    drop(dropped);
+}
+
 fn replace_geometry() {
-    let mut monitors: Vec<MonitorSlot> = monitor::enumerate_monitors().iter().map(MonitorSlot::from).collect();
+    let monitors: Vec<MonitorSlot> = monitor::enumerate_monitors().iter().map(MonitorSlot::from).collect();
     let suppressed = TASKBAR_SUPPRESSED.load(Ordering::SeqCst);
     if suppressed {
         // Catches a taskbar Explorer re-created or showed while the show hook was not there yet.
@@ -2081,93 +2406,141 @@ fn replace_geometry() {
     let (taskbars, tray_pid) = taskbar_rects();
     // A hidden taskbar never pops up: the dock keeps its normal 8px above the bottom.
     let taskbars = if suppressed { Vec::new() } else { taskbars };
-    DOCK.with(|d| {
-        let mut guard = d.borrow_mut();
-        let dock = guard.as_mut()?;
-        if tray_pid != dock.taskbar_pid {
-            // First run or Explorer restarted: follow the taskbar's moves (auto-hide pop-up) and
-            // its show events (re-hide while suppressed).
-            unsafe {
-                for h in dock.taskbar_hooks.drain(..) {
-                    let _ = UnhookWinEvent(h);
-                }
-                if tray_pid != 0 {
-                    for ev in [EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW] {
-                        let h = SetWinEventHook(ev, ev, None, Some(taskbar_event_proc), tray_pid, 0, WINEVENT_OUTOFCONTEXT);
-                        if h.is_invalid() {
-                            logger::warn(format!("dock: taskbar hook {ev:#x} unavailable"));
-                        } else {
-                            dock.taskbar_hooks.push(h);
-                        }
-                    }
-                }
-            }
-            dock.taskbar_pid = tray_pid;
-        }
-        if let Some((name, rect)) = &dock.reserved {
-            // Our own reservation is not space the Dock can be placed outside of.
-            if let Some(m) = monitors.iter_mut().find(|m| &m.name == name) {
-                m.work = unreserved_work(m.work, m.bounds, rect.bottom - rect.top);
-            }
-        }
-        let which = dock.cfg.monitor;
-        let summoned = crate::overlay::target();
-        let index = summoned.as_deref()
-            .or_else(|| dock.active_display.as_deref().filter(|_| which == DockMonitor::Active))
-            .and_then(|name| monitors.iter().position(|m| m.name == name))
-            .or_else(|| select_monitor(&monitors, which));
-        let mon_w = index.map(|i| {
-            let m = &monitors[i];
-            DpiScale::from_dpi(m.dpi).px_to_dip(m.work.right - m.work.left)
+    sync_dock_count(&monitors);
+    if let Some(lead) = lead_id() {
+        dock_mut(lead, |dock| {
+            follow_taskbar(dock, tray_pid);
+            Some(())
         });
-        let size = {
-            let mut m = dock.model.borrow_mut();
-            let only = dock.cfg.current_monitor_only;
-            let name = index.map(|i| monitors[i].name.clone());
-            let (items, pinned) = match name.filter(|_| only) {
-                Some(name) => filter_items(&m.raw, m.raw_pinned, |h| {
-                    monitor::monitor_for_window(HWND(h as *mut c_void)).is_none_or(|w| w.name == name)
-                }),
-                None => (m.raw.clone(), m.raw_pinned),
-            };
-            m.items = items;
-            m.pinned = pinned;
-            m.layout = fit_layout_with_power(mon_w.unwrap_or(f32::INFINITY), m.launcher, m.pinned, m.items.len() - m.pinned, m.power);
-            m.size()
-        };
-        let placement = index.map(|i| place_on(&monitors, i, size.width, &taskbars));
-        sync_reservation(dock, placement.as_ref(), index.map(|i| monitors[i].bounds));
-        // A real reservation already shrinks the work area for everyone else.
-        *RESERVED.lock().unwrap_or_else(|p| p.into_inner()) =
-            placement.as_ref().filter(|_| dock.reserved.is_none()).map(|p| p.monitor_name.clone());
-        if let Some(p) = &placement {
-            dock.window.sync_bounds_dip(POINT { x: p.window.left, y: p.window.top }, size, p.dpi, true);
-        }
-        dock.placement = placement;
-        Some(())
-    });
-    if let Some(dpi) = DOCK.with(|d| d.borrow().as_ref().and_then(|d| d.placement.as_ref().map(|p| p.dpi))) {
-        let px = (ICON * dpi.max(96) as f32 / 96.0).round() as u32;
+    }
+    let mut reserved = Vec::new();
+    for id in dock_ids() {
+        dock_mut(id, |dock| {
+            place_dock(dock, &monitors, &taskbars);
+            let p = dock.placement.as_ref()?;
+            // A real reservation already shrinks the work area for everyone else.
+            if dock.reserved.is_none() {
+                let w = to_bottom(p.edge, p.window);
+                reserved.push((p.monitor_name.clone(), p.edge, w.bottom - w.top));
+            }
+            Some(())
+        });
+    }
+    *RESERVED.lock().unwrap_or_else(|p| p.into_inner()) = reserved;
+    let dpi = DOCKS.with(|d| d.borrow().iter().filter_map(|x| x.placement.as_ref().map(|p| p.dpi)).max());
+    if let Some(dpi) = dpi {
+        let icon = DOCKS.with(|d| d.borrow().first().map_or(ICON, |x| x.model.borrow().metrics.icon));
+        let px = (icon * dpi.max(96) as f32 / 96.0).round() as u32;
         if ICON_PX.swap(px, Ordering::Relaxed) != px {
             request_refresh();
         }
     }
 }
 
+/// First run or Explorer restarted: follow the taskbar's moves (auto-hide pop-up) and its show
+/// events (re-hide while suppressed). The lead dock holds the hooks.
+fn follow_taskbar(dock: &mut Dock, tray_pid: u32) {
+    if tray_pid == dock.taskbar_pid {
+        return;
+    }
+    unsafe {
+        for h in dock.taskbar_hooks.drain(..) {
+            let _ = UnhookWinEvent(h);
+        }
+        if tray_pid != 0 {
+            for ev in [EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW] {
+                let h = SetWinEventHook(ev, ev, None, Some(taskbar_event_proc), tray_pid, 0, WINEVENT_OUTOFCONTEXT);
+                if h.is_invalid() {
+                    logger::warn(format!("dock: taskbar hook {ev:#x} unavailable"));
+                } else {
+                    dock.taskbar_hooks.push(h);
+                }
+            }
+        }
+    }
+    dock.taskbar_pid = tray_pid;
+}
+
+fn place_dock(dock: &mut Dock, monitors: &[MonitorSlot], taskbars: &[RECT]) {
+    let mut monitors = monitors.to_vec();
+    if let Some((name, edge, rect)) = &dock.reserved {
+        // Our own reservation is not space the Dock can be placed outside of.
+        if let Some(m) = monitors.iter_mut().find(|m| &m.name == name) {
+            let r = to_bottom(*edge, *rect);
+            m.work = unreserved_work(m.work, m.bounds, r.bottom - r.top, *edge);
+        }
+    }
+    let which = dock.cfg.monitor;
+    let index = match &dock.monitor {
+        Some(name) => monitors.iter().position(|m| &m.name == name),
+        None => {
+            let summoned = crate::overlay::target();
+            summoned
+                .as_deref()
+                .or_else(|| dock.active_display.as_deref().filter(|_| which == DockMonitor::Active))
+                .and_then(|name| monitors.iter().position(|m| m.name == name))
+                .or_else(|| select_monitor(&monitors, which))
+        }
+    };
+    let (size, metrics) = {
+        let mut m = dock.model.borrow_mut();
+        let metrics = m.metrics;
+        let only = dock.cfg.current_monitor_only;
+        let name = index.map(|i| monitors[i].name.clone());
+        let (items, pinned) = match name.filter(|_| only) {
+            Some(name) => filter_items(&m.raw, m.raw_pinned, |h| {
+                monitor::monitor_for_window(HWND(h as *mut c_void)).is_none_or(|w| w.name == name)
+            }),
+            None => (m.raw.clone(), m.raw_pinned),
+        };
+        m.items = items;
+        m.pinned = pinned;
+        let len = index.map(|i| {
+            let w = to_bottom(metrics.edge, monitors[i].work);
+            DpiScale::from_dpi(monitors[i].dpi).px_to_dip(w.right - w.left)
+        });
+        let running = m.items.len() - m.pinned;
+        m.layout = fit_layout_with_power(len.unwrap_or(f32::INFINITY), m.launcher, m.pinned, running, m.power, &metrics);
+        (m.size(), metrics)
+    };
+    let placement = index.map(|i| place_on(&monitors, i, if metrics.vertical() { size.height } else { size.width }, &metrics, taskbars));
+    sync_reservation(dock, placement.as_ref(), index.map(|i| monitors[i].bounds));
+    if let Some(p) = &placement {
+        dock.window.sync_bounds_dip(POINT { x: p.window.left, y: p.window.top }, size, p.dpi, true);
+    }
+    dock.placement = placement;
+}
+
 pub(crate) fn summon_changed() {
-    DOCK.with(|slot| {
-        if let Some(dock) = slot.borrow_mut().as_mut() {
+    DOCKS.with(|d| {
+        for dock in d.borrow_mut().iter_mut() {
             dock.autohide = AutoHide::default();
         }
     });
     replace();
     if crate::overlay::target().is_some() {
-        crate::overlay::refresh_z_order(crate::overlay::window(summon_hwnd()));
+        let hwnd = summon_hwnd();
+        SUMMONED.with(|s| s.set(hwnd));
+        crate::overlay::refresh_z_order(crate::overlay::window(hwnd));
     }
 }
 
+/// The dock window on the summoned monitor (the lead when there is one dock), or the one the
+/// last summon raised once the hold has ended.
 pub(crate) fn summon_hwnd() -> isize {
-    DOCK.with(|slot| slot.borrow().as_ref().map_or(0, |dock| dock.window.hwnd().0 as isize))
+    let target = crate::overlay::target();
+    let found = DOCKS.with(|d| {
+        let docks = d.borrow();
+        let on_target = target.as_deref().and_then(|name| {
+            docks.iter().find(|x| x.placement.as_ref().is_some_and(|p| p.monitor_name == name))
+        });
+        on_target.or(docks.first().filter(|_| target.is_some())).map(|x| x.window.hwnd().0 as isize)
+    });
+    found.unwrap_or_else(|| {
+        let last = SUMMONED.with(|s| s.get());
+        let alive = DOCKS.with(|d| d.borrow().iter().any(|x| x.window.hwnd().0 as isize == last));
+        if alive { last } else { DOCKS.with(|d| d.borrow().first().map_or(0, |x| x.window.hwnd().0 as isize)) }
+    })
 }
 
 pub(crate) fn menu_open() -> bool {
@@ -2198,33 +2571,31 @@ fn foreground_sets_display(class: &str, real_app: bool) -> bool {
     real_app && !class.is_empty() && !crate::active_window::is_desktop_or_shell_surface(class)
 }
 
-fn move_active_display(name: String, edge_start: Option<Instant>) -> bool {
-    let changed = DOCK.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let Some(dock) = slot.as_mut() else { return false };
+fn move_active_display(id: u32, name: String, edge_start: Option<Instant>) -> bool {
+    let changed = dock_mut(id, |dock| {
         if dock.placement.as_ref().is_some_and(|p| p.monitor_name == name) {
             dock.active_display = Some(name);
-            return false;
+            return Some(false);
         }
         dock.active_display = Some(name);
         dock.edge_candidate = None;
         dock.autohide = AutoHide { in_strip_since: edge_start, ..AutoHide::default() };
-        let mut model = dock.model.borrow_mut();
-        model.hover = None;
-        true
-    });
+        dock.model.borrow_mut().hover = None;
+        Some(true)
+    })
+    .unwrap_or(false);
     if changed {
-        show_tooltip(None);
+        show_tooltip(id, None);
         replace_geometry();
         request_refresh();
     }
     changed
 }
 
-fn update_active_display(fg: HWND, overlap: bool, cursor: Option<POINT>) {
-    let target = DOCK.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let dock = slot.as_mut()?;
+/// `monitor = "active"` (one dock): follows the foreground app, or the pointer pushed against
+/// the dock's edge of another monitor.
+fn update_active_display(id: u32, fg: HWND, overlap: bool, cursor: Option<POINT>) {
+    let target = dock_mut(id, |dock| {
         let placement = dock.placement.as_ref()?;
         if dock.cfg.monitor != DockMonitor::Active || MENU_OPEN.load(Ordering::Relaxed) {
             return None;
@@ -2244,12 +2615,15 @@ fn update_active_display(fg: HWND, overlap: bool, cursor: Option<POINT>) {
             }
             if let Some(mon) = cursor_monitor(point) {
                 let max_strip = DpiScale::from_dpi(mon.dpi).dip_to_px(STRIP_SHARED_DIP);
-                if mon.name != placement.monitor_name && point.y >= mon.bounds.bottom - max_strip
+                let metrics = dock.model.borrow().metrics;
+                if mon.name != placement.monitor_name && near_edge(metrics.edge, mon.bounds, point, max_strip)
                     && !crate::appbar::is_monitor_fullscreen(&mon.name)
                 {
                     let monitors: Vec<_> = monitor::enumerate_monitors().iter().map(MonitorSlot::from).collect();
                     if let Some(index) = monitors.iter().position(|m| m.name == mon.name) {
-                        let candidate = place_on(&monitors, index, dock.model.borrow().size().width, &[]);
+                        let size = dock.model.borrow().size();
+                        let len = if metrics.vertical() { size.height } else { size.width };
+                        let candidate = place_on(&monitors, index, len, &metrics, &[]);
                         if contains(candidate.strip, point) {
                             let now = Instant::now();
                             let pending = dock.edge_candidate.get_or_insert_with(|| (mon.name.clone(), now));
@@ -2267,7 +2641,7 @@ fn update_active_display(fg: HWND, overlap: bool, cursor: Option<POINT>) {
         foreground_display(fg, overlap).map(|name| (name, None))
     });
     if let Some((name, start)) = target {
-        move_active_display(name, start);
+        move_active_display(id, name, start);
     }
 }
 
@@ -2287,6 +2661,57 @@ fn dock_visibility(
     }
 }
 
+/// Visible app windows (not Margin's, not minimised or cloaked) and whether each is maximised.
+fn app_window_frames() -> Vec<(RECT, bool)> {
+    use windows::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS;
+    use windows::Win32::UI::WindowsAndMessaging::IsZoomed;
+    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        (*(lparam.0 as *mut Vec<HWND>)).push(hwnd);
+        BOOL(1)
+    }
+    let mut all: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM(&mut all as *mut Vec<HWND> as isize));
+    }
+    let own_pid = unsafe { GetCurrentProcessId() };
+    let mut out = Vec::new();
+    for hwnd in all {
+        unsafe {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == own_pid || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                continue;
+            }
+            let mut cloaked = 0u32;
+            let is_cloaked = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, 4).is_ok() && cloaked != 0;
+            let owned = GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.0.is_null());
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let mut title = [0u16; 2];
+            let has_title = GetWindowTextW(hwnd, &mut title) > 0;
+            if !is_taskbar_window(true, is_cloaked, owned, ex, has_title) {
+                continue;
+            }
+            let mut frame = RECT::default();
+            let ok = DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut frame as *mut RECT as *mut c_void, std::mem::size_of::<RECT>() as u32).is_ok();
+            if !ok && GetWindowRect(hwnd, &mut frame).is_err() {
+                continue;
+            }
+            out.push((frame, IsZoomed(hwnd).as_bool()));
+        }
+    }
+    out
+}
+
+/// Some window maximised or snapped under the pill (cached until the next window event).
+fn covered_by_any(p: &Placement) -> bool {
+    COVERS.with(|c| {
+        let mut c = c.borrow_mut();
+        c.get_or_insert_with(app_window_frames)
+            .iter()
+            .any(|&(r, zoomed)| covers_dock(r, zoomed, p.work, p.pill, p.edge))
+    })
+}
+
 fn evaluate() {
     let fg = unsafe { GetForegroundWindow() };
     let root = unsafe { GetAncestor(fg, GA_ROOTOWNER) };
@@ -2294,68 +2719,81 @@ fn evaluate() {
     let overlap_rect = crate::appbar::foreground_app_rect();
     let menu_open = MENU_OPEN.load(Ordering::SeqCst);
     let summoned = crate::overlay::target();
-    update_active_display(fg, overlap_rect.is_some(), cursor);
-    let action = DOCK.with(|d| {
-        let mut guard = d.borrow_mut();
-        let dock = guard.as_mut()?;
-        let p = dock.placement.clone()?;
-        let empty = {
-            let mut m = dock.model.borrow_mut();
-            let active = active_index(&m.items[..m.layout.slots.len()], fg.0 as isize, root.0 as isize);
-            // While the menu is open its owner (the host) is in front; keep the app's dot.
-            if !menu_open && m.active != active {
-                m.active = active;
-                dock.window.request_redraw();
+    let ids = dock_ids();
+    if let Some(&lead) = ids.first() {
+        update_active_display(lead, fg, overlap_rect.is_some(), cursor);
+    }
+    let mut poll: Option<u32> = None;
+    for &id in &ids {
+        let action = dock_mut(id, |dock| {
+            let p = dock.placement.clone()?;
+            let empty = {
+                let mut m = dock.model.borrow_mut();
+                let active = active_index(&m.items[..m.layout.slots.len()], fg.0 as isize, root.0 as isize);
+                // While the menu is open its owner (the host) is in front; keep the app's dot.
+                if !menu_open && m.active != active {
+                    m.active = active;
+                    dock.window.request_redraw();
+                }
+                m.layout.slots.is_empty() && m.layout.launcher.is_none()
+            };
+            let smart = dock.cfg.visibility == DockVisibility::SmartHide;
+            let sample = Sample {
+                mode: dock.cfg.visibility,
+                fullscreen: crate::appbar::is_monitor_fullscreen(&p.monitor_name),
+                overlapped: overlap_rect.is_some_and(|r| rects_overlap(r, p.pill)) || (smart && covered_by_any(&p)),
+                cursor: if menu_open { None } else { cursor },
+                strip: p.strip,
+                hot: p.hot,
+                needs_dwell: p.needs_dwell,
+                was_shown: dock.visible,
+            };
+            let override_visibility = summoned.as_deref() == Some(p.monitor_name.as_str());
+            let mut decision = dock_visibility(&mut dock.autohide, &sample, Instant::now(), override_visibility, empty);
+            if !empty && menu_open && !sample.fullscreen {
+                decision.shown = true;
             }
-            m.layout.slots.is_empty() && m.layout.launcher.is_none()
-        };
-        let sample = Sample {
-            mode: dock.cfg.visibility,
-            fullscreen: crate::appbar::is_monitor_fullscreen(&p.monitor_name),
-            overlapped: overlap_rect.is_some_and(|r| rects_overlap(r, p.pill)),
-            cursor: if menu_open { None } else { cursor },
-            strip: p.strip,
-            hot: p.hot,
-            needs_dwell: p.needs_dwell,
-            was_shown: dock.visible,
-        };
-        let override_visibility = summoned.as_deref() == Some(p.monitor_name.as_str());
-        let mut decision = dock_visibility(&mut dock.autohide, &sample, Instant::now(), override_visibility, empty);
-        if !empty && menu_open && !sample.fullscreen {
-            decision.shown = true;
+            if !override_visibility && !empty && dock.cfg.monitor == DockMonitor::Active && dock.cfg.visibility != DockVisibility::AlwaysShow {
+                decision.poll_ms = Some(if dock.edge_candidate.is_some() { POLL_DWELL_MS } else { decision.poll_ms.unwrap_or(POLL_MS) });
+            }
+            Some(decision)
+        });
+        if let Some(decision) = action {
+            poll = match (poll, decision.poll_ms) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            set_shown(id, decision.shown);
         }
-        if !override_visibility && !empty && dock.cfg.monitor == DockMonitor::Active && dock.cfg.visibility != DockVisibility::AlwaysShow {
-            decision.poll_ms = Some(if dock.edge_candidate.is_some() { POLL_DWELL_MS } else { decision.poll_ms.unwrap_or(POLL_MS) });
-        }
-        if decision.poll_ms != dock.poll_ms {
-            unsafe {
-                match decision.poll_ms {
-                    Some(ms) => {
-                        SetTimer(dock.host, POLL_TIMER, ms, None);
-                    }
-                    None => {
-                        let _ = KillTimer(dock.host, POLL_TIMER);
+    }
+    // One cursor check for every dock, on the lead's host.
+    if let Some(&lead) = ids.first() {
+        dock_mut(lead, |dock| {
+            if poll != dock.poll_ms {
+                unsafe {
+                    match poll {
+                        Some(ms) => {
+                            SetTimer(dock.host, POLL_TIMER, ms, None);
+                        }
+                        None => {
+                            let _ = KillTimer(dock.host, POLL_TIMER);
+                        }
                     }
                 }
+                dock.poll_ms = poll;
             }
-            dock.poll_ms = decision.poll_ms;
-        }
-        Some(decision.shown)
-    });
-    if let Some(shown) = action {
-        set_shown(shown);
+            Some(())
+        });
     }
     crate::ui::visualizer::refresh();
 }
 
 /// Starts the 160ms slide towards `shown` (instant with Windows animations off).
-fn set_shown(shown: bool) {
-    if !shown {
+fn set_shown(id: u32, shown: bool) {
+    if !shown && PREVIEW_DOCK.with(|p| p.get()) == id {
         dock_preview::dismiss();
     }
-    let hide_tip = DOCK.with(|d| {
-        let mut guard = d.borrow_mut();
-        let dock = guard.as_mut()?;
+    let hide_tip = dock_mut(id, |dock| {
         let current = {
             let m = dock.model.borrow();
             if m.shown == shown {
@@ -2383,59 +2821,68 @@ fn set_shown(shown: bool) {
         Some(!shown)
     });
     if hide_tip == Some(true) {
-        show_tooltip(None);
+        show_tooltip(id, None);
     }
 }
 
 /// The slide-out finished: hide the window so it has no hit area at all.
-fn hide_window_if_hidden() {
-    DOCK.with(|d| {
-        let mut guard = d.borrow_mut();
-        let Some(dock) = guard.as_mut() else {
-            return;
-        };
+fn hide_window_if_hidden(id: u32) {
+    dock_mut(id, |dock| {
         let hidden = !dock.model.borrow().shown;
         if hidden && dock.visible && dock.window.eased_progress(SLIDE_ANIM, Instant::now()) >= 1.0 {
             dock.visible = false;
             dock.window.set_visible(false);
         }
+        Some(())
     });
 }
 
-fn show_tooltip(idx: Option<usize>) {
-    let target = DOCK.with(|d| {
-        let guard = d.borrow();
-        let dock = guard.as_ref()?;
+/// A slot of dock `d` in screen px (`lift`: raised as a hovered icon is).
+fn slot_screen_rect(d: &Dock, slot: Rect, lift: bool) -> Option<RECT> {
+    let p = d.placement.as_ref()?;
+    let m = d.model.borrow();
+    let dy = match (lift, m.metrics.edge_far()) {
+        (false, _) => 0.0,
+        (true, true) => -RISE,
+        (true, false) => RISE,
+    };
+    let o = m.metrics.pill_origin();
+    let r = m.metrics.tr(Rect::new(slot.x, slot.y + dy, slot.width, slot.height));
+    let s = DpiScale::from_dpi(p.dpi);
+    let to_px = |v: f32| (v * s.factor()).round() as i32;
+    Some(RECT {
+        left: p.window.left + to_px(o.x + r.x),
+        top: p.window.top + to_px(o.y + r.y),
+        right: p.window.left + to_px(o.x + r.right()),
+        bottom: p.window.top + to_px(o.y + r.bottom()),
+    })
+}
+
+fn show_tooltip(id: u32, idx: Option<usize>) {
+    let target = dock_ref(id, |dock| {
         let p = dock.placement.as_ref()?;
-        let m = dock.model.borrow();
-        let i = idx.filter(|_| m.shown)?;
-        let name = m.items.get(i)?.name.clone();
-        let slot = *m.layout().slots.get(i)?;
-        let s = DpiScale::from_dpi(p.dpi);
-        let to_px = |v: f32| (v * s.factor()).round() as i32;
-        let rect = RECT {
-            left: p.pill.left + to_px(slot.x),
-            top: p.pill.top + to_px(slot.y - RISE),
-            right: p.pill.left + to_px(slot.right()),
-            bottom: p.pill.top + to_px(slot.bottom()),
+        let (name, slot, theme) = {
+            let m = dock.model.borrow();
+            let i = idx.filter(|_| m.shown)?;
+            (m.items.get(i)?.name.clone(), *m.layout().slots.get(i)?, m.theme)
         };
+        let rect = slot_screen_rect(dock, slot, true)?;
         let bounds = monitor::enumerate_monitors().into_iter().find(|m| m.name == p.monitor_name)?.bounds;
-        Some((dock.window.hwnd().0 as isize, rect, bounds, s, m.theme, name))
+        Some((rect, p.edge, bounds, DpiScale::from_dpi(p.dpi), theme, name))
     });
-    let owner = DOCK.with(|d| d.borrow().as_ref().map_or(0, |d| d.window.hwnd().0 as isize));
+    let owner = dock_ref(id, |d| Some(d.window.hwnd().0 as isize)).unwrap_or(0);
     match target {
-        Some((owner, rect, bounds, s, theme, name)) => {
-            crate::bar::show_tooltip_on_main_thread(owner, rect, BarEdge::Bottom, bounds, s, theme, &name)
+        Some((rect, edge, bounds, s, theme, name)) => {
+            crate::bar::show_tooltip_on_main_thread(owner, rect, edge, bounds, s, theme, &name)
         }
         None if owner != 0 => crate::bar::hide_tooltip_for_bar(owner),
         None => {}
     }
 }
 
-fn item_by_key(key: &str) -> Option<(DockItem, bool)> {
-    DOCK.with(|d| {
-        let guard = d.borrow();
-        let m = guard.as_ref()?.model.borrow();
+fn item_by_key(id: u32, key: &str) -> Option<(DockItem, bool)> {
+    dock_ref(id, |d| {
+        let m = d.model.borrow();
         let i = m.items.iter().position(|it| it.key == key)?;
         Some((m.items[i].clone(), i < m.pinned))
     })
@@ -2501,20 +2948,20 @@ fn launch_entry(entry: Arc<Entry>) {
 }
 
 /// Left click ([`click_action`]).
-fn activate(key: &str) {
-    activate_with(key, unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0);
+fn activate(id: u32, key: &str) {
+    activate_with(id, key, unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0);
 }
 
 /// `cycle`: an app with several windows goes to its next window instead of opening the picker.
-fn activate_with(key: &str, cycle: bool) {
+fn activate_with(id: u32, key: &str, cycle: bool) {
     dock_preview::dismiss();
-    let Some((item, _)) = item_by_key(key) else {
+    let Some((item, _)) = item_by_key(id, key) else {
         return;
     };
     crate::overlay::dismiss();
     let (fg, root) = foreground_pair();
     match click_action(&item.windows, fg, root, most_recent(&item.windows), item.entry.is_some(), cycle) {
-        ClickAction::Choose => show_picker(key),
+        ClickAction::Choose => show_picker(id, key),
         ClickAction::Focus(h) => {
             if !focus_window(h) {
                 request_refresh();
@@ -2536,25 +2983,29 @@ fn activate_with(key: &str, cycle: bool) {
 }
 
 /// Middle click: a new instance or window, like the menu's New window.
-fn new_window(key: &str) {
+fn new_window(id: u32, key: &str) {
     crate::overlay::dismiss();
-    if let Some(entry) = item_by_key(key).and_then(|(item, _)| item.entry) {
+    if let Some(entry) = item_by_key(id, key).and_then(|(item, _)| item.entry) {
         launch_entry(entry);
     }
 }
 
+/// The pinned list as it stands: `[dock] pinned`, or the pins shown when the key is unset.
+fn current_pins(dock: &Dock) -> Vec<String> {
+    match &dock.cfg.pinned {
+        Some(list) => list.clone(),
+        None => {
+            let m = dock.model.borrow();
+            m.items[..m.pinned.min(m.items.len())].iter().map(|it| it.name.clone()).collect()
+        }
+    }
+}
+
 /// Pins or unpins the app `key` (writes `[dock] pinned`).
-fn set_pin(key: &str, pin: bool) {
-    let info = DOCK.with(|d| {
-        let guard = d.borrow();
-        let dock = guard.as_ref()?;
-        let m = dock.model.borrow();
-        let item = m.items.iter().find(|it| it.key == key)?;
-        let current: Vec<String> = match &dock.cfg.pinned {
-            Some(list) => list.clone(),
-            None => m.items[..m.pinned].iter().map(|it| it.name.clone()).collect(),
-        };
-        Some((item.entry.clone(), current, item.pin_specs.clone()))
+fn set_pin(id: u32, key: &str, pin: bool) {
+    let info = dock_ref(id, |dock| {
+        let item = dock.model.borrow().items.iter().find(|it| it.key == key)?.clone();
+        Some((item.entry, current_pins(dock), item.pin_specs))
     });
     let Some((entry, mut current, specs)) = info else {
         return;
@@ -2606,19 +3057,14 @@ const MENU_MAX_W: f32 = 320.0;
 
 /// Right-click: the app's menu, run modally here with no `RefCell` borrow held; the result is
 /// applied to the app by key, so items changing while it is open are harmless.
-fn show_menu(key: String, pt: POINT) {
+fn show_menu(id: u32, key: String, pt: POINT) {
     dock_preview::dismiss();
-    let Some((item, pinned)) = item_by_key(&key) else {
+    let Some((item, pinned)) = item_by_key(id, &key) else {
         return;
     };
-    let Some((host, dpi, theme)) =
-        DOCK.with(|d| d.borrow().as_ref().map(|d| (d.host, d.placement.as_ref().map_or(96, |p| p.dpi), d.model.borrow().theme)))
-    else {
+    let Some(ctx) = menu_context(id) else {
         return;
     };
-    if host.0.is_null() {
-        return;
-    }
     let prev_fg = unsafe { GetForegroundWindow() };
     let (fg, root) = foreground_pair();
     let front = item.windows.iter().copied().find(|&h| fg != 0 && (h == fg || h == root));
@@ -2630,8 +3076,8 @@ fn show_menu(key: String, pt: POINT) {
         return;
     }
     MENU_OPEN.store(true, Ordering::SeqCst);
-    show_tooltip(None);
-    let picked = run_menu(host, dpi, theme, &rows, pt);
+    show_tooltip(id, None);
+    let picked = run_menu(&ctx, &rows, pt);
     MENU_OPEN.store(false, Ordering::SeqCst);
     let cmd = picked.and_then(|i| match rows.get(i) {
         Some(MenuRow::Item(_, c)) => Some(c.clone()),
@@ -2640,7 +3086,7 @@ fn show_menu(key: String, pt: POINT) {
     // The host took the foreground for the menu; unless the pick brings a window up anyway
     // (or an outside click already moved focus), give it back to the app that had it.
     let brings_window = matches!(cmd, Some(MenuCmd::Focus(_) | MenuCmd::NewWindow));
-    if !brings_window && unsafe { GetForegroundWindow() } == host && !prev_fg.0.is_null() {
+    if !brings_window && unsafe { GetForegroundWindow() } == ctx.host && !prev_fg.0.is_null() {
         focus_window(prev_fg.0 as isize);
     }
     match cmd {
@@ -2651,9 +3097,9 @@ fn show_menu(key: String, pt: POINT) {
             }
         }
         // Single-instance apps (most Store apps, Spotify, Teams...) only bring their window up.
-        Some(MenuCmd::NewWindow) => new_window(&key),
-        Some(MenuCmd::Pin) => set_pin(&key, true),
-        Some(MenuCmd::Unpin) => set_pin(&key, false),
+        Some(MenuCmd::NewWindow) => new_window(id, &key),
+        Some(MenuCmd::Pin) => set_pin(id, &key, true),
+        Some(MenuCmd::Unpin) => set_pin(id, &key, false),
         Some(MenuCmd::Close(h)) => close_window(h),
         Some(MenuCmd::CloseAll) => item.windows.iter().for_each(|&h| close_window(h)),
         Some(MenuCmd::EndTask) => end_task(&item.name, &ends),
@@ -2671,11 +3117,20 @@ fn close_window(h: isize) {
     }
 }
 
-/// Owner-drawn popup menu in Ink above `pt`; returns the picked row index. Windows supplies the
-/// modal loop, keyboard (arrows, Enter, Esc) and outside-click dismissal.
-fn menu_context() -> Option<(HWND, u32, Theme)> {
-    let ctx = DOCK.with(|d| d.borrow().as_ref().map(|d| (d.host, d.placement.as_ref().map_or(96, |p| p.dpi), d.model.borrow().theme)))?;
-    (!ctx.0 .0.is_null()).then_some(ctx)
+/// What a dock menu needs: its owner, DPI, theme and the edge it opens away from.
+struct MenuCtx {
+    host: HWND,
+    dpi: u32,
+    theme: Theme,
+    edge: BarEdge,
+}
+
+fn menu_context(id: u32) -> Option<MenuCtx> {
+    dock_ref(id, |d| {
+        let edge = d.model.borrow().metrics.edge;
+        let theme = d.model.borrow().theme;
+        (!d.host.0.is_null()).then(|| MenuCtx { host: d.host, dpi: d.placement.as_ref().map_or(96, |p| p.dpi), theme, edge })
+    })
 }
 
 fn cursor_point() -> POINT {
@@ -2684,20 +3139,20 @@ fn cursor_point() -> POINT {
     pt
 }
 
-/// Runs `rows` as the Dock's menu at the pointer and gives focus back as the other menus do.
-fn pick_row(rows: &[MenuRow]) -> Option<MenuCmd> {
+/// Runs `rows` as dock `id`'s menu at the pointer and gives focus back as the other menus do.
+fn pick_row(id: u32, rows: &[MenuRow]) -> Option<MenuCmd> {
     dock_preview::dismiss();
-    let (host, dpi, theme) = menu_context()?;
+    let ctx = menu_context(id)?;
     let prev_fg = unsafe { GetForegroundWindow() };
     MENU_OPEN.store(true, Ordering::SeqCst);
-    show_tooltip(None);
-    let picked = run_menu(host, dpi, theme, rows, cursor_point());
+    show_tooltip(id, None);
+    let picked = run_menu(&ctx, rows, cursor_point());
     MENU_OPEN.store(false, Ordering::SeqCst);
     let cmd = picked.and_then(|i| match rows.get(i) {
         Some(MenuRow::Item(_, c)) => Some(c.clone()),
         _ => None,
     });
-    if !matches!(cmd, Some(MenuCmd::Focus(_))) && unsafe { GetForegroundWindow() } == host && !prev_fg.0.is_null() {
+    if !matches!(cmd, Some(MenuCmd::Focus(_))) && unsafe { GetForegroundWindow() } == ctx.host && !prev_fg.0.is_null() {
         focus_window(prev_fg.0 as isize);
     }
     evaluate();
@@ -2705,10 +3160,10 @@ fn pick_row(rows: &[MenuRow]) -> Option<MenuCmd> {
 }
 
 /// Left click on an app with several windows: pick one.
-fn show_picker(key: &str) {
-    let Some((item, _)) = item_by_key(key) else { return };
+fn show_picker(id: u32, key: &str) {
+    let Some((item, _)) = item_by_key(id, key) else { return };
     let titles: Vec<(isize, String)> = item.windows.iter().map(|&h| (h, window_title(h))).collect();
-    if let Some(MenuCmd::Focus(h)) = pick_row(&picker_rows(&titles)) {
+    if let Some(MenuCmd::Focus(h)) = pick_row(id, &picker_rows(&titles)) {
         crate::overlay::dismiss();
         if !focus_window(h) {
             request_refresh();
@@ -2720,15 +3175,15 @@ thread_local! {
     static POWER_GATE: RefCell<crate::dock_actions::PowerGate> = RefCell::new(crate::dock_actions::PowerGate::default());
 }
 
-/// The pointer is on item `idx` (or off the items): (re)starts the 300 ms rest timer, or drops a
-/// preview for an app that is not running.
-fn preview_hover(idx: Option<usize>) {
-    let Some(host) = DOCK.with(|d| d.borrow().as_ref().map(|d| d.host)).filter(|h| !h.0.is_null()) else { return };
+/// The pointer is on item `idx` of dock `id` (or off the items): (re)starts the 300 ms rest
+/// timer, or drops a preview for an app that is not running.
+fn preview_hover(id: u32, idx: Option<usize>) {
+    let Some(host) = dock_ref(id, |d| Some(d.host)).filter(|h| !h.0.is_null()) else { return };
     unsafe {
         let _ = KillTimer(host, PREVIEW_TIMER);
     }
     let Some(i) = idx else { return };
-    let windows = DOCK.with(|d| d.borrow().as_ref().and_then(|d| d.model.borrow().items.get(i).map(|it| it.windows.clone())));
+    let windows = dock_ref(id, |d| d.model.borrow().items.get(i).map(|it| it.windows.clone()));
     match windows {
         Some(w) if !w.is_empty() && !MENU_OPEN.load(Ordering::SeqCst) => {
             if dock_preview::showing().as_deref() != Some(&w[..w.len().min(dock_preview::MAX_WINDOWS)]) {
@@ -2748,31 +3203,35 @@ fn pick_preview_window(h: isize) {
     }
 }
 
-fn open_hover_preview() {
+fn open_hover_preview(id: u32) {
     if MENU_OPEN.load(Ordering::SeqCst) || launcher::game_running() {
         return;
     }
-    let args = DOCK.with(|d| {
-        let guard = d.borrow();
-        let dock = guard.as_ref()?;
+    let args = dock_ref(id, |dock| {
         let place = dock.placement.as_ref()?;
-        let m = dock.model.borrow();
-        let i = m.hover?;
-        let item = m.items.get(i)?;
-        let slot = *m.layout.slots.get(i)?;
-        if item.windows.is_empty() || !m.shown {
-            return None;
-        }
-        let s = DpiScale::from_dpi(place.dpi);
-        let left = place.window.left + s.dip_to_px(slot.x);
-        let anchor = RECT { left, top: place.pill.top, right: left + s.dip_to_px(slot.width), bottom: place.pill.bottom };
+        let (windows, slot, theme) = {
+            let m = dock.model.borrow();
+            let i = m.hover?;
+            let item = m.items.get(i)?;
+            if item.windows.is_empty() || !m.shown {
+                return None;
+            }
+            (item.windows.clone(), *m.layout.slots.get(i)?, m.theme)
+        };
+        let anchor = slot_screen_rect(dock, slot, false)?;
+        // Across the whole pill, as the preview's leave check expects.
+        let anchor = match place.edge {
+            BarEdge::Top | BarEdge::Bottom => RECT { top: place.pill.top, bottom: place.pill.bottom, ..anchor },
+            BarEdge::Left | BarEdge::Right => RECT { left: place.pill.left, right: place.pill.right, ..anchor },
+        };
         let info = monitor::resolve_monitor_by_name(&place.monitor_name, dock.host)?;
-        Some((item.windows.clone(), anchor, place.pill, info.bounds, place.dpi, m.theme))
+        Some((windows, anchor, place.pill, info.bounds, place.dpi, theme, place.edge))
     });
-    if let Some((windows, anchor, pill, work, dpi, theme)) = args {
+    if let Some((windows, anchor, pill, work, dpi, theme, edge)) = args {
         let titles = windows.iter().map(|&h| window_title(h)).collect();
-        show_tooltip(None);
-        dock_preview::show(windows, titles, anchor, pill, work, dpi, theme, pick_preview_window, close_window);
+        show_tooltip(id, None);
+        PREVIEW_DOCK.with(|p| p.set(id));
+        dock_preview::show(windows, titles, anchor, pill, work, dpi, theme, edge, pick_preview_window, close_window);
     }
 }
 
@@ -2781,26 +3240,32 @@ thread_local! {
     static DROP_REST: RefCell<Option<(usize, Instant, bool)>> = const { RefCell::new(None) };
 }
 
-/// Where a dragged file is: the app slot under it and whether it is over the Dock pill.
+/// Where a dragged file is: the app slot under it and whether it is over a Dock pill (the dock
+/// is remembered for [`drop_over`] and [`drop_files`]).
 fn drop_probe(screen: POINT) -> (Option<usize>, bool) {
-    DOCK.with(|d| {
-        let Ok(guard) = d.try_borrow() else { return (None, false) };
-        let Some(dock) = guard.as_ref() else { return (None, false) };
-        let Ok(m) = dock.model.try_borrow() else { return (None, false) };
-        let mut pt = screen;
-        if !unsafe { ScreenToClient(dock.window.hwnd(), &mut pt) }.as_bool() {
-            return (None, false);
+    DOCKS.with(|d| {
+        let Ok(docks) = d.try_borrow() else { return (None, false) };
+        for dock in docks.iter() {
+            let Some(p) = dock.placement.as_ref().filter(|p| contains(p.window, screen)) else { continue };
+            let Ok(m) = dock.model.try_borrow() else { return (None, false) };
+            let mut pt = screen;
+            if !unsafe { ScreenToClient(dock.window.hwnd(), &mut pt) }.as_bool() {
+                return (None, false);
+            }
+            DROP_DOCK.with(|c| c.set(dock.id));
+            let s = DpiScale::from_dpi(p.dpi);
+            let dip = m.metrics.to_layout(Point::new(s.px_to_dip(pt.x), s.px_to_dip(pt.y)));
+            let on_pill = dip.x >= 0.0 && dip.x < m.layout.width && dip.y >= 0.0 && dip.y < m.layout.thick;
+            return (slot_at(&m.layout, dip).filter(|&i| i < m.items.len()), on_pill);
         }
-        let s = DpiScale::from_dpi(dock.placement.as_ref().map_or(96, |p| p.dpi));
-        let dip = Point::new(s.px_to_dip(pt.x), s.px_to_dip(pt.y));
-        let on_pill = dip.x >= 0.0 && dip.x < m.layout.width && dip.y >= 0.0 && dip.y < DOCK_H;
-        (slot_at(&m.layout, dip).filter(|&i| i < m.items.len()), on_pill)
+        (None, false)
     })
 }
 
 /// A drag moved over `idx` (an app slot) or left: lifts the icon, and raises a running app the
 /// drag has rested on.
 fn drop_over(idx: Option<usize>) {
+    let id = DROP_DOCK.with(|c| c.get());
     let raise = DROP_REST.with(|r| {
         let mut rest = r.borrow_mut();
         let Some(i) = idx else {
@@ -2819,12 +3284,13 @@ fn drop_over(idx: Option<usize>) {
         }
         None
     });
-    DOCK.with(|d| {
-        if let Ok(guard) = d.try_borrow() {
-            if let Some(dock) = guard.as_ref() {
+    DOCKS.with(|d| {
+        if let Ok(docks) = d.try_borrow() {
+            for dock in docks.iter() {
                 if let Ok(mut m) = dock.model.try_borrow_mut() {
-                    if m.hover != idx {
-                        m.hover = idx;
+                    let hover = if dock.id == id { idx } else { None };
+                    if m.hover != hover && (dock.id == id || m.hover.is_some()) {
+                        m.hover = hover;
                         dock.window.request_redraw();
                     }
                 }
@@ -2833,7 +3299,7 @@ fn drop_over(idx: Option<usize>) {
     });
     if let Some(i) = raise {
         post(move || {
-            let windows = DOCK.with(|d| d.borrow().as_ref().and_then(|d| d.model.borrow().items.get(i).map(|it| it.windows.clone())));
+            let windows = dock_ref(id, |d| d.model.borrow().items.get(i).map(|it| it.windows.clone()));
             if let Some(h) = windows.as_deref().and_then(most_recent) {
                 focus_window(h);
             }
@@ -2852,10 +3318,9 @@ fn pin_target(path: &Path) -> Option<String> {
 }
 
 fn drop_files(idx: Option<usize>, on_dock: bool, files: Vec<PathBuf>) {
+    let id = DROP_DOCK.with(|c| c.get());
     post(move || {
-        let target = idx.and_then(|i| {
-            DOCK.with(|d| d.borrow().as_ref().and_then(|d| d.model.borrow().items.get(i).map(|it| PathBuf::from(&it.key))))
-        });
+        let target = idx.and_then(|i| dock_ref(id, |d| d.model.borrow().items.get(i).map(|it| PathBuf::from(&it.key))));
         let target = target.filter(|p| local_executable(p));
         match dock_drop::plan(target.as_deref(), on_dock, &files) {
             dock_drop::Plan::OpenWith { exe, files } => {
@@ -2877,15 +3342,9 @@ fn drop_files(idx: Option<usize>, on_dock: bool, files: Vec<PathBuf>) {
                 if found.is_empty() {
                     return;
                 }
-                let current = config::current_payload().config.dock.pinned.unwrap_or_else(|| {
-                    DOCK.with(|d| {
-                        d.borrow().as_ref().map(|d| {
-                            let m = d.model.borrow();
-                            m.items[..m.pinned.min(m.items.len())].iter().map(|it| it.name.clone()).collect()
-                        })
-                    })
-                    .unwrap_or_default()
-                });
+                let current = dock_ref(id, |d| Some(current_pins(d)))
+                    .or_else(|| config::current_payload().config.dock.pinned)
+                    .unwrap_or_default();
                 let merged = merge_pin_specs(&current, &found, MAX_DOCK_PINNED);
                 let array: toml_edit::Array = merged.iter().map(String::as_str).collect();
                 let _ = config::update_config_key("dock", "pinned", array);
@@ -2895,27 +3354,26 @@ fn drop_files(idx: Option<usize>, on_dock: bool, files: Vec<PathBuf>) {
     });
 }
 
-fn show_overflow_menu() {
-    let rows = DOCK.with(|d| {
-        let guard = d.borrow();
-        let m = guard.as_ref()?.model.borrow();
+fn show_overflow_menu(id: u32) {
+    let rows = dock_ref(id, |d| {
+        let m = d.model.borrow();
         let shown = m.layout.slots.len();
         let names: Vec<String> = m.items.iter().skip(shown).map(|i| i.name.clone()).collect();
         Some(overflow_rows(&names, shown))
     });
     let Some(rows) = rows.filter(|r| !r.is_empty()) else { return };
-    if let Some(MenuCmd::Open(i)) = pick_row(&rows) {
-        let key = DOCK.with(|d| d.borrow().as_ref().and_then(|d| d.model.borrow().items.get(i).map(|it| it.key.clone())));
+    if let Some(MenuCmd::Open(i)) = pick_row(id, &rows) {
+        let key = dock_ref(id, |d| d.model.borrow().items.get(i).map(|it| it.key.clone()));
         if let Some(key) = key {
-            activate(&key);
+            activate(id, &key);
         }
     }
 }
 
-fn show_dock_menu() {
+fn show_dock_menu(id: u32) {
     let cfg = config::current_payload().config;
     let cards = cfg.widgets.cards_shown();
-    match pick_row(&dock_menu_rows(&cfg.dock, cards)) {
+    match pick_row(id, &dock_menu_rows(&cfg.dock, cards)) {
         Some(MenuCmd::Settings) => crate::settings::request_open(),
         Some(MenuCmd::EditWidgets) => crate::edit_mode::request_set(!crate::edit_mode::is_active()),
         Some(MenuCmd::ToggleVisibility) => {
@@ -2930,9 +3388,9 @@ fn show_dock_menu() {
     }
 }
 
-fn show_power_menu() {
+fn show_power_menu(id: u32) {
     let armed = POWER_GATE.with(|g| g.borrow().armed(Instant::now()));
-    if let Some(MenuCmd::Power(action)) = pick_row(&power_rows(armed)) {
+    if let Some(MenuCmd::Power(action)) = pick_row(id, &power_rows(armed)) {
         if POWER_GATE.with(|g| g.borrow_mut().press(action, Instant::now())) {
             crate::dock_actions::run_power(action);
         }
@@ -2973,7 +3431,18 @@ fn end_task(name: &str, rows: &[crate::task_manager::Row]) {
     }
 }
 
-fn run_menu(host: HWND, dpi: u32, theme: Theme, rows: &[MenuRow], pt: POINT) -> Option<usize> {
+/// `TrackPopupMenuEx` alignment at the pointer: the menu opens away from the dock's edge.
+fn menu_align(edge: BarEdge) -> windows::Win32::UI::WindowsAndMessaging::TRACK_POPUP_MENU_FLAGS {
+    use windows::Win32::UI::WindowsAndMessaging::{TPM_RIGHTALIGN, TPM_TOPALIGN};
+    match edge {
+        BarEdge::Bottom => TPM_BOTTOMALIGN | TPM_LEFTALIGN,
+        BarEdge::Top | BarEdge::Left => TPM_TOPALIGN | TPM_LEFTALIGN,
+        BarEdge::Right => TPM_TOPALIGN | TPM_RIGHTALIGN,
+    }
+}
+
+fn run_menu(ctx: &MenuCtx, rows: &[MenuRow], pt: POINT) -> Option<usize> {
+    let (host, dpi, theme) = (ctx.host, ctx.dpi, ctx.theme);
     unsafe {
         let menu = CreatePopupMenu().ok()?;
         let brush = CreateSolidBrush(colorref(theme.palette.solid));
@@ -2995,7 +3464,7 @@ fn run_menu(host: HWND, dpi: u32, theme: Theme, rows: &[MenuRow], pt: POINT) -> 
         MENU_PAINT.with(|m| *m.borrow_mut() = Some(MenuPaint { rows: rows.to_vec(), dpi, theme }));
         // Without the foreground the menu would not close on an outside click.
         let _ = SetForegroundWindow(host);
-        let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN).0, pt.x, pt.y, host, None);
+        let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON | menu_align(ctx.edge)).0, pt.x, pt.y, host, None);
         let _ = PostMessageW(host, WM_NULL, WPARAM(0), LPARAM(0));
         MENU_PAINT.with(|m| *m.borrow_mut() = None);
         let _ = DestroyMenu(menu);
@@ -3074,7 +3543,8 @@ fn draw_menu_item(di: &crate::settings::DrawItem) {
     });
 }
 
-fn create_host() -> Option<HWND> {
+/// `shell`: the lead dock's host also takes the shell hook (one per process is enough).
+fn create_host(shell: bool) -> Option<HWND> {
     unsafe {
         let hinst = GetModuleHandleW(None).ok()?;
         REGISTER_HOST.call_once(|| {
@@ -3087,10 +3557,13 @@ fn create_host() -> Option<HWND> {
             };
             RegisterClassExW(&wc);
         });
-        // A hidden top-level tool window: shell hook messages and the cursor check timer.
+        // A hidden top-level tool window: shell hook messages, menus and timers.
         let host = CreateWindowExW(WS_EX_TOOLWINDOW, HOST_CLASS, w!("Margin Dock host"), WS_POPUP, 0, 0, 0, 0, None, None, hinst, None)
             .map_err(|e| logger::warn(format!("dock: host window failed: {e}")))
             .ok()?;
+        if !shell {
+            return Some(host);
+        }
         SHELLHOOK_MSG.store(RegisterWindowMessageW(w!("SHELLHOOK")), Ordering::SeqCst);
         if !RegisterShellHookWindow(host).as_bool() {
             logger::warn("dock: shell hook unavailable; running apps refresh on focus changes only");
@@ -3240,7 +3713,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
     let shell = SHELLHOOK_MSG.load(Ordering::Relaxed);
     if shell != 0 && msg == shell {
         if matches!(wparam.0, HSHELL_FLASH | HSHELL_WINDOWACTIVATED | HSHELL_RUDEAPPACTIVATED) && track_flash(wparam.0, lparam.0) {
-            post(|| DOCK.with(|d| d.borrow().as_ref().map(|d| d.window.request_redraw())).unwrap_or_default());
+            post(|| DOCKS.with(|d| d.borrow().iter().for_each(|d| d.window.request_redraw())));
         }
         match wparam.0 & 0x7FFF {
             HSHELL_WINDOWCREATED | HSHELL_WINDOWDESTROYED | HSHELL_WINDOWREPLACED => request_refresh(),
@@ -3250,7 +3723,10 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
     }
     if msg == WM_TIMER && wparam.0 == PREVIEW_TIMER {
         let _ = KillTimer(hwnd, PREVIEW_TIMER);
-        post(open_hover_preview);
+        let id = DOCKS.with(|d| d.borrow().iter().find(|x| x.host == hwnd).map(|x| x.id));
+        if let Some(id) = id {
+            post(move || open_hover_preview(id));
+        }
         return LRESULT(0);
     }
     if msg == WM_TIMER && wparam.0 == POLL_TIMER {
@@ -3414,7 +3890,7 @@ mod tests {
             dpi: 120,
             primary: true,
         }];
-        let placement = place_on(&monitors, 0, 200.0, &[]);
+        let placement = place_on(&monitors, 0, 200.0, &Metrics::default(), &[]);
         for mode in [DockVisibility::AlwaysShow, DockVisibility::SmartHide, DockVisibility::AutoHide] {
             let mut state = AutoHide::default();
             let mut sample = sample(mode, &placement);
@@ -3565,7 +4041,7 @@ mod tests {
         let running = 8;
         for (width, icon, gap) in [(1280.0, 32.0, 6.0), (1180.0, 32.0, 4.0),
             (1115.0, 32.0, 2.0), (1020.0, 28.0, 2.0)] {
-            let layout = fit_layout(width, true, pinned, running);
+            let layout = fit_layout(width, true, pinned, running, &Metrics::default());
             assert_eq!(layout.slots.len(), pinned + running);
             assert_eq!(layout.gap, gap);
             assert_eq!(layout.slots[0].width, icon);
@@ -3575,10 +4051,10 @@ mod tests {
             let slot = layout.slots[1];
             assert_eq!(slot_at(&layout, Point::new(slot.x - gap / 2.0, 2.0)), Some(1));
         }
-        let smaller = fit_layout(760.0, true, pinned, running);
+        let smaller = fit_layout(760.0, true, pinned, running, &Metrics::default());
         assert!(smaller.slots.len() >= pinned && smaller.slots.len() < pinned + running);
-        assert_eq!(fit_layout(1920.0, true, pinned, 32).slots.len(), 31);
-        assert_eq!(fit_layout(1920.0, true, 32, 5).slots.len(), 32);
+        assert_eq!(fit_layout(1920.0, true, pinned, 32, &Metrics::default()).slots.len(), 31);
+        assert_eq!(fit_layout(1920.0, true, 32, 5, &Metrics::default()).slots.len(), 32);
     }
 
     #[test]
@@ -3740,9 +4216,9 @@ mod tests {
 
     #[test]
     fn a_full_dock_gets_a_more_button_and_still_fits() {
-        let roomy = fit_layout_with_power(1920.0, true, 3, 5, true);
+        let roomy = fit_layout_with_power(1920.0, true, 3, 5, true, &Metrics::default());
         assert!(roomy.more.is_none() && roomy.power.is_some(), "everything fits: no more button");
-        let tight = fit_layout_with_power(520.0, true, 3, 20, true);
+        let tight = fit_layout_with_power(520.0, true, 3, 20, true, &Metrics::default());
         let (more, power) = (tight.more.expect("more"), tight.power.expect("power"));
         assert!(tight.slots.len() < 23 && more.x < power.x, "more sits before power");
         assert!(tight.width <= 520.0 - 2.0 * SIDE_MARGIN_DIP + 0.01, "{}", tight.width);
@@ -3789,11 +4265,11 @@ mod tests {
     #[test]
     fn the_reserved_strip_is_given_back_when_placing_the_dock() {
         let bounds = r(0, 0, 1920, 1080);
-        let strip = reserve_rect(bounds, 60);
+        let strip = reserve_rect(bounds, 60, BarEdge::Bottom);
         assert_eq!((strip.top, strip.bottom, strip.left, strip.right), (1020, 1080, 0, 1920));
         let shrunk = r(0, 0, 1920, 1020);
-        assert_eq!(unreserved_work(shrunk, bounds, 60).bottom, 1080, "placement sees the space again");
-        assert_eq!(unreserved_work(r(0, 0, 1920, 1060), bounds, 60).bottom, 1080, "never past the monitor");
+        assert_eq!(unreserved_work(shrunk, bounds, 60, BarEdge::Bottom).bottom, 1080, "placement sees the space again");
+        assert_eq!(unreserved_work(r(0, 0, 1920, 1060), bounds, 60, BarEdge::Bottom).bottom, 1080, "never past the monitor");
     }
 
     #[test]
@@ -3876,11 +4352,11 @@ mod tests {
         assert!(power_at(&with, Point::new(slot.x + 4.0, DOCK_H / 2.0)));
         assert!(!power_at(&base, Point::new(slot.x + 4.0, DOCK_H / 2.0)));
         for width in [400.0, 760.0, 1200.0, 1920.0] {
-            let fitted = fit_layout_with_power(width, true, 6, 12, true);
+            let fitted = fit_layout_with_power(width, true, 6, 12, true, &Metrics::default());
             assert!(fitted.width <= width - 2.0 * SIDE_MARGIN_DIP + 0.01, "{width}: {}", fitted.width);
             assert!(fitted.power.is_some());
         }
-        assert!(fit_layout_with_power(1920.0, true, 6, 12, false).power.is_none());
+        assert!(fit_layout_with_power(1920.0, true, 6, 12, false, &Metrics::default()).power.is_none());
     }
 
     #[test]
@@ -3907,10 +4383,10 @@ mod tests {
     fn indicators_and_slot_lookup() {
         let l = layout_dock(false, 1, 1);
         let s = l.slots[0];
-        assert!(indicator_dots(s, 0).is_empty(), "not running: no dot");
-        let one = indicator_dots(s, 1);
+        assert!(indicator_dots(s, 0, true).is_empty(), "not running: no dot");
+        let one = indicator_dots(s, 1, true);
         assert_eq!(one, [Point::new(s.x + 16.0, s.bottom() + 4.0 + 2.0)], "4px dot 4px below the icon, centred");
-        let three = indicator_dots(s, 7);
+        let three = indicator_dots(s, 7, true);
         assert_eq!(three.len(), 3, "at most three");
         assert_eq!(three[1].x, s.x + 16.0);
         assert_eq!(three[2].x - three[1].x, 6.0, "4px dots 2px apart");
@@ -4113,4 +4589,127 @@ mod tests {
         assert!(items[0].windows.is_empty() && items[3].windows.is_empty());
         assert_eq!(items[4].windows, [3]);
     }
+
+    fn edge(e: BarEdge) -> Metrics {
+        Metrics { edge: e, ..Metrics::default() }
+    }
+
+    #[test]
+    fn every_edge_maps_onto_the_bottom_and_back() {
+        let a = r(10, 20, 300, 400);
+        for e in [BarEdge::Bottom, BarEdge::Top, BarEdge::Left, BarEdge::Right] {
+            assert_eq!(from_bottom(e, to_bottom(e, a)), a, "{e:?}");
+            let c = to_bottom(e, a);
+            assert!(c.left < c.right && c.top < c.bottom, "{e:?} stays a proper rect");
+        }
+    }
+
+    #[test]
+    fn each_edge_places_the_dock_against_that_edge_of_the_work_area() {
+        // A 1920x1080 monitor with a 38px Topbar reservation at the top.
+        let m = vec![MonitorSlot { name: "D1".into(), bounds: r(0, 0, 1920, 1080), work: r(0, 38, 1920, 1080), dpi: 96, primary: true }];
+        let bottom = place_on(&m, 0, 300.0, &edge(BarEdge::Bottom), &[]);
+        assert_eq!((bottom.pill, bottom.window.bottom), (r(810, 1020, 1110, 1072), 1080));
+        let top = place_on(&m, 0, 300.0, &edge(BarEdge::Top), &[]);
+        assert_eq!(top.window, r(810, 38, 1110, 98), "below the Topbar, never over it");
+        assert_eq!(top.pill, r(810, 46, 1110, 98), "8px gap on the edge side");
+        assert_eq!((top.strip.top, top.strip.bottom), (0, 2), "the reveal strip is the monitor's top edge");
+        assert_eq!((top.hot.top, top.hot.bottom), (0, 102));
+        let left = place_on(&m, 0, 300.0, &edge(BarEdge::Left), &[]);
+        assert_eq!(left.window, r(0, 409, 60, 709), "centred on the work area's height");
+        assert_eq!(left.pill, r(8, 409, 60, 709));
+        assert_eq!((left.strip.left, left.strip.right), (0, 2));
+        let right = place_on(&m, 0, 300.0, &edge(BarEdge::Right), &[]);
+        assert_eq!(right.window, r(1860, 409, 1920, 709));
+        assert_eq!(right.pill, r(1860, 409, 1912, 709));
+        assert_eq!((right.strip.left, right.strip.right), (1918, 1920));
+        // A side dock is clamped to the work area's height.
+        assert_eq!(place_on(&m, 0, 5000.0, &edge(BarEdge::Left), &[]).window, r(0, 38, 60, 1080));
+        // Only a bottom dock follows an auto-hide taskbar.
+        let tb = [r(0, 1032, 1920, 1080)];
+        assert_eq!(place_on(&m, 0, 300.0, &edge(BarEdge::Top), &tb), top);
+    }
+
+    #[test]
+    fn a_shared_side_edge_needs_the_dwell_and_the_pointer_must_reach_the_edge() {
+        let m = vec![
+            mon("L", r(0, 0, 1920, 1080), 0, 96, true),
+            mon("R", r(1920, 0, 3840, 1080), 0, 96, false),
+        ];
+        let right = place_on(&m, 0, 300.0, &edge(BarEdge::Right), &[]);
+        assert!(right.needs_dwell, "a monitor continues past the right edge");
+        assert_eq!((right.strip.left, right.strip.right), (1912, 1920), "8px strip on a shared edge");
+        assert!(!place_on(&m, 0, 300.0, &edge(BarEdge::Left), &[]).needs_dwell);
+        assert!(!place_on(&m, 1, 300.0, &edge(BarEdge::Right), &[]).needs_dwell);
+        assert!(place_on(&m, 1, 300.0, &edge(BarEdge::Left), &[]).needs_dwell);
+        let b = r(0, 0, 1920, 1080);
+        assert!(near_edge(BarEdge::Right, b, POINT { x: 1915, y: 5 }, 8));
+        assert!(!near_edge(BarEdge::Right, b, POINT { x: 1900, y: 5 }, 8));
+        assert!(near_edge(BarEdge::Top, b, POINT { x: 5, y: 0 }, 2) && !near_edge(BarEdge::Top, b, POINT { x: 5, y: 2 }, 2));
+        assert!(near_edge(BarEdge::Left, b, POINT { x: 1, y: 500 }, 2));
+        assert!(near_edge(BarEdge::Bottom, b, POINT { x: 1, y: 1079 }, 2));
+    }
+
+    #[test]
+    fn a_side_dock_is_laid_out_along_its_edge_and_transposed() {
+        let m = edge(BarEdge::Left);
+        assert!(m.vertical() && !m.edge_far());
+        assert_eq!(m.window_size(200.0), Size::new(60.0, 200.0));
+        assert_eq!(m.pill_origin(), Point::new(8.0, 0.0));
+        assert_eq!(m.tr(Rect::new(10.0, 2.0, 32.0, 30.0)), Rect::new(2.0, 10.0, 30.0, 32.0));
+        // A window point on the pill maps back to the layout frame.
+        assert_eq!(m.to_layout(Point::new(30.0, 100.0)), Point::new(100.0, 22.0));
+        assert_eq!(m.slide(1.0), Point::new(-60.0, 0.0), "slides toward the left edge");
+        assert_eq!(edge(BarEdge::Right).slide(0.5), Point::new(30.0, 0.0));
+        assert_eq!(edge(BarEdge::Top).slide(1.0), Point::new(0.0, -60.0));
+        assert_eq!(edge(BarEdge::Top).pill_origin(), Point::new(0.0, 8.0));
+        assert_eq!(Metrics::default().window_size(200.0), Size::new(200.0, 60.0), "bottom: as before");
+        // Dots sit toward the screen edge: under the icon at the bottom, over it at the top.
+        let s = Rect::new(10.0, 10.0, 32.0, 32.0);
+        assert!(indicator_dots(s, 1, true)[0].y > s.bottom());
+        assert!(indicator_dots(s, 1, false)[0].y < s.y);
+        let l = add_trailing(layout_dock(true, 2, 1), false, true);
+        let probe = Point::new(l.slots[1].x + 4.0, DOCK_H / 2.0);
+        let (w, o) = (m.tr_pt(probe), m.pill_origin());
+        assert_eq!(slot_at(&l, m.to_layout(Point::new(w.x + o.x, w.y + o.y))), Some(1));
+    }
+
+    #[test]
+    fn smart_hide_counts_maximised_and_snapped_windows_under_the_dock() {
+        let work = r(0, 0, 1920, 1080);
+        let pill = r(810, 1020, 1110, 1072);
+        let e = BarEdge::Bottom;
+        assert!(covers_dock(work, true, work, pill, e), "maximised");
+        assert!(covers_dock(r(0, 0, 960, 1080), false, work, pill, e), "snapped left half reaching the bottom");
+        assert!(covers_dock(r(960, 540, 1920, 1080), false, work, pill, e), "snapped quarter under the dock");
+        assert!(!covers_dock(r(0, 0, 960, 540), false, work, pill, e), "top quarter: clear of the dock");
+        assert!(!covers_dock(r(700, 600, 1200, 1050), false, work, pill, e), "a floating window that only overlaps");
+        assert!(!covers_dock(r(1920, 0, 3840, 1080), true, work, pill, e), "maximised on another monitor");
+        let side = r(8, 390, 60, 690);
+        assert!(covers_dock(r(0, 0, 960, 1080), false, work, side, BarEdge::Left), "snapped to the left under a left dock");
+        assert!(!covers_dock(r(200, 0, 960, 1080), false, work, side, BarEdge::Left));
+    }
+
+    #[test]
+    fn reservation_follows_the_edge() {
+        let bounds = r(0, 0, 1920, 1080);
+        assert_eq!(reserve_rect(bounds, 60, BarEdge::Top), r(0, 0, 1920, 60));
+        assert_eq!(reserve_rect(bounds, 60, BarEdge::Left), r(0, 0, 60, 1080));
+        assert_eq!(reserve_rect(bounds, 60, BarEdge::Right), r(1860, 0, 1920, 1080));
+        assert_eq!(unreserved_work(r(60, 0, 1920, 1080), bounds, 60, BarEdge::Left), bounds);
+        assert_eq!(unreserved_work(r(0, 98, 1920, 1080), bounds, 60, BarEdge::Top), r(0, 38, 1920, 1080), "the Topbar's part stays");
+        assert_eq!(unreserved_work(r(0, 0, 1900, 1080), bounds, 60, BarEdge::Right).right, 1920, "never past the monitor");
+    }
+
+    #[test]
+    fn all_monitors_keep_their_dock_and_new_monitors_take_the_free_ones() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let o = |v: &[Option<&str>]| v.iter().map(|x| x.map(String::from)).collect::<Vec<_>>();
+        assert_eq!(assign_monitors(&o(&[None]), &s(&["A", "B"])), o(&[Some("A"), Some("B")]));
+        assert_eq!(assign_monitors(&o(&[Some("B"), Some("A")]), &s(&["A", "B", "C"])), o(&[Some("B"), Some("A"), Some("C")]));
+        assert_eq!(assign_monitors(&o(&[Some("B"), Some("C")]), &s(&["A", "C"])), o(&[Some("A"), Some("C")]), "B unplugged: its dock takes A");
+        assert_eq!(assign_monitors(&o(&[Some("A"), Some("B")]), &s(&["A"])), o(&[Some("A")]));
+        assert_eq!(select_monitor(&stacked(), DockMonitor::All), Some(0));
+    }
 }
+

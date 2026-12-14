@@ -9,7 +9,7 @@ use windows::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCE
 use crate::logger;
 
 /// Last written bar HWNDs and whether Margin hid the Windows taskbar (both go in one file).
-static WRITE_LOCK: OnceLock<Mutex<(Vec<isize>, bool, isize)>> = OnceLock::new();
+static WRITE_LOCK: OnceLock<Mutex<(Vec<isize>, bool, Vec<isize>)>> = OnceLock::new();
 
 /// State file line telling margin-guard to show the taskbar again. Older guards skip it (it is
 /// not hex), and older files without it still parse.
@@ -34,9 +34,9 @@ pub fn state_file_path() -> PathBuf {
         .join(format!("guard-{}.txt", std::process::id()))
 }
 
-fn format_state(hwnds: &[isize], taskbar_hidden: bool, dock: isize) -> String {
+fn format_state(hwnds: &[isize], taskbar_hidden: bool, docks: &[isize]) -> String {
     let mut out = String::new();
-    for &h in hwnds.iter().chain(std::iter::once(&dock)) {
+    for &h in hwnds.iter().chain(docks) {
         if h != 0 {
             out.push_str(&format!("{:#x}\n", h as usize));
         }
@@ -60,14 +60,20 @@ pub fn set_taskbar_hidden(hidden: bool) {
     write_state(|s| s.1 = hidden);
 }
 
-/// Records the Dock's AppBar window (0 = none) before it reserves screen space, so margin-guard
-/// removes the reservation if Margin dies.
-pub fn set_dock_appbar(hwnd: isize) {
-    write_state(|s| s.2 = hwnd);
+/// Records a Dock AppBar window before it reserves screen space (`reserved`), so margin-guard
+/// removes the reservation if Margin dies, and forgets it once released. With one dock per
+/// monitor each AppBar is listed.
+pub fn set_dock_appbar(hwnd: isize, reserved: bool) {
+    write_state(|s| {
+        s.2.retain(|&h| h != hwnd);
+        if reserved && hwnd != 0 {
+            s.2.push(hwnd);
+        }
+    });
 }
 
-fn write_state(change: impl FnOnce(&mut (Vec<isize>, bool, isize))) {
-    let lock = WRITE_LOCK.get_or_init(|| Mutex::new((Vec::new(), false, 0)));
+fn write_state(change: impl FnOnce(&mut (Vec<isize>, bool, Vec<isize>))) {
+    let lock = WRITE_LOCK.get_or_init(|| Mutex::new((Vec::new(), false, Vec::new())));
     let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
     change(&mut state);
 
@@ -82,7 +88,7 @@ fn write_state(change: impl FnOnce(&mut (Vec<isize>, bool, isize))) {
         }
     }
 
-    let content = format_state(&state.0, state.1, state.2);
+    let content = format_state(&state.0, state.1, &state.2);
     let tmp_path = path.with_extension("txt.tmp");
     match fs::write(&tmp_path, &content) {
         Ok(()) => {
@@ -220,10 +226,11 @@ mod tests {
 
     #[test]
     fn state_file_lists_bars_then_the_taskbar_marker() {
-        assert_eq!(format_state(&[0x1234, 0, 0xab], false, 0), "0x1234\n0xab\n");
-        assert_eq!(format_state(&[0x10], false, 0x77), "0x10\n0x77\n", "the Dock's AppBar window is listed too");
-        assert_eq!(format_state(&[0x10], true, 0), "0x10\ntaskbar=hidden\n");
-        assert_eq!(format_state(&[], true, 0), "taskbar=hidden\n");
+        assert_eq!(format_state(&[0x1234, 0, 0xab], false, &[]), "0x1234\n0xab\n");
+        assert_eq!(format_state(&[0x10], false, &[0x77]), "0x10\n0x77\n", "the Dock's AppBar window is listed too");
+        assert_eq!(format_state(&[0x10], false, &[0x77, 0x78]), "0x10\n0x77\n0x78\n", "every dock's AppBar");
+        assert_eq!(format_state(&[0x10], true, &[]), "0x10\ntaskbar=hidden\n");
+        assert_eq!(format_state(&[], true, &[]), "taskbar=hidden\n");
         // margin-guard reads hex lines and skips the rest, so the marker never parses as a HWND.
         assert!(usize::from_str_radix(TASKBAR_HIDDEN_LINE, 16).is_err());
     }

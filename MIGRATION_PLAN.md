@@ -288,9 +288,10 @@ Locked defaults and guards:
       rest-to-raise (700 ms), program or shortcut dropped on the pill is pinned, one-time Windows
       pin import (only when `[dock] pinned` is unset) plus the Settings > Dock action. Unpinned
       order is kept by creation order as before.
-- [ ] **D4 placement (partial):** done: dock speed, "apps on this screen only", opt-in AppBar
-      `reserve_space` (always_show only, tracked by margin-guard). NOT done: any edge, all
-      monitors, hide while a window is snapped under the Dock.
+- [x] **D4 placement done:** dock speed, "apps on this screen only", opt-in AppBar
+      `reserve_space` (always_show only, every dock's AppBar tracked by margin-guard),
+      `[dock] edge` (bottom/top/left/right), `[dock] monitor = "all"` (one dock per monitor),
+      smart_hide also hides while a window is maximised or snapped under the Dock.
 - [x] **D5 hardening done:** startup self-heal of a dead run's guard state file (taskbar shown, stale
       AppBars removed), Dock AppBar HWND listed in the guard file before `ABM_NEW`. The
       `ABS_AUTOHIDE` persistence has nothing to guard yet: Margin hides the taskbar window and

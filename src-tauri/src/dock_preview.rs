@@ -22,6 +22,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::config::BarEdge;
+use crate::dock::{from_bottom, to_bottom};
 use crate::ui::fonts::{TextOptions, VertAlign};
 use crate::ui::surface::{shared_graphics, DibSurface};
 use crate::ui::tokens::Theme;
@@ -105,17 +107,23 @@ pub fn fit_thumb(source: (i32, i32), bounds: Rect) -> Rect {
     Rect::new(bounds.x + (bounds.width - w) / 2.0, bounds.y + (bounds.height - h) / 2.0, w, h)
 }
 
-/// The popup's top-left (px): centred over `anchor`, [`ANCHOR_GAP`] above it, kept inside `work`.
-pub fn place(anchor: RECT, size_px: (i32, i32), work: RECT, gap_px: i32) -> (i32, i32) {
-    let centre = (anchor.left + anchor.right) / 2;
-    let x = (centre - size_px.0 / 2).clamp(work.left, (work.right - size_px.0).max(work.left));
-    let y = (anchor.top - gap_px - size_px.1).max(work.top);
-    (x, y)
+/// The popup's top-left (px): centred on `anchor`, [`ANCHOR_GAP`] from it on the side away from
+/// the dock's `edge` (above a bottom dock), kept inside `work`.
+pub fn place(anchor: RECT, size_px: (i32, i32), work: RECT, gap_px: i32, edge: BarEdge) -> (i32, i32) {
+    let (a, k) = (to_bottom(edge, anchor), to_bottom(edge, work));
+    let (w, h) = if matches!(edge, BarEdge::Left | BarEdge::Right) { (size_px.1, size_px.0) } else { size_px };
+    let centre = (a.left + a.right) / 2;
+    let x = (centre - w / 2).clamp(k.left, (k.right - w).max(k.left));
+    let y = (a.top - gap_px - h).max(k.top);
+    let r = from_bottom(edge, RECT { left: x, top: y, right: x + w, bottom: y + h });
+    (r.left, r.top)
 }
 
 /// The pointer still counts as "on" the preview: in it, in the Dock pill it belongs to, or in the
 /// gap between them.
-pub fn in_leave_zone(pt: POINT, popup: RECT, pill: RECT) -> bool {
+pub fn in_leave_zone(pt: POINT, popup: RECT, pill: RECT, edge: BarEdge) -> bool {
+    let at = to_bottom(edge, RECT { left: pt.x, top: pt.y, right: pt.x + 1, bottom: pt.y + 1 });
+    let (pt, popup, pill) = (POINT { x: at.left, y: at.top }, to_bottom(edge, popup), to_bottom(edge, pill));
     let inside = |r: RECT| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
     let bridge = RECT { left: popup.left.min(pill.left), top: popup.bottom, right: popup.right.max(pill.right), bottom: pill.top };
     inside(popup) || inside(pill) || inside(bridge)
@@ -132,6 +140,8 @@ struct State {
     theme: Theme,
     dpi: u32,
     pill: RECT,
+    /// The dock's edge (the popup opens away from it).
+    edge: BarEdge,
     /// Called with a picked window.
     pick: fn(isize),
     close: fn(isize),
@@ -157,6 +167,7 @@ pub fn show(
     work: RECT,
     dpi: u32,
     theme: Theme,
+    edge: BarEdge,
     pick: fn(isize),
     close: fn(isize),
 ) {
@@ -168,7 +179,7 @@ pub fn show(
     let scale = DpiScale::from_dpi(dpi);
     let (cells, size) = grid(windows.len());
     let (wpx, hpx) = (scale.dip_to_px(size.width), scale.dip_to_px(size.height));
-    let (x, y) = place(anchor, (wpx, hpx), work, scale.dip_to_px(ANCHOR_GAP));
+    let (x, y) = place(anchor, (wpx, hpx), work, scale.dip_to_px(ANCHOR_GAP), edge);
     let Some(hwnd) = create(x, y, wpx, hpx, scale.dip_to_px(RADIUS) * 2) else {
         return;
     };
@@ -181,7 +192,7 @@ pub fn show(
         }
     }
     PREVIEW.with(|p| {
-        *p.borrow_mut() = Some(State { hwnd, windows, titles, thumbs, cells, size, hover: None, theme, dpi, pill, pick, close });
+        *p.borrow_mut() = Some(State { hwnd, windows, titles, thumbs, cells, size, hover: None, theme, dpi, pill, edge, pick, close });
     });
     unsafe {
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, wpx, hpx, SWP_NOACTIVATE);
@@ -367,7 +378,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     let _ = GetCursorPos(&mut pt);
                     let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(st.hwnd, &mut popup);
                 }
-                Some(!in_leave_zone(pt, popup, st.pill))
+                Some(!in_leave_zone(pt, popup, st.pill, st.edge))
             });
             if left == Some(true) {
                 dismiss();
@@ -446,10 +457,10 @@ mod tests {
     fn popup_sits_above_the_icon_and_stays_on_screen() {
         let work = r(0, 0, 1920, 1040);
         let icon = r(900, 980, 932, 1012);
-        assert_eq!(place(icon, (400, 200), work, 8), (716, 772));
-        assert_eq!(place(r(0, 980, 32, 1012), (400, 200), work, 8).0, 0, "clamped left");
-        assert_eq!(place(r(1900, 980, 1920, 1012), (400, 200), work, 8).0, 1520, "clamped right");
-        assert_eq!(place(icon, (400, 2000), work, 8).1, 0, "taller than the screen: top of the screen");
+        assert_eq!(place(icon, (400, 200), work, 8, BarEdge::Bottom), (716, 772));
+        assert_eq!(place(r(0, 980, 32, 1012), (400, 200), work, 8, BarEdge::Bottom).0, 0, "clamped left");
+        assert_eq!(place(r(1900, 980, 1920, 1012), (400, 200), work, 8, BarEdge::Bottom).0, 1520, "clamped right");
+        assert_eq!(place(icon, (400, 2000), work, 8, BarEdge::Bottom).1, 0, "taller than the screen: top of the screen");
     }
 
     #[test]
@@ -457,10 +468,10 @@ mod tests {
         let popup = r(700, 600, 1100, 800);
         let pill = r(640, 960, 1280, 1012);
         let at = |x, y| POINT { x, y };
-        assert!(in_leave_zone(at(800, 700), popup, pill), "in the popup");
-        assert!(in_leave_zone(at(900, 980), popup, pill), "on the dock");
-        assert!(in_leave_zone(at(900, 880), popup, pill), "crossing the gap");
-        assert!(!in_leave_zone(at(300, 700), popup, pill), "away to the side");
-        assert!(!in_leave_zone(at(900, 300), popup, pill), "above");
+        assert!(in_leave_zone(at(800, 700), popup, pill, BarEdge::Bottom), "in the popup");
+        assert!(in_leave_zone(at(900, 980), popup, pill, BarEdge::Bottom), "on the dock");
+        assert!(in_leave_zone(at(900, 880), popup, pill, BarEdge::Bottom), "crossing the gap");
+        assert!(!in_leave_zone(at(300, 700), popup, pill, BarEdge::Bottom), "away to the side");
+        assert!(!in_leave_zone(at(900, 300), popup, pill, BarEdge::Bottom), "above");
     }
 }

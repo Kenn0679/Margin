@@ -122,6 +122,7 @@ pub enum Ctl {
     Edge(BarEdge),
     DockVisibility(DockVisibility),
     DockMonitor(DockMonitor),
+    DockEdge(BarEdge),
     DockSpeed(DockSpeed),
     DockReserve,
     DockThisScreen,
@@ -192,6 +193,11 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::DockMonitor(DockMonitor::Primary), "Primary"),
     (Ctl::DockMonitor(DockMonitor::BottomMost), "Bottom-most"),
     (Ctl::DockMonitor(DockMonitor::Active), "Active"),
+    (Ctl::DockMonitor(DockMonitor::All), "All"),
+    (Ctl::DockEdge(BarEdge::Bottom), "Bottom"),
+    (Ctl::DockEdge(BarEdge::Top), "Top"),
+    (Ctl::DockEdge(BarEdge::Left), "Left"),
+    (Ctl::DockEdge(BarEdge::Right), "Right"),
     (Ctl::DockSpeed(DockSpeed::Calm), "Calm"),
     (Ctl::DockSpeed(DockSpeed::Normal), "Normal"),
     (Ctl::DockSpeed(DockSpeed::Quick), "Quick"),
@@ -245,7 +251,7 @@ pub fn controls() -> &'static [(Ctl, &'static str)] {
 
 pub const fn kind(ctl: Ctl) -> Kind {
     match ctl {
-        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
+        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::DockEdge(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
             Kind::Segment
         }
         Ctl::Page(_) | Ctl::EditWidgets | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::DockImportPins => Kind::Button,
@@ -316,6 +322,7 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::Edge(e) => (cfg.bar.edge == e, true),
         Ctl::DockVisibility(v) => (cfg.dock.visibility == v, cfg.dock.enabled),
         Ctl::DockMonitor(m) => (cfg.dock.monitor == m, cfg.dock.enabled),
+        Ctl::DockEdge(e) => (cfg.dock.edge == e, cfg.dock.enabled),
         Ctl::DockSpeed(v) => (cfg.dock.speed == v, cfg.dock.enabled),
         Ctl::DockReserve => (cfg.dock.reserve_space, cfg.dock.enabled && cfg.dock.visibility == DockVisibility::AlwaysShow),
         Ctl::DockThisScreen => (cfg.dock.current_monitor_only, cfg.dock.enabled),
@@ -344,10 +351,11 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
 pub fn accessible_name(ctl: Ctl, state: CtlState) -> String {
     let l = label(ctl);
     match ctl {
-        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
+        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::DockEdge(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
             let group = match ctl {
                 Ctl::DockVisibility(_) => "Dock visibility",
                 Ctl::DockMonitor(_) => "Dock monitor",
+                Ctl::DockEdge(_) => "Dock position",
                 Ctl::DockSpeed(_) => "Dock speed",
                 _ => row_label(ctl),
             };
@@ -413,7 +421,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
     }
     let s = |v: &str| EditValue::Str(v.to_string());
     match ctl {
-        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_)
+        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::DockEdge(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_)
             if st.on =>
         {
             None
@@ -424,6 +432,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::Edge(e) => edit("bar", "edge", s(e.as_str())),
         Ctl::DockVisibility(v) => edit("dock", "visibility", s(v.as_str())),
         Ctl::DockMonitor(m) => edit("dock", "monitor", s(m.as_str())),
+        Ctl::DockEdge(e) => edit("dock", "edge", s(e.as_str())),
         Ctl::DockSpeed(v) => edit("dock", "speed", s(v.as_str())),
         Ctl::DockReserve => edit("dock", "reserve_space", EditValue::Bool(!st.on)),
         Ctl::DockThisScreen => edit("dock", "current_monitor_only", EditValue::Bool(!st.on)),
@@ -594,6 +603,7 @@ pub fn row_label(ctl: Ctl) -> &'static str {
         Ctl::Edge(_) => "Bar position",
         Ctl::DockVisibility(_) => "Dock visibility",
         Ctl::DockMonitor(_) => "Dock monitor",
+        Ctl::DockEdge(_) => "Position",
         Ctl::DockSpeed(_) => "Dock speed",
         Ctl::WallpaperMode(_) => "Mode",
         Ctl::WallpaperPreset(_) => "Shader preset",
@@ -739,6 +749,17 @@ pub fn layout_settings(page: Page, width: f32, height: f32) -> SettingsLayout {
                     Ctl::DockMonitor(DockMonitor::Primary),
                     Ctl::DockMonitor(DockMonitor::BottomMost),
                     Ctl::DockMonitor(DockMonitor::Active),
+                    Ctl::DockMonitor(DockMonitor::All),
+                ],
+            );
+            row(
+                &mut out,
+                &mut y,
+                &[
+                    Ctl::DockEdge(BarEdge::Bottom),
+                    Ctl::DockEdge(BarEdge::Top),
+                    Ctl::DockEdge(BarEdge::Left),
+                    Ctl::DockEdge(BarEdge::Right),
                 ],
             );
             tiles(&mut out, &mut y, &[Ctl::HideTaskbar], 1);
@@ -2428,7 +2449,7 @@ mod tests {
 
     #[test]
     fn all_settings_have_unique_ids_and_a_page() {
-        assert_eq!(controls().len(), 78);
+        assert_eq!(controls().len(), 83);
         for (ctl, label) in controls() {
             assert!(!label.is_empty());
             assert_eq!(ctl_from_id(ctl_id(*ctl)), Some(*ctl));
