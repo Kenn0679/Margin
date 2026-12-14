@@ -1375,6 +1375,8 @@ fn draw_widgets_states_gallery(
             icon: WeatherIcon::PartlyCloudyDay,
             updated_at: "14:28".into(),
             forecast,
+            feels_like: None,
+            days: [None; 4],
         }),
     };
     let wx_offline = WeatherPayload {
@@ -1393,6 +1395,8 @@ fn draw_widgets_states_gallery(
             icon: WeatherIcon::Rain,
             updated_at: "14:30".into(),
             forecast: [None; 3],
+            feels_like: None,
+            days: [None; 4],
         }),
     };
     let wx_loading = WeatherPayload {
@@ -1419,6 +1423,8 @@ fn draw_widgets_states_gallery(
             icon: WeatherIcon::Snow,
             updated_at: "09:10".into(),
             forecast: [None; 3],
+            feels_like: None,
+            days: [None; 4],
         }),
     };
     let wx_unavail = WeatherPayload {
@@ -1444,6 +1450,8 @@ fn draw_widgets_states_gallery(
             icon: WeatherIcon::ClearNight,
             updated_at: "22:00".into(),
             forecast: [None; 3],
+            feels_like: None,
+            days: [None; 4],
         }),
     };
     let wx_storm_offline = WeatherPayload {
@@ -1462,6 +1470,8 @@ fn draw_widgets_states_gallery(
             icon: WeatherIcon::Thunderstorm,
             updated_at: "08:15".into(),
             forecast: [None; 3],
+            feels_like: None,
+            days: [None; 4],
         }),
     };
     let wx_fog = WeatherPayload {
@@ -1480,6 +1490,8 @@ fn draw_widgets_states_gallery(
             icon: WeatherIcon::Fog,
             updated_at: "07:45".into(),
             forecast: [None; 3],
+            feels_like: None,
+            days: [None; 4],
         }),
     };
 
@@ -2064,6 +2076,8 @@ fn draw_zen_rail_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
             icon: WeatherIcon::PartlyCloudyDay,
             updated_at: "14:20".into(),
             forecast: [None; 3],
+            feels_like: None,
+            days: [None; 4],
         }),
         ..WeatherPayload::default()
     };
@@ -2413,6 +2427,62 @@ fn draw_dock_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> R
     Ok(out_path)
 }
 
+/// Widgets tab: forecast with an idle timer, and no city with a running one.
+fn draw_widgets_tab_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
+    use crate::ui::panels::tiles;
+    use crate::weather::{DayForecast, WeatherIcon};
+    let out_path = gallery_dir().join(filename);
+    let day = |weekday, high, low, icon| Some(DayForecast { weekday, high, low, icon });
+    let ready = WeatherPayload {
+        status: WeatherStatus::Ready,
+        configured_city: None,
+        units: WeatherUnits::Celsius,
+        offline: false,
+        reading: Some(WeatherReading {
+            city: "Ho Chi Minh City".into(),
+            temperature: 31,
+            high: Some(33),
+            low: Some(25),
+            units: WeatherUnits::Celsius,
+            weather_code: 2,
+            condition: "Partly cloudy".into(),
+            icon: WeatherIcon::PartlyCloudyDay,
+            updated_at: "13:00".into(),
+            forecast: [None; 3],
+            feels_like: Some(36),
+            days: [
+                day(2, 32, 25, WeatherIcon::Rain),
+                day(3, 31, 24, WeatherIcon::Thunderstorm),
+                day(4, 33, 25, WeatherIcon::ClearDay),
+                day(5, 30, 24, WeatherIcon::Cloudy),
+            ],
+        }),
+    };
+    let drives = [
+        tiles::Drive { letter: 'C', used: 0.82, free_gb: 84.0 },
+        tiles::Drive { letter: 'D', used: 0.35, free_gb: 612.0 },
+    ];
+    let cases = [
+        (ready, tiles::Timer::Idle),
+        (WeatherPayload::default(), tiles::Timer::start(25, 0)),
+    ];
+    DibSurface::render_to_png(gfx.clone(), 1100.0, 960.0, dpi, rgb(0x1E, 0x20, 0x24), &out_path, |p| {
+        for (column, mode) in [ColorMode::Dark, ColorMode::Light].into_iter().enumerate() {
+            let theme = Theme::new(mode, Material::Solid, 38);
+            for (row, (weather, timer)) in cases.iter().enumerate() {
+                let origin = Point::new(5.0 + 550.0 * column as f32, 5.0 + 478.0 * row as f32);
+                p.with_offset_scale(origin, 1.0, |p| {
+                    p.fill_rounded_rect(Rect::new(0.0, 0.0, 540.0, 470.0), 14.0, theme.palette.solid)?;
+                    let mut hits = crate::ui::window::HitMap::default();
+                    tiles::paint(p, &mut hits, &theme, &tiles::Input { weather, drives: &drives, timer: *timer, now_ms: 510_000 })
+                })?;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(out_path)
+}
+
 /// Music tab states: playing with lyrics, paused without any, and idle, dark and light.
 fn draw_music_tab_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
     use crate::lyrics::Lyric;
@@ -2491,6 +2561,8 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         .expect("100% island PNG failed");
     draw_music_tab_gallery(&gfx, 96, "music-tab-100.png").expect("100% music tab PNG failed");
     draw_music_tab_gallery(&gfx, 120, "music-tab-125.png").expect("125% music tab PNG failed");
+    draw_widgets_tab_gallery(&gfx, 96, "widgets-tab-100.png").expect("100% widgets tab PNG failed");
+    draw_widgets_tab_gallery(&gfx, 120, "widgets-tab-125.png").expect("125% widgets tab PNG failed");
     let island_125 = draw_island_states_gallery(&gfx, 120, "island-states-125.png")
         .expect("125% island PNG failed");
     crate::ui::tokens::with_test_transparency(false, || {

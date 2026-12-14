@@ -3171,6 +3171,8 @@ mod tests {
                 icon: WeatherIcon::PartlyCloudyDay,
                 updated_at: "14:30".to_string(),
                 forecast: [None; 3],
+                feels_like: None,
+                days: [None; 4],
             }),
         };
         assert_eq!(

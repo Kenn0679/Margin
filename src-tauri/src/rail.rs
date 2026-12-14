@@ -736,6 +736,8 @@ mod tests {
                 icon: WeatherIcon::PartlyCloudyDay,
                 updated_at: "14:00".into(),
                 forecast: [None; 3],
+                feels_like: None,
+                days: [None; 4],
             }),
             ..WeatherPayload::default()
         }

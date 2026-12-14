@@ -32,6 +32,16 @@ impl PanelId {
         }
     }
 
+    /// Segoe Fluent Icons code point, as PixelPerch's tab row uses.
+    pub fn glyph(self) -> char {
+        match self {
+            Self::Music => '\u{E8D6}', Self::Search => '\u{E721}', Self::Widgets => '\u{ECA5}',
+            Self::NotesTodo => '\u{E70B}', Self::Calendar => '\u{E787}', Self::Clipboard => '\u{E77F}',
+            Self::FileShelf => '\u{E7B8}', Self::QuickControls => '\u{E713}', Self::TaskManager => '\u{E9D9}',
+            Self::ScreenTime => '\u{E823}', Self::Tools => '\u{E90F}',
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Music => "Music",

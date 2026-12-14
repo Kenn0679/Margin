@@ -2231,8 +2231,19 @@ impl WindowHandler for IslandWindowHandler {
         Ok(())
     }
 
-    fn on_wheel(&mut self, delta: i32, _hit: u32, _ctx: &mut WindowCtx<'_>) {
-        if let Some(tab) = tab_active() { crate::ui::panels::wheel(tab, delta); }
+    fn on_wheel(&mut self, delta: i32, hit: u32, _ctx: &mut WindowCtx<'_>) {
+        let Some(tab) = tab_active() else { return };
+        if hit < TAB_ID {
+            crate::ui::panels::wheel(tab, delta);
+            return;
+        }
+        // Over the icon row the wheel moves between tabs.
+        let tabs = active_tabs();
+        let active = tabs.iter().position(|t| *t == tab).unwrap_or(0);
+        let next = tabs.get(step_tab(active, tabs.len(), delta < 0)).copied().filter(|t| *t != tab);
+        let Some(next) = next else { return };
+        let index = crate::ui::panel::PanelId::ALL.iter().position(|x| *x == next).unwrap_or(0);
+        let _ = AppHandle.run_on_main_thread(move || activate_tab(TAB_ID + index as u32));
     }
 
     fn on_pointer(&mut self, event: PointerEvent, ctx: &mut WindowCtx<'_>) {
@@ -2869,7 +2880,6 @@ pub(crate) fn clear_toast() {
 
 pub(crate) const TAB_HEADER: f32 = 34.0;
 const TAB_ID: u32 = 1000;
-const TAB_NEXT: u32 = 1099;
 const TAB_OPEN: u32 = 1098;
 const TAB_W: f32 = 540.0;
 const TAB_H: f32 = 470.0;
@@ -2877,7 +2887,6 @@ const TAB_H: f32 = 470.0;
 struct TabSession {
     id: crate::ui::panel::PanelId,
     monitor: String,
-    page: usize,
     dismiss: Option<crate::rail::DismissHooks>,
 }
 
@@ -2913,9 +2922,8 @@ pub(crate) fn show_tab(id: crate::ui::panel::PanelId, mon: &monitor::MonitorInfo
     if tab_active() != Some(id) {
         crate::ui::panels::close(tab_active());
     }
-    let page = active_tabs().iter().position(|tab| *tab == id).unwrap_or(0) / 4;
     TAB_SESSION.with(|s| *s.borrow_mut() = Some(TabSession {
-        id, monitor: mon.name.clone(), page, dismiss: None,
+        id, monitor: mon.name.clone(), dismiss: None,
     }));
     reposition_inner(true);
     if let Some(rect) = get_window_rect(HWND(hwnd() as *mut c_void)) {
@@ -2951,14 +2959,6 @@ fn active_tabs() -> Vec<crate::ui::panel::PanelId> {
 
 fn activate_tab(id: u32) {
     use crate::ui::panel::PanelId;
-    if id == TAB_NEXT {
-        let count = active_tabs().len().div_ceil(4);
-        TAB_SESSION.with(|s| {
-            if let Some(tab) = s.borrow_mut().as_mut() { tab.page = (tab.page + 1) % count; }
-        });
-        redraw_tab();
-        return;
-    }
     let tab = if id == TAB_OPEN {
         active_tabs().first().copied()
     } else {
@@ -2978,8 +2978,19 @@ fn activate_tab(id: u32) {
     }
 }
 
+/// The icon row: one 32px cell per tab, centred.
+fn tab_cell(slot: usize, count: usize) -> Rect {
+    let step = ((TAB_W - 16.0) / count.max(1) as f32).min(36.0);
+    Rect::new((TAB_W - step * count as f32) / 2.0 + step * slot as f32, 4.0, step, 30.0)
+}
+
+/// The tab one wheel notch away, stopping at both ends.
+fn step_tab(active: usize, count: usize, down: bool) -> usize {
+    if down { (active + 1).min(count.saturating_sub(1)) } else { active.saturating_sub(1) }
+}
+
 fn paint_tab(painter: &Painter<'_>, hits: &mut HitMap, state: &IslandRuntimeState) -> Option<Result<()>> {
-    let (id, page) = TAB_SESSION.with(|slot| slot.borrow().as_ref().map(|s| (s.id, s.page)))?;
+    let id = tab_active()?;
     let tabs = active_tabs();
     let theme = &state.theme;
     let paint = || -> Result<()> {
@@ -2987,29 +2998,22 @@ fn paint_tab(painter: &Painter<'_>, hits: &mut HitMap, state: &IslandRuntimeStat
         let background = Rect::new(0.0, 0.0, TAB_W, TAB_H);
         painter.fill_rounded_rect(background, 14.0, fill)?;
         painter.stroke_rounded_rect(background, 14.0, 1.0, theme.palette.line)?;
-        let options = TextOptions { align: TextAlign::Center, valign: VertAlign::Center,
-            tracking: 0.8, ..TextOptions::single_line() };
-        let text = TypeStyle::inter(crate::ui::tokens::FontWeight::SemiBold, 11.0, 1.2);
-        for (slot, tab) in tabs.iter().skip(page * 4).take(4).enumerate() {
-            let rect = Rect::new(8.0 + 122.0 * slot as f32, 4.0, 114.0, 28.0);
-            painter.draw_text(&tab.label().to_uppercase(), rect, text, theme.palette.ink, options)?;
-            if *tab == id {
-                painter.fill_rect(Rect::new(rect.x, rect.bottom()-1.0, rect.width, 1.0), theme.palette.accent)?;
+        for (slot, tab) in tabs.iter().enumerate() {
+            let cell = tab_cell(slot, tabs.len());
+            let selected = *tab == id;
+            painter.draw_glyph(tab.glyph(), Rect::new(cell.x, cell.y, cell.width, 24.0), 15.0,
+                if selected { theme.palette.ink } else { theme.palette.text_muted })?;
+            if selected {
+                painter.fill_rounded_rect(Rect::new(cell.x + cell.width / 2.0 - 2.0, cell.bottom() - 4.0, 4.0, 4.0), 2.0, theme.palette.accent)?;
             }
-        }
-        if tabs.len() > 4 {
-            painter.draw_text("?", Rect::new(500.0, 4.0, 32.0, 28.0), text, theme.palette.ink, options)?;
         }
         Ok(())
     };
     Some(paint().and_then(|()| {
         hits.push_rounded(0, Rect::new(0.0, 0.0, TAB_W, TAB_H), 14.0, CursorKind::Arrow);
-        for (slot, tab) in tabs.iter().skip(page * 4).take(4).enumerate() {
+        for (slot, tab) in tabs.iter().enumerate() {
             let index = crate::ui::panel::PanelId::ALL.iter().position(|x| x == tab).unwrap();
-            hits.push_rect(TAB_ID + index as u32, Rect::new(8.0 + 122.0 * slot as f32, 4.0, 114.0, 28.0), CursorKind::Hand);
-        }
-        if tabs.len() > 4 {
-            hits.push_rect(TAB_NEXT, Rect::new(500.0, 4.0, 32.0, 28.0), CursorKind::Hand);
+            hits.push_rect(TAB_ID + index as u32, tab_cell(slot, tabs.len()), CursorKind::Hand);
         }
         if id == crate::ui::panel::PanelId::Music {
             paint_music_tab(painter, hits, state)?;

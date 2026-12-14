@@ -440,4 +440,4 @@ Not checked live: the volume bar against a real player, seek drag, the wave's fr
 
 Known limits: quick starts show a music glyph instead of app logos; a mixer change to the player's level shows at the next track or volume event; a failed lyrics request reads as "No lyrics".
 
-Still to port: the icon tab strip and the Widgets tab.
+The tab strip is now an icon row with wheel switching (paging is gone). The Widgets tab (`ui/panels/tiles.rs`) has PixelPerch's three tiles; Open-Meteo is now asked for apparent temperature and five days. Checked with `target/ui-gallery/widgets-tab-100.png` and `-125.png`; the live forecast, the countdown's sound and the wheel are not checked live.

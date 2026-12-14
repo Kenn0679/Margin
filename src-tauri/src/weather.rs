@@ -116,6 +116,26 @@ pub struct WeatherReading {
     /// Local HH:MM timestamp when this reading was fetched (shown when offline).
     pub updated_at: String,
     pub forecast: [Option<HourlyForecast>; 3],
+    pub feels_like: Option<i32>,
+    /// The four days after today.
+    pub days: [Option<DayForecast>; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct DayForecast {
+    /// 0 is Sunday.
+    pub weekday: u8,
+    pub high: i32,
+    pub low: i32,
+    pub icon: WeatherIcon,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DayPoint {
+    weekday: u8,
+    high: f64,
+    low: f64,
+    icon: WeatherIcon,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -169,6 +189,8 @@ pub struct ParsedForecast {
     pub weather_code: u16,
     pub is_day: bool,
     forecast: [Option<ForecastPoint>; 3],
+    feels_like: Option<f64>,
+    days: [Option<DayPoint>; 4],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,7 +401,7 @@ pub fn build_geocoding_path(city: &str) -> String {
 
 pub fn build_forecast_path(latitude: f64, longitude: f64, units: WeatherUnits) -> String {
     format!(
-        "/v1/forecast?latitude={latitude:.4}&longitude={longitude:.4}&current=temperature_2m,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min&hourly=temperature_2m,weather_code,is_day&temperature_unit={}&timezone=auto&timeformat=unixtime&forecast_days=2",
+        "/v1/forecast?latitude={latitude:.4}&longitude={longitude:.4}&current=temperature_2m,apparent_temperature,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min,weather_code&hourly=temperature_2m,weather_code,is_day&temperature_unit={}&timezone=auto&timeformat=unixtime&forecast_days=5",
         units.as_str()
     )
 }
@@ -575,6 +597,7 @@ pub fn parse_geocoding_response(
 #[derive(Deserialize)]
 struct ForecastResponseDto {
     error: Option<bool>,
+    utc_offset_seconds: Option<i64>,
     current: Option<ForecastCurrentDto>,
     daily: Option<ForecastDailyDto>,
     hourly: Option<ForecastHourlyDto>,
@@ -586,12 +609,15 @@ struct ForecastCurrentDto {
     temperature_2m: Option<f64>,
     weather_code: Option<i64>,
     is_day: Option<i64>,
+    apparent_temperature: Option<f64>,
 }
 
 #[derive(Deserialize)]
 struct ForecastDailyDto {
     temperature_2m_max: Option<Vec<Option<f64>>>,
     temperature_2m_min: Option<Vec<Option<f64>>>,
+    time: Option<Vec<Option<i64>>>,
+    weather_code: Option<Vec<Option<i64>>>,
 }
 
 /// Parses and validates an untrusted Open-Meteo forecast JSON payload.
@@ -649,8 +675,27 @@ pub fn parse_forecast_response(
         parsed.hourly.as_ref()?.point(target, units)
     });
 
+    let feels_like = current.apparent_temperature.filter(|&v| is_plausible_temperature(v, units));
+    let offset = parsed.utc_offset_seconds.filter(|o| o.abs() <= 86_400).unwrap_or(0);
+    let days = std::array::from_fn(|i| {
+        let daily = parsed.daily.as_ref()?;
+        let index = i + 1;
+        let time = daily.time.as_ref()?.get(index).copied().flatten()?;
+        let high = daily.temperature_2m_max.as_ref()?.get(index).copied().flatten()?;
+        let low = daily.temperature_2m_min.as_ref()?.get(index).copied().flatten()?;
+        let code = u16::try_from(daily.weather_code.as_ref()?.get(index).copied().flatten()?).ok()?;
+        if !is_plausible_temperature(high, units) || !is_plausible_temperature(low, units) {
+            return None;
+        }
+        // 1 January 1970 was a Thursday.
+        let weekday = (time.checked_add(offset)?.div_euclid(86_400) + 4).rem_euclid(7) as u8;
+        Some(DayPoint { weekday, high, low, icon: map_wmo_code(code, true).1 })
+    });
+
     Ok(ParsedForecast {
         forecast,
+        feels_like,
+        days,
         temperature,
         high,
         low,
@@ -818,6 +863,8 @@ struct CachedReading {
     is_day: bool,
     updated_at: String,
     forecast_c: [Option<ForecastPoint>; 3],
+    feels_c: Option<f64>,
+    days_c: [Option<DayPoint>; 4],
 }
 
 impl CachedReading {
@@ -839,6 +886,12 @@ impl CachedReading {
             weather_code: forecast.weather_code,
             is_day: forecast.is_day,
             updated_at,
+            feels_c: forecast.feels_like.map(|v| convert_temperature(v, units, WeatherUnits::Celsius)),
+            days_c: forecast.days.map(|day| day.map(|day| DayPoint {
+                high: convert_temperature(day.high, units, WeatherUnits::Celsius),
+                low: convert_temperature(day.low, units, WeatherUnits::Celsius),
+                ..day
+            })),
             forecast_c: forecast.forecast.map(|point| {
                 point.map(|point| ForecastPoint {
                     temperature: convert_temperature(
@@ -869,6 +922,13 @@ impl CachedReading {
             condition: condition.to_string(),
             icon,
             updated_at: self.updated_at.clone(),
+            feels_like: self.feels_c.map(|v| convert_temperature(v, WeatherUnits::Celsius, units).round() as i32),
+            days: self.days_c.map(|day| day.map(|day| DayForecast {
+                weekday: day.weekday,
+                high: convert_temperature(day.high, WeatherUnits::Celsius, units).round() as i32,
+                low: convert_temperature(day.low, WeatherUnits::Celsius, units).round() as i32,
+                icon: day.icon,
+            })),
             forecast: self.forecast_c.map(|point| {
                 point.map(|point| HourlyForecast {
                     temperature: convert_temperature(
@@ -2211,11 +2271,11 @@ mod tests {
         );
         assert_eq!(
             build_forecast_path(10.82302, 106.62965, WeatherUnits::Celsius),
-            "/v1/forecast?latitude=10.8230&longitude=106.6296&current=temperature_2m,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min&hourly=temperature_2m,weather_code,is_day&temperature_unit=celsius&timezone=auto&timeformat=unixtime&forecast_days=2"
+            "/v1/forecast?latitude=10.8230&longitude=106.6296&current=temperature_2m,apparent_temperature,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min,weather_code&hourly=temperature_2m,weather_code,is_day&temperature_unit=celsius&timezone=auto&timeformat=unixtime&forecast_days=5"
         );
         assert_eq!(
             build_forecast_path(35.6895, 139.6917, WeatherUnits::Fahrenheit),
-            "/v1/forecast?latitude=35.6895&longitude=139.6917&current=temperature_2m,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min&hourly=temperature_2m,weather_code,is_day&temperature_unit=fahrenheit&timezone=auto&timeformat=unixtime&forecast_days=2"
+            "/v1/forecast?latitude=35.6895&longitude=139.6917&current=temperature_2m,apparent_temperature,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min,weather_code&hourly=temperature_2m,weather_code,is_day&temperature_unit=fahrenheit&timezone=auto&timeformat=unixtime&forecast_days=5"
         );
     }
 
@@ -2568,6 +2628,8 @@ mod tests {
         };
         let fc = ParsedForecast {
             forecast: [None; 3],
+            feels_like: None,
+            days: [None; 4],
             temperature: 30.0,
             high: Some(34.0),
             low: Some(25.0),
@@ -2632,6 +2694,8 @@ mod tests {
             loc,
             ParsedForecast {
                 forecast: [None; 3],
+                feels_like: None,
+                days: [None; 4],
                 temperature: 10.0,
                 high: None,
                 low: None,

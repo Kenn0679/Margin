@@ -453,7 +453,7 @@ fn monotonic_now_ms() -> u64 {
     unsafe { GetTickCount64() }
 }
 
-fn play_notification_sound() {
+pub(crate) fn play_notification_sound() {
     let flags = SND_ALIAS | SND_ASYNC | SND_NODEFAULT;
     let played = unsafe { PlaySoundW(w!("Notification.Default").as_ptr(), std::ptr::null_mut(), flags) };
     if played == 0 {
