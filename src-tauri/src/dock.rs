@@ -2618,6 +2618,14 @@ pub fn on_windows_changed() {
     }
 }
 
+/// Top-level window cloaked or uncloaked (virtual desktop switches, suspended Store apps):
+/// refreshes the Dock's running list (debounced on the worker thread).
+pub fn on_cloak_changed() {
+    if ENABLED.load(Ordering::Relaxed) {
+        request_refresh();
+    }
+}
+
 /// Monitors, DPI or work areas changed.
 pub fn on_display_changed() {
     if ENABLED.load(Ordering::Relaxed) && !PLACE_PENDING.swap(true, Ordering::SeqCst) {

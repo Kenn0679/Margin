@@ -20,12 +20,12 @@ use windows::Win32::UI::Shell::{
     ABN_POSCHANGED, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer,
     RegisterWindowMessageW, SetTimer, SetWindowPos, CHILDID_SELF, EVENT_OBJECT_CLOAKED,
     EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
-    EVENT_SYSTEM_MOVESIZEEND, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_BOTTOM, HWND_NOTOPMOST,
+    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+    EVENT_SYSTEM_MOVESIZEEND, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_BOTTOM, HWND_NOTOPMOST,
     HWND_TOP, HWND_TOPMOST, OBJID_WINDOW, SET_WINDOW_POS_FLAGS, SPI_SETWORKAREA, SWP_HIDEWINDOW,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WINDOWPOS,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCDESTROY,
@@ -115,6 +115,7 @@ static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static FOREGROUND_HOOK: AtomicIsize = AtomicIsize::new(0);
 static MOVESIZE_HOOK: AtomicIsize = AtomicIsize::new(0);
 static MINIMIZE_HOOK: AtomicIsize = AtomicIsize::new(0);
+static CLOAK_HOOK: AtomicIsize = AtomicIsize::new(0);
 static LOCATION_HOOK: AtomicIsize = AtomicIsize::new(0);
 static LOCATION_PID: AtomicU32 = AtomicU32::new(0);
 static LOCATION_RECHECK_PENDING: AtomicBool = AtomicBool::new(false);
@@ -1654,6 +1655,24 @@ fn install_foreground_hook() {
     } else {
         MINIMIZE_HOOK.store(minimize.0 as isize, Ordering::SeqCst);
     }
+
+    // Adapted from PixelPerch (MIT, (c) Rover1218)
+    let cloak = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_CLOAKED,
+            EVENT_OBJECT_UNCLOAKED,
+            None,
+            Some(cloak_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    if cloak.is_invalid() {
+        logger::warn("SetWinEventHook(EVENT_OBJECT_CLOAKED..UNCLOAKED) failed");
+    } else {
+        CLOAK_HOOK.store(cloak.0 as isize, Ordering::SeqCst);
+    }
 }
 
 fn unhook_raw(raw: isize) {
@@ -1672,6 +1691,7 @@ fn uninstall_foreground_hook() {
     unhook_raw(FOREGROUND_HOOK.swap(0, Ordering::SeqCst));
     unhook_raw(MOVESIZE_HOOK.swap(0, Ordering::SeqCst));
     unhook_raw(MINIMIZE_HOOK.swap(0, Ordering::SeqCst));
+    unhook_raw(CLOAK_HOOK.swap(0, Ordering::SeqCst));
     LOCATION_PID.store(0, Ordering::SeqCst);
     unhook_raw(LOCATION_HOOK.swap(0, Ordering::SeqCst));
 
@@ -1889,6 +1909,13 @@ fn is_window_lifecycle_event(event: u32, id_object: i32, id_child: i32, hwnd: is
         )
 }
 
+fn is_cloak_window_event(event: u32, id_object: i32, id_child: i32, hwnd: isize) -> bool {
+    id_object == OBJID_WINDOW.0
+        && id_child == CHILDID_SELF as i32
+        && hwnd != 0
+        && matches!(event, EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED)
+}
+
 fn is_tracked_top_window_event(
     event: u32,
     id_object: i32,
@@ -1955,6 +1982,32 @@ unsafe extern "system" fn window_lifecycle_event_proc(
     _dwms_event_time: u32,
 ) {
     if is_window_lifecycle_event(event, id_object, id_child, hwnd.0 as isize) {
+        schedule_fullscreen_recheck();
+    }
+}
+
+// Adapted from PixelPerch (MIT, (c) Rover1218)
+unsafe extern "system" fn cloak_event_proc(
+    _h_win_event_hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    if !is_cloak_window_event(event, id_object, id_child, hwnd.0 as isize) {
+        return;
+    }
+    if GetAncestor(hwnd, GA_ROOT) != hwnd {
+        return;
+    }
+    crate::dock::on_cloak_changed();
+    let tracked = top_watchers_lock()
+        .lock()
+        .map(|state| state.hwnds.contains(&(hwnd.0 as isize)))
+        .unwrap_or(false);
+    if tracked {
         schedule_fullscreen_recheck();
     }
 }
@@ -2956,13 +3009,14 @@ mod tests {
 
     use super::{
         abn_entering_applies_to_bar, abn_should_show, bars_lock, decide_monitor_fullscreen,
-        filter_bar_monitors, finalize_bar_rect, is_capture_tool, is_foreground_window_move,
+        filter_bar_monitors, finalize_bar_rect, is_capture_tool, is_cloak_window_event, is_foreground_window_move,
         is_ordinary_maximized, is_real_app_window, is_tracked_top_window_event,
         is_window_lifecycle_event, lookup_monitor_fullscreen, plan_bar_reconcile,
         plan_bar_reconcile_for_mode, primary_bar_rect, propose_bar_rect, skip_if_rect_unchanged,
         sync_tracked_monitors, BarAdd, BarEntry, BarMonitorsMode, BarMove, ExistingBar,
         FullscreenDecision, ReconcilePlan, TrackedMonitorFullscreen, WindowCandidate,
         EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
+        EVENT_OBJECT_UNCLOAKED,
         EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
         WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
         WS_EX_TRANSPARENT,
@@ -3508,6 +3562,13 @@ mod tests {
         assert!(!is_tracked_top_window_event(EVENT_OBJECT_DESTROY, -9, 0, 0x200, tracked));
         assert!(!is_tracked_top_window_event(EVENT_OBJECT_DESTROY, 0, 2, 0x200, tracked));
         assert!(!is_tracked_top_window_event(0x8002, 0, 0, 0x200, tracked));
+
+        assert!(is_cloak_window_event(EVENT_OBJECT_CLOAKED, 0, 0, 0x200));
+        assert!(is_cloak_window_event(EVENT_OBJECT_UNCLOAKED, 0, 0, 0x200));
+        assert!(!is_cloak_window_event(EVENT_OBJECT_CLOAKED, 0, 0, 0));
+        assert!(!is_cloak_window_event(EVENT_OBJECT_CLOAKED, -9, 0, 0x200));
+        assert!(!is_cloak_window_event(EVENT_OBJECT_CLOAKED, 0, 1, 0x200));
+        assert!(!is_cloak_window_event(EVENT_OBJECT_HIDE, 0, 0, 0x200));
     }
 
     #[test]
