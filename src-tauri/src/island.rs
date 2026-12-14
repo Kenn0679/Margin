@@ -1497,10 +1497,6 @@ fn paint_eq_pill_content(
 }
 
 
-fn music_tab_rect(pill: Rect) -> Rect {
-    Rect::new(pill.x + 16.0, pill.y + 4.0, 68.0, 28.0)
-}
-
 #[derive(Default)]
 struct MusicPanel {
     open: bool,
@@ -1528,33 +1524,58 @@ impl Panel for MusicPanel {
     }
 
     fn draw(&self, painter: &Painter<'_>, hits: Option<&mut HitMap>, scene: MusicScene<'_>) -> Result<()> {
-        let bounds = music_tab_rect(scene.pill);
         let pal = scene.theme.palette;
-        painter.draw_text(
-            "MUSIC",
-            bounds,
-            TypeStyle::inter(crate::ui::tokens::FontWeight::SemiBold, 11.0, 15.0),
-            pal.ink,
-            TextOptions {
-                align: TextAlign::Center,
-                valign: VertAlign::Center,
-                tracking: 1.2,
-                ..TextOptions::single_line()
-            },
-        )?;
-        painter.fill_rect(Rect::new(bounds.x, bounds.bottom() - 1.0, bounds.width, 1.0), pal.accent)?;
+        // The same icon row and tooltip as the Island Panel, so hover and click look alike.
+        let tabs = active_tabs();
+        let hovered = HOVERED_TAB.with(|h| h.get());
+        let cells: Vec<(crate::ui::panel::PanelId, Rect)> = tabs
+            .iter()
+            .enumerate()
+            .map(|(slot, tab)| {
+                let cell = tab_cell_in(slot, tabs.len(), scene.pill.width);
+                (*tab, Rect::new(scene.pill.x + cell.x, scene.pill.y + cell.y, cell.width, cell.height))
+            })
+            .collect();
+        for (tab, cell) in &cells {
+            let selected = *tab == crate::ui::panel::PanelId::Music;
+            painter.draw_glyph(
+                tab.glyph(),
+                Rect::new(cell.x, cell.y, cell.width, 24.0),
+                15.0,
+                if selected || hovered == Some(*tab) { pal.ink } else { pal.text_muted },
+            )?;
+            if selected {
+                painter.fill_rounded_rect(Rect::new(cell.x + cell.width / 2.0 - 2.0, cell.bottom() - 4.0, 4.0, 4.0), 2.0, pal.accent)?;
+            }
+        }
         let controls = paint_open_content(painter, scene.theme, scene.pill, scene.input)?;
         if let Some(hits) = hits {
             let visible = |rect: Rect| rect.x >= scene.pill.x
                 && rect.right() <= scene.pill.right() && rect.bottom() <= scene.pill.bottom();
-            if visible(bounds) {
-                hits.push_rect(HIT_MUSIC_TAB, bounds, CursorKind::Hand);
+            for (tab, cell) in &cells {
+                let index = crate::ui::panel::PanelId::ALL.iter().position(|x| x == tab).unwrap_or(0);
+                if visible(*cell) {
+                    hits.push_rect(TAB_ID + index as u32, *cell, CursorKind::Hand);
+                }
             }
             for (id, rect, enabled) in controls {
                 if enabled && visible(rect) {
                     hits.push_rounded(id, rect, radii::CONTROL_BTN, CursorKind::Hand);
                 }
             }
+        }
+        if let Some((tab, cell)) = cells.iter().find(|(tab, _)| Some(*tab) == hovered) {
+            let label = tab.label();
+            let text_w = painter
+                .measure_text(label, scene.theme.text.tooltip, TextOptions::single_line(), scene.pill.width, 24.0)
+                .map_or(72.0, |(w, _)| w);
+            let local = Rect::new(cell.x - scene.pill.x, cell.y - scene.pill.y, cell.width, cell.height);
+            let tip = tab_tooltip_rect(local, text_w, scene.pill.width);
+            let tip = Rect::new(scene.pill.x + tip.x, scene.pill.y + tip.y, tip.width, tip.height);
+            painter.fill_rounded_rect(tip, 8.0, pal.solid)?;
+            painter.stroke_rounded_rect(tip, 8.0, 1.0, pal.line)?;
+            let opts = TextOptions { align: TextAlign::Center, valign: VertAlign::Center, ..TextOptions::single_line() };
+            painter.draw_text(label, tip, scene.theme.text.tooltip, pal.ink, opts)?;
         }
         Ok(())
     }
@@ -2254,7 +2275,7 @@ impl WindowHandler for IslandWindowHandler {
                 return;
             }
         }
-        if tab_active().is_some() {
+        if tab_active().is_some() || self.state.borrow().music_panel.open {
             let next_hover = match event {
                 PointerEvent::HoverEnter { id, .. } | PointerEvent::HoverMove { id, .. } => {
                     Some(tab_from_hit(id))
@@ -3009,8 +3030,13 @@ fn activate_tab(id: u32) {
 
 /// The icon row: one 32px cell per tab, centred.
 fn tab_cell(slot: usize, count: usize) -> Rect {
-    let step = ((TAB_W - 16.0) / count.max(1) as f32).min(36.0);
-    Rect::new((TAB_W - step * count as f32) / 2.0 + step * slot as f32, 4.0, step, 30.0)
+    tab_cell_in(slot, count, TAB_W)
+}
+
+/// The icon row of a panel `width` DIPs wide (the hover card is narrower than the full panel).
+fn tab_cell_in(slot: usize, count: usize, width: f32) -> Rect {
+    let step = ((width - 16.0) / count.max(1) as f32).min(36.0);
+    Rect::new((width - step * count as f32) / 2.0 + step * slot as f32, 4.0, step, 30.0)
 }
 
 /// The tab one wheel notch away, stopping at both ends.
@@ -4410,6 +4436,15 @@ mod tests {
         assert_eq!(tab_from_hit(TAB_ID), Some(crate::ui::panel::PanelId::Music));
         assert_eq!(tab_from_hit(TAB_ID - 1), None);
         assert_eq!(tab_from_hit(TAB_ID + 99), None);
+    }
+
+    #[test]
+    fn the_hover_card_icon_row_fits_inside_its_width_for_every_tab_count() {
+        for count in 1..=11 {
+            let first = tab_cell_in(0, count, 360.0);
+            let last = tab_cell_in(count - 1, count, 360.0);
+            assert!(first.x >= 8.0 && last.right() <= 352.01, "{count} tabs");
+        }
     }
 
     #[test]
