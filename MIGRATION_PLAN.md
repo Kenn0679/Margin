@@ -53,9 +53,9 @@ Settings, launcher, dock, D3D11 wallpaper). See `NATIVE_UI_HANDOVER_REPORT.md`.
    - [ ] one clean git commit (spec files included when rule 2 applies).
    Never claim a check that was not run. Live checks that were not run are listed as such.
 
-### N13?N17 checkpoint cadence
+### N13-N17 checkpoint cadence
 
-For N13?N17, add the milestone's tests, pass `cargo check --workspace --all-targets`, freeze the design and mirror, and commit the implementation before continuing. Run the aggregate release checks, inspect both gallery scales, update the handover, and restart after N17. The progress table records implementation through compile check. Final verification is recorded separately.
+For N13-N17, add the milestone's tests, pass `cargo check --workspace --all-targets`, freeze the design and mirror, and commit the implementation before continuing. Run the aggregate release checks, inspect both gallery scales, update the handover, and restart after N17. The progress table records implementation through compile check. Final verification is recorded separately.
 
 ### Stop-and-ask items (ask before building, not after)
 
@@ -73,7 +73,7 @@ For N13?N17, add the milestone's tests, pass `cargo check --workspace --all-targ
 | Launcher opens a standalone window | N12 (shared Island shell and Search routing boundary), N13 (Island Search with native EDIT replaces the window) |
 | Launcher: "No web search, suggestions or other content. No motion." | N13 (calculator, Settings pages, recents, web fallback) |
 | Island size ease 220ms | N12 (spring easing, reduced-motion respected) |
-| Dock "at most 32 slots", no power control | N17 |
+| Dock "at most 32 slots", no power control, left click on a multi-window app cycles windows, bottom-only single monitor | N17 (D1-D4) |
 
 ### Data and network footprint (for the privacy page; each new item needs its milestone's note)
 
@@ -234,33 +234,62 @@ Goal: the Island's hover state becomes a tabbed panel that later milestones fill
 
 ## Milestone N16 (P4): online wallpaper feeds
 
-- [ ] Wallhaven, Bing Daily and Picsum as sources on top of the N11 D3D11 wallpaper engine
-      (static image path first; shader and video modes unchanged).
-- [ ] Sections (for example Calm, Nature, Space), cut to the display's aspect ratio, saved in
-      `%USERPROFILE%\.margin\wallpapers\`.
-- [ ] `"Daily"` auto-rotation: one fetch a day at most, no polling, skipped when offline.
-- [ ] **Keep strict Ink tokens: no wallpaper colour extraction.**
-- [ ] Settings entries for source and Daily; network endpoints documented.
-- [ ] Spec and `DESIGN.md` refresh; milestone checkpoint and commit.
+- [x] Wallhaven (SFW only), Bing Daily and Picsum as sources on top of the N11 D3D11 wallpaper
+      engine (static image path first; shader and video modes unchanged).
+- [x] Sections (Top, Calm, Nature, Space for Wallhaven), cut to each display's aspect ratio,
+      saved in `%USERPROFILE%\.margin\wallpapers\` (latest picture per source and section).
+- [x] `"Daily"` auto-rotation: one fetch a day at most, no polling, skipped when offline.
+- [x] **Keep strict Ink tokens: no wallpaper colour extraction.**
+- [x] Settings entries for source, section, Change daily and Refresh now; endpoints documented.
+- [x] Spec and `DESIGN.md` refresh; milestone checkpoint and commit.
 
-## Milestone N17 (P5): Dock extras, Power controls, watchdog hardening
+## Milestone N17 (P5): Dock parity with PixelPerch (D1-D5), power controls, watchdog hardening
 
-- [ ] **Power button:** symmetric trailing Dock button (mirrors the leading launcher button) with
-      `Lock`, `Sleep`, and `Restart` / `Shut down` that require an inline two-click confirm
-      (second click within a short window, otherwise it resets). Hidden or disabled by config.
-- [ ] **Adaptive icon compaction** for 24+ pinned apps, extending the existing 32-slot fit.
-- [ ] **Live window previews:** DWM thumbnails (`DwmRegisterThumbnail`) on hover, released when
-      hidden.
-- [ ] **Badge counters** on Dock icons (taskbar progress/overlay information where Windows
-      exposes it; no notification-listener API, rule 4).
-- [ ] **Drag-to-reorder** pinned icons (writes `[dock] pinned`).
-- [ ] **Drop a file onto an app icon** to launch the app with that file.
-- [ ] Configurable **`Alt+1..9`** defaults for the first nine Dock slots. Register only while
-      the Dock is enabled and release on disable. Windows Shell reserves `MOD_WIN` + digits.
-- [ ] **All-edge and all-monitor Dock placement** (bottom, top, left, right; one monitor or all).
-- [ ] **`margin-guard` hardening:** restore the Windows taskbar on every exit path including both
-      processes being killed (startup self-heal from the state file), with tests.
-- [ ] Spec: Dock power button, compaction, previews, badges, reorder, placement. Refresh `DESIGN.md`.
+Goal: the Dock behaves like PixelPerch's dock (`src/taskbar/*`, MIT) while keeping Margin's Ink
+look: floating pill, 2px hover rise, no icon zoom ("lens"), no notch shape, tray/clock/audio stay
+in the Topbar, no notification counts, no tray-host (`Shell_TrayWnd`) replacement. Dock code lives
+in `dock.rs` and new `dock_*.rs` files. Every sub-phase ends with `cargo check --workspace
+--all-targets`, its tests, the frozen spec + mirror, and a commit.
+
+Locked defaults and guards:
+
+- `[dock] show_power_button = true`. Lock, Sleep, and Restart / Shut down with a 2-click inline
+  confirm (the second click within a short window, otherwise it resets).
+- Number shortcuts `Alt+1..9` are **opt-in** (off by default); **no persistent `WH_KEYBOARD_LL`
+  hook** by default. Registered only while the Dock is enabled and the option is on.
+- Reserve screen space (AppBar mode) is opt-in: `[dock] reserve_space = false`; active only in
+  `always_show`; tracked by `margin-guard`.
+- Windows taskbar pin import: automatic, once, only when `[dock] pinned` is unset, plus a manual
+  "Import Windows taskbar pins" action in Settings.
+- `margin-guard` persists the original Windows `ABS_AUTOHIDE` state before the taskbar is toggled
+  and restores it on exit or crash.
+- DWM previews (`DwmRegisterThumbnail`) and their 120 ms leave-check timer exist only while the
+  preview popup is open; released at once on dismiss or fullscreen.
+- Left click on an app with several windows opens the window picker (previews, or a list when
+  there are too many); `Ctrl+Click` cycles windows; middle click opens a new window.
+- Dock `End task` needs a confirmation and a PID + creation-time check; never Margin or Explorer.
+- `HSHELL_GETMINRECT` (minimise animation target) is tested on Windows 11 and skipped cleanly when
+  Explorer wins.
+
+- [ ] **D1 clicks, menus, keys:** window picker on multi-window click (`Ctrl+Click` cycle, middle
+      click new window); End task; extended Dock menu (Settings, Pause, auto-hide toggle, bring
+      Windows' taskbar back, Restart, Quit); opt-in `Alt+1..9` (Shift for a new window);
+      `HSHELL_GETMINRECT`; flash indicator from the shell hook; "more" overflow button listing
+      running apps that do not fit; power button; adaptive compaction for 24+ pins.
+- [ ] **D2 previews:** DWM thumbnail popup (title and close button per window, panel glass
+      0.92 / 0.94, 1px hairline), 300 ms rest to open, 120 ms leave check, triangle aim test,
+      instant swap between buttons.
+- [ ] **D3 drag and drop:** drag-to-reorder (others make way; pinned order saved to `[dock]
+      pinned`, unpinned order kept until the app closes); drop files on an app to open with it;
+      resting on a running app raises its window; a program or shortcut dropped beside the apps is
+      pinned; one-time Windows pin import plus the manual Settings action.
+- [ ] **D4 placement:** any edge (bottom, top, left, right), all monitors or primary, optional
+      "apps on this screen only", hide while a window is snapped under the Dock, dock speed
+      (calm, normal, quick), opt-in AppBar `reserve_space`.
+- [ ] **D5 hardening:** watchdog and startup self-heal from the guard state file (including both
+      processes killed), the `ABS_AUTOHIDE` persistence above, tests for every exit path.
+- [ ] Spec: Dock click picker, previews, drag and drop, overflow, edges, speed, power button,
+      shortcuts. Refresh `DESIGN.md`.
 - [ ] Milestone checkpoint and commit.
 
 ---
@@ -281,5 +310,5 @@ Goal: the Island's hover state becomes a tabbed panel that later milestones fill
 | N13 | Music, Search, Widgets, Notes and Todo | [x] |
 | N14 | Calendar, Clipboard, File Shelf | [x] |
 | N15 | Quick Controls, OSD, Task Manager, Screen Time, Tools, Preview | [x] |
-| N16 | Online wallpaper feeds | [ ] |
-| N17 | Dock extras, Power, watchdog | [ ] |
+| N16 | Online wallpaper feeds | [x] |
+| N17 | Dock parity D1-D5, Power, watchdog | [ ] |

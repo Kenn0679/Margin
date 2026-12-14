@@ -2,7 +2,7 @@
 //! detection via Windows Location + BigDataCloud reverse geocoding).
 //!
 //! Privacy & safety invariants:
-//! - Margin's ONLY network access: strictly HTTPS to `geocoding-api.open-meteo.com`,
+//! - Weather network destinations: strictly HTTPS to `geocoding-api.open-meteo.com`,
 //!   `api.open-meteo.com`, and (once, when city is unset) `api.bigdatacloud.net`, with HTTP
 //!   redirects disabled (`WINHTTP_OPTION_REDIRECT_POLICY_NEVER`).
 //! - Auto-detection runs at most once per app start, only when the Weather widget is active
@@ -36,7 +36,7 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3,
     WINHTTP_OPTION_IPV6_FAST_FALLBACK, WINHTTP_OPTION_REDIRECT_POLICY,
     WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_OPTION_SECURE_PROTOCOLS,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WINHTTP_QUERY_LOCATION,
 };
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
@@ -1238,6 +1238,22 @@ fn winhttp_https_get(host: &str, path_and_query: &str) -> Result<Vec<u8>, FetchE
 }
 
 pub(crate) fn https_get(host: &str, path_and_query: &str, max_bytes: usize, short: bool) -> Result<Vec<u8>, FetchError> {
+    https_response(host, path_and_query, max_bytes, short, false).map(|(body, _)| body)
+}
+
+pub(crate) fn https_get_image(host: &str, path: &str, hosts: &[&str], cap: usize) -> Result<Vec<u8>, FetchError> {
+    if !hosts.contains(&host) { return Err(FetchError::DisallowedHost); }
+    let (body, location) = https_response(host, path, cap, true, true)?;
+    let Some(location) = location else { return Ok(body) };
+    let (target, path) = location.strip_prefix("https://").and_then(|rest| rest.split_once('/'))
+        .ok_or(FetchError::DisallowedHost)?;
+    if !hosts.contains(&target) { return Err(FetchError::DisallowedHost); }
+    https_get(target, &format!("/{path}"), cap, true)
+}
+
+fn https_response(host: &str, path_and_query: &str, max_bytes: usize, short: bool, redirect: bool)
+    -> Result<(Vec<u8>, Option<String>), FetchError>
+{
     if host.is_empty() || !host.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-')
         || !path_and_query.starts_with('/') || path_and_query.chars().any(char::is_control) {
         return Err(FetchError::DisallowedHost);
@@ -1387,6 +1403,18 @@ pub(crate) fn https_get(host: &str, path_and_query: &str, max_bytes: usize, shor
         code: win32_code_from_error(&err),
     })?;
 
+    if redirect && matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+        let mut location = [0u16; 2048];
+        let mut len = size_of_val(&location) as u32;
+        let mut index = 0;
+        unsafe {
+            WinHttpQueryHeaders(request.as_ptr(), WINHTTP_QUERY_LOCATION, PCWSTR::null(),
+                Some(location.as_mut_ptr().cast()), &mut len, &mut index)
+        }.map_err(|_| FetchError::DisallowedHost)?;
+        let end = location.iter().position(|&word| word == 0).unwrap_or(location.len());
+        let location = String::from_utf16(&location[..end]).map_err(|_| FetchError::DisallowedHost)?;
+        return Ok((Vec::new(), Some(location)));
+    }
     if status_code != 200 {
         return Err(FetchError::HttpStatus(status_code));
     }
@@ -1430,7 +1458,7 @@ pub(crate) fn https_get(host: &str, path_and_query: &str, max_bytes: usize, shor
         body.extend_from_slice(&buf[..n]);
     }
 
-    Ok(body)
+    Ok((body, None))
 }
 
 fn fetch_open_meteo(

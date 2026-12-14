@@ -252,6 +252,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             crate::island::clear_toast();
             return LRESULT(0);
         }
+        WM_TIMER if wparam.0 == crate::wallpaper::feeds::TIMER => { crate::wallpaper::feeds::due(); return LRESULT(0); }
         WM_TIMER if wparam.0 == crate::overlay::TIMER => {
             crate::overlay::poll();
             return LRESULT(0);

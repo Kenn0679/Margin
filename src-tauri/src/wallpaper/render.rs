@@ -25,6 +25,7 @@ use crate::ui::tokens::Theme;
 enum Content {
     Shader(Shader),
     Video(Box<Video>),
+    Static { context: ID3D11DeviceContext, texture: ID3D11Texture2D, source: ID3D11Texture2D },
 }
 
 pub(super) struct Renderer {
@@ -100,7 +101,21 @@ impl Renderer {
                 &request.config.video_path,
             )?)),
             WallpaperMode::Static => {
-                return Err(Error::new(E_FAIL, "Static wallpaper requires no renderer"))
+                let path = request.image.as_deref().ok_or_else(|| Error::from(E_FAIL))?;
+                let image = super::cache::raster(path, request.bounds, &request.monitors)?;
+                let init = D3D11_SUBRESOURCE_DATA {
+                    pSysMem: image.pbgra.as_ptr().cast(),
+                    SysMemPitch: image.width * 4,
+                    SysMemSlicePitch: 0,
+                };
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: width, Height: height, MipLevels: 1, ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_IMMUTABLE, ..D3D11_TEXTURE2D_DESC::default()
+                };
+                let mut source = None;
+                unsafe { device.CreateTexture2D(&desc, Some(&init), Some(&mut source))?; }
+                Content::Static { context, texture, source: source.ok_or_else(|| Error::from(E_FAIL))? }
             }
         };
         Ok(Self {
@@ -119,6 +134,7 @@ impl Renderer {
 
     pub(super) fn draw(&mut self, elapsed: Duration) -> Result<Option<bool>> {
         match &mut self.mode {
+            Content::Static { context, texture, source } => unsafe { context.CopyResource(&*texture, &*source); },
             Content::Shader(shader) => shader.draw(elapsed),
             Content::Video(video) => {
                 if !video.draw(elapsed)? {
@@ -339,6 +355,8 @@ mod tests {
                 right: 320,
                 bottom: 180,
             },
+            monitors: Vec::new(),
+            image: None,
         };
         {
             let shell = std::env::var_os("MARGIN_WALLPAPER_SMOKE_SHELL").map(|_| {

@@ -48,6 +48,7 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Imaging",
     "Win32_Networking_WinHttp",
     "Win32_NetworkManagement_WiFi",
+    "Win32_Networking_NetworkListManager",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",

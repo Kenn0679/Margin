@@ -1,0 +1,115 @@
+use std::path::{Path, PathBuf};
+use serde::{Deserialize, Serialize};
+use windows::core::{Error, Result};
+use windows::Win32::Foundation::{E_FAIL, RECT};
+use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use crate::config::{WallpaperSection, WallpaperSource};
+use crate::ui::surface::{decode_wic_image, ImageData};
+
+pub(super) const MAX_BYTES: usize = 24 * 1024 * 1024;
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct Record {
+    pub attempt_day: Option<u64>,
+    pub image: Option<String>,
+    pub attribution: String,
+}
+
+pub(super) fn dir() -> PathBuf { crate::config::config_dir().join("wallpapers") }
+fn name(source: WallpaperSource, section: WallpaperSection) -> String {
+    format!("{}-{}", source.as_str(), section.as_str())
+}
+fn state_path(source: WallpaperSource, section: WallpaperSection) -> PathBuf {
+    dir().join(format!("{}.json", name(source, section)))
+}
+pub(super) fn load(source: WallpaperSource, section: WallpaperSection) -> Record {
+    crate::kept::load(&state_path(source, section)).unwrap_or_default()
+}
+pub(super) fn save(source: WallpaperSource, section: WallpaperSection, record: &Record) -> std::result::Result<(), String> {
+    crate::kept::save(&state_path(source, section), record)
+}
+
+pub(super) fn current(record: &Record) -> Option<PathBuf> {
+    let name = record.image.as_deref()?;
+    if !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte)) { return None; }
+    let path = dir().join(name);
+    path.is_file().then_some(path)
+}
+
+pub(super) fn store(source: WallpaperSource, section: WallpaperSection, bytes: &[u8], caption: String)
+    -> std::result::Result<PathBuf, String>
+{
+    let factory: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+        .map_err(|_| "Image decoding is unavailable".to_owned())?;
+    decode_wic_image(&factory, bytes).map_err(|_| "Provider returned an invalid image".to_owned())?;
+    let record = load(source, section);
+    let previous = current(&record);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis());
+    let file = format!("{}-{now}.img", name(source, section));
+    let path = dir().join(&file);
+    crate::kept::write_bytes_atomic(&path, bytes)?;
+    let next = Record { image: Some(file), attribution: caption, ..record };
+    if let Err(error) = save(source, section, &next) {
+        let _ = std::fs::remove_file(&path);
+        return Err(error);
+    }
+    if let Some(previous) = previous.filter(|previous| *previous != path) {
+        let _ = std::fs::remove_file(previous);
+    }
+    Ok(path)
+}
+
+fn crop(source: (u32, u32), display: (u32, u32)) -> WICRect {
+    let (sw, sh) = (u64::from(source.0), u64::from(source.1));
+    let (dw, dh) = (u64::from(display.0).max(1), u64::from(display.1).max(1));
+    let (w, h) = if sw * dh > sh * dw { ((sh * dw / dh).max(1), sh) }
+        else { (sw, (sw * dh / dw).max(1)) };
+    WICRect { X: ((sw - w) / 2) as i32, Y: ((sh - h) / 2) as i32, Width: w as i32, Height: h as i32 }
+}
+
+pub(super) fn raster(path: &Path, desktop: RECT, monitors: &[RECT]) -> Result<ImageData> {
+    let width = (desktop.right - desktop.left).max(1) as u32;
+    let height = (desktop.bottom - desktop.top).max(1) as u32;
+    if u64::from(width) * u64::from(height) > 34_000_000
+        || std::fs::metadata(path).map_or(true, |file| file.len() > MAX_BYTES as u64) {
+        return Err(Error::from(E_FAIL));
+    }
+    let bytes = std::fs::read(path).map_err(|_| Error::from(E_FAIL))?;
+    unsafe {
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let image = decode_wic_image(&factory, &bytes)?;
+        let source = factory.CreateBitmapFromMemory(image.width, image.height, &GUID_WICPixelFormat32bppPBGRA,
+            image.width * 4, &image.pbgra)?;
+        let mut output = vec![0; width as usize * height as usize * 4];
+        for screen in monitors {
+            let w = (screen.right - screen.left).max(1) as u32;
+            let h = (screen.bottom - screen.top).max(1) as u32;
+            let x = (screen.left - desktop.left).max(0) as usize;
+            let y = (screen.top - desktop.top).max(0) as usize;
+            let clip = factory.CreateBitmapClipper()?;
+            clip.Initialize(&source, &crop((image.width, image.height), (w, h)))?;
+            let scaler = factory.CreateBitmapScaler()?;
+            scaler.Initialize(&clip, w, h, WICBitmapInterpolationModeFant)?;
+            let mut pixels = vec![0; w as usize * h as usize * 4];
+            scaler.CopyPixels(std::ptr::null(), w * 4, &mut pixels)?;
+            for (line, input) in pixels.chunks_exact(w as usize * 4).enumerate() {
+                let at = ((y + line) * width as usize + x) * 4;
+                if let Some(slice) = output.get_mut(at..at + input.len()) { slice.copy_from_slice(input); }
+            }
+        }
+        for pixel in output.chunks_exact_mut(4) { pixel[3] = 255; }
+        Ok(ImageData { width, height, pbgra: output })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn crop_centres_portrait_and_ultrawide_displays() {
+        let portrait = crop((1920, 1080), (1080,1920));
+        assert_eq!((portrait.X, portrait.Width, portrait.Height), (656,607,1080));
+        let wide = crop((1920,1080), (2560,720));
+        assert_eq!((wide.Y, wide.Width, wide.Height), (270,1920,540));
+    }
+}

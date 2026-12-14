@@ -98,8 +98,10 @@ impl WindowHandler for Selection {
 }
 
 fn selected_rect(a: Point, b: Point, bounds: RECT, dpi: crate::ui::DpiScale) -> Option<RECT> {
-    let x = |n| (bounds.left + dpi.dip_to_px(n)).clamp(bounds.left, bounds.right);
-    let y = |n| (bounds.top + dpi.dip_to_px(n)).clamp(bounds.top, bounds.bottom);
+    // Signed: `dip_to_px` is for sizes and never returns less than one pixel.
+    let px = |n: f32| (f64::from(n) * f64::from(dpi.factor())).round() as i32;
+    let x = |n| (bounds.left + px(n)).clamp(bounds.left, bounds.right);
+    let y = |n| (bounds.top + px(n)).clamp(bounds.top, bounds.bottom);
     let rect = RECT { left: x(a.x.min(b.x)), top: y(a.y.min(b.y)), right: x(a.x.max(b.x)), bottom: y(a.y.max(b.y)) };
     (rect.right - rect.left > 1 && rect.bottom - rect.top > 1).then_some(rect)
 }

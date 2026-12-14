@@ -51,7 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{
-    WallpaperMode, WallpaperPreset,
+    WallpaperMode, WallpaperPreset, WallpaperSection, WallpaperSource,
     self, parse_hotkey, BarEdge, ColorMode, ConfigPayload, DockMonitor, DockVisibility, LayoutMode, MarginConfig,
     Material,
     MAX_WEATHER_CITY_CHARS, format_hotkey,
@@ -122,6 +122,10 @@ pub enum Ctl {
     WallpaperMode(WallpaperMode),
     WallpaperPreset(WallpaperPreset),
     WallpaperVideo,
+    WallpaperSource(WallpaperSource),
+    WallpaperSection(WallpaperSection),
+    WallpaperDaily,
+    WallpaperRefresh,
     EditHotkey,
     LauncherHotkey,
     DockHotkey,
@@ -186,6 +190,16 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::WallpaperPreset(WallpaperPreset::InkEmbers), "Ink Embers"),
     (Ctl::WallpaperPreset(WallpaperPreset::AudioWaves), "Audio Waves"),
     (Ctl::WallpaperVideo, "Choose MP4 or WebM…"),
+    (Ctl::WallpaperSource(WallpaperSource::Local), "Windows"),
+    (Ctl::WallpaperSource(WallpaperSource::Wallhaven), "Wallhaven"),
+    (Ctl::WallpaperSource(WallpaperSource::BingDaily), "Bing Daily"),
+    (Ctl::WallpaperSource(WallpaperSource::Picsum), "Picsum"),
+    (Ctl::WallpaperSection(WallpaperSection::Daily), "Top"),
+    (Ctl::WallpaperSection(WallpaperSection::Calm), "Calm"),
+    (Ctl::WallpaperSection(WallpaperSection::Nature), "Nature"),
+    (Ctl::WallpaperSection(WallpaperSection::Space), "Space"),
+    (Ctl::WallpaperDaily, "Change daily"),
+    (Ctl::WallpaperRefresh, "Refresh now"),
     (Ctl::EditHotkey, "Edit widgets"),
     (Ctl::LauncherHotkey, "Search"),
     (Ctl::DockHotkey, "Show Dock & Topbar"),
@@ -213,10 +227,10 @@ pub fn controls() -> &'static [(Ctl, &'static str)] {
 
 pub const fn kind(ctl: Ctl) -> Kind {
     match ctl {
-        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) => {
+        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
             Kind::Segment
         }
-        Ctl::Page(_) | Ctl::EditWidgets | Ctl::WallpaperVideo => Kind::Button,
+        Ctl::Page(_) | Ctl::EditWidgets | Ctl::WallpaperVideo | Ctl::WallpaperRefresh => Kind::Button,
         Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey => Kind::Shortcut,
         Ctl::City => Kind::Text,
         Ctl::Rail(_)
@@ -228,6 +242,7 @@ pub const fn kind(ctl: Ctl) -> Kind {
         | Ctl::AudioVisualizer
         | Ctl::Widget(_)
         | Ctl::HideTaskbar
+        | Ctl::WallpaperDaily
         | Ctl::AutoLocation
         | Ctl::Autostart => {
             Kind::Toggle
@@ -255,6 +270,11 @@ pub struct CtlState {
     pub enabled: bool,
 }
 
+/// An online wallpaper source is selected, and the mode can show it.
+fn online_wallpaper(w: &crate::config::WallpaperConfig) -> bool {
+    w.mode == WallpaperMode::Static && w.source != WallpaperSource::Local
+}
+
 pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
     let w = &cfg.widgets;
     let (on, enabled) = match ctl {
@@ -278,6 +298,13 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::WallpaperMode(mode) => (cfg.wallpaper.mode == mode, true),
         Ctl::WallpaperPreset(preset) => (cfg.wallpaper.shader_preset == preset, cfg.wallpaper.mode == WallpaperMode::InkShader),
         Ctl::WallpaperVideo => (false, cfg.wallpaper.mode == WallpaperMode::Video),
+        Ctl::WallpaperSource(source) => (cfg.wallpaper.source == source, cfg.wallpaper.mode == WallpaperMode::Static),
+        Ctl::WallpaperSection(section) => (
+            cfg.wallpaper.section == section,
+            cfg.wallpaper.mode == WallpaperMode::Static && cfg.wallpaper.source == WallpaperSource::Wallhaven,
+        ),
+        Ctl::WallpaperDaily => (cfg.wallpaper.daily, online_wallpaper(&cfg.wallpaper)),
+        Ctl::WallpaperRefresh => (false, online_wallpaper(&cfg.wallpaper)),
         Ctl::Autostart => (cfg.general.autostart, true),
         Ctl::AutoLocation => (cfg.weather.auto_location, true),
         Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City => (false, true),
@@ -289,7 +316,7 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
 pub fn accessible_name(ctl: Ctl, state: CtlState) -> String {
     let l = label(ctl);
     match ctl {
-        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) => {
+        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
             let group = match ctl {
                 Ctl::DockVisibility(_) => "Dock visibility",
                 Ctl::DockMonitor(_) => "Dock monitor",
@@ -357,7 +384,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
     }
     let s = |v: &str| EditValue::Str(v.to_string());
     match ctl {
-        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_)
+        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_)
             if st.on =>
         {
             None
@@ -370,6 +397,9 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::DockMonitor(m) => edit("dock", "monitor", s(m.as_str())),
         Ctl::WallpaperMode(m) => edit("wallpaper", "mode", s(m.as_str())),
         Ctl::WallpaperPreset(p) => edit("wallpaper", "shader_preset", s(p.as_str())),
+        Ctl::WallpaperSource(v) => edit("wallpaper", "source", s(v.as_str())),
+        Ctl::WallpaperSection(v) => edit("wallpaper", "section", s(v.as_str())),
+        Ctl::WallpaperDaily => edit("wallpaper", "daily", EditValue::Bool(!st.on)),
         Ctl::Rail(k) => edit("widgets.rail", k, EditValue::Bool(!st.on)),
         Ctl::WidgetsMaster => edit("widgets", "enabled", EditValue::Bool(!st.on)),
         Ctl::IslandTab(tab) => {
@@ -386,7 +416,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::HideTaskbar => edit("dock", "hide_windows_taskbar", EditValue::Bool(!st.on)),
         Ctl::Autostart => edit("general", "autostart", EditValue::Bool(!st.on)),
         Ctl::AutoLocation => edit("weather", "auto_location", EditValue::Bool(!st.on)),
-        Ctl::Page(_) | Ctl::EditWidgets | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City | Ctl::WallpaperVideo => None,
+        Ctl::Page(_) | Ctl::EditWidgets | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City | Ctl::WallpaperVideo | Ctl::WallpaperRefresh => None,
     }
 }
 
@@ -497,7 +527,7 @@ pub fn city_list_rect(field: Rect, rows: usize) -> Rect {
 // ---------------------------------------------------------------------------
 
 pub const WIDTH: f32 = 636.0;
-pub const HEIGHT: f32 = 560.0;
+pub const HEIGHT: f32 = 680.0;
 pub const MIN_WIDTH: f32 = 624.0;
 const SIDEBAR_W: f32 = 192.0;
 const PAD: f32 = 22.0;
@@ -533,6 +563,8 @@ pub fn row_label(ctl: Ctl) -> &'static str {
         Ctl::WallpaperMode(_) => "Mode",
         Ctl::WallpaperPreset(_) => "Shader preset",
         Ctl::WallpaperVideo => "Video file",
+        Ctl::WallpaperSource(_) => "Source",
+        Ctl::WallpaperSection(_) => "Wallhaven section",
         Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City => label(ctl),
         _ => "",
     }
@@ -660,6 +692,19 @@ pub fn layout_settings(page: Page, width: f32, height: f32) -> SettingsLayout {
                 Ctl::WallpaperPreset(WallpaperPreset::AudioWaves),
             ]);
             row(&mut out, &mut y, &[Ctl::WallpaperVideo]);
+            row(&mut out, &mut y, &[
+                Ctl::WallpaperSource(WallpaperSource::Local),
+                Ctl::WallpaperSource(WallpaperSource::Wallhaven),
+                Ctl::WallpaperSource(WallpaperSource::BingDaily),
+                Ctl::WallpaperSource(WallpaperSource::Picsum),
+            ]);
+            row(&mut out, &mut y, &[
+                Ctl::WallpaperSection(WallpaperSection::Daily),
+                Ctl::WallpaperSection(WallpaperSection::Calm),
+                Ctl::WallpaperSection(WallpaperSection::Nature),
+                Ctl::WallpaperSection(WallpaperSection::Space),
+            ]);
+            tiles(&mut out, &mut y, &[Ctl::WallpaperDaily, Ctl::WallpaperRefresh], 2);
         }
         Page::Widgets => {
             tiles(&mut out, &mut y, &[Ctl::WidgetsMaster, Ctl::EditWidgets], 2);
@@ -1791,6 +1836,10 @@ fn on_click(ctl: Ctl) {
         pick_wallpaper_video();
         return;
     }
+    if ctl == Ctl::WallpaperRefresh {
+        crate::wallpaper::feeds::request(true);
+        return;
+    }
     if kind(ctl) == Kind::Shortcut {
         if with_win(|w| w.recording == Some(ctl)).unwrap_or(false) {
             stop_recording();
@@ -2329,7 +2378,7 @@ mod tests {
 
     #[test]
     fn all_settings_have_unique_ids_and_a_page() {
-        assert_eq!(controls().len(), 60);
+        assert_eq!(controls().len(), 70);
         for (ctl, label) in controls() {
             assert!(!label.is_empty());
             assert_eq!(ctl_from_id(ctl_id(*ctl)), Some(*ctl));
@@ -2571,5 +2620,29 @@ mod tests {
         assert_eq!(city.y, auto.y);
         assert!(city.right() < auto.x);
         assert!(city_list_rect(city, CITY_ROWS).y > city.bottom());
+    }
+
+    #[test]
+    fn online_wallpaper_controls_follow_mode_and_source() {
+        let mut cfg = MarginConfig::default();
+        fn off(ctl: Ctl, cfg: &MarginConfig) -> bool {
+            !ctl_state(ctl, cfg, false).enabled
+        }
+        assert!(off(Ctl::WallpaperDaily, &cfg) && off(Ctl::WallpaperRefresh, &cfg), "Windows source: nothing to refresh");
+        assert!(off(Ctl::WallpaperSection(WallpaperSection::Calm), &cfg), "sections are Wallhaven only");
+        assert_eq!(
+            click_edit(Ctl::WallpaperSource(WallpaperSource::BingDaily), &cfg),
+            edit("wallpaper", "source", EditValue::Str("bing_daily".into()))
+        );
+        cfg.wallpaper.source = WallpaperSource::Wallhaven;
+        assert_eq!(
+            click_edit(Ctl::WallpaperSection(WallpaperSection::Space), &cfg),
+            edit("wallpaper", "section", EditValue::Str("space".into()))
+        );
+        assert_eq!(click_edit(Ctl::WallpaperDaily, &cfg), edit("wallpaper", "daily", EditValue::Bool(true)));
+        cfg.wallpaper.source = WallpaperSource::Picsum;
+        assert!(off(Ctl::WallpaperSection(WallpaperSection::Calm), &cfg), "Picsum has no sections");
+        cfg.wallpaper.mode = WallpaperMode::InkShader;
+        assert!(off(Ctl::WallpaperSource(WallpaperSource::Picsum), &cfg) && off(Ctl::WallpaperDaily, &cfg), "shader and video modes ignore feeds");
     }
 }

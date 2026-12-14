@@ -21,6 +21,8 @@ use crate::config::{ColorMode, MarginConfig, WallpaperConfig, WallpaperMode};
 use crate::logger;
 
 mod render;
+mod cache;
+pub(crate) mod feeds;
 mod video;
 
 const DESKTOP_SPAWN_WORKER: u32 = 0x052c;
@@ -32,6 +34,8 @@ struct Request {
     config: WallpaperConfig,
     theme: ColorMode,
     bounds: RECT,
+    monitors: Vec<RECT>,
+    image: Option<std::path::PathBuf>,
 }
 
 #[derive(Default)]
@@ -105,7 +109,9 @@ pub fn init(hwnd: HWND, cfg: &MarginConfig) {
 }
 
 pub fn apply_config(cfg: &MarginConfig) {
-    if cfg.wallpaper.mode == WallpaperMode::Static {
+    feeds::configure(&cfg.wallpaper);
+    let image = feeds::current(&cfg.wallpaper);
+    if cfg.wallpaper.mode == WallpaperMode::Static && image.is_none() {
         shutdown();
         return;
     }
@@ -122,6 +128,8 @@ pub fn apply_config(cfg: &MarginConfig) {
         config: cfg.wallpaper.clone(),
         theme: cfg.appearance.mode,
         bounds,
+        monitors: monitors.iter().map(|m| m.bounds).collect(),
+        image,
     };
     CONTROLLER.with(|controller| {
         let mut controller = controller.borrow_mut();
@@ -270,6 +278,10 @@ fn run(request: &Request, signal: &Signal) -> Result<()> {
     let mut shown = false;
     while !signal.stop.load(Ordering::Acquire) && unsafe { IsWindow(host.0).as_bool() } {
         pump_messages();
+        if shown && request.image.is_some() {
+            wait(INFINITE);
+            continue;
+        }
         visibility.paused_by_system = signal.pause.load(Ordering::Acquire);
         match visibility.tick() {
             Tick::Paused => {

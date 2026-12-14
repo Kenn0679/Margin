@@ -698,10 +698,12 @@ mod tests {
         };
         m.refilter(None);
         assert!(m.results.is_empty());
-        assert_eq!(m.extra.len(), 1);
+        // "a" matches Settings pages, so the web fallback row is not offered.
+        assert!(!m.extra.is_empty() && m.extra.iter().all(|(_, extra)| matches!(extra, Extra::Settings(_))));
         m.set_index(Some(mk(&["Alpha", "Beta", "Gamma"])));
         assert_eq!(m.selected, 0);
-        m.selected = 2;
+        // Rank order is not the point of this test: select Gamma wherever it sits.
+        m.selected = (0..m.len()).find(|&row| m.entry(row).is_some_and(|e| e.name == "Gamma")).unwrap();
         m.set_index(Some(mk(&["Aardvark", "Alpha", "Beta", "Gamma"])));
         assert_eq!(m.entry(m.selected).unwrap().name, "Gamma");
         // An app that disappeared falls back to the first row.

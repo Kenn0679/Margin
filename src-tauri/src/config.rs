@@ -88,6 +88,10 @@ mode = "static"                 # static | ink_shader | video
 shader_preset = "topographic"   # topographic | ink_embers | audio_waves
 video_path = ""                 # local MP4 or WebM
 fps_cap = 30
+# Static mode only: show an online picture instead of the Windows wallpaper.
+source = "local"               # local | wallhaven | bing_daily | picsum
+section = "daily"              # Wallhaven only: daily | calm | nature | space
+daily = false                  # fetch a new picture once a day
 
 # When city is empty and the Weather widget is enabled, Margin detects your city once via
 # Windows location (rounded to 2 decimals, reverse-geocoded via BigDataCloud) and writes it here.
@@ -373,9 +377,47 @@ impl WallpaperPreset {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WallpaperSource {
+    #[default]
+    Local,
+    Wallhaven,
+    BingDaily,
+    Picsum,
+}
+impl WallpaperSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local", Self::Wallhaven => "wallhaven",
+            Self::BingDaily => "bing_daily", Self::Picsum => "picsum",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WallpaperSection {
+    #[default]
+    Daily,
+    Calm,
+    Nature,
+    Space,
+}
+impl WallpaperSection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Daily => "daily", Self::Calm => "calm", Self::Nature => "nature", Self::Space => "space",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WallpaperConfig {
+    pub source: WallpaperSource,
+    pub section: WallpaperSection,
+    pub daily: bool,
     pub mode: WallpaperMode,
     pub shader_preset: WallpaperPreset,
     pub video_path: String,
@@ -386,6 +428,9 @@ impl Default for WallpaperConfig {
     fn default() -> Self {
         Self {
             mode: WallpaperMode::Static,
+            source: WallpaperSource::Local,
+            section: WallpaperSection::Daily,
+            daily: false,
             shader_preset: WallpaperPreset::Topographic,
             video_path: String::new(),
             fps_cap: 30,
@@ -3400,6 +3445,20 @@ mod tests {
         let parsed = parse_and_validate(&with_pos).expect("parse");
         assert_eq!(parsed.widgets.clock.x, Some(40));
         assert_eq!(parsed.widgets.layout_mode.as_str(), "zen_rail");
+    }
+
+    #[test]
+    fn online_wallpaper_keys_default_to_local_and_validate() {
+        let cfg = parse_and_validate(DEFAULT_CONFIG_TOML).expect("default valid");
+        assert_eq!((cfg.wallpaper.source, cfg.wallpaper.section, cfg.wallpaper.daily),
+            (WallpaperSource::Local, WallpaperSection::Daily, false));
+        let c = parse_and_validate("[wallpaper]\nsource = \"wallhaven\"\nsection = \"space\"\ndaily = true\n").unwrap();
+        assert_eq!((c.wallpaper.source, c.wallpaper.section, c.wallpaper.daily),
+            (WallpaperSource::Wallhaven, WallpaperSection::Space, true));
+        for bad in ["[wallpaper]\nsource = \"flickr\"\n", "[wallpaper]\nsection = \"nsfw\"\n"] {
+            assert!(parse_and_validate(bad).is_err(), "{bad}");
+        }
+        assert_eq!(WallpaperSource::BingDaily.as_str(), "bing_daily");
     }
 
     #[test]

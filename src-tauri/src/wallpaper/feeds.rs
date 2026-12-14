@@ -1,0 +1,152 @@
+use std::cell::Cell;
+use std::path::PathBuf;
+use serde_json::Value;
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
+use crate::config::{WallpaperConfig, WallpaperMode, WallpaperSection, WallpaperSource};
+use super::cache;
+
+pub(crate) const TIMER: usize = 0x4e20;
+thread_local! {
+    static PENDING: Cell<Option<(WallpaperSource, WallpaperSection)>> = const { Cell::new(None) };
+}
+
+fn selected(config: &WallpaperConfig) -> Option<(WallpaperSource, WallpaperSection)> {
+    if config.mode != WallpaperMode::Static || config.source == WallpaperSource::Local { return None; }
+    Some((config.source, if config.source == WallpaperSource::Wallhaven { config.section } else { WallpaperSection::Daily }))
+}
+
+pub fn current(config: &WallpaperConfig) -> Option<PathBuf> {
+    let (source, section) = selected(config)?;
+    cache::current(&cache::load(source, section))
+}
+
+pub(crate) fn configure(config: &WallpaperConfig) {
+    let hwnd = crate::app::dispatcher_window();
+    let _ = unsafe { KillTimer(hwnd, TIMER) };
+    if selected(config).is_some() {
+        if config.daily {
+            let now = crate::date_input::local_seconds();
+            let wait = (86_400 - now % 86_400) * 1000;
+            unsafe { SetTimer(hwnd, TIMER, wait as u32, None); }
+        }
+        if config.daily || current(config).is_none() { request(false); }
+    }
+}
+
+pub(crate) fn due() {
+    configure(&crate::config::current_payload().config.wallpaper);
+}
+
+fn online() -> bool {
+    use windows::Win32::Networking::NetworkListManager::{INetworkListManager, NetworkListManager};
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+    unsafe {
+        CoCreateInstance::<_, INetworkListManager>(&NetworkListManager, None, CLSCTX_ALL)
+            .and_then(|manager| manager.IsConnectedToInternet())
+            .map_or(true, |connected| connected.as_bool())
+    }
+}
+
+pub(crate) fn request(manual: bool) {
+    let config = crate::config::current_payload().config.wallpaper;
+    let Some((source, section)) = selected(&config) else { return };
+    if PENDING.get().is_some() || !online() { return; }
+    let day = crate::date_input::today();
+    let mut record = cache::load(source, section);
+    if !manual && record.attempt_day == Some(day) { return; }
+    record.attempt_day = Some(day);
+    if cache::save(source, section, &record).is_err() { return; }
+    PENDING.set(Some((source, section)));
+    let spawned = std::thread::Builder::new().name("margin-wallpaper-feed".into()).spawn(move || {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+        let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        let result = download(source, section).and_then(|(bytes, attribution)| cache::store(source, section, &bytes, attribution));
+        if com { unsafe { CoUninitialize(); } }
+        let _ = crate::app::AppHandle.run_on_main_thread(move || {
+            PENDING.set(None);
+            let live = crate::config::current_payload().config;
+            if selected(&live.wallpaper) == Some((source, section)) {
+                if result.is_ok() { super::apply_config(&live); }
+                if manual {
+                    crate::island::announce(if result.is_ok() { "Wallpaper updated" } else { "Wallpaper unavailable" }.into());
+                }
+            } else {
+                configure(&live.wallpaper);
+            }
+        });
+    });
+    if spawned.is_err() { PENDING.set(None); }
+}
+
+fn remote(url: &str, allowed: &[&str]) -> Option<Vec<u8>> {
+    let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
+    if path.contains(['#', '\\']) { return None; }
+    crate::weather::https_get_image(host, &format!("/{path}"), allowed, cache::MAX_BYTES).ok()
+}
+
+fn json(host: &str, endpoint: &str) -> Option<Value> {
+    let body = crate::weather::https_get(host, endpoint, 512 * 1024, true).ok()?;
+    serde_json::from_slice(&body).ok()
+}
+
+fn choose<'a>(data: &'a [Value], seed: u64) -> Option<&'a Value> {
+    (!data.is_empty()).then(|| &data[seed as usize % data.len()])
+}
+
+fn download(source: WallpaperSource, section: WallpaperSection) -> Result<(Vec<u8>, String), String> {
+    let fetch = || -> Option<(Vec<u8>, String)> {
+        let seed = crate::date_input::local_seconds();
+        match source {
+            WallpaperSource::Wallhaven => {
+                let query = match section {
+                    WallpaperSection::Daily => "", WallpaperSection::Calm => "minimalism",
+                    WallpaperSection::Nature => "nature", WallpaperSection::Space => "space",
+                };
+                let data = json("wallhaven.cc", &format!("/api/v1/search?purity=100&sorting=toplist&q={query}"))?;
+                let candidates: Vec<_> = data["data"].as_array()?.iter().filter(|item| item["purity"] == "sfw").cloned().collect();
+                let item = choose(&candidates, seed)?;
+                let caption = format!("Wallhaven · {}", item["id"].as_str().unwrap_or("Wallpaper"));
+                Some((remote(item["path"].as_str()?, &["w.wallhaven.cc", "th.wallhaven.cc"] )?, caption))
+            }
+            WallpaperSource::BingDaily => {
+                let data = json("www.bing.com", "/HPImageArchive.aspx?format=js&idx=0&n=1")?;
+                let item = data["images"].as_array()?.first()?;
+                let path = item["url"].as_str()?;
+                if item["wp"] != true || !path.starts_with("/th?") { return None; }
+                let caption = item["copyright"].as_str().unwrap_or("Bing Daily").to_owned();
+                Some((remote(&format!("https://www.bing.com{path}"), &["www.bing.com"] )?, caption))
+            }
+            WallpaperSource::Picsum => {
+                let data = json("picsum.photos", "/v2/list?limit=30")?;
+                let item = choose(data.as_array()?, seed)?;
+                let id = item["id"].as_str()?;
+                if !id.bytes().all(|ch| ch.is_ascii_digit()) { return None; }
+                let author = item["author"].as_str().unwrap_or("Picsum");
+                Some((remote(&format!("https://picsum.photos/id/{id}/3840/2160"),
+                    &["picsum.photos", "fastly.picsum.photos"] )?, format!("{author} · Picsum")))
+            }
+            WallpaperSource::Local => None,
+        }
+    };
+    fetch().ok_or_else(|| "Wallpaper provider is unavailable".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn file_rotation_uses_a_provider_specific_section_and_static_mode() {
+        let mut config = WallpaperConfig { source: WallpaperSource::Picsum, section: WallpaperSection::Nature, ..WallpaperConfig::default() };
+        assert_eq!(selected(&config), Some((WallpaperSource::Picsum, WallpaperSection::Daily)));
+        config.source = WallpaperSource::Wallhaven;
+        assert_eq!(selected(&config), Some((WallpaperSource::Wallhaven, WallpaperSection::Nature)));
+        config.mode = WallpaperMode::Video;
+        assert!(selected(&config).is_none());
+    }
+    #[test]
+    fn a_seed_picks_one_candidate_and_empty_lists_pick_none() {
+        let data = vec![Value::from(1), Value::from(2), Value::from(3)];
+        assert_eq!(choose(&data, 4), Some(&Value::from(2)));
+        assert_eq!(choose(&[], 4), None);
+    }
+}
