@@ -1,38 +1,100 @@
-# Margin
+<div align="center">
+  <br />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="branding/logo/margin-lockup-horizontal-ink-on-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="branding/logo/margin-lockup-horizontal-ink.svg" />
+    <img alt="Margin" src="branding/logo/margin-lockup-horizontal-ink.svg" width="320" />
+  </picture>
+  <br /><br />
+  <p><strong>A lightweight, native Windows 10/11 desktop shell built with pure Rust, Win32, Direct2D, and Direct3D 11.</strong></p>
+  <p>Topbar & Zen Rail · Media Island & 11-Tab Panel · Floating App Dock · Desktop Widgets · App Launcher · Live Wallpapers</p>
 
-A lightweight, native Windows 10/11 desktop shell layer built with **pure Rust, Win32, Direct2D, DirectWrite, and Direct3D 11** — no WebView2, no Electron, no Node.js runtime.
+  <p>
+    <img alt="Platform: Windows 10/11 x64" src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-121215?style=flat-square&logo=windows&logoColor=F4F4F6" />
+    <img alt="Language: Rust" src="https://img.shields.io/badge/Stack-Rust%20%C2%B7%20Win32%20%C2%B7%20Direct2D%20%C2%B7%20D3D11-121215?style=flat-square&logo=rust&logoColor=EF4444" />
+    <img alt="Zero WebView2" src="https://img.shields.io/badge/Runtime-Zero%20WebView2%20%C2%B7%20Zero%20Electron-EF4444?style=flat-square" />
+    <img alt="Tests" src="https://img.shields.io/badge/Unit%20Tests-340%2B%20passing-121215?style=flat-square" />
+  </p>
 
-Margin brings together a minimal **Topbar**, **Media Island & 11-tab Island Panel**, **Floating App Dock**, **Desktop Widgets / Zen Rail**, **App Launcher**, and **Static / Live Wallpapers** under one cohesive **Ink** design system (neutral dark/light glass & solid surfaces, `1px` hairlines, Ink Red accent, Inter & JetBrains Mono).
-
-> **A quick note on how this project is built:**
-> Margin is **vibe-coded** (built iteratively with AI coding agents) and actively profiled/optimized for real daily use on Windows. Because it is a personal, fast-moving project, feel free to **clone, fork, and customize** it however you like. If you run into a bug, weird multi-monitor edge case, or have an optimization idea, please **open an Issue or a Pull Request** so we can fix and improve it together.
+  <p>
+    <a href="#features">Features</a> &nbsp;·&nbsp;
+    <a href="#benchmarks--resource-usage">Benchmarks</a> &nbsp;·&nbsp;
+    <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
+    <a href="#quick-start">Quick Start</a> &nbsp;·&nbsp;
+    <a href="#configuration--shortcuts">Configuration</a> &nbsp;·&nbsp;
+    <a href="#safety--recovery">Recovery</a> &nbsp;·&nbsp;
+    <a href="#contributing">Contributing</a>
+  </p>
+</div>
 
 ---
 
-## Inspiration & Attribution
-
-Margin takes major functional inspiration from **[PixelPerch](https://github.com/Rover1218/PixelPerch)** (MIT, by Rover1218) — especially the **Island Panel** tab workflows, **Dock** parity (sizing, full-width stretch, taskbar pin sync, slot retention, rounded flyout menus), and per-app audio control — and **personalizes** them into Margin's own Ink aesthetic, native Win32/Direct2D architecture, and safety guard (`margin-guard`). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full license attribution.
-
----
-
-## What's Inside
-
-- **Topbar & Zen Rail** — Dockable on any screen edge (`top`, `bottom`, `left`, `right`) with active-app pill, embedded Windows system tray drawer, native audio output/input & volume popover, clock (click for Quick Settings), and optional Zen Rail telemetry chips.
-- **Media Island & Island Panel** — Compact top pill that expands into a 540×470 panel with an icon tab strip (with hover tooltips and scroll-wheel switching):
-  - *Music* (controls, lyrics, per-app volume), *Search*, *Widgets*, *Notes & Todo*, *Calendar*, *Clipboard*, *File Shelf*, *Quick Controls*, *Task Manager*, *Screen Time*, and *Tools*.
-- **Floating App Dock** — Configurable edge, height (`32–72px`), icon scale (`100–150%`), edge gap (`0–24px`), `fit` or `full`-width mode, multi-monitor support (`primary`, `secondary`, `bottom_most`, `active`, `all`), live DWM window previews, drag-and-drop pinning, rounded Ink flyout menus (app actions, window picker, overflow, two-click Power menu, Dock menu), and optional Windows taskbar hiding.
-- **Desktop Widgets & Edit Mode (`Alt+E`)** — Clock, Weather, System, Batteries, Now Playing, Focus Timer, and Notes (uses native Win32 `EDIT` controls so Vietnamese IME / UniKey works reliably).
-- **App Launcher (`Alt+Space`)** — Fast local index across Start Menu, Desktop, AppsFolder, and game shortcuts.
-- **Wallpaper Engine** — Static wallpapers (Windows background or online feeds: Wallhaven, Bing Daily, Picsum) plus opt-in **Live Wallpaper** (D3D11 **Ink Shaders**: *Topographic*, *Ink Embers*, *Audio Waves*; or local **MP4/WebM** via Windows Media Foundation) rendered behind desktop icons and automatically paused when the desktop is covered or locked.
-- **Crash-Safe Guard (`margin-guard.exe`)** — Runs alongside `margin-core.exe` to automatically restore the Windows taskbar and AppBar work area if Margin ever exits unexpectedly.
+> [!NOTE]
+> **Built openly by vibe-coding & real-world optimization.**
+> Margin is a personal, vibe-coded project built iteratively with AI coding agents and actively profiled for daily use on Windows 11. You are completely welcome to **clone, fork, and customize** it for your own desktop. If you run into a bug, multi-monitor quirk, or have an optimization idea, please **open an Issue or a Pull Request** — every fix and improvement is appreciated.
 
 ---
 
-## Resource Usage & Benchmarks
+## Why Margin?
 
-Measured on Windows 11 with [scripts/measure-wallpaper.ps1](scripts/measure-wallpaper.ps1) (`margin-core.exe` + `margin-guard.exe`, hot-switching `[wallpaper] mode` between `static` and `ink_shader:topographic` at 30 FPS cap):
+| | |
+|---|---|
+| **Pure Native Stack** | Written in **100% Rust + Win32 + Direct2D / DirectWrite + D3D11**. No WebView2, no Electron, no Node.js runtime. Heavy GPU and Media Foundation DLLs (`d3d11`, `mfplat`, `mfreadwrite`) are **delay-loaded** so Static mode keeps RAM minimal. |
+| **Cohesive Ink Design System** | Every surface follows one strict visual spec ([DESIGN.md](DESIGN.md)): neutral Dark (`#111114` / `#121215`) & Light (`#F8F8FA` / `#FFFFFF`) glass/solid surfaces, `1px` hairlines, Ink Red (`#EF4444` / `#E11D48`) signal accents, **Inter** & **JetBrains Mono**. |
+| **Crash-Safe Taskbar Guard** | `margin-core.exe` spawns a tiny companion watchdog (`margin-guard.exe`). If Margin ever crashes or is killed while hiding the Windows taskbar or reserving AppBar space, `margin-guard` restores your desktop automatically. |
+| **Multi-DPI & IME Friendly** | Per-Monitor DPI v2 across mixed-DPI multi-monitor setups, plus native Win32 `EDIT` popups for text fields so Vietnamese IMEs (**UniKey**, Windows Telex) work without composition glitches. |
 
-| Metric | Static Wallpaper | Live Wallpaper (`ink_shader:topographic`) | Delta |
+---
+
+## Features
+
+### Topbar & Zen Rail
+- Dockable on any screen edge (`top`, `bottom`, `left`, `right`) with automatic fullscreen hiding.
+- Active-app pill, embedded **Windows System Tray** drawer (with legacy + Windows 11 XAML UIA fallback), native **Audio** output/input switcher & volume popover, and clickable **Clock** (`Win+A` Quick Settings).
+- **Zen Rail** mode replaces floating desktop cards with compact inline telemetry chips (Weather, CPU/RAM, Batteries) right inside the bar.
+
+### Media Island & 11-Tab Island Panel
+- Collapsed pill at the top edge with smooth spring expansion, playback controls, and OSD toasts.
+- Expands into a `540×470` Ink panel with a centered icon tab strip (hover tooltips + mouse-wheel switching):
+
+| Tab | Capabilities |
+|---|---|
+| **Music** | Playback controls, album art, wave seek bar, synced lyrics (`lrclib.net` opt-in), per-app Core Audio volume |
+| **Search** | Instant unified search across apps, files, and calculator |
+| **Widgets** | Compact Weather forecast, system telemetry, and focus countdown tiles |
+| **Notes & Todo** | Quick capture notes and checklist items with native IME input |
+| **Calendar** | Monthly grid with local reminders and `.ics` feed support |
+| **Clipboard** | History with kind filters, pin protection, and privacy marker respect |
+| **File Shelf** | Drag-and-drop staging shelf for moving files between windows |
+| **Quick Controls** | Click-to-set volume, brightness, and audio output switching |
+| **Task Manager** | Live CPU/memory meters and safe process termination |
+| **Screen Time** | Daily foreground app usage breakdown |
+| **Tools** | Built-in quick utilities (screen capture, image conversion, calculator) |
+
+### Floating App Dock
+- **Flexible Layout:** Place on any of the 4 edges (`bottom`, `top`, `left`, `right`), tune height (`32–72px`), icon scale (`100–150%`), edge gap (`0–24px`), and `fit` or `full`-width mode.
+- **Multi-Monitor Ready:** Supports `primary`, `secondary`, `bottom_most`, `active` (follows foreground/cursor with dwell), and `all` (one Dock per monitor).
+- **Rich Interactions:** Live DWM window thumbnail previews on hover, drag-and-drop pinning & open-with, Squirrel (`Update.exe` / `app-<ver>`) & virtual-desktop cloak awareness, and **rounded Ink flyout menus** (App actions, Window picker, More overflow, two-click **Power** confirmation in place, and Dock menu).
+- **Optional Taskbar Replacement:** Cleanly hides the Windows taskbar while active and restores it on exit or crash via `margin-guard`.
+
+### Desktop Widgets & App Launcher
+- **Canvas Widgets (`Alt+E` to edit/resize on an 8px grid):** Clock, Weather, System, Batteries, Now Playing, Focus Timer, and Notes.
+- **App Launcher (`Alt+Space`):** Fast local index covering Start Menu, Desktop, Store/AppsFolder, and game shortcuts (`.lnk` / `.url`).
+
+### Static & Live Wallpaper Engine
+- **Static Mode:** Use your native Windows wallpaper or built-in online feeds (*Wallhaven*, *Bing Daily*, *Picsum*).
+- **Live Mode (Opt-in):**
+  - **Ink Shaders (D3D11):** *Topographic*, *Ink Embers*, and *Audio Waves*.
+  - **Local Video:** Hardware-decoded `.mp4` (H.264 recommended) or `.webm` via Windows Media Foundation with per-display assignment.
+  - Rendered behind desktop icons and **automatically paused** when the desktop is covered or locked.
+
+---
+
+## Benchmarks & Resource Usage
+
+Measured on Windows 11 with [scripts/measure-wallpaper.ps1](scripts/measure-wallpaper.ps1) across `margin-core.exe` + `margin-guard.exe`, hot-switching `[wallpaper] mode` between `static` and `ink_shader:topographic` (30 FPS cap):
+
+| Metric | Static Wallpaper | Live (`ink_shader:topographic`) | Delta |
 |---|---:|---:|---:|
 | **CPU %** | `0.06%` | `0.08%` | `+0.02%` |
 | **RAM — Private Working Set (avg / peak)** | `80.03 MB` / `80.03 MB` | `73.79 MB` / `82.96 MB` | `-6.24 MB` / `+2.93 MB` |
@@ -41,45 +103,64 @@ Measured on Windows 11 with [scripts/measure-wallpaper.ps1](scripts/measure-wall
 | **Dedicated VRAM / Shared GPU Mem** | `120.56 MB` / `28.71 MB` | `87.91 MB` / `16.64 MB` | `-32.65 MB` / `-12.07 MB` |
 | **Threads / Handles** | `61 / 1479` | `76 / 1514` | `+15 / +35` |
 
-> *Notes:* Numbers vary by monitor resolution, DPI, GPU driver, and whether live wallpaper uses a lightweight Ink Shader vs a 1080p/4K MP4/WebM video. DXGI/Direct2D also releases buffers lazily after mode switches.
+> *Results vary by resolution, DPI, GPU driver, and shader vs 1080p/4K video decoding. DXGI/Direct2D also releases buffers lazily after mode transitions.*
 
-### Measure on Your Own Machine
-
-Two read-only / auto-restoring PowerShell scripts are included in `scripts/`:
+### Benchmark on Your Own Machine
 
 ```powershell
-# 1. Compare Static vs Live Wallpaper (automatically restores your config.toml afterwards)
+# Compare Static vs Ink Shader (hot-switches config.toml and restores it automatically)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\measure-wallpaper.ps1
 
 # Compare Static vs a local MP4/WebM video wallpaper
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\measure-wallpaper.ps1 -LiveMode video -VideoPath "C:\Videos\loop.mp4" -Duration 20
 
-# Measure your current state without touching config.toml (optional JSON export)
+# Measure your current session without modifying config.toml (+ optional JSON export)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\measure-wallpaper.ps1 -NoSwitch -Duration 10 -OutJson .\usage.json
 
-# 2. General process tree RAM/CPU snapshot or long-running memory soak test
+# General process-tree RAM/CPU snapshot or long-running memory soak test
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\measure.ps1 -Cpu 10
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\measure.ps1 -Soak 60
 ```
 
 ---
 
-## Getting Started
+## Architecture
+
+```text
+Margin/
+├── src-tauri/                  # margin-core.exe — Native Win32/Direct2D/D3D11 shell
+│   ├── src/
+│   │   ├── bar.rs, rail.rs     # Topbar, Zen Rail chips & shared DismissHooks
+│   │   ├── island.rs           # Media Island & 11-tab Island Panel
+│   │   ├── dock.rs, dock_*.rs  # Floating Dock, rounded Ink flyouts, DWM previews, drag & drop
+│   │   ├── wallpaper/          # D3D11 Ink Shaders, Media Foundation video & online feeds
+│   │   ├── ui/                 # Direct2D Painter, DirectWrite fonts, Ink tokens, panels, gallery
+│   │   └── settings.rs         # Native Win32/D2D Settings window
+│   └── build.rs                # App icon, DPI v2 manifest & /DELAYLOAD for D3D11/MF
+├── src-guard/                  # margin-guard.exe — Out-of-process taskbar & AppBar watchdog
+├── scripts/                    # Benchmark (measure*.ps1) & emergency-reset.ps1
+├── branding/                   # Ink vector marks, lockups & app icons
+└── DESIGN.md                   # Canonical Ink design specification
+```
+
+---
+
+## Quick Start
 
 ### Prerequisites
 
-- **Windows 10 or Windows 11** (x64)
+- **Windows 10 or Windows 11** (`x86_64`)
 - **Rust MSVC toolchain** (`x86_64-pc-windows-msvc`)
 - **Visual Studio C++ Build Tools** (for MSVC `link.exe`)
-- No Node.js, pnpm, WebView2 SDK, or external resource compiler is required.
+- *No Node.js, pnpm, WebView2 SDK, or external resource compiler is needed.*
 
-### Build & Run
+### Build, Test & Run
 
 ```powershell
-git clone https://github.com/<your-username>/Margin.git
+git clone https://github.com/Kenn0679/Margin.git
 cd Margin
 
-# Build release binaries (margin-core.exe + margin-guard.exe)
+# Build optimized release binaries
 cargo build --release --workspace
 
 # Run unit tests & lint checks
@@ -87,39 +168,62 @@ cargo test -p margin-core --bin margin-core
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-The compiled binaries are placed in `target/release/`:
+Outputs are written to `target/release/`:
 - `target/release/margin-core.exe`
 - `target/release/margin-guard.exe`
 
-**Important:** Keep `margin-core.exe` and `margin-guard.exe` in the **same directory** when running or copying them, so `margin-core` can spawn `margin-guard` for taskbar/work-area crash protection.
+> [!IMPORTANT]
+> Always keep **`margin-core.exe`** and **`margin-guard.exe`** in the **same folder** when running or moving them so crash recovery remains active.
 
 ---
 
 ## Configuration & Shortcuts
 
-- **Config & user data:** `%USERPROFILE%\.margin\config.toml` and `notes.json` (hot-reloaded automatically on save)
+- **Config & data:** `%USERPROFILE%\.margin\config.toml` and `notes.json` (hot-reloaded on save)
 - **Logs:** `%LOCALAPPDATA%\margin\logs\core.log`
-- **Design spec:** [DESIGN.md](DESIGN.md) (mirrored from `.claude/DESIGN_FROZEN.md`)
 
-### Default Shortcuts
+### Default Keyboard Shortcuts
 
 | Shortcut | Action |
 |---|---|
-| `Ctrl+Alt+F10` | Open **Margin Settings** (also reachable via tray icon, Topbar/Dock menu, or Launcher) |
+| `Ctrl+Alt+F10` | Open **Margin Settings** *(also available via Tray icon, Topbar/Dock menu, or Launcher)* |
 | `Alt+Space` | Open **App Launcher** |
 | `Alt+E` | Toggle **Edit Widgets** mode (Canvas layout) |
 | `Alt+B` | Temporarily reveal Dock & Topbar over borderless fullscreen apps |
 
-### Wallpaper Setup
+<details>
+<summary><strong>Sample <code>config.toml</code> snippet (Dock &amp; Wallpaper)</strong></summary>
 
-Open **Settings → Wallpaper**:
-- **Static:** Choose Windows background or an online feed (*Wallhaven*, *Bing Daily*, *Picsum*).
-- **Ink Shader:** Choose *Topographic*, *Ink Embers*, or *Audio Waves*, then click **Apply**.
-- **Local Video:** Pick an `.mp4` (H.264 recommended) or `.webm` file, wait for the file check to report **Ready**, then click **Apply**.
+```toml
+[dock]
+enabled = true
+edge = "bottom"                 # bottom | top | left | right
+width = "fit"                   # fit | full
+height = 52                     # 32..=72
+icons = 100                     # 100..=150 (%)
+gap = 8                         # 0..=24 (0 when width = "full")
+visibility = "smart_hide"       # always_show | smart_hide | auto_hide
+monitor = "primary"             # primary | secondary | bottom_most | active | all
+hide_windows_taskbar = true
+show_launcher_button = true
+show_power_button = true
 
-### Emergency Recovery
+[wallpaper]
+mode = "static"                 # static | ink_shader | video
+shader_preset = "topographic"   # topographic | ink_embers | audio_waves
+video_path = ""                 # local MP4 (H.264) or WebM
+fps_cap = 30
+source = "local"                # local | wallhaven | bing_daily | picsum
+section = "daily"               # Wallhaven: daily | calm | nature | space
+```
 
-If you ever terminate Margin forcefully while taskbar hiding is enabled and want to manually restore the Windows taskbar and desktop work area:
+</details>
+
+---
+
+## Safety & Recovery
+
+Margin hides the Windows taskbar and reserves AppBar space only after recording its state for `margin-guard.exe`. If you ever force-kill both processes or want to manually reset your desktop work area and taskbar:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\emergency-reset.ps1
@@ -127,9 +231,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\emergency-reset.ps
 
 ---
 
+## Inspiration & Attribution
+
+Margin draws major inspiration from **[PixelPerch](https://github.com/Rover1218/PixelPerch)** (MIT, by Rover1218) — particularly the Island Panel tab workflows, Dock parity (sizing, full-width stretch, taskbar pin sync, slot retention, rounded flyout menus), and per-app audio control — and personalizes them into Margin's Ink design system and native Win32/Direct2D stack.
+
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full license text and adapted module details.
+
+---
+
 ## Contributing
 
-Margin is built in the open as an experimental, vibe-coded native Windows shell. Forking, tinkering, and adapting it to your own setup are strongly encouraged!
+Forks, experiments, bug reports, and Pull Requests are all welcome!
 
-- **Found a bug or crash?** Open an **Issue** with your Windows version, monitor/DPI setup, and the tail of `%LOCALAPPDATA%\margin\logs\core.log`.
-- **Want to fix something or optimize performance?** Feel free to open a **Pull Request** — please run `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test -p margin-core --bin margin-core` before submitting.
+1. **Reporting a bug:** Open an [Issue](https://github.com/Kenn0679/Margin/issues) with your Windows version, monitor/DPI setup, and the tail of `%LOCALAPPDATA%\margin\logs\core.log`.
+2. **Submitting a PR:** Fork the repo, make your changes, and verify before opening a PR:
+   ```powershell
+   cargo check --workspace --all-targets
+   cargo clippy --workspace --all-targets -- -D warnings
+   cargo test -p margin-core --bin margin-core
+   ```
