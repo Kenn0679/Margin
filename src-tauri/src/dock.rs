@@ -3082,6 +3082,31 @@ const MENU_SEP_H: f32 = 9.0;
 const MENU_PAD_X: f32 = 11.0;
 const MENU_MIN_W: f32 = 168.0;
 const MENU_MAX_W: f32 = 320.0;
+/// Each menu row leads with a 14 DIP Fluent glyph in a 16 DIP box, 10 DIP before the label.
+const MENU_GLYPH: f32 = 14.0;
+const MENU_GLYPH_W: f32 = 16.0 + 10.0;
+
+// Adapted from PixelPerch (MIT, (c) Rover1218)
+/// The Segoe Fluent Icons (MDL2 fallback) glyph leading a dock menu row.
+fn menu_glyph(cmd: &MenuCmd) -> char {
+    use crate::dock_actions::PowerAction;
+    match cmd {
+        MenuCmd::Focus(_) | MenuCmd::Open(_) => '\u{ECAA}',
+        MenuCmd::NewWindow => '\u{E8A7}',
+        MenuCmd::Pin => '\u{E718}',
+        MenuCmd::Unpin => '\u{E77A}',
+        MenuCmd::Close(_) | MenuCmd::CloseAll | MenuCmd::Quit => '\u{E8BB}',
+        MenuCmd::EndTask => '\u{E71A}',
+        MenuCmd::Power(PowerAction::Lock) => '\u{E72E}',
+        MenuCmd::Power(PowerAction::Sleep) => '\u{E708}',
+        MenuCmd::Power(PowerAction::Restart) => '\u{E777}',
+        MenuCmd::Power(PowerAction::Shutdown) => '\u{E7E8}',
+        MenuCmd::Settings => '\u{E713}',
+        MenuCmd::EditWidgets => '\u{E70F}',
+        MenuCmd::ToggleVisibility => '\u{E7B3}',
+        MenuCmd::ToggleTaskbar => '\u{E75B}',
+    }
+}
 
 /// Right-click: the app's menu, run modally here with no `RefCell` borrow held; the result is
 /// applied to the app by key, so items changing while it is open are harmless.
@@ -3525,7 +3550,7 @@ fn measure_menu_item(mi: &mut MeasureItem) {
             Some(MenuRow::Item(label, _)) => {
                 let tw = shared_graphics()
                     .and_then(|g| g.fonts.measure(label, st.theme.text.bar_module, TextOptions::single_line(), MENU_MAX_W, 32.0).ok())
-                    .map_or(MENU_MIN_W, |(w, _)| w.ceil() + MENU_PAD_X * 2.0);
+                    .map_or(MENU_MIN_W, |(w, _)| w.ceil() + MENU_PAD_X * 2.0 + MENU_GLYPH_W);
                 (tw.clamp(MENU_MIN_W, MENU_MAX_W), MENU_ROW_H)
             }
             _ => (MENU_MIN_W, MENU_SEP_H),
@@ -3556,12 +3581,14 @@ fn draw_menu_item(di: &crate::settings::DrawItem) {
         let row = st.rows.get(di.item_data).cloned();
         let selected = di.item_state & ODS_SELECTED != 0;
         let ok = surf.render(pal.solid, |p| match &row {
-            Some(MenuRow::Item(label, _)) => {
+            Some(MenuRow::Item(label, cmd)) => {
                 if selected {
                     p.fill_rounded_rect(Rect::new(4.0, 1.0, wd - 8.0, hd - 2.0), 8.0, pal.line)?;
                 }
+                p.draw_glyph(menu_glyph(cmd), Rect::new(MENU_PAD_X, 0.0, 16.0, hd), MENU_GLYPH, pal.ink)?;
+                let x = MENU_PAD_X + MENU_GLYPH_W;
                 let opts = TextOptions { valign: VertAlign::Center, ellipsis: true, ..TextOptions::single_line() };
-                p.draw_text(label, Rect::new(MENU_PAD_X, 0.0, wd - MENU_PAD_X * 2.0, hd), st.theme.text.bar_module, pal.ink, opts)
+                p.draw_text(label, Rect::new(x, 0.0, wd - x - MENU_PAD_X, hd), st.theme.text.bar_module, pal.ink, opts)
             }
             _ => p.draw_line(Point::new(MENU_PAD_X, (hd / 2.0).floor() + 0.5), Point::new(wd - MENU_PAD_X, (hd / 2.0).floor() + 0.5), 1.0, pal.line),
         });
