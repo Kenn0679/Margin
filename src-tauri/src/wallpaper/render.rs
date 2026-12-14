@@ -1,4 +1,5 @@
 use std::time::Duration;
+use std::sync::{Arc, Mutex, Weak};
 
 use windows::core::{s, Error, Interface, Result, PCSTR};
 use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, E_FAIL, HWND};
@@ -25,7 +26,35 @@ use crate::ui::tokens::Theme;
 enum Content {
     Shader(Shader),
     Video(Box<Video>),
-    Static { context: ID3D11DeviceContext, texture: ID3D11Texture2D, source: ID3D11Texture2D },
+}
+
+struct GraphicsDevice {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    active_surfaces: Mutex<usize>,
+}
+
+impl GraphicsDevice {
+    fn acquire() -> Result<Arc<Self>> {
+        static SHARED: Mutex<Weak<GraphicsDevice>> = Mutex::new(Weak::new());
+        let mut shared = SHARED.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(device) = shared.upgrade() { return Ok(device); }
+        let (mut device, mut context) = (None, None);
+        let create = |flags, device: &mut _, context: &mut _| unsafe {
+            D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, None, flags, None,
+                D3D11_SDK_VERSION, Some(device), None, Some(context))
+        };
+        if create(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, &mut device, &mut context).is_err() {
+            create(D3D11_CREATE_DEVICE_BGRA_SUPPORT, &mut device, &mut context)?;
+        }
+        let device = device.ok_or(E_FAIL)?;
+        let context: ID3D11DeviceContext = context.ok_or(E_FAIL)?;
+        let protection: ID3D11Multithread = context.cast()?;
+        unsafe { let _ = protection.SetMultithreadProtected(true); }
+        let graphics = Arc::new(Self { device, context, active_surfaces: Mutex::new(0) });
+        *shared = Arc::downgrade(&graphics);
+        Ok(graphics)
+    }
 }
 
 pub(super) struct Renderer {
@@ -34,31 +63,15 @@ pub(super) struct Renderer {
     _root: IDCompositionTarget,
     swap: IDXGISwapChain1,
     mode: Content,
+    graphics: Arc<GraphicsDevice>,
+    active: bool,
 }
 
 impl Renderer {
     pub(super) fn new(hwnd: HWND, request: &Request) -> Result<Self> {
-        let (mut device, mut context) = (None, None);
-        let mut flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-        if request.config.mode == WallpaperMode::Video {
-            flags |= D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-        }
-        unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                None,
-                flags,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )?;
-        }
-        let device = device.ok_or_else(|| Error::new(E_FAIL, "D3D11 returned no device"))?;
-        let context =
-            context.ok_or_else(|| Error::new(E_FAIL, "D3D11 returned no device context"))?;
+        let graphics = GraphicsDevice::acquire()?;
+        let gate = graphics.active_surfaces.lock().unwrap_or_else(|poison| poison.into_inner());
+        let (device, context) = (&graphics.device, &graphics.context);
         let dxgi: IDXGIDevice = device.cast()?;
         let width = (request.bounds.right - request.bounds.left).max(1) as u32;
         let height = (request.bounds.bottom - request.bounds.top).max(1) as u32;
@@ -79,7 +92,7 @@ impl Renderer {
         };
         let adapter = unsafe { dxgi.GetAdapter()? };
         let factory: IDXGIFactory2 = unsafe { adapter.GetParent()? };
-        let swap = unsafe { factory.CreateSwapChainForComposition(&device, &desc, None)? };
+        let swap = unsafe { factory.CreateSwapChainForComposition(device, &desc, None)? };
         let compositor: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi)? };
         let root = unsafe { compositor.CreateTargetForHwnd(hwnd, true)? };
         let visual = unsafe { compositor.CreateVisual()? };
@@ -91,50 +104,39 @@ impl Renderer {
         let texture = unsafe { swap.GetBuffer::<ID3D11Texture2D>(0)? };
         let mode = match request.config.mode {
             WallpaperMode::InkShader => {
-                Content::Shader(Shader::new(&device, context, &texture, desc, request)?)
+                Content::Shader(Shader::new(device, context.clone(), &texture, desc, request)?)
             }
             WallpaperMode::Video => Content::Video(Box::new(Video::new(
-                &device,
-                &context,
+                device,
+                context,
                 texture,
                 desc,
                 &request.config.video_path,
             )?)),
-            WallpaperMode::Static => {
-                let path = request.image.as_deref().ok_or_else(|| Error::from(E_FAIL))?;
-                let image = super::cache::raster(path, request.bounds, &[request.bounds])?;
-                let init = D3D11_SUBRESOURCE_DATA {
-                    pSysMem: image.pbgra.as_ptr().cast(),
-                    SysMemPitch: image.width * 4,
-                    SysMemSlicePitch: 0,
-                };
-                let desc = D3D11_TEXTURE2D_DESC {
-                    Width: width, Height: height, MipLevels: 1, ArraySize: 1,
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Usage: D3D11_USAGE_IMMUTABLE, ..D3D11_TEXTURE2D_DESC::default()
-                };
-                let mut source = None;
-                unsafe { device.CreateTexture2D(&desc, Some(&init), Some(&mut source))?; }
-                Content::Static { context, texture, source: source.ok_or_else(|| Error::from(E_FAIL))? }
-            }
+            WallpaperMode::Static => return Err(Error::from(E_FAIL)),
         };
+        drop(gate);
         Ok(Self {
             _compositor: compositor,
             _root: root,
             swap,
             mode,
+            graphics,
+            active: false,
         })
     }
 
     pub(super) fn occluded(&self) -> Result<bool> {
+        let _gate = self.graphics.active_surfaces.lock().unwrap_or_else(|poison| poison.into_inner());
         let status = unsafe { self.swap.Present(0, DXGI_PRESENT_TEST) };
         status.ok()?;
         Ok(status == DXGI_STATUS_OCCLUDED)
     }
 
     pub(super) fn draw(&mut self, elapsed: Duration) -> Result<Option<bool>> {
+        let mut active = self.graphics.active_surfaces.lock().unwrap_or_else(|poison| poison.into_inner());
+        if !self.active { *active += 1; self.active = true; }
         match &mut self.mode {
-            Content::Static { context, texture, source } => unsafe { context.CopyResource(&*texture, &*source); },
             Content::Shader(shader) => shader.draw(elapsed),
             Content::Video(video) => {
                 if !video.draw(elapsed)? {
@@ -142,10 +144,28 @@ impl Renderer {
                 }
             }
         }
-        let status = unsafe { self.swap.Present(1, DXGI_PRESENT(0)) };
+        let status = unsafe { self.swap.Present(0, DXGI_PRESENT(0)) };
         status.ok()?;
         Ok(Some(status == DXGI_STATUS_OCCLUDED))
     }
+
+    pub(super) fn idle(&mut self) {
+        if !self.active { return; }
+        let mut active = self.graphics.active_surfaces.lock().unwrap_or_else(|poison| poison.into_inner());
+        self.active = false;
+        if let Content::Video(video) = &mut self.mode { video.release_pending(); }
+        *active -= 1;
+        if *active == 0 {
+            unsafe {
+                self.graphics.context.ClearState();
+                if let Ok(device) = self.graphics.device.cast::<IDXGIDevice3>() { device.Trim(); }
+            }
+        }
+    }
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) { self.idle(); }
 }
 
 struct Shader {
@@ -342,7 +362,7 @@ mod tests {
             )
             .unwrap()
         };
-        let host = crate::wallpaper::DesktopWindow(hwnd);
+        let host = crate::wallpaper::DesktopWindow(hwnd, None);
         let mut request = Request {
             config: WallpaperConfig {
                 mode: WallpaperMode::InkShader,
@@ -360,7 +380,7 @@ mod tests {
         };
         {
             let shell = std::env::var_os("MARGIN_WALLPAPER_SMOKE_SHELL").map(|_| {
-                let window = crate::wallpaper::DesktopWindow::create(request.bounds).unwrap();
+                let window = crate::wallpaper::DesktopWindow::create(request.bounds, None).unwrap();
                 let parent = unsafe { GetParent(window.0).unwrap() };
                 let mut class = [0u16; 32];
                 let len = unsafe { GetClassNameW(parent, &mut class) };
@@ -376,6 +396,7 @@ mod tests {
             request.config.mode = WallpaperMode::Video;
             request.config.video_path = path;
             let mut renderer = Renderer::new(host.0, &request).unwrap();
+            assert!(Arc::ptr_eq(&renderer.graphics, &GraphicsDevice::acquire().unwrap()));
             let drawn = (0..12)
                 .filter(|frame| {
                     renderer
@@ -385,6 +406,16 @@ mod tests {
                 })
                 .count();
             assert!(drawn >= 2, "expected multiple decoded video frames");
+            renderer.idle();
+            assert!(!renderer.active);
+            let desc = unsafe { renderer.swap.GetDesc1().unwrap() };
+            let texture = unsafe { renderer.swap.GetBuffer::<ID3D11Texture2D>(0).unwrap() };
+            renderer.mode = Content::Video(Box::new(Video::open(&renderer.graphics.device,
+                &renderer.graphics.context, texture, desc, &request.config.video_path, false).unwrap()));
+            let draw_count = (0..75).filter(|frame| {
+                renderer.draw(Duration::from_millis(frame * 33)).unwrap().is_some() && *frame > 40
+            }).count();
+            assert!(draw_count >= 2, "expected software frames after the fixture loops");
         }
     }
 

@@ -1660,6 +1660,7 @@ struct WallpaperDraft {
     checking: bool,
     saving: bool,
     video: VideoStatus,
+    video_file: Option<crate::wallpaper::VideoFileStamp>,
     image: Option<std::sync::Arc<ImageData>>,
     mixed: bool,
 }
@@ -1667,7 +1668,7 @@ struct WallpaperDraft {
 impl WallpaperDraft {
     fn new(applied: &WallpaperConfig) -> Self {
         Self { base: applied.clone(), next: applied.clone(), generation: 0, checking: false,
-            saving: false, video: VideoStatus::Unselected, image: None, mixed: false }
+            saving: false, video: VideoStatus::Unselected, video_file: None, image: None, mixed: false }
     }
 
     fn dirty(&self) -> bool { self.mixed || self.base != self.next }
@@ -2641,23 +2642,33 @@ fn update_wallpaper_page() {
         w.wallpaper.generation = next_wallpaper_request();
         w.wallpaper.image = None;
         w.wallpaper.video = VideoStatus::Unselected;
+        w.wallpaper.video_file = None;
         w.wallpaper.checking = true;
         (w.hwnd, w.wallpaper.generation, w.wallpaper.next.clone(), w.wallpaper_display.clone())
     }) else { return; };
     resize_layout(hwnd);
     refresh_controls(false);
     let result = std::thread::Builder::new().name("margin-wallpaper-preview".into()).spawn(move || {
-        let (status, image) = crate::wallpaper::settings_preview(&display, &next);
-        let _ = AppHandle.run_on_main_thread(move || finish_wallpaper_preview(token, status, image));
+        let before = crate::wallpaper::video_file_stamp(&next);
+        let (mut status, mut image) = crate::wallpaper::settings_preview(&display, &next);
+        let verified = if status == VideoStatus::Ready && before.is_some()
+            && before == crate::wallpaper::video_file_stamp(&next) {
+            before
+        } else {
+            if status == VideoStatus::Ready { status = VideoStatus::Missing; image = None; }
+            None
+        };
+        let _ = AppHandle.run_on_main_thread(move || finish_wallpaper_preview(token, status, image, verified));
     });
-    if result.is_err() { finish_wallpaper_preview(token, VideoStatus::Undecodable, None); }
+    if result.is_err() { finish_wallpaper_preview(token, VideoStatus::Undecodable, None, None); }
 }
 
-fn finish_wallpaper_preview(token: u64, status: VideoStatus, image: Option<ImageData>) {
+fn finish_wallpaper_preview(token: u64, status: VideoStatus, image: Option<ImageData>, verified: Option<crate::wallpaper::VideoFileStamp>) {
     let active = with_win(|w| {
         if w.wallpaper.generation != token { return false; }
         w.wallpaper.checking = false;
         w.wallpaper.video = status;
+        w.wallpaper.video_file = verified;
         w.wallpaper.image = image.map(std::sync::Arc::new);
         true
     });
@@ -2665,20 +2676,20 @@ fn finish_wallpaper_preview(token: u64, status: VideoStatus, image: Option<Image
 }
 
 fn apply_wallpaper() {
-    let Some(Some((token, targets, next, display))) = with_win(|w| {
+    let Some(Some((token, targets, next, verified))) = with_win(|w| {
         if !w.wallpaper.can_apply() { return None; }
         w.wallpaper.saving = true;
         let targets = w.all_wallpaper_displays.clone()
             .unwrap_or_else(|| vec![(w.wallpaper_display.clone(), w.wallpaper.base.clone())]);
-        Some((w.wallpaper.generation, targets, w.wallpaper.next.clone(), w.wallpaper_display.clone()))
+        Some((w.wallpaper.generation, targets, w.wallpaper.next.clone(), w.wallpaper.video_file))
     }) else { return; };
     refresh_controls(false);
     let spawned = std::thread::Builder::new().name("margin-wallpaper-apply".into()).spawn(move || {
         let result = if next.mode == WallpaperMode::Video {
-            match crate::wallpaper::settings_preview(&display, &next).0 {
-                VideoStatus::Ready => Ok(()),
-                VideoStatus::Missing => Err("Video file not found. Choose the file again.".into()),
-                _ => Err("Could not decode the video. Try an MP4 encoded with H.264.".into()),
+            match crate::wallpaper::video_file_stamp(&next) {
+                Some(current) if Some(current) == verified => Ok(()),
+                None => Err("Video file not found. Choose the file again.".into()),
+                Some(_) => Err("The video changed after preview. Check the new preview and apply again.".into()),
             }
         } else {
             targets.iter().try_for_each(|(display, _)| crate::wallpaper::feeds::prepare(display, &next))

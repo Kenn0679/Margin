@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use windows::core::{w, Error, Result};
 use windows::Win32::Foundation::{BOOL, E_FAIL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::MapWindowPoints;
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, MapWindowPoints, StretchDIBits,
+    BITMAPINFO, BI_RGB, DIB_RGB_COLORS, HDC, PAINTSTRUCT, SRCCOPY};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{
@@ -33,6 +34,30 @@ pub(crate) enum VideoStatus {
     Missing,
     Undecodable,
     Ready,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VideoFileStamp {
+    volume: u32,
+    identity: u64,
+    written: u64,
+    size: u64,
+}
+
+pub(crate) fn video_file_stamp(config: &WallpaperConfig) -> Option<VideoFileStamp> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    if config.mode != WallpaperMode::Video || config.video_path.is_empty() { return None; }
+    let file = std::fs::File::open(&config.video_path).ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info).ok()?; }
+    let wide = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
+    Some(VideoFileStamp {
+        volume: info.dwVolumeSerialNumber,
+        identity: wide(info.nFileIndexHigh, info.nFileIndexLow),
+        written: wide(info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime),
+        size: wide(info.nFileSizeHigh, info.nFileSizeLow),
+    })
 }
 
 pub(crate) fn settings_preview(display: &str, config: &WallpaperConfig) -> (VideoStatus, Option<ImageData>) {
@@ -144,6 +169,7 @@ struct Controller {
     displays: BTreeMap<String, (Request, Worker)>,
     registered: bool,
     locked: bool,
+    maximized: Vec<String>,
 }
 
 struct Worker {
@@ -226,8 +252,12 @@ pub fn display_changed() {
     apply_config(&crate::config::current_payload().config);
 }
 
-pub fn visibility_changed() {
-    CONTROLLER.with(|controller| controller.borrow().sync_pause());
+pub fn visibility_changed(maximized: Vec<String>) {
+    CONTROLLER.with(|controller| {
+        let mut controller = controller.borrow_mut();
+        controller.maximized = maximized;
+        controller.sync_pause();
+    });
 }
 
 pub fn session_changed(event: usize) {
@@ -252,9 +282,13 @@ pub fn shutdown() {
 }
 
 impl Controller {
+    fn should_pause(&self, display: &str) -> bool {
+        self.locked || crate::appbar::is_monitor_fullscreen(display) || self.maximized.iter().any(|name| name == display)
+    }
+
     fn sync_pause(&self) {
         for (display, (_, worker)) in &self.displays {
-            worker.signal.set_paused(self.locked || crate::appbar::is_monitor_fullscreen(display));
+            worker.signal.set_paused(self.should_pause(display));
         }
     }
 
@@ -267,7 +301,7 @@ impl Controller {
         }
         for (display, request) in requests {
             if self.displays.contains_key(&display) { continue; }
-            let paused = self.locked || crate::appbar::is_monitor_fullscreen(&display);
+            let paused = self.should_pause(&display);
             match Worker::start(display.clone(), request.clone(), paused) {
                 Ok(worker) => { self.displays.insert(display, (request, worker)); }
                 Err(error) => logger::warn(format!("wallpaper startup on {display}: {error}")),
@@ -343,7 +377,20 @@ fn run(display: &str, request: &Request, signal: &Signal) -> Result<()> {
 
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
     let _apartment = Apartment;
-    let host = DesktopWindow::create(request.bounds)?;
+    if let Some(path) = request.image.as_deref() {
+        let image = cache::raster(path, request.bounds, &[request.bounds])?;
+        let host = DesktopWindow::create(request.bounds, Some(image))?;
+        if signal.stop.load(Ordering::Acquire) { return Ok(()); }
+        show_host(host.0, display, request.bounds)?;
+        while !signal.stop.load(Ordering::Acquire) && unsafe { IsWindow(host.0).as_bool() } {
+            pump_messages();
+            if !signal.stop.load(Ordering::Acquire) && unsafe { IsWindow(host.0).as_bool() } {
+                wait(INFINITE);
+            }
+        }
+        return Ok(());
+    }
+    let host = DesktopWindow::create(request.bounds, None)?;
     let mut surface = render::Renderer::new(host.0, request)?;
     let mut visibility = RunState::default();
     let interval = Duration::from_secs_f64(1.0 / f64::from(request.config.fps_cap));
@@ -353,18 +400,16 @@ fn run(display: &str, request: &Request, signal: &Signal) -> Result<()> {
     let mut shown = false;
     while !signal.stop.load(Ordering::Acquire) && unsafe { IsWindow(host.0).as_bool() } {
         pump_messages();
-        if shown && request.image.is_some() {
-            wait(INFINITE);
-            continue;
-        }
         visibility.paused_by_system = signal.pause.load(Ordering::Acquire);
         match visibility.tick() {
             Tick::Paused => {
                 prior_frame = None;
+                surface.idle();
                 wait(INFINITE);
             }
             Tick::CheckOcclusion => {
                 prior_frame = None;
+                surface.idle();
                 visibility.occluded = surface.occluded()?;
                 if visibility.occluded {
                     wait(500);
@@ -447,10 +492,10 @@ fn desktop_layer(progman: HWND) -> Result<(HWND, HWND)> {
     ))
 }
 
-struct DesktopWindow(HWND);
+struct DesktopWindow(HWND, Option<Box<ImageData>>);
 
 impl DesktopWindow {
-    fn create(bounds: RECT) -> Result<Self> {
+    fn create(bounds: RECT, image: Option<ImageData>) -> Result<Self> {
         unsafe {
             let progman = FindWindowW(w!("Progman"), None)
                 .map_err(|error| Error::new(E_FAIL, format!("FindWindow Progman: {error}")))?;
@@ -492,8 +537,10 @@ impl DesktopWindow {
             let raised = parent == progman;
             let composited = if raised {
                 WS_EX_LAYERED
-            } else {
+            } else if image.is_none() {
                 WS_EX_NOREDIRECTIONBITMAP
+            } else {
+                WINDOW_EX_STYLE::default()
             };
             let created = CreateWindowExW(
                 composited | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
@@ -510,7 +557,7 @@ impl DesktopWindow {
                 None,
             );
             let attached = created.map(|hwnd| {
-                let host = Self(hwnd);
+                let host = Self(hwnd, image.map(Box::new));
                 SetWindowLongPtrW(host.0, GWL_STYLE, WS_CHILD.0 as isize);
                 let parent_result = SetParent(host.0, parent);
                 (host, parent_result)
@@ -534,6 +581,9 @@ impl DesktopWindow {
                     LWA_ALPHA,
                 )
                 .map_err(|error| Error::new(E_FAIL, format!("Wallpaper layer opacity: {error}")))?;
+            }
+            if let Some(image) = host.1.as_deref() {
+                SetWindowLongPtrW(host.0, GWLP_USERDATA, image as *const ImageData as isize);
             }
             let mut origin = [POINT {
                 x: bounds.left,
@@ -561,6 +611,20 @@ impl Drop for DesktopWindow {
     }
 }
 
+fn paint_bitmap(dc: HDC, width: i32, height: i32, image: &ImageData) {
+    let mut bitmap = BITMAPINFO::default();
+    bitmap.bmiHeader.biSize = std::mem::size_of_val(&bitmap.bmiHeader) as u32;
+    bitmap.bmiHeader.biWidth = image.width as i32;
+    bitmap.bmiHeader.biHeight = -(image.height as i32);
+    bitmap.bmiHeader.biPlanes = 1;
+    bitmap.bmiHeader.biBitCount = 32;
+    bitmap.bmiHeader.biCompression = BI_RGB.0;
+    unsafe {
+        StretchDIBits(dc, 0, 0, width, height, 0, 0, image.width as i32, image.height as i32,
+            Some(image.pbgra.as_ptr().cast()), &bitmap, DIB_RGB_COLORS, SRCCOPY);
+    }
+}
+
 unsafe extern "system" fn wallpaper_window_proc(
     hwnd: HWND,
     msg: u32,
@@ -571,6 +635,18 @@ unsafe extern "system" fn wallpaper_window_proc(
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => unsafe {
+            let image = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ImageData;
+            if let Some(image) = image.as_ref() {
+                let mut paint = PAINTSTRUCT::default();
+                let mut client = RECT::default();
+                let dc = BeginPaint(hwnd, &mut paint);
+                let _ = GetClientRect(hwnd, &mut client);
+                paint_bitmap(dc, client.right, client.bottom, image);
+                let _ = EndPaint(hwnd, &paint);
+                LRESULT(0)
+            } else { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        },
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
@@ -591,6 +667,48 @@ mod tests {
         assert_eq!(state.tick(), Tick::CheckOcclusion);
         state.occluded = false;
         assert_eq!(state.tick(), Tick::Render);
+    }
+
+    #[test]
+    fn video_file_stamp_can_detect_a_change_without_decoding() {
+        let path = std::env::temp_dir().join(format!("margin-video-stamp-{}.mp4", std::process::id()));
+        let config = WallpaperConfig {
+            mode: WallpaperMode::Video, video_path: path.to_string_lossy().into_owned(), ..WallpaperConfig::default()
+        };
+        std::fs::write(&path, b"test").unwrap();
+        let original = video_file_stamp(&config).unwrap();
+        assert_eq!(video_file_stamp(&config), Some(original));
+        std::fs::write(&path, b"replacement").unwrap();
+        assert_ne!(video_file_stamp(&config), Some(original));
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(video_file_stamp(&config), None);
+    }
+
+    #[test]
+    fn static_wallpaper_paints_the_bitmap_with_gdi() {
+        use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, CreateDIBSection, DeleteDC,
+            DeleteObject, GetPixel, SelectObject};
+        let image = ImageData { width: 1, height: 2, pbgra: vec![0, 0, 255, 255, 255, 0, 0, 255] };
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            assert!(!dc.is_invalid());
+            let mut info = BITMAPINFO::default();
+            info.bmiHeader.biSize = std::mem::size_of_val(&info.bmiHeader) as u32;
+            info.bmiHeader.biWidth = 2;
+            info.bmiHeader.biHeight = -4;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            let mut bits = std::ptr::null_mut();
+            let target = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let previous = SelectObject(dc, target);
+            paint_bitmap(dc, 2, 4, &image);
+            let top = GetPixel(dc, 0, 0).0;
+            let bottom = GetPixel(dc, 1, 3).0;
+            SelectObject(dc, previous);
+            let _ = DeleteObject(target);
+            let _ = DeleteDC(dc);
+            assert_eq!((top, bottom), (0x000000ff, 0x00ff0000));
+        }
     }
 
     #[test]

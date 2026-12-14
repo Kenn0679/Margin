@@ -6,7 +6,7 @@ use std::time::Duration;
 use windows::core::{Error, Interface, Result, GUID, PCWSTR, PROPVARIANT};
 use windows::Win32::Foundation::{BOOL, E_FAIL, RECT};
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_RATIONAL;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_DESC1;
 use windows::Win32::Media::MediaFoundation::*;
 
@@ -25,53 +25,73 @@ impl Drop for Foundation {
 
 /// Decode a single video frame on the Settings worker. Only the small preview leaves the worker.
 pub(super) fn preview(path: &Path) -> Result<crate::ui::surface::ImageData> {
-    let path = std::path::absolute(path).map_err(|error| Error::new(E_FAIL, error.to_string()))?;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     unsafe {
         MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)?;
         let _foundation = Foundation;
-        let mut attributes = None;
-        MFCreateAttributes(&mut attributes, 1)?;
-        let attributes = attributes.ok_or(E_FAIL)?;
-        attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
-        let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attributes)?;
-        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-        reader.SetStreamSelection(STREAM, true)?;
-        let format = MFCreateMediaType()?;
-        format.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        format.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
-        reader.SetCurrentMediaType(STREAM, None, &format)?;
+        let reader = open_reader(path, None)?;
         for _ in 0..16 {
             let mut flags = 0;
             let mut sample = None;
             reader.ReadSample(STREAM, 0, None, Some(&mut flags), None, Some(&mut sample))?;
             if flags & READER_ERROR != 0 { break; }
             if let Some(sample) = sample {
-                let format = reader.GetCurrentMediaType(STREAM)?;
-                let size = format.GetUINT64(&MF_MT_FRAME_SIZE)?;
-                let (width, height) = ((size >> 32) as u32, size as u32);
-                if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 34_000_000 {
-                    return Err(Error::from(E_FAIL));
-                }
-                let stride = format.GetUINT32(&MF_MT_DEFAULT_STRIDE)
-                    .map(|stride| stride as i32)
-                    .unwrap_or(MFGetStrideForBitmapInfoHeader(MFVideoFormat_RGB32.data1, width)?);
-                let buffer = sample.ConvertToContiguousBuffer()?;
-                let mut start = std::ptr::null_mut();
-                let mut length = 0;
-                buffer.Lock(&mut start, None, Some(&mut length))?;
-                let result = if start.is_null() {
-                    Err(Error::from(E_FAIL))
-                } else {
-                    thumbnail(std::slice::from_raw_parts(start, length as usize), width, height, stride)
-                };
-                let _ = buffer.Unlock();
-                return result;
+                return with_rgb_frame(&reader, &sample, thumbnail);
             }
             if flags & END != 0 { break; }
         }
     }
     Err(Error::from(E_FAIL))
+}
+
+fn open_reader(path: &Path, manager: Option<&IMFDXGIDeviceManager>) -> Result<IMFSourceReader> {
+    let path = std::path::absolute(path).map_err(|error| Error::new(E_FAIL, error.to_string()))?;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    unsafe {
+        let mut attrs = None;
+        MFCreateAttributes(&mut attrs, 3)?;
+        let attrs = attrs.ok_or(E_FAIL)?;
+        let subtype = if let Some(manager) = manager {
+            attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, manager)?;
+            attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+            attrs.SetUINT32(&MF_SOURCE_READER_DISABLE_DXVA, 0)?;
+            MFVideoFormat_NV12
+        } else {
+            attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
+            MFVideoFormat_RGB32
+        };
+        let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attrs)?;
+        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+        reader.SetStreamSelection(STREAM, true)?;
+        let format = MFCreateMediaType()?;
+        format.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        format.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
+        reader.SetCurrentMediaType(STREAM, None, &format)?;
+        Ok(reader)
+    }
+}
+
+fn with_rgb_frame<T>(reader: &IMFSourceReader, sample: &IMFSample,
+    read: impl FnOnce(&[u8], u32, u32, i32) -> Result<T>) -> Result<T> {
+    unsafe {
+        let format = reader.GetCurrentMediaType(STREAM)?;
+        let size = format.GetUINT64(&MF_MT_FRAME_SIZE)?;
+        let (width, height) = ((size >> 32) as u32, size as u32);
+        if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 34_000_000 {
+            return Err(Error::from(E_FAIL));
+        }
+        let stride = match format.GetUINT32(&MF_MT_DEFAULT_STRIDE) {
+            Ok(value) => value as i32,
+            Err(_) => MFGetStrideForBitmapInfoHeader(MFVideoFormat_RGB32.data1, width)?,
+        };
+        let buffer = sample.ConvertToContiguousBuffer()?;
+        let mut start = std::ptr::null_mut();
+        let mut length = 0;
+        buffer.Lock(&mut start, None, Some(&mut length))?;
+        let result = if start.is_null() { Err(Error::from(E_FAIL)) }
+            else { read(std::slice::from_raw_parts(start, length as usize), width, height, stride) };
+        let _ = buffer.Unlock();
+        result
+    }
 }
 
 fn thumbnail(bytes: &[u8], width: u32, height: u32, stride: i32) -> Result<crate::ui::surface::ImageData> {
@@ -98,12 +118,13 @@ fn thumbnail(bytes: &[u8], width: u32, height: u32, stride: i32) -> Result<crate
 pub(super) struct Video {
     reader: IMFSourceReader,
     pipeline: Pipeline,
-    _manager: IMFDXGIDeviceManager,
-    _foundation: Foundation,
+    manager: Option<IMFDXGIDeviceManager>,
+    path: String,
     pending: Option<(i64, IMFSample)>,
     zero: Option<i64>,
     loop_at: i64,
     end_of_file: bool,
+    _foundation: Foundation,
 }
 
 impl Video {
@@ -114,61 +135,73 @@ impl Video {
         size: DXGI_SWAP_CHAIN_DESC1,
         path: &str,
     ) -> Result<Self> {
-        let path = Path::new(path);
+        match Self::open(device, context, output.clone(), size, path, true) {
+            Ok(video) => Ok(video),
+            Err(error) => {
+                crate::logger::info(format!("wallpaper: hardware video setup unavailable, using RGB32 ({error})"));
+                Self::open(device, context, output, size, path, false)
+            }
+        }
+    }
+
+    pub(super) fn open(
+        device: &ID3D11Device, context: &ID3D11DeviceContext,
+        output: ID3D11Texture2D, size: DXGI_SWAP_CHAIN_DESC1, filename: &str, hardware: bool,
+    ) -> Result<Self> {
+        let path = Path::new(filename);
         if !crate::config::wallpaper_video_extension(path) || !path.is_file() {
             return Err(Error::new(
                 E_FAIL,
                 "Wallpaper video is missing or has an unsupported extension",
             ));
         }
-        let multithread: ID3D11Multithread = context.cast()?;
-        unsafe {
-            let _ = multithread.SetMultithreadProtected(true);
-            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)?;
-        }
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)?; }
         let foundation = Foundation;
-        let (mut token, mut manager, mut attrs) = (0, None, None);
-        unsafe {
-            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
-            MFCreateAttributes(&mut attrs, 3)?;
-        }
-        let manager = manager.ok_or(E_FAIL)?;
-        let attrs = attrs.ok_or(E_FAIL)?;
-        // Avoid CPU-readable frames. The source reader hands the video processor its decoder surface.
-        unsafe {
-            manager.ResetDevice(device, token)?;
-            attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &manager)?;
-            attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
-            attrs.SetUINT32(&MF_SOURCE_READER_DISABLE_DXVA, 0)?;
-        }
-        let path = std::path::absolute(path).map_err(|err| Error::new(E_FAIL, err.to_string()))?;
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        let reader = unsafe { MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attrs)? };
-        unsafe {
-            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-            reader.SetStreamSelection(STREAM, true)?;
-            let format = MFCreateMediaType()?;
-            format.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            format.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-            reader.SetCurrentMediaType(STREAM, None, &format)?;
-        }
+        let manager = if hardware {
+            let (mut token, mut manager) = (0, None);
+            unsafe { MFCreateDXGIDeviceManager(&mut token, &mut manager)?; }
+            let manager = manager.ok_or(E_FAIL)?;
+            unsafe { manager.ResetDevice(device, token)?; }
+            Some(manager)
+        } else { None };
+        let reader = open_reader(path, manager.as_ref())?;
         let video_device = device.cast()?;
         let video_context = context.cast()?;
         let pipeline = Pipeline::new(video_device, video_context, output, size, &reader)?;
         Ok(Self {
             reader,
             pipeline,
-            _manager: manager,
-            _foundation: foundation,
+            manager,
+            path: filename.into(),
             pending: None,
             zero: None,
             loop_at: 0,
             end_of_file: false,
+            _foundation: foundation,
         })
+    }
+
+    pub(super) fn release_pending(&mut self) {
+        self.pending.take();
+        self.pipeline.upload.take();
     }
 
     pub(super) fn draw(&mut self, elapsed: Duration) -> Result<bool> {
         let elapsed = (elapsed.as_nanos() / 100).min(i64::MAX as u128) as i64;
+        match self.draw_frame(elapsed) {
+            Err(error) if self.manager.is_some() => {
+                crate::logger::info(format!("wallpaper: hardware video frame unavailable, using RGB32 ({error})"));
+                let mut software = Self::open(&self.pipeline.device.cast()?, &self.pipeline.context.cast()?,
+                    self.pipeline.output.clone(), self.pipeline.size, &self.path, false)?;
+                software.loop_at = elapsed;
+                *self = software;
+                self.draw_frame(elapsed)
+            }
+            result => result,
+        }
+    }
+
+    fn draw_frame(&mut self, elapsed: i64) -> Result<bool> {
         let mut frame = None;
         // Consume due timestamps so a 60 fps source preserves its speed at a 30 fps cap.
         for _ in 0..12 {
@@ -223,7 +256,8 @@ impl Video {
             }
         }
         if let Some(frame) = frame {
-            self.pipeline.draw(&frame)?;
+            if self.manager.is_some() { self.pipeline.draw(&frame)?; }
+            else { self.pipeline.draw_rgb(&self.reader, &frame)?; }
             Ok(true)
         } else {
             Ok(false)
@@ -239,6 +273,7 @@ struct Pipeline {
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
     view: ID3D11VideoProcessorOutputView,
+    upload: Option<(ID3D11Texture2D, Vec<u8>)>,
 }
 
 impl Pipeline {
@@ -313,6 +348,7 @@ impl Pipeline {
             enumerator,
             processor,
             view: view.ok_or(E_FAIL)?,
+            upload: None,
         })
     }
 
@@ -342,13 +378,49 @@ impl Pipeline {
         }
         let texture = unsafe { ID3D11Texture2D::from_raw(texture) };
         let subresource = unsafe { dxgi.GetSubresourceIndex()? };
+        self.present_input(&texture, subresource)
+    }
+
+    fn draw_rgb(&mut self, reader: &IMFSourceReader, frame: &IMFSample) -> Result<()> {
+        with_rgb_frame(reader, frame, |bytes, width, height, stride| {
+            let pitch = stride.unsigned_abs() as usize;
+            let row = width as usize * 4;
+            if pitch < row || pitch.saturating_mul((height - 1) as usize).saturating_add(row) > bytes.len() {
+                return Err(Error::from(E_FAIL));
+            }
+            if self.upload.is_none() {
+                let device: ID3D11Device = self.device.cast()?;
+                let mut texture = None;
+                unsafe { device.CreateTexture2D(&D3D11_TEXTURE2D_DESC {
+                    Width: width, Height: height, MipLevels: 1, ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT, ..Default::default()
+                }, None, Some(&mut texture))?; }
+                self.upload = Some((texture.ok_or(E_FAIL)?, Vec::new()));
+            }
+            let (texture, flipped) = self.upload.as_mut().ok_or(E_FAIL)?;
+            let (data, upload_pitch) = if stride < 0 {
+                flipped.clear();
+                for y in (0..height as usize).rev() {
+                    flipped.extend_from_slice(&bytes[y * pitch..y * pitch + row]);
+                }
+                (flipped.as_ptr(), row as u32)
+            } else { (bytes.as_ptr(), pitch as u32) };
+            let context: ID3D11DeviceContext = self.context.cast()?;
+            unsafe { context.UpdateSubresource(&*texture, 0, None, data.cast(), upload_pitch, 0); }
+            let texture = texture.clone();
+            self.present_input(&texture, 0)
+        })
+    }
+
+    fn present_input(&self, texture: &ID3D11Texture2D, subresource: u32) -> Result<()> {
         let mut texture_desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut texture_desc) };
         let mip_count = texture_desc.MipLevels.max(1);
         let mut input = None;
         unsafe {
             self.device.CreateVideoProcessorInputView(
-                &texture,
+                texture,
                 &self.enumerator,
                 &D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                     FourCC: 0,

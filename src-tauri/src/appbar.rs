@@ -2532,7 +2532,6 @@ fn evaluate_foreground(hint: HWND, via: &'static str) {
     evaluate_foreground_bars(hint, via);
     crate::dock::on_windows_changed();
     crate::ui::visualizer::refresh();
-    crate::wallpaper::visibility_changed();
 }
 
 /// Visible frame of the foreground app window (not Margin's own windows, the desktop, shell
@@ -2592,6 +2591,7 @@ fn evaluate_foreground_bars(hint: HWND, via: &'static str) {
 
     if monitors.is_empty() {
         retarget_top_window_watchers(&[]);
+        crate::wallpaper::visibility_changed(Vec::new());
         return;
     }
 
@@ -2619,6 +2619,7 @@ fn evaluate_foreground_bars(hint: HWND, via: &'static str) {
     };
 
     let mut deciding_hwnds = Vec::with_capacity(monitors.len());
+    let mut wallpaper_covered = Vec::new();
     let mut barless_fullscreen_changed = false;
     for mon in monitors {
         let decision = decide_monitor_fullscreen(mon.bounds, mon.bar, fg_candidate.as_ref(), &z_order);
@@ -2626,6 +2627,11 @@ fn evaluate_foreground_bars(hint: HWND, via: &'static str) {
             && fg_candidate
                 .as_ref()
                 .is_some_and(|w| w.hwnd == decision.deciding_hwnd);
+        let deciding_window = if decided_by_fg { fg_candidate.as_ref() }
+            else { z_order.iter().find(|window| window.hwnd == decision.deciding_hwnd) };
+        if deciding_window.is_some_and(|window| window.style & WS_MAXIMIZE.0 != 0) {
+            wallpaper_covered.push(mon.monitor_name.clone());
+        }
 
         if let Some(bar_hwnd) = mon.bar_hwnd {
             if !decision.fullscreen && decided_by_fg {
@@ -2704,6 +2710,7 @@ fn evaluate_foreground_bars(hint: HWND, via: &'static str) {
     }
 
     retarget_top_window_watchers(&deciding_hwnds);
+    crate::wallpaper::visibility_changed(wallpaper_covered);
     if barless_fullscreen_changed {
         crate::widgets::on_fullscreen_changed();
     }
