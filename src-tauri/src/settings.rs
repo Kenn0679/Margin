@@ -140,6 +140,7 @@ pub enum Ctl {
     DockNumberKeys,
     DockWheel,
     WallpaperMode(WallpaperMode),
+    WallpaperDisplay,
     WallpaperPreset(WallpaperPreset),
     WallpaperVideo,
     WallpaperSource(WallpaperSource),
@@ -235,6 +236,7 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::DockNumberKeys, "Alt+1..9 open Dock apps"),
     (Ctl::DockWheel, "Mouse wheel changes volume"),
     (Ctl::WallpaperMode(WallpaperMode::Static), "Static"),
+    (Ctl::WallpaperDisplay, "Wallpaper display"),
     (Ctl::WallpaperMode(WallpaperMode::InkShader), "Ink Shader"),
     (Ctl::WallpaperMode(WallpaperMode::Video), "Local Video"),
     (Ctl::WallpaperPreset(WallpaperPreset::Topographic), "Topographic"),
@@ -283,7 +285,7 @@ pub const fn kind(ctl: Ctl) -> Kind {
         Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
             Kind::Segment
         }
-        Ctl::Page(_) | Ctl::EditWidgets | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::DockImportPins => Kind::Button,
+        Ctl::Page(_) | Ctl::EditWidgets | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::DockImportPins => Kind::Button,
         Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey => Kind::Shortcut,
         Ctl::City => Kind::Text,
         Ctl::Rail(_)
@@ -376,6 +378,7 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::WallpaperDaily => (cfg.wallpaper.daily, online_wallpaper(&cfg.wallpaper)),
         Ctl::WallpaperRefresh => (false, online_wallpaper(&cfg.wallpaper)),
         Ctl::WallpaperApply | Ctl::WallpaperDiscard => (false, false),
+        Ctl::WallpaperDisplay => (false, true),
         Ctl::Autostart => (cfg.general.autostart, true),
         Ctl::AutoLocation => (cfg.weather.auto_location, true),
         Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City => (false, true),
@@ -503,7 +506,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::DockWheel => edit("dock", "wheel_volume", EditValue::Bool(!st.on)),
         Ctl::Autostart => edit("general", "autostart", EditValue::Bool(!st.on)),
         Ctl::AutoLocation => edit("weather", "auto_location", EditValue::Bool(!st.on)),
-        Ctl::Page(_) | Ctl::EditWidgets | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::DockImportPins => None,
+        Ctl::Page(_) | Ctl::EditWidgets | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::DockImportPins => None,
     }
 }
 
@@ -667,6 +670,7 @@ pub fn row_label(ctl: Ctl) -> &'static str {
         Ctl::DockGap(_) => "Edge gap",
         Ctl::DockSpeed(_) => "Dock speed",
         Ctl::WallpaperMode(_) => "Mode",
+        Ctl::WallpaperDisplay => "Apply to display",
         Ctl::WallpaperPreset(_) => "Shader preset",
         Ctl::WallpaperVideo => "Video file",
         Ctl::WallpaperSource(_) => "Source",
@@ -778,7 +782,8 @@ fn layout_page(page: Page, width: f32, height: f32, wallpaper: &WallpaperConfig,
             );
         }
         Page::Wallpaper => {
-            let preview_h = (height - 385.0).clamp(80.0, 178.0);
+            row(&mut out, &mut y, &[Ctl::WallpaperDisplay]);
+            let preview_h = (height - 425.0).clamp(64.0, 163.0);
             out.preview = Some(Rect::new(left, y, content_w, preview_h));
             y += preview_h + 12.0;
             tiles(&mut out, &mut y, &[
@@ -1097,6 +1102,25 @@ fn paint_wallpaper(
     Ok(())
 }
 
+fn display_label(display: &str) -> String {
+    display.strip_prefix("DISPLAY").map_or_else(|| display.to_owned(), |number| format!("Display {number}"))
+}
+
+fn paint_display_button(p: &Painter<'_>, theme: &Theme, rect: Rect, display: &str, state: CtlState, focused: bool) -> Result<()> {
+    let palette = &theme.palette;
+    p.fill_and_stroke_rounded_rect(rect, radii::INPUT, palette.solid_layer(), palette.line)?;
+    p.draw_text(&display_label(display), rect.inset(12.0, 0.0), body(), palette.ink,
+        TextOptions { valign: VertAlign::Center, ..TextOptions::single_line() })?;
+    if state.enabled {
+        let mid_y = rect.y + rect.height / 2.0;
+        let x = rect.right() - 16.0;
+        p.draw_line(Point::new(x - 4.0, mid_y - 2.0), Point::new(x, mid_y + 2.0), 1.0, palette.muted)?;
+        p.draw_line(Point::new(x, mid_y + 2.0), Point::new(x + 4.0, mid_y - 2.0), 1.0, palette.muted)?;
+    }
+    if focused && state.enabled { p.draw_focus_ring(rect, radii::INPUT, palette.accent)?; }
+    Ok(())
+}
+
 struct WallpaperView {
     mode: WallpaperMode,
     source: WallpaperSource,
@@ -1134,7 +1158,10 @@ pub(crate) fn paint_wallpaper_sample(
     paint_wallpaper(p, &theme, &layout, &WallpaperView::from(&draft))?;
     for &(ctl, rect) in &layout.controls {
         if fixed(ctl) || layout.body_fits(rect) {
-            paint_control(p, &theme, ctl, rect, draft.state(ctl, cfg, false, layout.page), false, false)?;
+            let state = draft.state(ctl, cfg, false, layout.page);
+            if ctl == Ctl::WallpaperDisplay {
+                paint_display_button(p, &theme, rect, "DISPLAY1", state, false)?;
+            } else { paint_control(p, &theme, ctl, rect, state, false, false)?; }
         }
     }
     Ok(())
@@ -1497,6 +1524,7 @@ struct Win {
     city_list: HWND,
     city_matches: Vec<&'static str>,
     wallpaper: WallpaperDraft,
+    wallpaper_display: String,
     scroll: f32,
 }
 
@@ -1530,7 +1558,8 @@ impl WallpaperDraft {
         match ctl {
             Ctl::WallpaperApply => st.enabled = self.can_apply(),
             Ctl::WallpaperDiscard => st.enabled = self.dirty() && !self.saving,
-            Ctl::WallpaperRefresh => st.enabled = online_wallpaper(&cfg.wallpaper) && !self.dirty() && !self.saving,
+            Ctl::WallpaperRefresh => st.enabled = online_wallpaper(&self.base) && !self.dirty() && !self.saving,
+            Ctl::WallpaperDisplay => st.enabled = !self.saving,
             Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_)
             | Ctl::WallpaperSection(_) | Ctl::WallpaperDaily | Ctl::WallpaperVideo => {
                 st.enabled &= !self.saving;
@@ -1617,10 +1646,11 @@ fn show_settings(hwnd: HWND) -> Result<()> {
 fn create(visible: bool) -> Result<()> {
     let cfg = config::current_payload().config;
     let monitors = crate::monitor::enumerate_monitors();
-    let mon = monitors
-        .iter()
+    let foreground = crate::monitor::monitor_for_window(unsafe { GetForegroundWindow() });
+    let mon = foreground.as_ref().or_else(|| monitors.iter()
         .find(|m| m.is_primary)
-        .or_else(|| monitors.first());
+        .or_else(|| monitors.first()));
+    let wallpaper_display = mon.map_or_else(|| "DISPLAY1".into(), |monitor| monitor.name.clone());
     let (dpi, work) = mon.map_or(
         (
             96,
@@ -1697,7 +1727,8 @@ fn create(visible: bool) -> Result<()> {
                 recording: None,
                 city_list: HWND::default(),
                 city_matches: Vec::new(),
-                wallpaper: WallpaperDraft::new(&cfg.wallpaper),
+                wallpaper: WallpaperDraft::new(cfg.wallpaper_for(&wallpaper_display)),
+                wallpaper_display,
                 scroll: 0.0,
             })
         });
@@ -1875,7 +1906,7 @@ fn resize_layout(hwnd: HWND) {
 /// Re-reads state into every control: enabled, accessible name, field text, repaint.
 fn refresh_controls(reload_fields: bool) {
     let editing = crate::edit_mode::is_active();
-    let Some((hwnd, cfg, children, focused, recording)) = with_win(|w| {
+    let Some((hwnd, cfg, children, focused, recording, display)) = with_win(|w| {
         (
             w.hwnd,
             w.cfg.clone(),
@@ -1884,6 +1915,7 @@ fn refresh_controls(reload_fields: bool) {
             }).collect::<Vec<_>>(),
             w.focused_field,
             w.recording,
+            w.wallpaper_display.clone(),
         )
     }) else {
         return;
@@ -1899,7 +1931,9 @@ fn refresh_controls(reload_fields: bool) {
                     let _ = SetWindowTextW(c, &HSTRING::from(text_value(ctl, &cfg)));
                 }
             } else {
-                let name = if ctl == Ctl::EditWidgets && cfg.widgets.layout_mode == LayoutMode::ZenRail {
+                let name = if ctl == Ctl::WallpaperDisplay {
+                    format!("Wallpaper display, {}", display_label(&display))
+                } else if ctl == Ctl::EditWidgets && cfg.widgets.layout_mode == LayoutMode::ZenRail {
                     "Edit on desktop is available in Canvas".into()
                 } else { accessible_name(ctl, st) };
                 let _ = SetWindowTextW(c, &HSTRING::from(name));
@@ -1917,9 +1951,10 @@ fn refresh_controls(reload_fields: bool) {
 pub fn apply_config(payload: &ConfigPayload) {
     let Some((old_theme, refresh_preview)) = with_win(|w| {
         let t = settings_theme(&w.cfg);
-        let changed = w.cfg.wallpaper != payload.config.wallpaper;
+        let applied = payload.config.wallpaper_for(&w.wallpaper_display);
+        let changed = w.cfg.wallpaper_for(&w.wallpaper_display) != applied;
         let reset = changed && !w.wallpaper.dirty() && !w.wallpaper.saving;
-        if reset { w.wallpaper = WallpaperDraft::new(&payload.config.wallpaper); }
+        if reset { w.wallpaper = WallpaperDraft::new(applied); }
         w.cfg = payload.config.clone();
         (t, reset && w.layout.page == Page::Wallpaper)
     }) else {
@@ -2195,7 +2230,7 @@ fn on_click(ctl: Ctl) {
         if with_win(|w| w.layout.page == page) == Some(true) { return; }
         if let Some((hwnd, button)) = with_win(|w| {
             if w.layout.page != page {
-                w.wallpaper = WallpaperDraft::new(&w.cfg.wallpaper);
+                w.wallpaper = WallpaperDraft::new(w.cfg.wallpaper_for(&w.wallpaper_display));
                 w.scroll = 0.0;
                 w.status.clear();
             }
@@ -2227,13 +2262,19 @@ fn on_click(ctl: Ctl) {
         pick_wallpaper_video();
         return;
     }
+    if ctl == Ctl::WallpaperDisplay {
+        choose_wallpaper_display();
+        return;
+    }
     if ctl == Ctl::DockImportPins {
         crate::dock::import_taskbar_pins();
         return;
     }
     if ctl == Ctl::WallpaperRefresh {
         set_status("Refreshing wallpaper…".into());
-        crate::wallpaper::feeds::request(true);
+        if let Some((display, config)) = with_win(|w| (w.wallpaper_display.clone(), w.wallpaper.base.clone())) {
+            crate::wallpaper::feeds::request(&display, &config, true);
+        }
         return;
     }
     if ctl == Ctl::WallpaperApply {
@@ -2241,7 +2282,7 @@ fn on_click(ctl: Ctl) {
         return;
     }
     if ctl == Ctl::WallpaperDiscard {
-        with_win(|w| w.wallpaper = WallpaperDraft::new(&w.cfg.wallpaper));
+        with_win(|w| w.wallpaper = WallpaperDraft::new(w.cfg.wallpaper_for(&w.wallpaper_display)));
         set_status(String::new());
         update_wallpaper_page();
         return;
@@ -2275,6 +2316,43 @@ fn on_click(ctl: Ctl) {
     };
     if let Some(edit) = click_edit(ctl, &cfg) {
         write(edit);
+    }
+}
+
+fn choose_wallpaper_display() {
+    use windows::Win32::UI::WindowsAndMessaging::{AppendMenuW, CreatePopupMenu, DestroyMenu, GetWindowRect,
+        TrackPopupMenuEx, MF_CHECKED, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD};
+    let Some(Some((owner, button, selected))) = with_win(|w| {
+        let button = w.children.iter().find(|(ctl, _)| *ctl == Ctl::WallpaperDisplay)?.1;
+        Some((w.hwnd, button, w.wallpaper_display.clone()))
+    }) else { return; };
+    let monitors = crate::monitor::enumerate_monitors();
+    if monitors.is_empty() { return; }
+    let chosen = unsafe {
+        let mut rect = RECT::default();
+        if GetWindowRect(button, &mut rect).is_err() { return; }
+        let Ok(menu) = CreatePopupMenu() else { return; };
+        for (index, monitor) in monitors.iter().enumerate() {
+            let primary = if monitor.is_primary { " · Primary" } else { "" };
+            let label = HSTRING::from(format!("{} · {}×{}{}", display_label(&monitor.name),
+                monitor.bounds.right - monitor.bounds.left, monitor.bounds.bottom - monitor.bounds.top, primary));
+            let checked = if selected == monitor.name { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(menu, checked, index + 1, PCWSTR(label.as_ptr()));
+        }
+        let result = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_NONOTIFY).0, rect.left, rect.bottom, owner, None).0;
+        let _ = DestroyMenu(menu);
+        result.checked_sub(1).and_then(|index| monitors.get(index as usize))
+    };
+    if let Some(monitor) = chosen.filter(|monitor| monitor.name != selected) {
+        let discarded = with_win(|w| {
+            let discarded = w.wallpaper.dirty();
+            w.wallpaper = WallpaperDraft::new(w.cfg.wallpaper_for(&monitor.name));
+            w.wallpaper_display.clone_from(&monitor.name);
+            w.scroll = 0.0;
+            discarded
+        }).unwrap_or(false);
+        set_status(if discarded { "Unapplied changes discarded".into() } else { String::new() });
+        update_wallpaper_page();
     }
 }
 
@@ -2327,17 +2405,17 @@ fn next_wallpaper_request() -> u64 {
 }
 
 fn update_wallpaper_page() {
-    let Some((hwnd, token, next)) = with_win(|w| {
+    let Some((hwnd, token, next, display)) = with_win(|w| {
         w.wallpaper.generation = next_wallpaper_request();
         w.wallpaper.image = None;
         w.wallpaper.video = VideoStatus::Unselected;
         w.wallpaper.checking = true;
-        (w.hwnd, w.wallpaper.generation, w.wallpaper.next.clone())
+        (w.hwnd, w.wallpaper.generation, w.wallpaper.next.clone(), w.wallpaper_display.clone())
     }) else { return; };
     resize_layout(hwnd);
     refresh_controls(false);
     let result = std::thread::Builder::new().name("margin-wallpaper-preview".into()).spawn(move || {
-        let (status, image) = crate::wallpaper::settings_preview(&next);
+        let (status, image) = crate::wallpaper::settings_preview(&display, &next);
         let _ = AppHandle.run_on_main_thread(move || finish_wallpaper_preview(token, status, image));
     });
     if result.is_err() { finish_wallpaper_preview(token, VideoStatus::Undecodable, None); }
@@ -2355,23 +2433,23 @@ fn finish_wallpaper_preview(token: u64, status: VideoStatus, image: Option<Image
 }
 
 fn apply_wallpaper() {
-    let Some(Some((token, base, next))) = with_win(|w| {
+    let Some(Some((token, base, next, display))) = with_win(|w| {
         if !w.wallpaper.can_apply() { return None; }
         w.wallpaper.saving = true;
-        Some((w.wallpaper.generation, w.wallpaper.base.clone(), w.wallpaper.next.clone()))
+        Some((w.wallpaper.generation, w.wallpaper.base.clone(), w.wallpaper.next.clone(), w.wallpaper_display.clone()))
     }) else { return; };
     refresh_controls(false);
     let spawned = std::thread::Builder::new().name("margin-wallpaper-apply".into()).spawn(move || {
         let result = if next.mode == WallpaperMode::Video {
-            match crate::wallpaper::settings_preview(&next).0 {
+            match crate::wallpaper::settings_preview(&display, &next).0 {
                 VideoStatus::Ready => Ok(()),
                 VideoStatus::Missing => Err("Video file not found. Choose the file again.".into()),
                 _ => Err("Could not decode the video. Try an MP4 encoded with H.264.".into()),
             }
         } else {
-            crate::wallpaper::feeds::prepare(&next)
+            crate::wallpaper::feeds::prepare(&display, &next)
                 .map_err(|_| "Could not download this wallpaper. The desktop wallpaper was kept.".to_owned())
-        }.and_then(|()| config::save_wallpaper(&base, &next));
+        }.and_then(|()| config::save_wallpaper(&display, &base, &next));
         let _ = AppHandle.run_on_main_thread(move || wallpaper_applied(token, result.map(|()| next)));
     });
     if spawned.is_err() { wallpaper_applied(token, Err("Could not start wallpaper Apply.".into())); }
@@ -2396,8 +2474,8 @@ fn wallpaper_applied(token: u64, result: std::result::Result<WallpaperConfig, St
     }
 }
 
-pub(crate) fn wallpaper_refreshed(success: bool) {
-    if with_win(|w| w.layout.page == Page::Wallpaper && !w.wallpaper.dirty()).unwrap_or(false) {
+pub(crate) fn wallpaper_refreshed(display: &str, success: bool) {
+    if with_win(|w| w.layout.page == Page::Wallpaper && w.wallpaper_display == display && !w.wallpaper.dirty()).unwrap_or(false) {
         set_status(if success { "Wallpaper refreshed" } else { "Could not refresh the wallpaper" }.into());
         if success { update_wallpaper_page(); }
     }
@@ -2547,9 +2625,9 @@ fn draw_item(di: &DrawItem) {
     let Some(ctl) = ctl_from_id(di.ctl_id as u16) else {
         return;
     };
-    let Some((dpi, cfg, hovered, recording, mut st)) =
+    let Some((dpi, cfg, hovered, recording, mut st, display)) =
         with_win(|w| (w.dpi, w.cfg.clone(), w.hovered, w.recording,
-            w.wallpaper.state(ctl, &w.cfg, crate::edit_mode::is_active(), w.layout.page)))
+            w.wallpaper.state(ctl, &w.cfg, crate::edit_mode::is_active(), w.layout.page), w.wallpaper_display.clone()))
     else {
         return;
     };
@@ -2567,6 +2645,9 @@ fn draw_item(di: &DrawItem) {
     let visual = Rect::new(RING, RING, scale.px_to_dip(w) - RING * 2.0, scale.px_to_dip(h) - RING * 2.0);
     if let Ok(mut surf) = DibSurface::new_px(gfx, w.max(1), h.max(1), dpi) {
         let ok = surf.render(control_background(&theme, ctl), |p| {
+            if ctl == Ctl::WallpaperDisplay {
+                return paint_display_button(p, &theme, visual, &display, st, focused);
+            }
             if kind(ctl) == Kind::Shortcut {
                 return paint_shortcut_pill(
                     p,

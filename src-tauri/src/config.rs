@@ -426,9 +426,14 @@ pub struct MarginConfig {
     pub tools: ToolsConfig,
     pub weather: WeatherConfig,
     pub wallpaper: WallpaperConfig,
+    pub wallpaper_displays: BTreeMap<String, WallpaperConfig>,
 }
 
 impl MarginConfig {
+    pub fn wallpaper_for(&self, display: &str) -> &WallpaperConfig {
+        self.wallpaper_displays.get(display).unwrap_or(&self.wallpaper)
+    }
+
     pub fn summon_hotkey(&self) -> &str {
         self.overlay.summon_hotkey.as_deref().unwrap_or(&self.dock.hotkey)
     }
@@ -1405,15 +1410,26 @@ pub fn parse_and_validate_with_warnings(
         }
     }
 
-    if !(1..=120).contains(&cfg.wallpaper.fps_cap) {
-        return Err("wallpaper.fps_cap must be in 1..=120".into());
-    }
-    let path = &cfg.wallpaper.video_path;
-    if !path.is_empty() && (path.contains('\0') || !wallpaper_video_extension(std::path::Path::new(path))) {
-        return Err("wallpaper.video_path must name an MP4 or WebM file".into());
+    validate_wallpaper("wallpaper", &cfg.wallpaper)?;
+    for (display, wallpaper) in &cfg.wallpaper_displays {
+        if display.is_empty() || !display.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') {
+            return Err("wallpaper_displays keys must be Windows display names such as DISPLAY1".into());
+        }
+        validate_wallpaper(&format!("wallpaper_displays.{display}"), wallpaper)?;
     }
 
     Ok((cfg, removed))
+}
+
+fn validate_wallpaper(section: &str, wallpaper: &WallpaperConfig) -> Result<(), String> {
+    if !(1..=120).contains(&wallpaper.fps_cap) {
+        return Err(format!("{section}.fps_cap must be in 1..=120"));
+    }
+    let path = &wallpaper.video_path;
+    if !path.is_empty() && (path.contains('\0') || !wallpaper_video_extension(Path::new(path))) {
+        return Err(format!("{section}.video_path must name an MP4 or WebM file"));
+    }
+    Ok(())
 }
 
 fn validate_widget_slot(name: &str, slot: &WidgetSlotConfig) -> Result<(), String> {
@@ -1756,26 +1772,31 @@ pub fn update_config_key(
 }
 
 pub(crate) fn save_wallpaper(
+    display: &str,
     expected: &WallpaperConfig,
     next: &WallpaperConfig,
 ) -> Result<(), String> {
-    edit_config_file(|raw| patch_wallpaper(raw, expected, next), true)
+    edit_config_file(|raw| patch_wallpaper(raw, display, expected, next), true)
 }
 
-fn patch_wallpaper(raw: &str, expected: &WallpaperConfig, next: &WallpaperConfig) -> Result<String, String> {
-    if &parse_and_validate(raw)?.wallpaper != expected {
+fn patch_wallpaper(raw: &str, display: &str, expected: &WallpaperConfig, next: &WallpaperConfig) -> Result<String, String> {
+    let cfg = parse_and_validate(raw)?;
+    if cfg.wallpaper_for(display) != expected {
         return Err("Wallpaper settings changed on disk. Reopen Settings and try again.".into());
     }
-    let values: [(bool, &str, toml_edit::Value); 6] = [
+    let new_display = !cfg.wallpaper_displays.contains_key(display);
+    let section = format!("wallpaper_displays.{display}");
+    let values: [(bool, &str, toml_edit::Value); 7] = [
         (expected.mode != next.mode, "mode", next.mode.as_str().into()),
         (expected.source != next.source, "source", next.source.as_str().into()),
         (expected.section != next.section, "section", next.section.as_str().into()),
         (expected.daily != next.daily, "daily", next.daily.into()),
         (expected.shader_preset != next.shader_preset, "shader_preset", next.shader_preset.as_str().into()),
         (expected.video_path != next.video_path, "video_path", next.video_path.as_str().into()),
+        (expected.fps_cap != next.fps_cap, "fps_cap", i64::from(next.fps_cap).into()),
     ];
-    let updated = values.into_iter().filter(|(changed, _, _)| *changed)
-        .try_fold(raw.to_owned(), |text, (_, key, value)| patch_toml_value(&text, "wallpaper", key, value))?;
+    let updated = values.into_iter().filter(|(changed, _, _)| new_display || *changed)
+        .try_fold(raw.to_owned(), |text, (_, key, value)| patch_toml_value(&text, &section, key, value))?;
     parse_and_validate(&updated)?;
     Ok(updated)
 }
@@ -1786,12 +1807,14 @@ fn wallpaper_patch_keeps_other_settings_and_rejects_a_stale_draft() {
     let raw = "[wallpaper]\nmode = 'static' # user choice\nfps_cap = 24\n\n[dock]\nenabled = false\n";
     let current = parse_and_validate(raw).unwrap().wallpaper;
     let next = WallpaperConfig { mode: WallpaperMode::Video, video_path: "D:\\Videos\\scene.mp4".into(), ..current.clone() };
-    let patched = patch_wallpaper(raw, &current, &next).unwrap();
-    assert_eq!(parse_and_validate(&patched).unwrap().wallpaper, next);
+    let patched = patch_wallpaper(raw, "DISPLAY2", &current, &next).unwrap();
+    let parsed = parse_and_validate(&patched).unwrap();
+    assert_eq!(parsed.wallpaper_for("DISPLAY2"), &next);
+    assert_eq!(parsed.wallpaper_for("DISPLAY1"), &current);
     assert!(patched.contains("# user choice"));
     assert!(patched.contains("[dock]\nenabled = false"));
-    assert!(!patched.contains("daily ="));
-    assert!(patch_wallpaper(&patched, &current, &next).is_err());
+    assert!(patch_wallpaper(&patched, "DISPLAY2", &current, &next).is_err());
+    assert!(patch_wallpaper(&patched, "DISPLAY1", &current, &next).is_ok());
 }
 
 fn edit_config_file(

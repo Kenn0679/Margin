@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -34,7 +35,7 @@ pub(crate) enum VideoStatus {
     Ready,
 }
 
-pub(crate) fn settings_preview(config: &WallpaperConfig) -> (VideoStatus, Option<ImageData>) {
+pub(crate) fn settings_preview(display: &str, config: &WallpaperConfig) -> (VideoStatus, Option<ImageData>) {
     match config.mode {
         WallpaperMode::Video if config.video_path.is_empty() => (VideoStatus::Unselected, None),
         WallpaperMode::Video => {
@@ -45,7 +46,7 @@ pub(crate) fn settings_preview(config: &WallpaperConfig) -> (VideoStatus, Option
             (status, image)
         }
         WallpaperMode::Static => {
-            let image = feeds::current(config).and_then(|path| in_com(|| {
+            let image = feeds::current(display, config).and_then(|path| in_com(|| {
                 let bounds = RECT { left: 0, top: 0, right: 640, bottom: 360 };
                 cache::raster(&path, bounds, &[bounds])
             }).ok());
@@ -93,7 +94,7 @@ pub(crate) fn shader_still(preset: WallpaperPreset) -> ImageData {
 fn settings_wallpaper_media_foundation_decodes_local_fixture() {
     let Some(path) = std::env::var_os("MARGIN_WALLPAPER_SMOKE_VIDEO") else { return; };
     let config = WallpaperConfig { mode: WallpaperMode::Video, video_path: path.to_string_lossy().into_owned(), ..WallpaperConfig::default() };
-    let (status, frame) = settings_preview(&config);
+    let (status, frame) = settings_preview("DISPLAY1", &config);
     assert_eq!(status, VideoStatus::Ready, "{}", config.video_path);
     let frame = frame.unwrap();
     assert!(frame.width > 0 && frame.width <= 640 && frame.height > 0 && frame.height <= 360);
@@ -109,7 +110,7 @@ struct Request {
     config: WallpaperConfig,
     theme: ColorMode,
     bounds: RECT,
-    monitors: Vec<RECT>,
+    shader_phase_ms: u64,
     image: Option<std::path::PathBuf>,
 }
 
@@ -140,8 +141,7 @@ impl RunState {
 
 #[derive(Default)]
 struct Controller {
-    request: Option<Request>,
-    worker: Option<Worker>,
+    displays: BTreeMap<String, (Request, Worker)>,
     registered: bool,
     locked: bool,
 }
@@ -184,59 +184,46 @@ pub fn init(hwnd: HWND, cfg: &MarginConfig) {
 }
 
 pub fn apply_config(cfg: &MarginConfig) {
-    feeds::configure(&cfg.wallpaper);
-    let image = feeds::current(&cfg.wallpaper);
-    if cfg.wallpaper.mode == WallpaperMode::Static && image.is_none() {
-        shutdown();
-        return;
-    }
     let monitors = crate::monitor::enumerate_monitors();
-    let Some(bounds) = monitors.iter().map(|m| m.bounds).reduce(|a, b| RECT {
-        left: a.left.min(b.left),
-        top: a.top.min(b.top),
-        right: a.right.max(b.right),
-        bottom: a.bottom.max(b.bottom),
-    }) else {
-        return;
-    };
-    let request = Request {
-        config: cfg.wallpaper.clone(),
-        theme: cfg.appearance.mode,
-        bounds,
-        monitors: monitors.iter().map(|m| m.bounds).collect(),
-        image,
-    };
+    let requests = display_requests(cfg, &monitors);
+    feeds::configure(monitors.iter().map(|monitor| (monitor.name.as_str(), cfg.wallpaper_for(&monitor.name))));
     CONTROLLER.with(|controller| {
         let mut controller = controller.borrow_mut();
-        if !controller.registered {
+        if !controller.registered && !requests.is_empty() {
             let hwnd = SESSION_WINDOW.with(Cell::get);
             match unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) } {
                 Ok(()) => controller.registered = true,
                 Err(error) => logger::warn(format!("wallpaper session notifications: {error}")),
             }
         }
-        if controller.request.as_ref() == Some(&request) {
-            return;
-        }
-        controller.stop();
-        controller.request = Some(request);
-        controller.start();
+        controller.reconcile(requests);
     });
+}
+
+fn display_requests(cfg: &MarginConfig, monitors: &[crate::monitor::MonitorInfo]) -> BTreeMap<String, Request> {
+    monitors.iter().filter_map(|monitor| {
+        let config = cfg.wallpaper_for(&monitor.name);
+        let image = feeds::current(&monitor.name, config);
+        match config.mode {
+            WallpaperMode::Static if image.is_none() => return None,
+            WallpaperMode::Video if config.video_path.is_empty() => return None,
+            _ => {}
+        }
+        let phase = monitor.name.bytes().fold(0_u64, |value, byte| (value * 31 + u64::from(byte)) % 8000);
+        let shader_phase_ms = if config.mode == WallpaperMode::InkShader && !monitor.is_primary { phase } else { 0 };
+        Some((monitor.name.clone(), Request {
+            config: config.clone(), theme: cfg.appearance.mode, bounds: monitor.bounds, shader_phase_ms, image,
+        }))
+    }).collect()
 }
 
 pub fn shell_changed() {
-    CONTROLLER.with(|controller| {
-        let mut controller = controller.borrow_mut();
-        controller.stop();
-        controller.start();
-    });
+    CONTROLLER.with(|controller| controller.borrow_mut().stop_all());
+    display_changed();
 }
 
 pub fn display_changed() {
-    let enabled = CONTROLLER.with(|controller| controller.borrow().request.is_some());
-    if enabled {
-        apply_config(&crate::config::current_payload().config);
-    }
+    apply_config(&crate::config::current_payload().config);
 }
 
 pub fn visibility_changed() {
@@ -256,8 +243,7 @@ pub fn session_changed(event: usize) {
 pub fn shutdown() {
     CONTROLLER.with(|controller| {
         let mut controller = controller.borrow_mut();
-        controller.stop();
-        controller.request = None;
+        controller.stop_all();
         if controller.registered {
             let _ = unsafe { WTSUnRegisterSessionNotification(SESSION_WINDOW.with(Cell::get)) };
             controller.registered = false;
@@ -266,54 +252,68 @@ pub fn shutdown() {
 }
 
 impl Controller {
-    fn system_paused(&self) -> bool {
-        self.locked || crate::appbar::any_monitor_fullscreen() || crate::launcher::game_running()
-    }
-
     fn sync_pause(&self) {
-        if let Some(worker) = &self.worker {
-            worker.signal.set_paused(self.system_paused());
+        for (display, (_, worker)) in &self.displays {
+            worker.signal.set_paused(self.locked || crate::appbar::is_monitor_fullscreen(display));
         }
     }
 
-    fn start(&mut self) {
-        let Some(request) = self.request.clone() else {
-            return;
-        };
-        if request.config.mode == WallpaperMode::Video && request.config.video_path.is_empty() {
-            return;
+    fn reconcile(&mut self, requests: BTreeMap<String, Request>) {
+        let stale: Vec<_> = self.displays.iter().filter(|(display, (active, worker))| {
+            requests.get(*display) != Some(active) || worker.thread.is_finished()
+        }).map(|(display, _)| display.clone()).collect();
+        for display in stale {
+            if let Some((_, worker)) = self.displays.remove(&display) { worker.stop(); }
         }
-        let start = || -> Result<Worker> {
-            let event = unsafe { CreateEventW(None, false, false, None)? };
-            let signal = Arc::new(Signal {
-                wake: unsafe { OwnedHandle::from_raw_handle(event.0) },
-                stop: AtomicBool::new(false),
-                pause: AtomicBool::new(self.system_paused()),
-            });
-            let run_signal = signal.clone();
-            let thread = thread::Builder::new()
-                .name("margin-wallpaper".into())
-                .spawn(move || {
-                    if let Err(error) = run(&request, &run_signal) {
-                        logger::warn(format!("wallpaper renderer: {error}"));
-                    }
-                })
-                .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
-            Ok(Worker { signal, thread })
-        };
-        match start() {
-            Ok(worker) => self.worker = Some(worker),
-            Err(error) => logger::warn(format!("wallpaper startup: {error}")),
+        for (display, request) in requests {
+            if self.displays.contains_key(&display) { continue; }
+            let paused = self.locked || crate::appbar::is_monitor_fullscreen(&display);
+            match Worker::start(display.clone(), request.clone(), paused) {
+                Ok(worker) => { self.displays.insert(display, (request, worker)); }
+                Err(error) => logger::warn(format!("wallpaper startup on {display}: {error}")),
+            }
         }
+        self.sync_pause();
     }
 
-    fn stop(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            worker.signal.stop.store(true, Ordering::Release);
-            worker.signal.wake();
-            let _ = worker.thread.join();
-        }
+    fn stop_all(&mut self) {
+        for (_, (_, worker)) in std::mem::take(&mut self.displays) { worker.stop(); }
     }
+}
+
+impl Worker {
+    fn start(display: String, request: Request, paused: bool) -> Result<Self> {
+        let event = unsafe { CreateEventW(None, false, false, None)? };
+        let signal = Arc::new(Signal {
+            wake: unsafe { OwnedHandle::from_raw_handle(event.0) },
+            stop: AtomicBool::new(false),
+            pause: AtomicBool::new(paused),
+        });
+        let run_signal = signal.clone();
+        let thread = thread::Builder::new().name(format!("margin-wallpaper-{display}"))
+            .spawn(move || {
+                if let Err(error) = run(&display, &request, &run_signal) {
+                    logger::warn(format!("wallpaper renderer on {display}: {error}"));
+                }
+            }).map_err(|error| Error::new(E_FAIL, error.to_string()))?;
+        Ok(Self { signal, thread })
+    }
+
+    fn stop(self) {
+        self.signal.stop.store(true, Ordering::Release);
+        self.signal.wake();
+        let _ = self.thread.join();
+    }
+}
+
+fn show_host(hwnd: HWND, display: &str, bounds: RECT) -> Result<()> {
+    unsafe {
+        SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW)?;
+    }
+    logger::info(format!("wallpaper visible on {display}: {},{} {}x{}", bounds.left, bounds.top,
+        bounds.right - bounds.left, bounds.bottom - bounds.top));
+    Ok(())
 }
 
 struct Apartment;
@@ -323,7 +323,7 @@ impl Drop for Apartment {
     }
 }
 
-fn run(request: &Request, signal: &Signal) -> Result<()> {
+fn run(display: &str, request: &Request, signal: &Signal) -> Result<()> {
     let wake = windows::Win32::Foundation::HANDLE(signal.wake.as_raw_handle());
     let wait = |milliseconds| unsafe {
         MsgWaitForMultipleObjectsEx(
@@ -348,7 +348,7 @@ fn run(request: &Request, signal: &Signal) -> Result<()> {
     let mut visibility = RunState::default();
     let interval = Duration::from_secs_f64(1.0 / f64::from(request.config.fps_cap));
     let mut next_frame = Instant::now();
-    let mut elapsed = Duration::ZERO;
+    let mut elapsed = Duration::from_millis(request.shader_phase_ms);
     let mut prior_frame = None;
     let mut shown = false;
     while !signal.stop.load(Ordering::Acquire) && unsafe { IsWindow(host.0).as_bool() } {
@@ -382,7 +382,7 @@ fn run(request: &Request, signal: &Signal) -> Result<()> {
                 if let Some(occluded) = surface.draw(elapsed)? {
                     visibility.occluded = occluded;
                     if !shown && !occluded {
-                        let _ = unsafe { ShowWindow(host.0, SW_SHOWNOACTIVATE) };
+                        show_host(host.0, display, request.bounds)?;
                         shown = true;
                     }
                 }
@@ -614,5 +614,31 @@ mod tests {
         assert!(
             crate::config::parse_and_validate("[wallpaper]\nvideo_path='Desktop.html'").is_err()
         );
+    }
+
+    #[test]
+    fn stacked_displays_keep_separate_bounds_and_wallpapers() {
+        use crate::monitor::MonitorInfo;
+        let primary = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let secondary = RECT { left: -240, top: -1200, right: 1360, bottom: 0 };
+        let displays = [
+            MonitorInfo { name: "DISPLAY1".into(), bounds: primary, work: primary, dpi: 96, is_primary: true },
+            MonitorInfo { name: "DISPLAY2".into(), bounds: secondary, work: secondary, dpi: 120, is_primary: false },
+        ];
+        let mut cfg = MarginConfig::default();
+        cfg.wallpaper.mode = WallpaperMode::InkShader;
+        let initial = display_requests(&cfg, &displays);
+        assert_eq!(initial["DISPLAY1"].bounds, primary);
+        assert_eq!(initial["DISPLAY2"].bounds, secondary);
+        assert_ne!(initial["DISPLAY1"].shader_phase_ms, initial["DISPLAY2"].shader_phase_ms);
+        cfg.wallpaper_displays.insert("DISPLAY2".into(), WallpaperConfig {
+            mode: WallpaperMode::Video, video_path: "second.mp4".into(), ..WallpaperConfig::default()
+        });
+        let updated = display_requests(&cfg, &displays);
+        assert!(updated["DISPLAY1"] == initial["DISPLAY1"]);
+        assert_eq!(updated["DISPLAY2"].config.video_path, "second.mp4");
+        assert_eq!(updated["DISPLAY2"].shader_phase_ms, 0);
+        cfg.wallpaper_displays.insert("DISPLAY2".into(), WallpaperConfig::default());
+        assert_eq!(display_requests(&cfg, &displays).len(), 1);
     }
 }

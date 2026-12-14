@@ -16,17 +16,18 @@ pub(super) struct Record {
 }
 
 pub(super) fn dir() -> PathBuf { crate::config::config_dir().join("wallpapers") }
-fn name(source: WallpaperSource, section: WallpaperSection) -> String {
-    format!("{}-{}", source.as_str(), section.as_str())
+fn name(display: &str, source: WallpaperSource, section: WallpaperSection) -> String {
+    let key = format!("{}-{}", source.as_str(), section.as_str());
+    if display.is_empty() { key } else { format!("{display}-{key}") }
 }
-fn state_path(source: WallpaperSource, section: WallpaperSection) -> PathBuf {
-    dir().join(format!("{}.json", name(source, section)))
+fn state_path(display: &str, source: WallpaperSource, section: WallpaperSection) -> PathBuf {
+    dir().join(format!("{}.json", name(display, source, section)))
 }
-pub(super) fn load(source: WallpaperSource, section: WallpaperSection) -> Record {
-    crate::kept::load(&state_path(source, section)).unwrap_or_default()
+pub(super) fn load(display: &str, source: WallpaperSource, section: WallpaperSection) -> Record {
+    crate::kept::load(&state_path(display, source, section)).unwrap_or_default()
 }
-pub(super) fn save(source: WallpaperSource, section: WallpaperSection, record: &Record) -> std::result::Result<(), String> {
-    crate::kept::save(&state_path(source, section), record)
+pub(super) fn save(display: &str, source: WallpaperSource, section: WallpaperSection, record: &Record) -> std::result::Result<(), String> {
+    crate::kept::save(&state_path(display, source, section), record)
 }
 
 pub(super) fn current(record: &Record) -> Option<PathBuf> {
@@ -36,20 +37,20 @@ pub(super) fn current(record: &Record) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-pub(super) fn store(source: WallpaperSource, section: WallpaperSection, bytes: &[u8], caption: String)
+pub(super) fn store(display: &str, source: WallpaperSource, section: WallpaperSection, bytes: &[u8], caption: String)
     -> std::result::Result<PathBuf, String>
 {
     let factory: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
         .map_err(|_| "Image decoding is unavailable".to_owned())?;
     decode_wic_image(&factory, bytes).map_err(|_| "Provider returned an invalid image".to_owned())?;
-    let record = load(source, section);
+    let record = load(display, source, section);
     let previous = current(&record);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis());
-    let file = format!("{}-{now}.img", name(source, section));
+    let file = format!("{}-{now}.img", name(display, source, section));
     let path = dir().join(&file);
     crate::kept::write_bytes_atomic(&path, bytes)?;
     let next = Record { image: Some(file), attribution: caption, ..record };
-    if let Err(error) = save(source, section, &next) {
+    if let Err(error) = save(display, source, section, &next) {
         let _ = std::fs::remove_file(&path);
         return Err(error);
     }

@@ -28,6 +28,8 @@ Unchanged from earlier builds: `config.toml` and `notes.json` in `%USERPROFILE%\
 
 Open **Settings → Wallpaper**. Choose **Ink Shader** for an animated Topographic, Ink Embers or Audio Waves background. To use an MP4 or WebM, choose **Local Video** and then **Choose local video…**. When the preview reports Ready, select **Apply**. Windows Media Foundation handles decoding. MP4 with H.264 is the most compatible choice. Margin reads the video from its original location.
 
+Use **Apply to display** to choose the screen you want to change. Each screen keeps its own wallpaper and video loop.
+
 Live wallpaper is optional. Choose **Static → Windows**, then **Apply**, to return to the Windows desktop picture and stop the wallpaper renderer. Margin renders live backgrounds under desktop icons with Direct3D 11 and pauses them when the session is locked or the desktop is covered.
 
 ## Live test

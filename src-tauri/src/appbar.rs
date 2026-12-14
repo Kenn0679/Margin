@@ -919,11 +919,6 @@ pub(crate) fn raise_overlay(hwnd: HWND) {
     }
 }
 
-pub fn any_monitor_fullscreen() -> bool {
-    monitor_fullscreen_lock().lock().unwrap_or_else(|p| p.into_inner())
-        .values().any(|monitor| monitor.fullscreen)
-}
-
 /// SetWindowPos flags for a bar given its fullscreen hidden state.
 /// Restore the normal topmost band, below the app that a summon explicitly raised over.
 pub(crate) fn restore_overlay_order(hwnd: HWND, foreground: HWND) {

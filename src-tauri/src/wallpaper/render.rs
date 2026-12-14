@@ -102,7 +102,7 @@ impl Renderer {
             )?)),
             WallpaperMode::Static => {
                 let path = request.image.as_deref().ok_or_else(|| Error::from(E_FAIL))?;
-                let image = super::cache::raster(path, request.bounds, &request.monitors)?;
+                let image = super::cache::raster(path, request.bounds, &[request.bounds])?;
                 let init = D3D11_SUBRESOURCE_DATA {
                     pSysMem: image.pbgra.as_ptr().cast(),
                     SysMemPitch: image.width * 4,
@@ -355,7 +355,7 @@ mod tests {
                 right: 320,
                 bottom: 180,
             },
-            monitors: Vec::new(),
+            shader_phase_ms: 0,
             image: None,
         };
         {

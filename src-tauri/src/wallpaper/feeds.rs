@@ -1,4 +1,5 @@
-use std::cell::Cell;
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use serde_json::Value;
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
@@ -7,7 +8,7 @@ use super::cache;
 
 pub(crate) const TIMER: usize = 0x4e20;
 thread_local! {
-    static PENDING: Cell<Option<(WallpaperSource, WallpaperSection)>> = const { Cell::new(None) };
+    static PENDING: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
 }
 
 fn selected(config: &WallpaperConfig) -> Option<(WallpaperSource, WallpaperSection)> {
@@ -15,38 +16,43 @@ fn selected(config: &WallpaperConfig) -> Option<(WallpaperSource, WallpaperSecti
     Some((config.source, if config.source == WallpaperSource::Wallhaven { config.section } else { WallpaperSection::Daily }))
 }
 
-pub fn current(config: &WallpaperConfig) -> Option<PathBuf> {
+pub fn current(display: &str, config: &WallpaperConfig) -> Option<PathBuf> {
     let (source, section) = selected(config)?;
-    cache::current(&cache::load(source, section))
+    cache::current(&cache::load(display, source, section))
+        .or_else(|| cache::current(&cache::load("", source, section)))
 }
 
 /// Fill the cache before committing a newly selected online source or section.
-pub(crate) fn prepare(config: &WallpaperConfig) -> Result<(), String> {
+pub(crate) fn prepare(display: &str, config: &WallpaperConfig) -> Result<(), String> {
     let Some((source, section)) = selected(config) else { return Ok(()); };
-    if current(config).is_some() { return Ok(()); }
+    if current(display, config).is_some() { return Ok(()); }
     let (bytes, caption) = download(source, section)?;
     super::in_com(|| {
-        cache::store(source, section, &bytes, caption)
+        cache::store(display, source, section, &bytes, caption)
             .map_err(|error| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, error))
     }).map_err(|error| error.to_string())?;
     Ok(())
 }
 
-pub(crate) fn configure(config: &WallpaperConfig) {
+pub(crate) fn configure<'a>(configs: impl Iterator<Item = (&'a str, &'a WallpaperConfig)>) {
     let hwnd = crate::app::dispatcher_window();
     let _ = unsafe { KillTimer(hwnd, TIMER) };
-    if selected(config).is_some() {
-        if config.daily {
-            let now = crate::date_input::local_seconds();
-            let wait = (86_400 - now % 86_400) * 1000;
-            unsafe { SetTimer(hwnd, TIMER, wait as u32, None); }
+    let mut daily = false;
+    for (display, config) in configs.filter(|(_, config)| selected(config).is_some()) {
+        daily |= config.daily;
+        if config.daily || current(display, config).is_none() {
+            request(display, config, false);
         }
-        if config.daily || current(config).is_none() { request(false); }
+    }
+    if daily {
+        let now = crate::date_input::local_seconds();
+        let wait = (86_400 - now % 86_400) * 1000;
+        unsafe { SetTimer(hwnd, TIMER, wait as u32, None); }
     }
 }
 
 pub(crate) fn due() {
-    configure(&crate::config::current_payload().config.wallpaper);
+    super::display_changed();
 }
 
 fn online() -> bool {
@@ -59,44 +65,40 @@ fn online() -> bool {
     }
 }
 
-pub(crate) fn request(manual: bool) {
-    let config = crate::config::current_payload().config.wallpaper;
-    let Some((source, section)) = selected(&config) else { return };
-    if PENDING.get().is_some() || !online() {
-        if manual { crate::settings::wallpaper_refreshed(false); }
+pub(crate) fn request(display: &str, config: &WallpaperConfig, manual: bool) {
+    let Some((source, section)) = selected(config) else { return };
+    if PENDING.with(|pending| pending.borrow().contains(display)) || !online() {
+        if manual { crate::settings::wallpaper_refreshed(display, false); }
         return;
     }
     let day = crate::date_input::today();
-    let mut record = cache::load(source, section);
+    let mut record = cache::load(display, source, section);
     if !manual && record.attempt_day == Some(day) { return; }
     record.attempt_day = Some(day);
-    if cache::save(source, section, &record).is_err() {
-        if manual { crate::settings::wallpaper_refreshed(false); }
+    if cache::save(display, source, section, &record).is_err() {
+        if manual { crate::settings::wallpaper_refreshed(display, false); }
         return;
     }
-    PENDING.set(Some((source, section)));
+    let target = display.to_owned();
+    PENDING.with(|pending| pending.borrow_mut().insert(target.clone()));
     let spawned = std::thread::Builder::new().name("margin-wallpaper-feed".into()).spawn(move || {
         use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
         let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-        let result = download(source, section).and_then(|(bytes, attribution)| cache::store(source, section, &bytes, attribution));
+        let result = download(source, section).and_then(|(bytes, attribution)| cache::store(&target, source, section, &bytes, attribution));
         if com { unsafe { CoUninitialize(); } }
         let _ = crate::app::AppHandle.run_on_main_thread(move || {
-            PENDING.set(None);
+            PENDING.with(|pending| pending.borrow_mut().remove(&target));
             let live = crate::config::current_payload().config;
-            if selected(&live.wallpaper) == Some((source, section)) {
-                if result.is_ok() { super::apply_config(&live); }
-                if manual {
-                    crate::settings::wallpaper_refreshed(result.is_ok());
-                    crate::island::announce(if result.is_ok() { "Wallpaper updated" } else { "Wallpaper unavailable" }.into());
-                }
-            } else {
-                configure(&live.wallpaper);
+            if manual && selected(live.wallpaper_for(&target)) == Some((source, section)) {
+                crate::settings::wallpaper_refreshed(&target, result.is_ok());
+                crate::island::announce(if result.is_ok() { "Wallpaper updated" } else { "Wallpaper unavailable" }.into());
             }
+            super::apply_config(&live);
         });
     });
     if spawned.is_err() {
-        PENDING.set(None);
-        if manual { crate::settings::wallpaper_refreshed(false); }
+        PENDING.with(|pending| pending.borrow_mut().remove(display));
+        if manual { crate::settings::wallpaper_refreshed(display, false); }
     }
 }
 
