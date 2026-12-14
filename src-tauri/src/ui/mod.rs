@@ -77,14 +77,6 @@ impl Rect {
         x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
     }
 
-    pub fn to_d2d(self) -> D2D_RECT_F {
-        D2D_RECT_F {
-            left: self.x,
-            top: self.y,
-            right: self.x + self.width,
-            bottom: self.y + self.height,
-        }
-    }
 }
 
 /// Logical DIP point.
@@ -127,6 +119,7 @@ pub struct DpiScale {
 }
 
 impl DpiScale {
+    #[cfg(test)]
     pub const STANDARD: Self = Self { dpi: 96 };
 
     pub const fn from_dpi(dpi: u32) -> Self {

@@ -49,6 +49,8 @@ pub enum Icon {
     Check,
     Close,
     // Batteries widget
+    // Only the gallery paints it today.
+    #[cfg_attr(not(test), allow(dead_code))]
     Bolt,
     DevicePc,
     DeviceHeadphones,
@@ -86,12 +88,9 @@ impl<'a> Painter<'a> {
         Self { rt, gfx, scale }
     }
 
+    #[cfg(test)]
     pub fn scale(&self) -> DpiScale {
         self.scale
-    }
-
-    pub fn graphics(&self) -> &'a Graphics {
-        self.gfx
     }
 
     fn brush(&self, color: D2D1_COLOR_F) -> Result<ID2D1SolidColorBrush> {
@@ -348,54 +347,6 @@ impl<'a> Painter<'a> {
                 &brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
             );
-        }
-        Ok(())
-    }
-
-    /// Draws text rotated around the centre of `rect` (e.g. `-90.0` for left bar edge,
-    /// `+90.0` for right bar edge per `.claude/DESIGN_FROZEN.md`).
-    pub fn draw_text_rotated(
-        &self,
-        text: &str,
-        rect: Rect,
-        style: TypeStyle,
-        color: D2D1_COLOR_F,
-        opts: TextOptions,
-        angle_deg: f32,
-    ) -> Result<()> {
-        let layout = self
-            .gfx
-            .fonts
-            .create_layout(text, style, opts, rect.height, rect.width)?;
-        let brush = self.brush(color)?;
-        let cx = rect.x + rect.width * 0.5;
-        let cy = rect.y + rect.height * 0.5;
-        let rad = angle_deg.to_radians();
-        let (sin, cos) = rad.sin_cos();
-
-        let mut prev = Matrix3x2::identity();
-        unsafe {
-            self.rt.GetTransform(&mut prev);
-            let rot = Matrix3x2 {
-                M11: cos,
-                M12: sin,
-                M21: -sin,
-                M22: cos,
-                M31: cx - cx * cos + cy * sin,
-                M32: cy - cx * sin - cy * cos,
-            };
-            self.rt.SetTransform(&mul_matrix(rot, prev));
-            let origin = D2D_POINT_2F {
-                x: cx - rect.height * 0.5,
-                y: cy - rect.width * 0.5,
-            };
-            self.rt.DrawTextLayout(
-                origin,
-                &layout,
-                &brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-            );
-            self.rt.SetTransform(&prev);
         }
         Ok(())
     }

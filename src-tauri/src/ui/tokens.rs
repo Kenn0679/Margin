@@ -307,10 +307,7 @@ impl BarMetrics {
 
 /// Fixed corner radii in logical DIPs (`.claude/DESIGN_FROZEN.md` & `src/styles.css`).
 pub mod radii {
-    pub const MODULE_MAX: f32 = 10.0;
     pub const TOOLTIP: f32 = 8.0;
-    pub const ISLAND_PILL: f32 = 9.0;
-    pub const ISLAND_OPEN: f32 = 22.0;
     pub const WIDGET_CARD: f32 = 18.0;
     pub const LAUNCHER: f32 = 14.0;
     pub const COVER_LG: f32 = 10.0;
@@ -320,14 +317,11 @@ pub mod radii {
     pub const LAUNCHER_ROW: f32 = 8.0;
     pub const NOTES_ROW: f32 = 6.0;
     pub const CHECKBOX: f32 = 4.0;
-    pub const PROGRESS: f32 = 3.0;
 }
 
 /// Fixed layout spacing & sizing constants in logical DIPs.
 pub mod spacing {
     pub const BORDER_WIDTH: f32 = 1.0;
-    pub const FOCUS_RING_WIDTH: f32 = 2.0;
-    pub const FOCUS_RING_OFFSET: f32 = 2.0;
 
     pub const APP_PILL_MAIN: f32 = 46.0;
     pub const APP_ICON_SIZE: f32 = 16.0;
@@ -340,24 +334,20 @@ pub mod spacing {
 
     pub const ISLAND_OPEN_W: f32 = 360.0;
     pub const ISLAND_OPEN_H: f32 = 160.0;
-    pub const ISLAND_PILL_W: f32 = 64.0;
-    pub const ISLAND_PILL_H: f32 = 18.0;
     pub const ISLAND_EQ_BAR_W: f32 = 3.0;
     pub const ISLAND_EQ_BAR_GAP: f32 = 3.0;
     pub const ISLAND_DOT_SIZE: f32 = 7.0;
     pub const ISLAND_COVER_LG: f32 = 46.0;
 
     pub const WIDGET_W: f32 = 320.0;
-    pub const WIDGET_GAP: f32 = 16.0;
-    pub const WIDGET_TOP_OFFSET: f32 = 120.0;
     pub const WIDGET_PAD_X: f32 = 20.0;
     pub const WIDGET_PAD_Y: f32 = 18.0;
     pub const WIDGET_CLOCK_DOT: f32 = 8.0;
-    pub const WIDGET_COVER_SIZE: f32 = 64.0;
     pub const PROGRESS_HEIGHT: f32 = 3.0;
+    #[cfg(test)]
     pub const BATTERY_RING_SIZE: f32 = 46.0;
+    #[cfg(test)]
     pub const BATTERY_RING_STROKE: f32 = 3.0;
-    pub const WEATHER_ICON_SIZE: f32 = 40.0;
     pub const NOTES_ROW_H: f32 = 28.0;
     pub const NOTES_CHECKBOX_SIZE: f32 = 16.0;
 

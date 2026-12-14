@@ -340,10 +340,15 @@ pub fn verify_tracked_alive_or_sync(fg: HWND) {
 /// Called on the main UI thread from `EVENT_SYSTEM_FOREGROUND`.
 /// Never blocks on cross-process messages or disk/shell icon I/O.
 pub fn on_foreground(hwnd: HWND) {
-    if !is_own_window(hwnd) {
-        let hwnd = hwnd.0 as isize;
-        let _ = AppHandle.run_on_main_thread(move || crate::screen_time::foreground(HWND(hwnd as *mut c_void)));
-    }
+    let own = is_own_window(hwnd);
+    let raw = hwnd.0 as isize;
+    let _ = AppHandle.run_on_main_thread(move || {
+        let hwnd = HWND(raw as *mut c_void);
+        if !own {
+            crate::screen_time::foreground(hwnd);
+        }
+        crate::explorer_preview::foreground(hwnd);
+    });
 
     if hwnd.0.is_null() {
         clear_active_app();

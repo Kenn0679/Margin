@@ -26,7 +26,7 @@ fn preview_class(focus: &str, shell_view: bool, edit: bool) -> bool {
 fn focus() -> Option<(HWND, HWND)> {
     let explorer = unsafe { GetForegroundWindow() };
     let top_class = crate::active_window::window_class_name(explorer);
-    if !matches!(top_class.as_str(), "CabinetWClass" | "ExploreWClass") { return None; }
+    if !is_explorer(&top_class) { return None; }
     let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..GUITHREADINFO::default() };
     unsafe { GetGUIThreadInfo(0, &mut info) }.ok()?;
     let field = info.hwndFocus;
@@ -74,8 +74,24 @@ pub fn configure() {
     let hook = unsafe { GetModuleHandleW(None).and_then(|module| SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), module, 0)) };
     if let Ok(hook) = hook {
         HOOK.set(hook);
-        unsafe { SetTimer(crate::app::dispatcher_window(), TIMER, 250, None); }
+        foreground(unsafe { GetForegroundWindow() });
     }
+}
+
+fn is_explorer(class: &str) -> bool {
+    matches!(class, "CabinetWClass" | "ExploreWClass")
+}
+
+/// Explorer's selection is only worth polling while Explorer is in front.
+pub fn foreground(hwnd: HWND) {
+    if HOOK.get().is_invalid() { return; }
+    let dispatcher = crate::app::dispatcher_window();
+    if is_explorer(&crate::active_window::window_class_name(hwnd)) {
+        unsafe { SetTimer(dispatcher, TIMER, 250, None); }
+    } else {
+        let _ = unsafe { KillTimer(dispatcher, TIMER) };
+    }
+    refresh();
 }
 
 pub fn stop() {

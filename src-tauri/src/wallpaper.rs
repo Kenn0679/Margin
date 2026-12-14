@@ -12,6 +12,8 @@ use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, MapWindowPoints, Stret
     BITMAPINFO, BI_RGB, DIB_RGB_COLORS, HDC, PAINTSTRUCT, SRCCOPY};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING};
+use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
 use windows::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
 };
@@ -169,6 +171,8 @@ struct Controller {
     displays: BTreeMap<String, (Request, Worker)>,
     registered: bool,
     locked: bool,
+    display_off: bool,
+    power: bool,
     maximized: Vec<String>,
     failures: BTreeMap<String, u8>,
 }
@@ -226,6 +230,7 @@ pub fn apply_config(cfg: &MarginConfig) {
         }
         controller.reconcile(requests);
     });
+    watch_display_power();
 }
 
 fn display_requests(cfg: &MarginConfig, monitors: &[crate::monitor::MonitorInfo]) -> BTreeMap<String, Request> {
@@ -272,6 +277,40 @@ pub fn session_changed(event: usize) {
     }
 }
 
+/// Registered once a wallpaper runs, for the life of the process. Windows reports the current
+/// state at once, so no `CONTROLLER` borrow may be held here.
+fn watch_display_power() {
+    let wanted = CONTROLLER.with(|c| {
+        let c = c.borrow();
+        !c.power && !c.displays.is_empty()
+    });
+    if !wanted {
+        return;
+    }
+    let window = windows::Win32::Foundation::HANDLE(SESSION_WINDOW.with(Cell::get).0);
+    match unsafe { RegisterPowerSettingNotification(window, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE) } {
+        Ok(_) => CONTROLLER.with(|c| c.borrow_mut().power = true),
+        Err(error) => logger::warn(format!("wallpaper display notifications: {error}")),
+    }
+}
+
+/// `PBT_POWERSETTINGCHANGE` from the registration above; 0 is display off.
+///
+/// # Safety
+/// `lparam` must be the message's `POWERBROADCAST_SETTING` pointer.
+pub unsafe fn power_setting(lparam: LPARAM) {
+    let Some(setting) = (unsafe { (lparam.0 as *const POWERBROADCAST_SETTING).as_ref() }) else { return };
+    if setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE && setting.DataLength >= 1 {
+        let off = setting.Data[0] == 0;
+        CONTROLLER.with(|controller| {
+            if let Ok(mut controller) = controller.try_borrow_mut() {
+                controller.display_off = off;
+                controller.sync_pause();
+            }
+        });
+    }
+}
+
 pub fn shutdown() {
     CONTROLLER.with(|controller| {
         let mut controller = controller.borrow_mut();
@@ -285,7 +324,7 @@ pub fn shutdown() {
 
 impl Controller {
     fn should_pause(&self, display: &str) -> bool {
-        self.locked || crate::appbar::is_monitor_fullscreen(display) || self.maximized.iter().any(|name| name == display)
+        self.locked || self.display_off || crate::appbar::is_monitor_fullscreen(display) || self.maximized.iter().any(|name| name == display)
     }
 
     fn sync_pause(&self) {
@@ -295,9 +334,15 @@ impl Controller {
     }
 
     fn reconcile(&mut self, requests: BTreeMap<String, Request>) {
-        let stale: Vec<_> = self.displays.iter().filter(|(display, (active, worker))| {
-            requests.get(*display) != Some(active) || worker.thread.is_finished()
-                || worker.signal.failed.load(Ordering::Acquire)
+        let displays = &self.displays;
+        let failures = &mut self.failures;
+        // A changed request starts with a clean count.
+        failures.retain(|display, _| {
+            displays.get(display).is_none_or(|(active, _)| requests.get(display) == Some(active))
+        });
+        let stale: Vec<_> = displays.iter().filter(|(display, (active, worker))| {
+            requests.get(*display) != Some(active)
+                || worker.thread.is_finished() && !worker.signal.failed.load(Ordering::Acquire)
         }).map(|(display, _)| display.clone()).collect();
         for display in stale {
             if let Some((_, worker)) = self.displays.remove(&display) { worker.stop(); }
@@ -311,6 +356,17 @@ impl Controller {
             }
         }
         self.sync_pause();
+    }
+
+    /// Drops the failed worker so the next reconcile starts a new one, unless it was already
+    /// replaced or has failed too often.
+    fn retry(&mut self, display: &str, signal: &Arc<Signal>, ran: Duration) -> bool {
+        let current = self.displays.get(display).is_some_and(|(_, worker)| Arc::ptr_eq(&worker.signal, signal));
+        if !current || !allow_retry(self.failures.entry(display.to_owned()).or_default(), ran) {
+            return false;
+        }
+        if let Some((_, worker)) = self.displays.remove(display) { worker.stop(); }
+        true
     }
 
     fn stop_all(&mut self) {
@@ -347,19 +403,20 @@ impl Worker {
 }
 
 const RETRY_DELAY: Duration = Duration::from_secs(5);
+const MAX_RETRIES: u8 = 3;
 
 /// Runs on the dying worker: give the driver time to come back, then ask for a new renderer.
-fn retry_later(display: String, ran: Duration, signal: &Signal) {
+fn retry_later(display: String, ran: Duration, signal: &Arc<Signal>) {
+    // Set first: an unrelated reconcile must leave this worker to the retry.
     signal.failed.store(true, Ordering::Release);
     let wake = windows::Win32::Foundation::HANDLE(signal.wake.as_raw_handle());
     let deadline = Instant::now() + RETRY_DELAY;
     while !signal.stop.load(Ordering::Acquire) {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
+            let signal = signal.clone();
             let _ = crate::app::AppHandle.run_on_main_thread(move || {
-                let again = CONTROLLER.with(|c| {
-                    allow_retry(c.borrow_mut().failures.entry(display).or_default(), ran)
-                });
+                let again = CONTROLLER.with(|c| c.borrow_mut().retry(&display, &signal, ran));
                 if again {
                     display_changed();
                 }
@@ -376,7 +433,7 @@ fn allow_retry(failures: &mut u8, ran: Duration) -> bool {
         *failures = 0;
     }
     *failures = failures.saturating_add(1);
-    *failures <= 3
+    *failures <= MAX_RETRIES
 }
 
 fn show_host(hwnd: HWND, display: &str, bounds: RECT) -> Result<()> {

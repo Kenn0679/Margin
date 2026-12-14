@@ -96,10 +96,6 @@ impl HitMap {
         self.regions.clear();
     }
 
-    pub fn push(&mut self, region: HitRegion) {
-        self.regions.push(region);
-    }
-
     pub fn push_rounded(&mut self, id: u32, rect: Rect, radius: f32, cursor: CursorKind) {
         self.regions.push(HitRegion {
             id,
@@ -138,6 +134,7 @@ impl HitMap {
         None
     }
 
+    #[cfg(test)]
     /// Tests a logical DIP point against registered shapes at `scale`.
     pub fn hit_test_dip(&self, pt_dip: Point, scale: DpiScale) -> Option<HitRegion> {
         let factor = scale.factor();
@@ -148,6 +145,7 @@ impl HitMap {
         self.hit_test_px(pt_px, scale)
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.regions.is_empty()
     }
@@ -250,14 +248,6 @@ impl AnimationClock {
 
     pub fn animations_enabled(&self) -> bool {
         self.animations_enabled
-    }
-
-    pub fn frame_interval_ms(&self) -> u32 {
-        self.frame_interval_ms
-    }
-
-    pub fn set_frame_interval_ms(&mut self, ms: u32) {
-        self.frame_interval_ms = ms.max(8);
     }
 
     /// Updates the cached OS animation preference (e.g. on `WM_SETTINGCHANGE`).
@@ -681,15 +671,6 @@ impl LayeredWindow {
         }
     }
 
-    /// Synchronously repaints and commits the layered surface on the window's thread.
-    pub fn redraw_now(&self) {
-        unsafe {
-            if let Some(inner) = inner_mut(self.hwnd) {
-                let _ = inner.redraw(self.hwnd, None);
-            }
-        }
-    }
-
     /// Updates exact physical pixel bounds and DPI (e.g. from `ABM_SETPOS`) and immediately
     /// repaints & commits the layered surface at the new position and pixel dimensions.
     pub fn set_bounds_px(&self, rect: RECT, dpi: u32) {
@@ -827,38 +808,6 @@ impl LayeredWindow {
                 inner.pointer.on_leave(&mut events);
                 inner.pointer.on_cancel();
                 inner.dispatch_pointer_events(self.hwnd, &events);
-            }
-        }
-    }
-
-    /// Updates logical window size and triggers a redraw.
-    pub fn set_logical_size(&self, size: Size) {
-        unsafe {
-            if let Some(inner) = inner_mut(self.hwnd) {
-                inner.physical_size = None;
-                inner.logical_size = size;
-                inner.schedule_redraw(self.hwnd);
-            }
-        }
-    }
-
-    /// Moves the window without activating or changing its mode's Z-order band.
-    pub fn set_position_px(&self, pos: POINT) {
-        unsafe {
-            if let Some(inner) = inner_mut(self.hwnd) {
-                let z = match inner.mode {
-                    WindowMode::Topmost => HWND_TOPMOST,
-                    WindowMode::DesktopPinned => HWND_BOTTOM,
-                };
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    z,
-                    pos.x,
-                    pos.y,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOACTIVATE,
-                );
             }
         }
     }

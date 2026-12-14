@@ -1,7 +1,7 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Measures Margin (margin-core, margin-guard, and all descendant processes such as msedgewebview2.exe):
+    Measures Margin (margin-core, margin-guard, and all descendant processes):
     - Per-process Private Working Set and Private Bytes, plus totals in MB
     - DPI-aware monitor bounds and work areas (Screen.AllScreens)
     - CPU % of the core process tree averaged over -Cpu seconds (default 10)

@@ -68,7 +68,6 @@ pub trait Panel {
     ) -> Result<()>;
     fn action(&mut self, id: u32);
     fn event(&mut self, event: PointerEvent);
-    fn on_hover(&mut self, _hovered: bool) {}
     fn holds_open(&self) -> bool {
         false
     }

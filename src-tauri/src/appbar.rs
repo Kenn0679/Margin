@@ -2608,6 +2608,7 @@ fn evaluate_foreground_bars(hint: HWND, via: &'static str) {
         }
     } else if via == "foreground" {
         crate::active_window::clear_active_app();
+        let _ = crate::app::AppHandle.run_on_main_thread(|| crate::explorer_preview::foreground(Default::default()));
     } else {
         crate::active_window::verify_tracked_alive_or_sync(fg);
     }

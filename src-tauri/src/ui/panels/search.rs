@@ -4,7 +4,9 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::Arc;
 use windows::core::Result;
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::HWND;
+#[cfg(test)]
+use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow,
@@ -40,6 +42,7 @@ const ROW_GAP: f32 = 12.0;
 const SEARCH_ICON: f32 = 16.0;
 const SEARCH_PAD_X: f32 = 16.0;
 const FAIL_H: f32 = 32.0;
+#[cfg(test)]
 /// Top of the panel at this fraction of the monitor height.
 const TOP_FRACTION: f64 = 0.22;
 const WHEEL_ROWS_PER_NOTCH: i32 = 3;
@@ -74,6 +77,7 @@ pub fn row_rect(slot: usize) -> Rect {
     )
 }
 
+#[cfg(test)]
 /// Top-left of the panel on a monitor: centred horizontally, top at 22% of the height.
 pub fn panel_origin(bounds: RECT, dpi: u32) -> POINT {
     let w_px = (PANEL_W as f64 * dpi.max(96) as f64 / 96.0).round() as i32;

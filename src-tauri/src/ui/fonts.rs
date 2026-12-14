@@ -1,8 +1,8 @@
 //! Private DirectWrite font collection and custom fallback for bundled Inter (400/500/600/700)
 //! and JetBrains Mono (400) loaded from `node_modules/@fontsource` WOFF2 subsets at build time.
 //!
-//! Why the prototype (`spikes/native`) rendered Segoe UI instead of Inter:
-//! The prototype assumed `@fontsource/inter` stripped OpenType `nameID 16` (Typographic Family
+//! Why an early prototype rendered Segoe UI instead of Inter:
+//! it assumed `@fontsource/inter` stripped OpenType `nameID 16` (Typographic Family
 //! Name) and passed Win32 family names `"Inter Medium"` / `"Inter SemiBold"` to DirectWrite.
 //! In fact, `@fontsource/inter` retains `nameID 16 = "Inter"` for all weights (400/500/600/700).
 //! `CreateFontCollectionFromFontSet` indexes faces by typographic/WWS family `"Inter"`, so
@@ -15,15 +15,18 @@ use std::ffi::c_void;
 use std::ptr;
 
 use windows::core::{w, Interface, Result, PCWSTR};
+#[cfg(test)]
 use windows::Win32::Foundation::BOOL;
+#[cfg(test)]
+use windows::Win32::Graphics::DirectWrite::IDWriteLocalizedStrings;
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory5, IDWriteFontCollection1, IDWriteFontFallback,
     IDWriteFontFileLoader, IDWriteInMemoryFontFileLoader, IDWriteInlineObject,
-    IDWriteLocalizedStrings, IDWriteTextFormat, IDWriteTextFormat1, IDWriteTextLayout, IDWriteTextLayout1,
+    IDWriteTextFormat, IDWriteTextFormat1, IDWriteTextLayout, IDWriteTextLayout1,
     IDWriteTypography, DWRITE_CONTAINER_TYPE_WOFF2, DWRITE_FONT_FEATURE,
     DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_PARAGRAPH_ALIGNMENT,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_FAR,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
     DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
@@ -103,7 +106,6 @@ pub enum VertAlign {
     #[default]
     Top,
     Center,
-    Bottom,
 }
 
 impl VertAlign {
@@ -111,7 +113,6 @@ impl VertAlign {
         match self {
             Self::Top => DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
             Self::Center => DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            Self::Bottom => DWRITE_PARAGRAPH_ALIGNMENT_FAR,
         }
     }
 }
@@ -454,6 +455,7 @@ unsafe fn build_subset_fallback(
     builder.CreateFontFallback()
 }
 
+#[cfg(test)]
 pub(crate) unsafe fn read_localized_string(strings: &IDWriteLocalizedStrings) -> String {
     if strings.GetCount() == 0 {
         return String::new();

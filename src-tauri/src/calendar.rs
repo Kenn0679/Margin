@@ -103,10 +103,10 @@ fn request(url: String, validation: bool) {
     let started = std::thread::Builder::new().name("margin-calendar".into()).spawn(move || {
         let result = fetch(url);
         let _ = crate::app::AppHandle.run_on_main_thread(move || {
-            STATE.with(|s| {
+            let current = STATE.with(|s| {
                 let mut s = s.borrow_mut();
                 if s.generation != generation {
-                    return;
+                    return false;
                 }
                 s.busy = false;
                 match result {
@@ -123,9 +123,14 @@ fn request(url: String, validation: bool) {
                     }
                     Err(message) => s.message = message,
                 }
+                true
             });
+            if !current {
+                return;
+            }
             crate::reminders::refresh_feed_alerts();
             crate::island::redraw_tab();
+            if !validation { poll(); }
         });
     });
     if started.is_err() {
@@ -214,27 +219,32 @@ pub fn convert_timezone(seconds: u64, zone: &str) -> Option<u64> {
         "Asia/Shanghai" => "China Standard Time",
         other => other,
     };
-    let mut info = DYNAMIC_TIME_ZONE_INFORMATION::default();
-    for index in 0..1024 {
-        let result = unsafe { EnumDynamicTimeZoneInformation(index, &mut info) };
-        if result == ERROR_NO_MORE_ITEMS.0 || result != ERROR_SUCCESS.0 { break; }
-        let length = info.TimeZoneKeyName.iter().position(|c| *c == 0).unwrap_or(info.TimeZoneKeyName.len());
-        if String::from_utf16_lossy(&info.TimeZoneKeyName[..length]) != windows_zone { continue; }
-        let ticks = seconds.checked_mul(10_000_000)?;
-        let file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
-        let mut source = SYSTEMTIME::default();
-        let mut utc = SYSTEMTIME::default();
-        let mut local = SYSTEMTIME::default();
-        let mut output = FILETIME::default();
-        unsafe {
-            FileTimeToSystemTime(&file, &mut source).ok()?;
-            TzSpecificLocalTimeToSystemTimeEx(Some(&info), &source, &mut utc).ok()?;
-            SystemTimeToTzSpecificLocalTimeEx(None, &utc, &mut local).ok()?;
-            SystemTimeToFileTime(&local, &mut output).ok()?;
-        }
-        return Some(((u64::from(output.dwHighDateTime) << 32) | u64::from(output.dwLowDateTime)) / 10_000_000);
+    thread_local! {
+        static ZONES: RefCell<std::collections::HashMap<String, Option<DYNAMIC_TIME_ZONE_INFORMATION>>> =
+            RefCell::new(std::collections::HashMap::new());
     }
-    None
+    let find = || (0..1024).map_while(|index| {
+        let mut info = DYNAMIC_TIME_ZONE_INFORMATION::default();
+        let result = unsafe { EnumDynamicTimeZoneInformation(index, &mut info) };
+        (result != ERROR_NO_MORE_ITEMS.0 && result == ERROR_SUCCESS.0).then_some(info)
+    }).find(|info| {
+        let length = info.TimeZoneKeyName.iter().position(|c| *c == 0).unwrap_or(info.TimeZoneKeyName.len());
+        String::from_utf16_lossy(&info.TimeZoneKeyName[..length]) == windows_zone
+    });
+    let info = ZONES.with(|zones| *zones.borrow_mut().entry(windows_zone.to_owned()).or_insert_with(find))?;
+    let ticks = seconds.checked_mul(10_000_000)?;
+    let file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let mut source = SYSTEMTIME::default();
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    let mut output = FILETIME::default();
+    unsafe {
+        FileTimeToSystemTime(&file, &mut source).ok()?;
+        TzSpecificLocalTimeToSystemTimeEx(Some(&info), &source, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTimeEx(None, &utc, &mut local).ok()?;
+        SystemTimeToFileTime(&local, &mut output).ok()?;
+    }
+    Some(((u64::from(output.dwHighDateTime) << 32) | u64::from(output.dwLowDateTime)) / 10_000_000)
 }
 
 #[cfg(test)]

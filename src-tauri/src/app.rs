@@ -270,6 +270,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         // Timers do not count sleep or follow clock changes: re-arm the wall-clock ones.
         windows::Win32::UI::WindowsAndMessaging::WM_TIMECHANGE => resync_wall_clock(),
+        // 0x8013 = PBT_POWERSETTINGCHANGE
+        windows::Win32::UI::WindowsAndMessaging::WM_POWERBROADCAST if wparam.0 == 0x8013 => crate::wallpaper::power_setting(lparam),
         // 0x12 = PBT_APMRESUMEAUTOMATIC
         windows::Win32::UI::WindowsAndMessaging::WM_POWERBROADCAST if wparam.0 == 0x12 => resync_wall_clock(),
         windows::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE => {

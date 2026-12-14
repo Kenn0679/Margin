@@ -101,6 +101,7 @@ pub fn format_notes_open_count(payload: &NotesPayload) -> String {
     payload.open_count.to_string()
 }
 
+#[cfg(test)]
 pub fn count_open_notes(payload: &NotesPayload) -> usize {
     payload.items.iter().filter(|item| !item.done).count()
 }
@@ -152,6 +153,7 @@ fn auto_view_h(item_count: usize) -> f32 {
     visible_row_count(item_count) as f32 * NOTES_ROW_H
 }
 
+#[cfg(test)]
 pub fn max_scroll(item_count: usize) -> f32 {
     max_scroll_in(item_count, auto_view_h(item_count))
 }
@@ -161,6 +163,7 @@ pub fn max_scroll_in(item_count: usize, view_h: f32) -> f32 {
     (item_count as f32 * NOTES_ROW_H - view_h).max(0.0)
 }
 
+#[cfg(test)]
 pub fn clamp_scroll(offset: f32, item_count: usize) -> f32 {
     clamp_scroll_in(offset, item_count, auto_view_h(item_count))
 }
@@ -173,6 +176,7 @@ pub fn clamp_scroll_in(offset: f32, item_count: usize, view_h: f32) -> f32 {
     }
 }
 
+#[cfg(test)]
 /// Wheel scrolling: three rows per 120-unit notch, positive delta scrolls towards the top.
 pub fn scroll_after_wheel(offset: f32, delta: i32, item_count: usize) -> f32 {
     scroll_after_wheel_in(offset, delta, item_count, auto_view_h(item_count))
@@ -273,6 +277,7 @@ pub struct NotesRowLayout {
     pub remove: Rect,
 }
 
+#[cfg(test)]
 pub fn layout_notes_card(origin: Point, payload: &NotesPayload, has_hint: bool) -> NotesCardLayout {
     layout_notes_card_in(origin, payload, has_hint, None)
 }
@@ -341,6 +346,7 @@ pub fn layout_notes_card_in(
     }
 }
 
+#[cfg(test)]
 pub fn notes_card_height(payload: &NotesPayload, has_hint: bool) -> f32 {
     layout_notes_card(Point::default(), payload, has_hint)
         .card
@@ -377,6 +383,7 @@ pub fn notes_row_layout(list: Rect, index: usize, scroll: f32) -> NotesRowLayout
     }
 }
 
+#[cfg(test)]
 /// Indices of rows at least partly inside the list viewport at `scroll`.
 pub fn visible_row_range(item_count: usize, scroll: f32) -> std::ops::Range<usize> {
     visible_row_range_in(item_count, scroll, auto_view_h(item_count))
@@ -1085,10 +1092,12 @@ impl NotesFieldHost {
         }
     }
 
+    #[cfg(test)]
     pub fn hwnd(&self) -> HWND {
         self.shared.host.get()
     }
 
+    #[cfg(test)]
     pub fn edit_hwnd(&self) -> HWND {
         self.shared.edit.get()
     }

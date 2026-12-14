@@ -14,6 +14,7 @@ use windows::core::Result;
 pub fn close(tab: Option<PanelId>) {
     if let Some(tab) = tab { system::close(tab); }
     if tab == Some(PanelId::Search) { search::stop(false); }
+    if tab == Some(PanelId::Widgets) { tiles::watch(false); }
     if tab == Some(PanelId::Music) { crate::audio_devices::follow(String::new()); }
     if tab == Some(PanelId::NotesTodo) { notes_todo::close(); }
     if tab == Some(PanelId::Calendar) { calendar::close(); }
@@ -23,6 +24,7 @@ pub fn close(tab: Option<PanelId>) {
 
 pub fn open(tab: PanelId) {
     system::open(tab);
+    if tab == PanelId::Widgets { tiles::watch(true); }
     match tab {
         PanelId::Music => {
             let media = crate::media::current_native_snapshot().payload;

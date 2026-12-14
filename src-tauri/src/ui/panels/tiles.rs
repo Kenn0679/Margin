@@ -2,7 +2,7 @@
 //! The Island Panel's Widgets tab: weather, drives and a countdown, side by side.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use windows::core::{Result, PCWSTR};
@@ -85,6 +85,21 @@ fn left_text(ms: u64) -> String {
 thread_local! { static TIMER_STATE: Cell<Timer> = const { Cell::new(Timer::Idle) }; }
 /// Bumped on every change, so an older waiting thread gives up.
 static RUN: AtomicU64 = AtomicU64::new(0);
+/// The tab is open, so the countdown is on screen.
+static WATCHED: AtomicBool = AtomicBool::new(false);
+thread_local! { static WAITER: Cell<Option<std::thread::Thread>> = const { Cell::new(None) }; }
+
+fn wake_waiter() {
+    if let Some(thread) = WAITER.take() {
+        thread.unpark();
+        WAITER.set(Some(thread));
+    }
+}
+
+pub fn watch(open: bool) {
+    WATCHED.store(open, Ordering::SeqCst);
+    wake_waiter();
+}
 
 fn now_ms() -> u64 {
     unsafe { GetTickCount64() }
@@ -94,10 +109,15 @@ fn now_ms() -> u64 {
 fn set_timer(timer: Timer) {
     TIMER_STATE.set(timer);
     let run = RUN.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Some(thread) = WAITER.take() {
+        thread.unpark();
+    }
     let Timer::Running { end, .. } = timer else { return };
     let spawned = std::thread::Builder::new().name("margin-countdown".into()).spawn(move || loop {
         let left = end.saturating_sub(now_ms());
-        std::thread::sleep(Duration::from_millis(left.min(1000)));
+        // Unwatched, a minute at most: a park does not count time asleep.
+        let step = if WATCHED.load(Ordering::SeqCst) { 1000 } else { 60_000 };
+        std::thread::park_timeout(Duration::from_millis(left.min(step)));
         if RUN.load(Ordering::SeqCst) != run {
             return;
         }
@@ -114,8 +134,9 @@ fn set_timer(timer: Timer) {
             return;
         }
     });
-    if spawned.is_err() {
-        TIMER_STATE.set(Timer::Idle);
+    match spawned {
+        Ok(handle) => WAITER.set(Some(handle.thread().clone())),
+        Err(_) => TIMER_STATE.set(Timer::Idle),
     }
 }
 

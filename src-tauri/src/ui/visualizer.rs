@@ -28,6 +28,7 @@ const WIDTH: f32 = 132.0;
 const REVEAL: u32 = 1;
 const FADE: u32 = 2;
 const TRANSITION: Duration = Duration::from_millis(160);
+const RESTART_AFTER: Duration = Duration::from_secs(30);
 const FRAME: Duration = Duration::from_millis(32);
 type Levels = [f32; BANDS];
 
@@ -41,6 +42,7 @@ struct Capture {
     worker: Option<std::thread::JoinHandle<()>>,
     frames: Arc<Mutex<Frame>>,
     endpoint: String,
+    started: Instant,
 }
 
 impl Drop for Capture {
@@ -182,9 +184,12 @@ pub fn refresh() {
         }
         let audio = crate::audio_devices::snapshot();
         let endpoint = audio.output.iter().find(|d| d.selected);
-        let live = viz.capture.as_ref().filter(|c| c.worker.as_ref().is_some_and(|w| !w.is_finished()));
-        if live.map(|c| c.endpoint.as_str()) == endpoint.map(|d| d.id.as_str()) {
-            return;
+        if let (Some(capture), Some(endpoint)) = (&viz.capture, endpoint) {
+            let alive = capture.worker.as_ref().is_some_and(|w| !w.is_finished());
+            // A dead capture is retried, but not on every dock or window event.
+            if capture.endpoint == endpoint.id && (alive || capture.started.elapsed() < RESTART_AFTER) {
+                return;
+            }
         }
         viz.capture = None;
         viz.visual = None;
@@ -334,6 +339,7 @@ fn start_capture(endpoint: String) -> std::io::Result<Capture> {
         worker: Some(worker),
         frames,
         endpoint,
+        started: Instant::now(),
     })
 }
 

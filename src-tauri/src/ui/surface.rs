@@ -47,6 +47,8 @@ use crate::ui::draw::Painter;
 use crate::ui::fonts::FontBank;
 use crate::ui::DpiScale;
 
+const MAX_DECODE_PIXELS: u64 = 100_000_000;
+
 pub(crate) fn decode_wic_image(wic: &IWICImagingFactory, encoded: &[u8]) -> Result<ImageData> {
     unsafe {
         let stream = wic.CreateStream()?;
@@ -60,6 +62,10 @@ pub(crate) fn decode_wic_image(wic: &IWICImagingFactory, encoded: &[u8]) -> Resu
         let mut w = 0u32;
         let mut h = 0u32;
         frame.GetSize(&mut w, &mut h)?;
+        // The header picks the allocation; a small crafted file must not abort the process.
+        if u64::from(w) * u64::from(h) > MAX_DECODE_PIXELS {
+            return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_OUTOFMEMORY));
+        }
 
         let converter = wic.CreateFormatConverter()?;
         converter.Initialize(
@@ -93,6 +99,7 @@ pub struct ImageData {
 }
 
 impl ImageData {
+    #[cfg(test)]
     /// Creates `ImageData` from straight-alpha RGBA32 bytes (`width * height * 4`).
     pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Self> {
         let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
@@ -136,7 +143,6 @@ impl Drop for ComGuard {
 /// Single-threaded UI context; hold in an `Rc<Graphics>` across windows on the UI thread.
 pub struct Graphics {
     pub d2d: ID2D1Factory,
-    pub dwrite: IDWriteFactory5,
     pub fonts: FontBank,
     wic: IWICImagingFactory,
     // Must be declared last so COM stays initialized until all COM interface fields above drop.
@@ -163,7 +169,6 @@ impl Graphics {
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
             Ok(Rc::new(Self {
                 d2d,
-                dwrite,
                 fonts,
                 wic,
                 _com: com_guard,
@@ -370,16 +375,14 @@ impl DibSurface {
         Ok(surface)
     }
 
+    #[cfg(test)]
     pub fn width_px(&self) -> i32 {
         self.width_px
     }
 
+    #[cfg(test)]
     pub fn height_px(&self) -> i32 {
         self.height_px
-    }
-
-    pub fn scale(&self) -> DpiScale {
-        self.scale
     }
 
     pub fn resize_dip(&mut self, width_dip: f32, height_dip: f32, dpi: u32) -> Result<()> {
@@ -527,6 +530,7 @@ impl DibSurface {
         }
     }
 
+    #[cfg(test)]
     /// Returns a slice of the rendered premultiplied BGRA32 pixels (`width_px * height_px * 4`).
     pub fn pixels_pbgra(&self) -> &[u8] {
         if self.bits.is_null() || self.width_px <= 0 || self.height_px <= 0 {
@@ -536,6 +540,7 @@ impl DibSurface {
         unsafe { std::slice::from_raw_parts(self.bits, len) }
     }
 
+    #[cfg(test)]
     /// Saves the currently rendered surface to a standard PNG file.
     pub fn save_png(&self, path: &Path) -> Result<()> {
         self.gfx.write_pbgra_png(
@@ -546,6 +551,7 @@ impl DibSurface {
         )
     }
 
+    #[cfg(test)]
     /// Convenience helper: renders `draw` offscreen at `(width_dip, height_dip, dpi)` and writes PNG.
     pub fn render_to_png<F>(
         gfx: Rc<Graphics>,

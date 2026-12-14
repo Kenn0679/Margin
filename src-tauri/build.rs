@@ -190,6 +190,8 @@ fn main() {
     fs::write(&path, res).expect("write margin.res");
     // The static wallpaper mode never invokes these entry points. Delay loading keeps the
     // renderer and video decoder libraries out of a default process until the user opts in.
+    // Static and delay-loaded imports resolve from System32 only (no DLL planting beside the exe).
+    println!("cargo:rustc-link-arg=/DEPENDENTLOADFLAG:0x800");
     println!("cargo:rustc-link-lib=delayimp");
     // The unit-test linker discards unused rendering entry points.
     println!("cargo:rustc-link-arg=/IGNORE:4199");

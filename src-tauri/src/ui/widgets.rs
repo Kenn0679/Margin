@@ -22,7 +22,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::bar::{current_local_time, ms_until_next_clock_tick};
 use crate::batteries::{BatteriesPayload, BatteryDeviceKind};
-use crate::config::{ConfigPayload, MarginConfig, WeatherUnits};
+use crate::config::{ConfigPayload, MarginConfig};
+#[cfg(test)]
+use crate::config::WeatherUnits;
 use crate::island::{
     advance_island_timers, can_send_media_control, compute_progress_fraction,
     create_initial_island_state, format_media_subtitle, format_media_title,
@@ -64,12 +66,10 @@ pub const CONTENT_WIDTH: f32 = CARD_WIDTH - CONTENT_LEFT * 2.0; // 278px
 const PERIPHERAL_COLUMNS: usize = 3;
 const PERIPHERAL_ROW_H: f32 = 58.0;
 const BATTERY_RING_SIZE: f32 = 44.0;
+pub const MEDIA_ART_SIZE: f32 = 54.0;
 const BATTERY_RING_STROKE: f32 = 3.0;
 pub const BATTERY_WARN_THRESHOLD: u8 = 20;
 
-pub const WEATHER_ICON_SIZE: f32 = spacing::WEATHER_ICON_SIZE; // 40px
-
-pub const MEDIA_ART_SIZE: f32 = 54.0;
 pub const MEDIA_ART_RADIUS: f32 = radii::COVER_LG; // 10px
 pub const WIDGET_CTL_BTN_W: f32 = 44.0;
 pub const WIDGET_CTL_BTN_H: f32 = 36.0;
@@ -140,6 +140,7 @@ pub fn ms_until_next_widget_minute(st: &SYSTEMTIME) -> u32 {
     ms_until_next_clock_tick(st, false)
 }
 
+#[cfg(test)]
 /// Clamps an arbitrary numeric percentage to `0..=100`, matching `clampPercent` in JS.
 pub fn clamp_percent_f64(value: Option<f64>) -> u8 {
     match value {
@@ -279,6 +280,7 @@ pub fn format_temperature(value: Option<i32>) -> String {
     }
 }
 
+#[cfg(test)]
 /// Formats a floating-point temperature with `-0.0` normalized to `0°`.
 pub fn format_temperature_f64(value: Option<f64>) -> String {
     match value {
@@ -300,6 +302,7 @@ pub fn format_high_low(high: Option<i32>, low: Option<i32>) -> Option<String> {
     }
 }
 
+#[cfg(test)]
 /// Formats the offline last-updated timestamp (`"Offline · 14:30"` or `"Offline"`).
 pub fn format_offline_time(updated_at: Option<&str>) -> Option<String> {
     let raw = updated_at?;
@@ -311,6 +314,7 @@ pub fn format_offline_time(updated_at: Option<&str>) -> Option<String> {
     }
 }
 
+#[cfg(test)]
 /// Formats an accessible summary string matching `formatWeatherAriaLabel` in JS.
 pub fn format_weather_aria_label(payload: &WeatherPayload) -> String {
     if payload.status == WeatherStatus::NoCity {
@@ -356,6 +360,7 @@ pub fn format_pomodoro_round(round: u8, total_rounds: u8) -> String {
     format!("{safe_round} of {safe_total}")
 }
 
+#[cfg(test)]
 /// Formats a floating-point remaining duration in milliseconds as `MM:SS` (clamping negative/NaN to `00:00`).
 pub fn format_pomodoro_time_f64(remaining_ms: f64) -> String {
     let clamped_ms = if remaining_ms.is_finite() && remaining_ms > 0.0 {
@@ -366,6 +371,7 @@ pub fn format_pomodoro_time_f64(remaining_ms: f64) -> String {
     format_pomodoro_time(clamped_ms)
 }
 
+#[cfg(test)]
 /// Returns `true` when the desktop Now Playing widget card should be visible at `now_ms`
 /// (playing or paused, including inside the 2s track-skip / fallback grace window).
 pub fn is_widget_media_visible(state: &IslandControllerState, now_ms: u64) -> bool {
@@ -730,6 +736,7 @@ fn card_entry_text() -> TextOptions {
     }
 }
 
+#[cfg(test)]
 pub fn paint_system_card(
     painter: &Painter<'_>,
     theme: &Theme,
@@ -860,6 +867,7 @@ fn interpolate_percent(from: u8, to: u8, progress: f32) -> f32 {
     (from + (f32::from(to.min(100)) - from) * progress) / 100.0
 }
 
+#[cfg(test)]
 pub fn paint_batteries_card(
     painter: &Painter<'_>,
     theme: &Theme,
@@ -2008,6 +2016,8 @@ impl WindowHandler for NativeWidgetHandler {
                 unsafe {
                     let _ = ShowWindow(ctx.hwnd, SW_HIDE);
                 }
+                // Posted: this handler runs while the card is borrowed.
+                let _ = crate::app::AppHandle.run_on_main_thread(sync_mouse_watch);
             }
             if let Some(vis) = visibility_change {
                 report_layout(
@@ -2352,7 +2362,10 @@ pub fn create_native_widget_on_main_thread(
 /// Card windows were created, destroyed or paused: match the raw mouse registration to them.
 fn sync_mouse_watch() {
     let live = NATIVE_WIDGETS.with(|slot| {
-        slot.borrow().values().any(|h| !h.state.borrow().paused_for_fullscreen)
+        slot.borrow().values().any(|h| {
+            let state = h.state.borrow();
+            !state.paused_for_fullscreen && state.content.is_visible()
+        })
     });
     crate::app::watch_desktop_mouse(live);
 }
@@ -2750,6 +2763,7 @@ pub fn notify_media_updated(app: &AppHandle, snapshot: NativeMediaSnapshot) {
             }
             vis_change
         });
+        sync_mouse_watch();
 
         if let Some(visible) = visibility_change {
             report_layout(

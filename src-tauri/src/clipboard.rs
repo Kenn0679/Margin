@@ -25,7 +25,7 @@ pub struct Item {
 struct History { sequence: u64, entries: Vec<Item> }
 
 #[derive(Default)]
-struct State { listening: bool, self_write: Option<u32>, history: History }
+struct State { listening: bool, self_write: Option<u32>, history: History, epoch: u64, issued: u64 }
 thread_local! { static STATE: RefCell<State> = RefCell::new(State::default()); }
 
 fn dir() -> PathBuf { crate::config::config_dir().join("clipboard") }
@@ -39,13 +39,14 @@ pub fn configure() {
         if wanted == state.listening { return; }
         let hwnd = crate::app::dispatcher_window();
         if wanted {
-            if let Ok(history) = crate::dpapi::load(&manifest(), 16 * 1024 * 1024) {
+            if let Ok(history) = crate::dpapi::load::<History>(&manifest(), 16 * 1024 * 1024) {
                 state.history = history;
+                state.history.sequence = state.history.sequence.max(state.issued);
                 state.listening = unsafe { AddClipboardFormatListener(hwnd) }.is_ok();
             }
         } else {
             let _ = unsafe { RemoveClipboardFormatListener(hwnd) };
-            *state = State::default();
+            *state = State { epoch: state.epoch + 1, issued: state.issued, ..State::default() };
         }
     });
 }
@@ -126,20 +127,43 @@ pub fn on_update() {
     let sequence = unsafe { GetClipboardSequenceNumber() };
     if !STATE.with(|s| { let s = s.borrow(); s.listening && s.self_write != Some(sequence) }) { return; }
     let Some((format, data, caption)) = capture() else { return };
+    let (item, epoch) = STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        state.history.sequence = state.history.sequence.saturating_add(1);
+        state.issued = state.history.sequence;
+        (Item { id: state.history.sequence, caption, format, bytes: data.len(), pinned: false }, state.epoch)
+    });
+    // A large picture takes seconds to encrypt and flush.
+    let path = data_path(item.id);
+    let _ = std::thread::Builder::new().name("margin-clipboard".into()).spawn(move || {
+        let write = crate::dpapi::protect(&data).and_then(|encrypted| crate::kept::write_bytes_atomic(&path, &encrypted));
+        if write.is_ok() {
+            let _ = crate::app::AppHandle.run_on_main_thread(move || keep(item, epoch));
+        }
+    });
+}
+
+/// Newest first by id, however long each write took.
+fn insert(entries: &mut Vec<Item>, item: Item) {
+    let at = entries.partition_point(|old| old.id > item.id);
+    entries.insert(at, item);
+}
+
+/// Lists a written payload, unless the history was cleared or turned off meanwhile.
+fn keep(item: Item, epoch: u64) {
+    let path = data_path(item.id);
     STATE.with(|s| {
         let mut state = s.borrow_mut();
         let mut next = state.history.clone();
-        next.sequence = next.sequence.saturating_add(1);
-        let id = next.sequence;
-        next.entries.insert(0, Item { id, caption, format, bytes: data.len(), pinned: false });
-        let Some(removed) = fit(&mut next.entries) else { return };
-        let path = data_path(id);
-        let write = crate::dpapi::protect(&data).and_then(|encrypted| crate::kept::write_bytes_atomic(&path, &encrypted));
-        if write.is_ok() && crate::dpapi::save(&manifest(), &next).is_ok() {
-            state.history = next;
-            for id in removed { let _ = std::fs::remove_file(data_path(id)); }
-        } else {
-            let _ = std::fs::remove_file(path);
+        let id = item.id;
+        insert(&mut next.entries, item);
+        let removed = (state.listening && state.epoch == epoch).then(|| fit(&mut next.entries)).flatten();
+        match removed {
+            Some(removed) if !removed.contains(&id) && crate::dpapi::save(&manifest(), &next).is_ok() => {
+                state.history = next;
+                for id in removed { let _ = std::fs::remove_file(data_path(id)); }
+            }
+            _ => { let _ = std::fs::remove_file(path); }
         }
     });
     crate::island::redraw_tab();
@@ -178,6 +202,8 @@ pub fn delete(index: usize) {
 }
 
 pub fn clear_unpinned() {
+    // Copies still being written must not appear after "delete all".
+    STATE.with(|s| s.borrow_mut().epoch += 1);
     retain(|_, item| item.pinned);
 }
 
@@ -224,5 +250,13 @@ mod tests {
         let item = |id, pinned| Item { id, pinned, caption: String::new(), format: DIB, bytes: MAX_IMAGES };
         assert!(fit(&mut vec![item(2,false), item(1,true)]).is_none());
         assert_eq!(fit(&mut vec![item(2,false), item(1,false)]), Some(vec![1]));
+    }
+
+    #[test]
+    fn a_slow_write_keeps_its_place_in_copy_order() {
+        let item = |id| Item { id, pinned: false, caption: String::new(), format: TEXT, bytes: 1 };
+        let mut entries = vec![item(3), item(1)];
+        insert(&mut entries, item(2));
+        assert_eq!(entries.iter().map(|item| item.id).collect::<Vec<_>>(), [3, 2, 1]);
     }
 }
