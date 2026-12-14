@@ -59,7 +59,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DeregisterShellHookWindow,
     DestroyMenu, DestroyWindow, EnumWindows, FindWindowExW, FindWindowW, GetAncestor, GetClassNameW, GetCursorPos,
-    GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    GetForegroundWindow, GetPropW, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
     IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, KillTimer, PostMessageW, RegisterClassExW,
     RegisterShellHookWindow, RegisterWindowMessageW, SetForegroundWindow, SetMenuInfo, SetTimer, ShowWindow,
     ShowWindowAsync, SwitchToThisWindow, TrackPopupMenuEx, CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, GA_ROOTOWNER,
@@ -1626,16 +1626,21 @@ pub fn edit_pins(mut base: Vec<String>, name: &str, pin: bool) -> Vec<String> {
     base
 }
 
-/// Taskbar rule: visible, not cloaked, titled, and either `WS_EX_APPWINDOW` or an unowned,
-/// activatable non-tool window.
-pub fn is_taskbar_window(visible: bool, cloaked: bool, owned: bool, ex_style: u32, has_title: bool) -> bool {
-    if !visible || cloaked || !has_title {
+// Adapted from PixelPerch (MIT, (c) Rover1218)
+/// Taskbar rule: visible, not cloaked, not marked `ITaskList_Deleted`, titled, and either
+/// `WS_EX_APPWINDOW` or an unowned, activatable non-tool window.
+pub fn is_taskbar_window(visible: bool, cloaked: bool, deleted: bool, owned: bool, ex_style: u32, has_title: bool) -> bool {
+    if !visible || cloaked || deleted || !has_title {
         return false;
     }
     if ex_style & WS_EX_APPWINDOW.0 != 0 {
         return true;
     }
     !owned && ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) == 0
+}
+
+unsafe fn is_tasklist_deleted(hwnd: HWND) -> bool {
+    !GetPropW(hwnd, w!("ITaskList_Deleted")).is_invalid()
 }
 
 /// Index of the item owning `fg` (or its root owner).
@@ -2026,12 +2031,13 @@ fn enumerate_running(resolver: &mut crate::active_window::AppResolver, px: u32) 
         let is_cloaked = unsafe {
             DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, 4).is_ok() && cloaked != 0
         };
+        let deleted = unsafe { is_tasklist_deleted(hwnd) };
         let owned = unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|o| !o.0.is_null());
         let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
         // GetWindowTextW reads another process's caption without sending it a message.
         let mut title = [0u16; 2];
         let has_title = unsafe { GetWindowTextW(hwnd, &mut title) } > 0;
-        if !is_taskbar_window(visible, is_cloaked, owned, ex, has_title) {
+        if !is_taskbar_window(visible, is_cloaked, deleted, owned, ex, has_title) {
             continue;
         }
         let Some(app) = resolver.resolve(hwnd, px) else {
@@ -3021,11 +3027,12 @@ fn app_window_frames() -> Vec<(RECT, bool)> {
             }
             let mut cloaked = 0u32;
             let is_cloaked = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, 4).is_ok() && cloaked != 0;
+            let deleted = is_tasklist_deleted(hwnd);
             let owned = GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.0.is_null());
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             let mut title = [0u16; 2];
             let has_title = GetWindowTextW(hwnd, &mut title) > 0;
-            if !is_taskbar_window(true, is_cloaked, owned, ex, has_title) {
+            if !is_taskbar_window(true, is_cloaked, deleted, owned, ex, has_title) {
                 continue;
             }
             let mut frame = RECT::default();
@@ -4827,14 +4834,16 @@ mod tests {
 
         let app = WS_EX_APPWINDOW.0;
         let tool = WS_EX_TOOLWINDOW.0;
-        assert!(is_taskbar_window(true, false, false, 0, true));
-        assert!(!is_taskbar_window(false, false, false, 0, true), "hidden");
-        assert!(!is_taskbar_window(true, true, false, 0, true), "cloaked (suspended Store app, other desktop)");
-        assert!(!is_taskbar_window(true, false, false, 0, false), "untitled");
-        assert!(!is_taskbar_window(true, false, true, 0, true), "owned dialog");
-        assert!(is_taskbar_window(true, false, true, app, true), "owned but WS_EX_APPWINDOW");
-        assert!(!is_taskbar_window(true, false, false, tool, true), "tool window");
-        assert!(!is_taskbar_window(true, false, false, WS_EX_NOACTIVATE.0, true));
+        assert!(is_taskbar_window(true, false, false, false, 0, true));
+        assert!(!is_taskbar_window(false, false, false, false, 0, true), "hidden");
+        assert!(!is_taskbar_window(true, true, false, false, 0, true), "cloaked (suspended Store app, other desktop)");
+        assert!(!is_taskbar_window(true, false, true, false, 0, true), "ITaskList_Deleted");
+        assert!(!is_taskbar_window(true, false, true, false, app, true), "ITaskList_Deleted overrides WS_EX_APPWINDOW");
+        assert!(!is_taskbar_window(true, false, false, false, 0, false), "untitled");
+        assert!(!is_taskbar_window(true, false, false, true, 0, true), "owned dialog");
+        assert!(is_taskbar_window(true, false, false, true, app, true), "owned but WS_EX_APPWINDOW");
+        assert!(!is_taskbar_window(true, false, false, false, tool, true), "tool window");
+        assert!(!is_taskbar_window(true, false, false, false, WS_EX_NOACTIVATE.0, true));
         assert_eq!(entry_keys(&Target::Store("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into())).0,
             ["aumid:microsoft.windowscalculator_8wekyb3d8bbwe!app"]);
         assert!(entry_keys(&Target::Shortcut(r"C:\nope\missing.lnk".into())).0.is_empty());
