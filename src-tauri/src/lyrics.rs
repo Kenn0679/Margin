@@ -57,19 +57,61 @@ pub fn refresh(media: &crate::media::MediaPayload) {
     }
 }
 
-pub fn current_line(position_ms: u64) -> Option<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lyric {
+    /// Lyrics are turned off.
+    Off,
+    /// No answer yet, or the first line has not started.
+    Waiting,
+    Missing,
+    /// The line being sung and the one after it.
+    Lines(String, String),
+}
+
+fn lines_at(synced: &str, position_ms: u64) -> Lyric {
+    let mut lines: Vec<(u64, &str)> = synced.lines().filter_map(|line| {
+        let (time, text) = line.strip_prefix('[')?.split_once(']')?;
+        let (minutes, seconds) = time.split_once(':')?;
+        let timestamp = minutes.parse::<u64>().ok()?.saturating_mul(60_000)
+            .saturating_add((seconds.parse::<f64>().ok()? * 1000.0) as u64);
+        Some((timestamp, text.trim()))
+    }).collect();
+    lines.sort_by_key(|(timestamp, _)| *timestamp);
+    if lines.is_empty() {
+        return Lyric::Missing;
+    }
+    let next = lines.partition_point(|(timestamp, _)| *timestamp <= position_ms);
+    match next.checked_sub(1) {
+        Some(i) => Lyric::Lines(lines[i].1.to_owned(), lines.get(next).map_or(String::new(), |l| l.1.to_owned())),
+        None => Lyric::Waiting,
+    }
+}
+
+pub fn current(position_ms: u64) -> Lyric {
     if !crate::config::current_payload().config.island.lyrics {
-        return None;
+        return Lyric::Off;
     }
     STATE.with(|slot| {
         let state = slot.borrow();
-        let lyrics = state.cache.get(state.current.as_ref()?)?.as_deref()?;
-        lyrics.lines().filter_map(|line| {
-            let (time, text) = line.strip_prefix('[')?.split_once(']')?;
-            let (minutes, seconds) = time.split_once(':')?;
-            let timestamp = minutes.parse::<u64>().ok()?.saturating_mul(60_000)
-                .saturating_add((seconds.parse::<f64>().ok()? * 1000.0) as u64);
-            (timestamp <= position_ms).then_some((timestamp, text))
-        }).max_by_key(|(timestamp, _)| *timestamp).map(|(_, text)| text.to_owned())
+        match state.current.as_ref().and_then(|track| state.cache.get(track)) {
+            Some(Some(synced)) => lines_at(synced, position_ms),
+            // shortcut: a failed request also reads as "no lyrics" until the cache clears.
+            Some(None) => Lyric::Missing,
+            None => Lyric::Waiting,
+        }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{lines_at, Lyric};
+
+    #[test]
+    fn pairs_the_current_line_with_the_next() {
+        let synced = "[00:01.00] one\n[00:03.00] two";
+        assert_eq!(lines_at(synced, 500), Lyric::Waiting);
+        assert_eq!(lines_at(synced, 2_000), Lyric::Lines("one".into(), "two".into()));
+        assert_eq!(lines_at(synced, 4_000), Lyric::Lines("two".into(), String::new()));
+        assert_eq!(lines_at("plain text", 0), Lyric::Missing);
+    }
 }

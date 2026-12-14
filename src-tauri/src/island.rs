@@ -85,10 +85,10 @@ const PROGRESS_ANIM_ID: u32 = 12;
 
 const HIT_COLLAPSED: u32 = 1;
 const HIT_HOVER_CARD: u32 = 2;
-const HIT_BTN_PREV: u32 = 10;
-const HIT_BTN_PLAY_PAUSE: u32 = 11;
-const HIT_BTN_NEXT: u32 = 12;
-const HIT_AUDIO: u32 = 13;
+pub(crate) const HIT_BTN_PREV: u32 = 10;
+pub(crate) const HIT_BTN_PLAY_PAUSE: u32 = 11;
+pub(crate) const HIT_BTN_NEXT: u32 = 12;
+pub(crate) const HIT_AUDIO: u32 = 13;
 const HIT_MUSIC_TAB: u32 = 45;
 
 /// Invisible `alpha = 1/255` premultiplied hit-capture backing so `UpdateLayeredWindow` routes
@@ -2244,18 +2244,6 @@ impl WindowHandler for IslandWindowHandler {
             }
         }
         if let Some(tab) = tab_active() {
-            if tab == crate::ui::panel::PanelId::Music {
-                if let PointerEvent::MouseUp { id: 510, pos } = event {
-                    let st = self.state.borrow();
-                    let media = &st.controller.display_media;
-                    if media.controls.can_seek {
-                        let fraction = ((pos.x - 144.0) / 252.0).clamp(0.0, 1.0);
-                        let ms = (media.duration_ms as f64 * f64::from(fraction)).round() as u64;
-                        crate::media::send_control(MediaAction::Seek(ms), Some(media.source_app_id.clone()));
-                    }
-                    return;
-                }
-            }
             crate::ui::panels::pointer(tab, event);
             if tab != crate::ui::panel::PanelId::Music { return; }
         }
@@ -2335,12 +2323,18 @@ impl WindowHandler for IslandWindowHandler {
                 let Some(mon) = monitor::monitor_for_window(ctx.hwnd) else { return };
                 let Some(bounds) = get_window_rect(ctx.hwnd) else { return };
                 let card = open_visible_rect();
+                // The Music tab's output chip, else the pill on the hover card.
+                let chip = if tab_active() == Some(crate::ui::panel::PanelId::Music) {
+                    crate::ui::panels::music::output_chip()
+                } else {
+                    Rect::new((card.x + card.width - 81.0) as f32, (card.y + card.height - 45.0) as f32, 67.0, 45.0)
+                };
                 let anchor = crate::rail::ChipAnchor {
                     chip_rect: RECT {
-                        left: bounds.left + ctx.dpi.dip_to_px((card.x + card.width - 81.0) as f32),
-                        top: bounds.top + ctx.dpi.dip_to_px((card.y + card.height - 45.0) as f32),
-                        right: bounds.left + ctx.dpi.dip_to_px((card.x + card.width - 14.0) as f32),
-                        bottom: bounds.top + ctx.dpi.dip_to_px((card.y + card.height) as f32),
+                        left: bounds.left + ctx.dpi.dip_to_px(chip.x),
+                        top: bounds.top + ctx.dpi.dip_to_px(chip.y),
+                        right: bounds.left + ctx.dpi.dip_to_px(chip.right()),
+                        bottom: bounds.top + ctx.dpi.dip_to_px(chip.bottom()),
                     },
                     edge: BarEdge::Top,
                     monitor_bounds: mon.bounds,
@@ -2447,6 +2441,14 @@ impl WindowHandler for IslandWindowHandler {
                 st.progress_timer_armed = false;
                 self.sync_animations_in_ctx(&mut st, ctx, now_ms, Instant::now());
                 ctx.request_redraw();
+            }
+            MUSIC_FRAME_TIMER_ID => {
+                unsafe {
+                    let _ = KillTimer(ctx.hwnd, MUSIC_FRAME_TIMER_ID);
+                }
+                if tab_active() == Some(crate::ui::panel::PanelId::Music) {
+                    ctx.request_redraw();
+                }
             }
             DATE_TIMER_ID => {
                 let mut st = self.state.borrow_mut();
@@ -3010,24 +3012,45 @@ fn paint_tab(painter: &Painter<'_>, hits: &mut HitMap, state: &IslandRuntimeStat
             hits.push_rect(TAB_NEXT, Rect::new(500.0, 4.0, 32.0, 28.0), CursorKind::Hand);
         }
         if id == crate::ui::panel::PanelId::Music {
-            let media = &state.controller.display_media;
-            let input = IslandPaintInput {
-                view: IslandViewState { kind: IslandViewKind::Open, status: media.status },
-                pill_geom: PillGeometry::for_view(IslandViewKind::Open, state.config.bar.height as f64),
-                is_animating_size: false, hover_backing_open: false, short_date: &state.short_date,
-                media, cover_art: state.controller.display_cover_art.as_deref(),
-                display_position_ms: state.current_display_position_ms(monotonic_now_ms()),
-                pomodoro: &state.pomodoro, eq_elapsed_secs: None, hovered_button: state.hovered_button_action(),
-            };
-            if media.controls.can_seek && media.duration_ms > 0 {
-                hits.push_rect(510, Rect::new(144.0, 105.0, 252.0, 22.0), CursorKind::Hand);
-            }
-            for (hit, rect, enabled) in paint_open_content(painter, theme, Rect::new(90.0, 8.0, 360.0, 160.0), &input)? {
-                if enabled { hits.push_rect(hit, rect, CursorKind::Hand); }
-            }
+            paint_music_tab(painter, hits, state)?;
         }
         crate::ui::panels::paint(id, painter, hits, theme)
     }))
+}
+
+/// One-shot repaint timer for the open Music tab's wave and clock.
+const MUSIC_FRAME_TIMER_ID: usize = 3099;
+
+fn paint_music_tab(painter: &Painter<'_>, hits: &mut HitMap, state: &IslandRuntimeState) -> Result<()> {
+    use crate::ui::panels::music;
+    let now_ms = monotonic_now_ms();
+    let media = &state.controller.display_media;
+    music::remember(media, state.controller.display_cover_art.clone());
+    let audio = crate::audio_devices::snapshot();
+    let output = audio.output.iter().find(|d| d.selected).map_or("", |d| d.label.as_str());
+    let index = crate::launcher::snapshot();
+    let places = music::places(|name| index.as_ref().is_some_and(|i| i.iter().any(|e| e.name.eq_ignore_ascii_case(name))));
+    let last = music::last();
+    let position_ms = state.current_display_position_ms(now_ms);
+    let input = music::Input {
+        media,
+        art: state.controller.display_cover_art.as_deref(),
+        position_ms,
+        lyric: crate::lyrics::current(position_ms),
+        volume: audio.app.as_ref().map(|app| (app.level, app.muted))
+            .or_else(|| audio.volume.map(|level| (level, audio.muted))),
+        output_label: output,
+        last: last.as_ref(),
+        places: &places,
+        now_ms,
+        animate: crate::ui::system_animations_enabled(),
+    };
+    music::paint(painter, hits, &state.theme, &input)?;
+    let hwnd = ISLAND_HWND.load(Ordering::SeqCst);
+    if let Some(delay) = music::frame_ms(&input).filter(|_| hwnd != 0) {
+        unsafe { SetTimer(HWND(hwnd as *mut c_void), MUSIC_FRAME_TIMER_ID, delay, None); }
+    }
+    Ok(())
 }
 
 fn reposition_inner(force: bool) {
@@ -3250,6 +3273,9 @@ pub fn notify_media_updated(snapshot: NativeMediaSnapshot) {
     };
     if let Err(e) = app.run_on_main_thread(move || {
         crate::lyrics::refresh(&snapshot.payload);
+        if tab_active() == Some(crate::ui::panel::PanelId::Music) {
+            crate::audio_devices::follow(snapshot.payload.source_app_id.clone());
+        }
         let now_ms = monotonic_now_ms();
         ISLAND_HOST.with(|slot| {
             if let Some(host) = slot.borrow().as_ref() {

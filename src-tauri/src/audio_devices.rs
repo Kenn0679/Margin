@@ -33,6 +33,8 @@ pub struct Snapshot {
     pub input: Vec<Device>,
     pub volume: Option<f32>,
     pub muted: bool,
+    /// The followed media player's own level, when it has an audio session.
+    pub app: Option<crate::app_volume::AppLevel>,
 }
 
 impl Snapshot {
@@ -55,6 +57,9 @@ enum Command {
     Step(i32),
     Mute,
     Select(String),
+    Follow(String),
+    SetAppVolume(f32),
+    ToggleAppMute,
     Quit,
 }
 
@@ -65,6 +70,7 @@ static LATEST: Mutex<Snapshot> = Mutex::new(Snapshot {
     input: Vec::new(),
     volume: None,
     muted: false,
+    app: None,
 });
 
 pub fn snapshot() -> Snapshot {
@@ -87,6 +93,19 @@ pub fn step(delta: i32) {
 
 pub fn set_volume(value: f32) {
     send(Command::SetVolume(value.clamp(0.0, 1.0)));
+}
+
+/// Follows the media player with this AppUserModelID; empty stops following.
+pub fn follow(app_id: String) {
+    send(Command::Follow(app_id));
+}
+
+pub fn set_app_volume(value: f32) {
+    send(Command::SetAppVolume(value.clamp(0.0, 1.0)));
+}
+
+pub fn toggle_app_mute() {
+    send(Command::ToggleAppMute);
 }
 
 pub fn toggle_mute() {
@@ -198,6 +217,7 @@ fn run(rx: mpsc::Receiver<Command>) -> Result<()> {
         output_id: None,
         state: Snapshot::default(),
         wheel_remainder: 0,
+        followed: String::new(),
     };
     unsafe {
         audio
@@ -220,6 +240,22 @@ fn run(rx: mpsc::Receiver<Command>) -> Result<()> {
             Command::VolumeChanged => {
                 audio.publish();
                 continue;
+            }
+            Command::Follow(app_id) => {
+                audio.followed = app_id;
+                audio.publish();
+                continue;
+            }
+            Command::SetAppVolume(value) => {
+                let result = crate::app_volume::set_level(&audio.enumerator, &audio.followed, value);
+                audio.publish();
+                result
+            }
+            Command::ToggleAppMute => {
+                let muted = audio.state.app.as_ref().is_some_and(|app| app.muted);
+                let result = crate::app_volume::set_mute(&audio.enumerator, &audio.followed, !muted);
+                audio.publish();
+                result
             }
             Command::SetVolume(value) => audio.set_volume(value),
             Command::Step(delta) => {
@@ -263,6 +299,7 @@ struct Audio {
     output_id: Option<String>,
     state: Snapshot,
     wheel_remainder: i32,
+    followed: String,
 }
 
 impl Audio {
@@ -312,6 +349,7 @@ impl Audio {
     }
 
     fn publish(&mut self) {
+        self.state.app = crate::app_volume::level(&self.enumerator, &self.followed);
         self.state.volume = self
             .volume
             .as_ref()

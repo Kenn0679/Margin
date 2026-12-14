@@ -253,6 +253,26 @@ impl FontBank {
         }
     }
 
+    /// One glyph of the Windows icon font: Segoe Fluent Icons, or Segoe MDL2
+    /// Assets (same code points) on Windows 10.
+    pub fn glyph_layout(&self, glyph: char, size: f32, width: f32, height: f32) -> Result<IDWriteTextLayout> {
+        unsafe {
+            let mut system = None;
+            self.dwrite.cast::<windows::Win32::Graphics::DirectWrite::IDWriteFactory>()?.GetSystemFontCollection(&mut system, false)?;
+            let (mut index, mut fluent) = (0, windows::Win32::Foundation::BOOL(0));
+            if let Some(system) = &system {
+                system.FindFamilyName(w!("Segoe Fluent Icons"), &mut index, &mut fluent)?;
+            }
+            let family = if fluent.as_bool() { w!("Segoe Fluent Icons") } else { w!("Segoe MDL2 Assets") };
+            let format = self.dwrite.CreateTextFormat(family, None, DWRITE_FONT_WEIGHT(400),
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-US"))?;
+            format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            let mut units = [0u16; 2];
+            self.dwrite.CreateTextLayout(glyph.encode_utf16(&mut units), &format, width, height)
+        }
+    }
+
     pub fn create_format(&self, style: TypeStyle, opts: TextOptions) -> Result<IDWriteTextFormat> {
         let (family, fallback) = match style.family {
             FontFamily::Inter => (w!("Inter"), &self.inter_fallback),

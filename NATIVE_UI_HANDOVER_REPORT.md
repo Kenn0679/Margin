@@ -430,3 +430,14 @@ Source of truth for scope and rules: `MIGRATION_PLAN.md`. Behaviours adapted fro
 7. Opt-in Alt+1..9 (and Alt+Shift) after turning it on in Settings, Dock.
 8. New Margin icon in Explorer, tray and Alt+Tab; N16 wallpaper sources and Refresh now.
 
+## Part 9: Music tab after PixelPerch
+
+The Island Panel's Music tab now follows PixelPerch's layout in Ink tokens (`ui/panels/music.rs`), with the player's own volume (`app_volume.rs`), two lyric lines and an idle record with quick starts. The hover card is unchanged.
+
+Checked: release clippy with `-D warnings`, the workspace tests, and `target/ui-gallery/music-tab-100.png` and `-125.png`. Built in `target/verify` because the running `margin-core.exe` locked `target/release`.
+
+Not checked live: the volume bar against a real player, seek drag, the wave's frame rate and CPU cost, the output chip's popover, and the quick starts.
+
+Known limits: quick starts show a music glyph instead of app logos; a mixer change to the player's level shows at the next track or volume event; a failed lyrics request reads as "No lyrics".
+
+Still to port: the icon tab strip and the Widgets tab.

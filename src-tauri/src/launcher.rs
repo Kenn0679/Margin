@@ -964,7 +964,7 @@ pub fn search_web(query: &str) -> bool {
             let _ = write!(url, "%{byte:02X}");
         }
     }
-    open_search_uri(&url)
+    open_uri(&url)
 }
 
 pub const SETTINGS_PAGES: &[(&str, &str)] = &[
@@ -978,14 +978,14 @@ pub const SETTINGS_PAGES: &[(&str, &str)] = &[
 ];
 
 pub(crate) fn open_settings_uri(uri: &'static str) -> bool {
-    open_search_uri(uri)
+    open_uri(uri)
 }
 
 pub fn open_settings_page(index: usize) -> bool {
-    SETTINGS_PAGES.get(index).is_some_and(|(_, uri)| open_search_uri(uri))
+    SETTINGS_PAGES.get(index).is_some_and(|(_, uri)| open_uri(uri))
 }
 
-fn open_search_uri(uri: &str) -> bool {
+pub fn open_uri(uri: &str) -> bool {
     let wide: Vec<_> = uri.encode_utf16().chain([0]).collect();
     unsafe {
         ShellExecuteW(HWND::default(), w!("open"), PCWSTR(wide.as_ptr()),

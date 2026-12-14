@@ -2,7 +2,7 @@
 
 ## PixelPerch
 
-[PixelPerch](https://github.com/Rover1218/PixelPerch) by Rover1218 inspired the Island Panel and the features tracked in the migration plan.
+[PixelPerch](https://github.com/Rover1218/PixelPerch) by Rover1218 inspired the Island Panel and the features tracked in the migration plan. `src-tauri/src/ui/panels/music.rs` and `src-tauri/src/app_volume.rs` are adapted from its source.
 
 MIT License
 

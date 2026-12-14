@@ -500,6 +500,7 @@ pub fn preview() -> Snapshot {
         selected,
     };
     Snapshot {
+        app: None,
         output: vec![
             device("Headphones", Glyph::Headphones, true),
             device("Speakers", Glyph::Speaker, false),

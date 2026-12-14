@@ -2413,6 +2413,63 @@ fn draw_dock_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> R
     Ok(out_path)
 }
 
+/// Music tab states: playing with lyrics, paused without any, and idle, dark and light.
+fn draw_music_tab_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
+    use crate::lyrics::Lyric;
+    use crate::ui::panels::music;
+    let out_path = gallery_dir().join(filename);
+    let cover = sample_cover_art();
+    let media = |status, title: &str| MediaPayload {
+        status,
+        title: title.to_string(),
+        artist: "Sample Artist".to_string(),
+        app_name: "Spotify".to_string(),
+        source_app_id: "Spotify.exe".to_string(),
+        position_ms: 84_000,
+        duration_ms: 225_000,
+        playback_rate: 1.0,
+        controls: MediaControls { can_previous: true, can_play_pause: true, can_next: true, can_seek: true },
+        art_revision: 1,
+        cover_art: None,
+    };
+    let playing = media(PlaybackState::Playing, "Chiều Hôm Ấy — một tên bài hát rất dài để cắt bớt");
+    let paused = media(PlaybackState::Paused, "Midnight Rain");
+    let idle = idle_media_payload();
+    let last = music::Last { title: "Midnight Rain".into(), artist: "Sample Artist".into(), art: None };
+    let places = vec!["Spotify".to_string(), "YouTube Music".to_string(), "YouTube".to_string()];
+    let cases = [
+        (&playing, Lyric::Lines("Và đêm buông xuống".into(), "Từng ánh đèn lên".into()), Some((0.62, false))),
+        (&paused, Lyric::Missing, Some((0.4, true))),
+        (&idle, Lyric::Off, None),
+    ];
+    DibSurface::render_to_png(gfx.clone(), 1100.0, 1440.0, dpi, rgb(0x1E, 0x20, 0x24), &out_path, |p| {
+        for (column, mode) in [ColorMode::Dark, ColorMode::Light].into_iter().enumerate() {
+            let theme = Theme::new(mode, Material::Solid, 38);
+            for (row, (media, lyric, volume)) in cases.iter().enumerate() {
+                let origin = Point::new(5.0 + 550.0 * column as f32, 5.0 + 478.0 * row as f32);
+                p.with_offset_scale(origin, 1.0, |p| {
+                    p.fill_rounded_rect(Rect::new(0.0, 0.0, 540.0, 470.0), 14.0, theme.palette.solid)?;
+                    let mut hits = crate::ui::window::HitMap::default();
+                    music::paint(p, &mut hits, &theme, &music::Input {
+                        media,
+                        art: (media.status != PlaybackState::Idle).then_some(&cover),
+                        position_ms: 84_000,
+                        lyric: lyric.clone(),
+                        volume: *volume,
+                        output_label: "Speakers",
+                        last: Some(&last),
+                        places: &places,
+                        now_ms: 500,
+                        animate: true,
+                    })
+                })?;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(out_path)
+}
+
 #[test]
 fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
     let gfx = Graphics::new().expect("Graphics::new failed");
@@ -2432,6 +2489,8 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
     draw_audio_gallery(&gfx, 120, "bar-audio-125.png").expect("125% audio PNG failed");
     let island_100 = draw_island_states_gallery(&gfx, 96, "island-states-100.png")
         .expect("100% island PNG failed");
+    draw_music_tab_gallery(&gfx, 96, "music-tab-100.png").expect("100% music tab PNG failed");
+    draw_music_tab_gallery(&gfx, 120, "music-tab-125.png").expect("125% music tab PNG failed");
     let island_125 = draw_island_states_gallery(&gfx, 120, "island-states-125.png")
         .expect("125% island PNG failed");
     crate::ui::tokens::with_test_transparency(false, || {

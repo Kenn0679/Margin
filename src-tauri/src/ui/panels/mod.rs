@@ -1,3 +1,4 @@
+pub mod music;
 pub mod search;
 mod notes_todo;
 mod calendar;
@@ -12,6 +13,7 @@ use windows::core::{PCWSTR, Result};
 pub fn close(tab: Option<PanelId>) {
     if let Some(tab) = tab { system::close(tab); }
     if tab == Some(PanelId::Search) { search::stop(false); }
+    if tab == Some(PanelId::Music) { crate::audio_devices::follow(String::new()); }
     if tab == Some(PanelId::NotesTodo) { notes_todo::close(); }
     if tab == Some(PanelId::Calendar) { calendar::close(); }
     if tab == Some(PanelId::Clipboard) { clipboard::close(); }
@@ -21,7 +23,11 @@ pub fn close(tab: Option<PanelId>) {
 pub fn open(tab: PanelId) {
     system::open(tab);
     match tab {
-        PanelId::Music => crate::lyrics::refresh(&crate::media::current_native_snapshot().payload),
+        PanelId::Music => {
+            let media = crate::media::current_native_snapshot().payload;
+            crate::audio_devices::follow(media.source_app_id.clone());
+            crate::lyrics::refresh(&media);
+        }
         PanelId::NotesTodo => notes_todo::open(),
         PanelId::Calendar => calendar::open(),
         PanelId::Clipboard => clipboard::open(),
@@ -35,7 +41,8 @@ pub fn paint(tab: PanelId, painter: &Painter<'_>, hits: &mut HitMap, theme: &The
         PanelId::Search => search::paint(painter, hits),
         PanelId::NotesTodo => notes_todo::paint(painter, hits, theme),
         PanelId::Widgets => paint_widgets(painter, hits, theme),
-        PanelId::Music => paint_music_controls(painter, hits, theme),
+        // The island paints Music itself: it needs the live media state.
+        PanelId::Music => Ok(()),
         PanelId::Calendar => calendar::paint(painter, hits, theme),
         PanelId::Clipboard => clipboard::paint(painter, hits, theme),
         PanelId::FileShelf => shelf::paint(painter, hits, theme),
@@ -56,12 +63,7 @@ pub fn pointer(tab: PanelId, event: PointerEvent) {
                 crate::island::redraw_tab();
             }
         }
-        PanelId::Music => {
-            if let PointerEvent::Click { id: 506, pos } = event {
-                crate::audio_devices::set_volume(((pos.x - 20.0) / 500.0).clamp(0.0, 1.0));
-                crate::island::redraw_tab();
-            }
-        }
+        PanelId::Music => music::pointer(event, unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }),
         tab => system::pointer(tab, event),
     }
 }
@@ -104,20 +106,6 @@ fn paint_widgets(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme) -> Result<()
         p.draw_progress_line(Rect::new(16.0, y + 24.0, 508.0, 3.0), used as f32 / total as f32, theme.palette.line, theme.palette.accent)?;
         y += 38.0;
         if y > 420.0 { break; }
-    }
-    Ok(())
-}
-
-fn paint_music_controls(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme) -> Result<()> {
-    let audio = crate::audio_devices::snapshot();
-    let volume = audio.volume.unwrap_or_default();
-    line(p, theme, Rect::new(20.0, 184.0, 500.0, 24.0), &format!("Volume  {:.0}%", volume * 100.0), false)?;
-    p.draw_progress_line(Rect::new(20.0, 216.0, 500.0, 3.0), volume, theme.palette.line, theme.palette.accent)?;
-    if audio.volume.is_some() {
-        hits.push_rect(506, Rect::new(20.0, 208.0, 500.0, 21.0), CursorKind::Hand);
-    }
-    if let Some(lyrics) = crate::lyrics::current_line(crate::media::current_native_snapshot().payload.position_ms) {
-        line(p, theme, Rect::new(20.0, 244.0, 500.0, 32.0), &lyrics, false)?;
     }
     Ok(())
 }

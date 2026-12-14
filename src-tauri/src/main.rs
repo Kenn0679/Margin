@@ -2,6 +2,7 @@
 
 mod active_window;
 mod app;
+mod app_volume;
 mod audio_devices;
 mod audio_popup;
 mod appbar;

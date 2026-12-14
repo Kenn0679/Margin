@@ -748,6 +748,17 @@ impl<'a> Painter<'a> {
         Ok(())
     }
 
+    /// Draws one Windows icon-font glyph centred in `rect`.
+    pub fn draw_glyph(&self, glyph: char, rect: Rect, size: f32, color: D2D1_COLOR_F) -> Result<()> {
+        let layout = self.gfx.fonts.glyph_layout(glyph, size, rect.width, rect.height)?;
+        let brush = self.brush(color)?;
+        let origin = D2D_POINT_2F { x: self.scale.snap_px(rect.x), y: self.scale.snap_px(rect.y) };
+        unsafe {
+            self.rt.DrawTextLayout(origin, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+        Ok(())
+    }
+
     /// Draws the four Island equaliser bars (3px wide, 3px apart, bottom-aligned inside `rect`).
     /// Each height in `bar_fractions` is in `0.0..=1.0`.
     pub fn draw_equaliser(
