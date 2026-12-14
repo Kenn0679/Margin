@@ -62,7 +62,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
     IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, KillTimer, PostMessageW, RegisterClassExW,
     RegisterShellHookWindow, RegisterWindowMessageW, SetForegroundWindow, SetMenuInfo, SetTimer, ShowWindow,
-    ShowWindowAsync, TrackPopupMenuEx, CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, GA_ROOTOWNER,
+    ShowWindowAsync, SwitchToThisWindow, TrackPopupMenuEx, CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, GA_ROOTOWNER,
     GWL_EXSTYLE, GW_OWNER, MENUINFO, MF_OWNERDRAW, MF_SEPARATOR, MIM_BACKGROUND, OBJID_WINDOW, SW_HIDE,
     SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_DRAWITEM, WM_MEASUREITEM,
@@ -3092,8 +3092,32 @@ fn most_recent(windows: &[isize]) -> Option<isize> {
     state.1
 }
 
+/// True when `fg` is `target` or a window owned by `target` (`GA_ROOTOWNER`).
+fn is_foreground_target(target: isize, fg: isize, fg_root_owner: isize) -> bool {
+    target != 0 && (fg == target || fg_root_owner == target)
+}
+
+unsafe fn foreground_is(target: HWND) -> bool {
+    let fg = GetForegroundWindow();
+    if fg.0.is_null() {
+        return false;
+    }
+    let owner = GetAncestor(fg, GA_ROOTOWNER);
+    is_foreground_target(target.0 as isize, fg.0 as isize, owner.0 as isize)
+}
+
+unsafe fn window_class_name(hwnd: HWND) -> String {
+    if hwnd.0.is_null() {
+        return "<none>".to_string();
+    }
+    let mut buf = [0u16; 128];
+    let len = GetClassNameW(hwnd, &mut buf).max(0) as usize;
+    if len == 0 { "<unknown>".to_string() } else { String::from_utf16_lossy(&buf[..len]) }
+}
+
 /// Brings `h` to the front from the never-activating dock: restore if minimised, then attach
 /// to the foreground thread's input for the call so the foreground lock lets it through.
+/// If Windows still keeps another window in front, falls back to `SwitchToThisWindow`.
 pub(crate) fn focus_window(h: isize) -> bool {
     let hwnd = HWND(h as *mut c_void);
     unsafe {
@@ -3108,11 +3132,22 @@ pub(crate) fn focus_window(h: isize) -> bool {
         let fg_thread = if fg.0.is_null() || IsHungAppWindow(fg).as_bool() { 0 } else { GetWindowThreadProcessId(fg, None) };
         let attached = fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
         let _ = BringWindowToTop(hwnd);
-        let ok = SetForegroundWindow(hwnd).as_bool();
+        let set_ok = SetForegroundWindow(hwnd).as_bool();
         if attached {
             let _ = AttachThreadInput(me, fg_thread, false);
         }
-        ok
+        if foreground_is(hwnd) {
+            return true;
+        }
+        let target_class = window_class_name(hwnd);
+        let fg_class = window_class_name(GetForegroundWindow());
+        // Adapted from PixelPerch (MIT, (c) Rover1218)
+        SwitchToThisWindow(hwnd, true);
+        let switched = foreground_is(hwnd);
+        logger::info(format!(
+            "dock: focus fallback target={target_class} fg={fg_class} set_fg={set_ok} switched={switched}"
+        ));
+        switched
     }
 }
 
@@ -4986,6 +5021,15 @@ mod tests {
             assert_eq!(p.pill, expected_pill, "{edge:?}");
             assert_eq!(p.window, expected_pill, "gap is 0 when full on {edge:?}");
         }
+    }
+
+    #[test]
+    fn foreground_target_matches_self_or_root_owner_only() {
+        assert!(is_foreground_target(42, 42, 42), "target itself");
+        assert!(is_foreground_target(42, 99, 42), "owned dialog/popup whose GA_ROOTOWNER is target");
+        assert!(!is_foreground_target(42, 99, 99), "different foreground window");
+        assert!(!is_foreground_target(42, 0, 0), "no foreground window");
+        assert!(!is_foreground_target(0, 0, 0), "null target never matches");
     }
 }
 
