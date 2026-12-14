@@ -2529,6 +2529,50 @@ fn draw_keep_tabs_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str)
     Ok(out_path)
 }
 
+/// Quick Controls, Task Manager, Screen Time and Tools tabs with content.
+fn draw_system_tabs_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
+    use crate::ui::panels::system;
+    let out_path = gallery_dir().join(filename);
+    let controls = system::Controls {
+        volume: Some(0.62), muted: false, output: "Speakers (Realtek Audio)".into(), brightness: Some(80),
+        radios: [Some(true), Some(false), Some(true)],
+    };
+    let task = |name: &str, cpu, mb: usize, terminable| system::Task { name: name.into(), cpu, ram: mb * 1_048_576, terminable };
+    let tasks = system::Tasks {
+        cpu: 23.0,
+        memory: (9 << 30, 16 << 30),
+        rows: vec![task("chrome.exe", 11.2, 1840, true), task("Code.exe", 6.4, 920, true), task("System", 1.1, 12, false), task("Spotify.exe", 0.4, 310, true)],
+        confirm: Some("Code.exe (8124)".into()),
+        status: String::new(),
+    };
+    let usage = system::Usage {
+        week: false,
+        apps: vec![("Code".into(), 205), ("chrome".into(), 126), ("WindowsTerminal".into(), 48), ("Spotify".into(), 9)],
+        days: [320, 410, 280, 0, 150, 90, 388],
+        today: crate::date_input::from_parts(2026, 12, 14, 0, 0).unwrap() / 86_400,
+    };
+    let tools = system::Tools { hotkey: "Ctrl+Alt+F9".into(), editing: false, preview: true, status: "Shortcut saved".into() };
+    DibSurface::render_to_png(gfx.clone(), 1100.0, 1916.0, dpi, rgb(0x1E, 0x20, 0x24), &out_path, |p| {
+        for (column, mode) in [ColorMode::Dark, ColorMode::Light].into_iter().enumerate() {
+            let theme = Theme::new(mode, Material::Solid, 38);
+            for row in 0..4 {
+                p.with_offset_scale(Point::new(5.0 + 550.0 * column as f32, 5.0 + 478.0 * row as f32), 1.0, |p| {
+                    p.fill_rounded_rect(Rect::new(0.0, 0.0, 540.0, 470.0), 14.0, theme.palette.solid)?;
+                    let mut hits = crate::ui::window::HitMap::default();
+                    match row {
+                        0 => system::paint_controls(p, &mut hits, &theme, &controls),
+                        1 => system::paint_tasks(p, &mut hits, &theme, &tasks),
+                        2 => system::paint_usage(p, &mut hits, &theme, &usage),
+                        _ => system::paint_tools(p, &mut hits, &theme, &tools),
+                    }
+                })?;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(out_path)
+}
+
 /// Widgets tab: forecast with an idle timer, and no city with a running one.
 fn draw_widgets_tab_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
     use crate::ui::panels::tiles;
@@ -2666,6 +2710,7 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
     draw_calendar_tab_gallery(&gfx, 96, "calendar-tab-100.png").expect("100% calendar tab PNG failed");
     draw_todo_tab_gallery(&gfx, 96, "todo-tab-100.png").expect("100% todo tab PNG failed");
     draw_keep_tabs_gallery(&gfx, 96, "keep-tabs-100.png").expect("100% keep tabs PNG failed");
+    draw_system_tabs_gallery(&gfx, 96, "system-tabs-100.png").expect("100% system tabs PNG failed");
     draw_widgets_tab_gallery(&gfx, 96, "widgets-tab-100.png").expect("100% widgets tab PNG failed");
     draw_widgets_tab_gallery(&gfx, 120, "widgets-tab-125.png").expect("125% widgets tab PNG failed");
     let island_125 = draw_island_states_gallery(&gfx, 120, "island-states-125.png")

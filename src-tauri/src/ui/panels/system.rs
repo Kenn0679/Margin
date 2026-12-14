@@ -1,11 +1,55 @@
+// Adapted from PixelPerch (MIT, (c) Rover1218)
+//! The Island Panel's Quick Controls, Task Manager, Screen Time and Tools tabs.
+
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+
 use windows::core::Result;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+use crate::ui::draw::Painter;
+use crate::ui::edit_host::{FieldHost, KeyAction};
+use crate::ui::fonts::{TextAlign, TextOptions, VertAlign};
+use crate::ui::panel::PanelId;
+use crate::ui::tokens::{FontWeight, Theme, TypeStyle};
+use crate::ui::window::{CursorKind, HitMap, PointerEvent};
+use crate::ui::{Point, Rect};
 use crate::{island, quick_controls as quick, task_manager};
-use crate::ui::{draw::Painter, edit_host::{FieldHost, KeyAction}, panel::PanelId, tokens::Theme,
-    window::{HitMap, PointerEvent}, Rect};
-use super::{button, line};
+
+const HIT_MUTE: u32 = 804;
+const HIT_VOLUME: u32 = 805;
+const HIT_BRIGHTNESS: u32 = 806;
+const HIT_OUTPUT: u32 = 807;
+const HIT_TILE: u32 = 808;
+const HIT_CONFIRM: u32 = 850;
+const HIT_CANCEL: u32 = 851;
+const HIT_END: u32 = 860;
+const HIT_TODAY: u32 = 880;
+const HIT_WEEK: u32 = 881;
+const HIT_SHOT: u32 = 890;
+const HIT_HOTKEY: u32 = 893;
+const HIT_CONVERT: u32 = 894;
+const HIT_PREVIEW: u32 = 896;
+
+const VOLUME_BAR: Rect = Rect::new(30.0, 118.0, 188.0, 16.0);
+const BRIGHTNESS_BAR: Rect = Rect::new(30.0, 236.0, 188.0, 16.0);
+const HOTKEY: Rect = Rect::new(30.0, 260.0, 216.0, 30.0);
+const TASK_ROWS: usize = 10;
+
+const GLYPH_VOLUME: char = '\u{E995}';
+const GLYPH_MUTE: char = '\u{E74F}';
+const GLYPH_SUN: char = '\u{E706}';
+const GLYPH_SPEAKERS: char = '\u{E7F5}';
+const GLYPH_CLOSE: char = '\u{E711}';
+const GLYPH_AREA: char = '\u{EF20}';
+const GLYPH_WINDOW: char = '\u{E737}';
+const GLYPH_SCREEN: char = '\u{E7F4}';
+/// Wi-Fi, Bluetooth, microphone, airplane mode, Night light, display.
+const TILES: [(char, &str); 6] = [
+    ('\u{E701}', "Wi-Fi"), ('\u{E702}', "Bluetooth"), ('\u{E720}', "Microphone"),
+    ('\u{E709}', "Airplane mode"), ('\u{E708}', "Night light"), ('\u{E7F4}', "Display"),
+];
 
 thread_local! {
     static VISIBLE: RefCell<Vec<task_manager::Row>> = const { RefCell::new(Vec::new()) };
@@ -25,6 +69,7 @@ pub fn open(tab: PanelId) {
         _ => {}
     }
 }
+
 pub fn close(tab: PanelId) {
     match tab {
         PanelId::QuickControls => quick::close(),
@@ -38,130 +83,365 @@ pub fn close(tab: PanelId) {
     }
 }
 
+fn inter(weight: FontWeight, size: f32) -> TypeStyle {
+    TypeStyle::inter(weight, size, 1.25)
+}
+
+fn text(align: TextAlign) -> TextOptions {
+    TextOptions { align, valign: VertAlign::Center, ellipsis: true, ..TextOptions::single_line() }
+}
+
+/// A filled, clickable pill with its label in the middle.
+fn pill(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme, id: u32, rect: Rect, label: &str) -> Result<()> {
+    p.fill_rounded_rect(rect, rect.height / 2.0, theme.palette.line)?;
+    p.draw_text(label, rect, inter(FontWeight::SemiBold, 12.0), theme.palette.ink, text(TextAlign::Center))?;
+    hits.push_rounded(id, rect, rect.height / 2.0, CursorKind::Hand);
+    Ok(())
+}
+
+pub struct Controls {
+    pub volume: Option<f32>,
+    pub muted: bool,
+    pub output: String,
+    pub brightness: Option<u32>,
+    /// Wi-Fi, Bluetooth and the microphone; none when this PC cannot tell.
+    pub radios: [Option<bool>; 3],
+}
+
+pub struct Task {
+    pub name: String,
+    pub cpu: f32,
+    pub ram: usize,
+    pub terminable: bool,
+}
+
+pub struct Tasks {
+    pub cpu: f32,
+    /// Bytes in use and installed.
+    pub memory: (u64, u64),
+    /// The rows on screen, busiest first.
+    pub rows: Vec<Task>,
+    /// The process waiting for "End task" to be confirmed, as "name (id)".
+    pub confirm: Option<String>,
+    pub status: String,
+}
+
+pub struct Usage {
+    pub week: bool,
+    /// Minutes per app, most used first.
+    pub apps: Vec<(String, u32)>,
+    /// Minutes on each of the last seven days, today last.
+    pub days: [u32; 7],
+    /// Day number of today; day 0 was a Monday.
+    pub today: u64,
+}
+
+pub struct Tools {
+    pub hotkey: String,
+    pub editing: bool,
+    pub preview: bool,
+    pub status: String,
+}
+
 pub fn paint(tab: PanelId, p: &Painter<'_>, hits: &mut HitMap, theme: &Theme) -> Result<()> {
     match tab {
         PanelId::QuickControls => {
-            let snapshot = quick::snapshot();
+            let quick = quick::snapshot();
             let audio = crate::audio_devices::snapshot();
-            let items = [
-                (805, Some(format!("Volume · {}%", (audio.volume.unwrap_or_default()*100.0).round())), "Volume unavailable"),
-                (806, snapshot.brightness.map(|v| format!("Brightness · {v}%")), "Brightness unavailable"),
-                (808, snapshot.wifi.map(|on| format!("Wi-Fi · {}", if on { "On" } else { "Off" })), "Wi-Fi unavailable"),
-                (809, snapshot.bluetooth.map(|on| format!("Bluetooth · {}", if on { "On" } else { "Off" })), "Bluetooth unavailable"),
-                (810, snapshot.mic_muted.map(|muted| format!("Microphone · {}", if muted { "Muted" } else { "On" })), "Microphone unavailable"),
-                (811, Some("Airplane mode · Windows Settings".into()), ""),
-                (812, None, "Night Light unavailable"),
-            ];
-            let mut row = 0;
-            for supported in [true, false] {
-                for (id, label, unavailable) in &items {
-                    if label.is_some() != supported { continue; }
-                    let y = 48.0 + row as f32 * 40.0;
-                    if let Some(label) = label {
-                        button(p, hits, theme, *id, Rect::new(14.0, y, 334.0, 32.0), label)?;
-                        if *id == 806 {
-                            button(p, hits, theme, 807, Rect::new(362.0, y, 160.0, 32.0), "Increase brightness")?;
-                        } else if *id == 805 {
-                            button(p, hits, theme, 804, Rect::new(362.0, y, 160.0, 32.0), "Increase volume")?;
-                        }
-                    } else {
-                        p.draw_text(unavailable, Rect::new(14.0, y, 512.0, 32.0), theme.text.launcher_row_title,
-                            theme.palette.muted, crate::ui::fonts::TextOptions::single_line())?;
-                    }
-                    row += 1;
-                }
-            }
+            paint_controls(p, hits, theme, &Controls {
+                volume: audio.volume,
+                muted: audio.muted,
+                output: audio.output.iter().find(|d| d.selected).map_or_else(|| "No output device".into(), |d| d.label.clone()),
+                brightness: quick.brightness,
+                radios: [quick.wifi, quick.bluetooth, quick.mic_muted.map(|muted| !muted)],
+            })
         }
         PanelId::TaskManager => {
-            if let Some(row) = CONFIRM.with(|slot| slot.borrow().clone()) {
-                let question = format!("End {} ({})?", row.name, row.pid);
-                line(p, theme, Rect::new(14.0, 44.0, 310.0, 28.0), &question, true)?;
-                button(p, hits, theme, 850, Rect::new(326.0, 44.0, 96.0, 28.0), "End task")?;
-                button(p, hits, theme, 851, Rect::new(432.0, 44.0, 94.0, 28.0), "Cancel")?;
-            } else {
-                draw_status(p, theme, 44.0)?;
-            }
-            let rows: Vec<_> = task_manager::rows().into_iter().skip(TASK_OFFSET.get()).take(10).collect();
-            for (i, row) in rows.iter().enumerate() {
-                let y = 80.0 + i as f32 * 36.0;
-                let label = format!("{} · {:.1}% CPU · {:.0} MB", row.name, row.cpu, row.ram as f64 / 1_048_576.0);
-                line(p, theme, Rect::new(14.0, y, 396.0, 30.0), &label, false)?;
-                if row.terminable {
-                    button(p, hits, theme, 860 + i as u32, Rect::new(424.0, y, 100.0, 28.0), "End task")?;
-                }
-            }
+            let all = task_manager::rows();
+            let mut memory = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..MEMORYSTATUSEX::default() };
+            let _ = unsafe { GlobalMemoryStatusEx(&mut memory) };
+            let cpu = all.iter().map(|row| row.cpu).sum::<f32>().min(100.0);
+            let rows: Vec<_> = all.into_iter().skip(TASK_OFFSET.get()).take(TASK_ROWS).collect();
+            let input = Tasks {
+                cpu,
+                memory: (memory.ullTotalPhys - memory.ullAvailPhys.min(memory.ullTotalPhys), memory.ullTotalPhys),
+                rows: rows.iter().map(|r| Task { name: r.name.clone(), cpu: r.cpu, ram: r.ram, terminable: r.terminable }).collect(),
+                confirm: CONFIRM.with(|slot| slot.borrow().as_ref().map(|row| format!("{} ({})", row.name, row.pid))),
+                status: STATUS.with(|s| s.borrow().clone()),
+            };
             VISIBLE.with(|visible| *visible.borrow_mut() = rows);
+            paint_tasks(p, hits, theme, &input)
         }
-        PanelId::ScreenTime => {
-            button(p, hits, theme, 880, Rect::new(14.0, 44.0, 152.0, 28.0),
-                if WEEK.get() { "Last 7 days" } else { "Today" })?;
-            let rows = crate::screen_time::rows(WEEK.get());
-            if rows.is_empty() { line(p, theme, Rect::new(14.0, 82.0, 500.0, 30.0), "No time recorded yet", false)?; }
-            for (i, (name, minutes)) in rows.into_iter().take(12).enumerate() {
-                line(p, theme, Rect::new(14.0, 82.0 + i as f32 * 30.0, 512.0, 28.0),
-                    &format!("{name} · {minutes} min"), false)?;
-            }
-        }
+        PanelId::ScreenTime => paint_usage(p, hits, theme, &Usage {
+            week: WEEK.get(),
+            apps: crate::screen_time::rows(WEEK.get()),
+            days: crate::screen_time::days(),
+            today: crate::date_input::today(),
+        }),
         PanelId::Tools => {
             let config = crate::config::current_payload().config;
-            for (id, x, label) in [(890, 14.0, "Capture region"), (891, 188.0, "Capture window"), (892, 362.0, "Capture screen")] {
-                button(p, hits, theme, id, Rect::new(x, 44.0, 164.0, 30.0), label)?;
-            }
-            if !FIELD.with(|field| field.borrow().is_some()) {
-                button(p, hits, theme, 893, Rect::new(14.0, 86.0, 512.0, 30.0),
-                    &format!("Screenshot shortcut · {}", config.tools.screenshot_hotkey))?;
-            }
-            for (id, x, label) in [(894, 14.0, "Convert image to PNG"), (895, 278.0, "Convert image to JPEG")] {
-                button(p, hits, theme, id, Rect::new(x, 130.0, 248.0, 30.0), label)?;
-            }
-            button(p, hits, theme, 896, Rect::new(14.0, 174.0, 512.0, 30.0),
-                if config.tools.explorer_preview { "Explorer Space-to-Preview · On" } else { "Explorer Space-to-Preview · Off" })?;
-            draw_status(p, theme, 218.0)?;
+            paint_tools(p, hits, theme, &Tools {
+                hotkey: config.tools.screenshot_hotkey,
+                editing: FIELD.with(|field| field.borrow().is_some()),
+                preview: config.tools.explorer_preview,
+                status: STATUS.with(|s| s.borrow().clone()),
+            })
         }
-        _ => {}
+        _ => Ok(()),
+    }
+}
+
+/// A card with a round icon, a name, a percentage and a bar to click.
+#[allow(clippy::too_many_arguments)]
+fn slider_card(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme, card: Rect, bar: Rect, id: u32, glyph: char, name: &str, level: Option<f32>) -> Result<()> {
+    let pal = &theme.palette;
+    p.fill_rounded_rect(card, 14.0, pal.line)?;
+    let button = Rect::new(card.x + 10.0, card.y + 10.0, 26.0, 26.0);
+    p.fill_rounded_rect(button, 13.0, pal.line)?;
+    p.draw_glyph(glyph, button, 12.0, pal.ink)?;
+    let title = Rect::new(button.right() + 8.0, button.y, card.right() - button.right() - 22.0, 26.0);
+    p.draw_text(name, title, inter(FontWeight::SemiBold, 12.5), pal.ink, text(TextAlign::Start))?;
+    let value = level.map_or_else(|| "Unavailable".to_owned(), |v| format!("{:.0}%", v * 100.0));
+    p.draw_text(&value, title, inter(FontWeight::Regular, 12.0), pal.text_muted, text(TextAlign::End))?;
+    let track = Rect::new(bar.x, bar.y + 5.0, bar.width, 6.0);
+    p.draw_progress_line(track, level.unwrap_or(0.0), pal.line, pal.accent)?;
+    if level.is_some() {
+        hits.push_rect(id, bar, CursorKind::Hand);
     }
     Ok(())
 }
 
-fn draw_status(p: &Painter<'_>, theme: &Theme, y: f32) -> Result<()> {
-    STATUS.with(|status| line(p, theme, Rect::new(14.0, y, 512.0, 28.0), &status.borrow(), false))
+pub fn paint_controls(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme, input: &Controls) -> Result<()> {
+    let pal = &theme.palette;
+    let volume = input.volume.map(|v| if input.muted { 0.0 } else { v });
+    let glyph = if input.muted { GLYPH_MUTE } else { GLYPH_VOLUME };
+    slider_card(p, hits, theme, Rect::new(16.0, 72.0, 216.0, 104.0), VOLUME_BAR, HIT_VOLUME, glyph, "Volume", volume)?;
+    if input.volume.is_some() {
+        hits.push_rect(HIT_MUTE, Rect::new(26.0, 82.0, 26.0, 26.0), CursorKind::Hand);
+    }
+    let output = Rect::new(26.0, 140.0, 196.0, 26.0);
+    p.fill_rounded_rect(output, 13.0, pal.line)?;
+    p.draw_glyph(GLYPH_SPEAKERS, Rect::new(output.x, output.y, 30.0, 26.0), 11.0, pal.text_muted)?;
+    p.draw_text(&input.output, Rect::new(output.x + 30.0, output.y, output.width - 40.0, 26.0),
+        inter(FontWeight::Regular, 11.5), pal.text_muted, text(TextAlign::Start))?;
+    hits.push_rounded(HIT_OUTPUT, output, 13.0, CursorKind::Hand);
+    let brightness = input.brightness.map(|v| v.min(100) as f32 / 100.0);
+    slider_card(p, hits, theme, Rect::new(16.0, 190.0, 216.0, 76.0), BRIGHTNESS_BAR, HIT_BRIGHTNESS, GLYPH_SUN, "Brightness", brightness)?;
+
+    let (w, h) = ((524.0 - 244.0 - 8.0) / 2.0, 92.0);
+    for (i, (glyph, name)) in TILES.into_iter().enumerate() {
+        let tile = Rect::new(244.0 + (i % 2) as f32 * (w + 8.0), 72.0 + (i / 2) as f32 * (h + 8.0), w, h);
+        // The first three switch something; the rest open Windows settings.
+        let state = input.radios.get(i).copied();
+        let on = state == Some(Some(true));
+        let detail = match state {
+            Some(Some(true)) => "On",
+            Some(Some(false)) => "Off",
+            Some(None) => "Unavailable",
+            None => "Open settings",
+        };
+        p.fill_rounded_rect(tile, 10.0, pal.line)?;
+        let icon = Rect::new(tile.x + 10.0, tile.y + 10.0, 30.0, 30.0);
+        p.fill_rounded_rect(icon, 15.0, if on { pal.accent } else { pal.line })?;
+        p.draw_glyph(glyph, icon, 13.0, if on { pal.solid } else { pal.ink })?;
+        p.draw_text(name, Rect::new(tile.x + 10.0, tile.y + 48.0, tile.width - 16.0, 18.0),
+            inter(FontWeight::SemiBold, 12.0), pal.ink, text(TextAlign::Start))?;
+        p.draw_text(detail, Rect::new(tile.x + 10.0, tile.y + 66.0, tile.width - 16.0, 16.0),
+            inter(FontWeight::Regular, 11.0), pal.text_muted, text(TextAlign::Start))?;
+        if state != Some(None) {
+            hits.push_rounded(HIT_TILE + i as u32, tile, 10.0, CursorKind::Hand);
+        }
+    }
+    Ok(())
+}
+
+fn memory_text(bytes: u64) -> String {
+    let mib = bytes as f64 / 1_048_576.0;
+    if mib >= 1024.0 { format!("{:.1} GB", mib / 1024.0) } else { format!("{mib:.0} MB") }
+}
+
+pub fn paint_tasks(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme, input: &Tasks) -> Result<()> {
+    let pal = &theme.palette;
+    let (used, total) = input.memory;
+    let tiles = [
+        ("CPU", format!("{:.0}%", input.cpu), input.cpu / 100.0),
+        ("Memory", format!("{} of {}", memory_text(used), memory_text(total)), used as f32 / total.max(1) as f32),
+    ];
+    for (i, (name, value, fraction)) in tiles.into_iter().enumerate() {
+        let tile = Rect::new(16.0 + i as f32 * 258.0, 44.0, 250.0, 58.0);
+        p.fill_rounded_rect(tile, 10.0, pal.line)?;
+        let head = Rect::new(tile.x + 12.0, tile.y + 8.0, tile.width - 24.0, 18.0);
+        p.draw_text(name, head, inter(FontWeight::Regular, 11.0), pal.text_muted, text(TextAlign::Start))?;
+        p.draw_text(&value, head, inter(FontWeight::SemiBold, 12.0), pal.ink, text(TextAlign::End))?;
+        p.draw_progress_line(Rect::new(tile.x + 12.0, tile.y + 38.0, tile.width - 24.0, 6.0), fraction, pal.line, pal.accent)?;
+    }
+    // The question takes the column heads' line, so it stays put while the rows re-sort.
+    if let Some(process) = &input.confirm {
+        p.draw_text(&format!("End {process}?"), Rect::new(20.0, 107.0, 320.0, 24.0),
+            inter(FontWeight::SemiBold, 12.5), pal.accent, text(TextAlign::Start))?;
+        pill(p, hits, theme, HIT_CONFIRM, Rect::new(356.0, 107.0, 88.0, 24.0), "End task")?;
+        pill(p, hits, theme, HIT_CANCEL, Rect::new(454.0, 107.0, 70.0, 24.0), "Cancel")?;
+    } else {
+        let muted = inter(FontWeight::Regular, 11.0);
+        let status = if input.status.is_empty() { "App" } else { &input.status };
+        p.draw_text(status, Rect::new(20.0, 110.0, 280.0, 18.0), muted, pal.text_muted, text(TextAlign::Start))?;
+        p.draw_text("CPU", Rect::new(320.0, 110.0, 60.0, 18.0), muted, pal.text_muted, text(TextAlign::End))?;
+        p.draw_text("Memory", Rect::new(390.0, 110.0, 80.0, 18.0), muted, pal.text_muted, text(TextAlign::End))?;
+    }
+    if input.rows.is_empty() {
+        p.draw_text("Measuring…", Rect::new(16.0, 150.0, 508.0, 30.0), inter(FontWeight::Regular, 13.0), pal.text_muted, text(TextAlign::Center))?;
+    }
+    for (i, row) in input.rows.iter().enumerate().take(TASK_ROWS) {
+        let line = Rect::new(16.0, 132.0 + i as f32 * 32.0, 508.0, 30.0);
+        p.draw_text(&row.name, Rect::new(line.x + 8.0, line.y, 290.0, 30.0), inter(FontWeight::Regular, 12.5), pal.ink, text(TextAlign::Start))?;
+        p.draw_text(&format!("{:.1}%", row.cpu), Rect::new(320.0, line.y, 60.0, 30.0), inter(FontWeight::Regular, 12.0),
+            if row.cpu >= 50.0 { pal.accent } else { pal.ink }, text(TextAlign::End))?;
+        p.draw_text(&memory_text(row.ram as u64), Rect::new(390.0, line.y, 80.0, 30.0), inter(FontWeight::Regular, 12.0),
+            pal.text_muted, text(TextAlign::End))?;
+        if row.terminable {
+            let end = Rect::new(line.right() - 34.0, line.y + 3.0, 30.0, 24.0);
+            p.fill_rounded_rect(end, 7.0, pal.line)?;
+            p.draw_glyph(GLYPH_CLOSE, end, 9.0, pal.ink)?;
+            hits.push_rounded(HIT_END + i as u32, end, 7.0, CursorKind::Hand);
+        }
+    }
+    Ok(())
+}
+
+fn time_text(minutes: u32) -> String {
+    if minutes >= 60 { format!("{}h {}m", minutes / 60, minutes % 60) } else { format!("{minutes}m") }
+}
+
+pub fn paint_usage(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme, input: &Usage) -> Result<()> {
+    let pal = &theme.palette;
+    for (id, label, x, on) in [(HIT_TODAY, "Today", 16.0, !input.week), (HIT_WEEK, "7 days", 84.0, input.week)] {
+        let chip = Rect::new(x, 46.0, 64.0, 26.0);
+        if on {
+            p.fill_rounded_rect(chip, 13.0, pal.line)?;
+        }
+        p.draw_text(label, chip, inter(FontWeight::SemiBold, 12.0), if on { pal.ink } else { pal.text_muted }, text(TextAlign::Center))?;
+        hits.push_rounded(id, chip, 13.0, CursorKind::Hand);
+    }
+    let total = input.apps.iter().fold(0u32, |sum, app| sum.saturating_add(app.1));
+    p.draw_text(&time_text(total), Rect::new(18.0, 82.0, 200.0, 46.0), inter(FontWeight::SemiBold, 34.0), pal.ink, text(TextAlign::Start))?;
+
+    let most = input.days.iter().copied().max().unwrap_or(0).max(1);
+    for (i, minutes) in input.days.into_iter().enumerate() {
+        let x = 16.0 + i as f32 * 29.0;
+        let height = (130.0 * minutes as f32 / most as f32).max(3.0);
+        let shown = input.week || i == 6;
+        p.fill_rounded_rect(Rect::new(x + 5.0, 290.0 - height, 18.0, height), 5.0, if shown { pal.accent } else { pal.line })?;
+        let day = (input.today + i as u64).saturating_sub(6) % 7;
+        p.draw_text(["M", "T", "W", "T", "F", "S", "S"][day as usize], Rect::new(x, 296.0, 28.0, 16.0),
+            inter(FontWeight::SemiBold, 11.0), pal.text_muted, text(TextAlign::Center))?;
+    }
+
+    if input.apps.is_empty() {
+        p.draw_text("Nothing counted here yet", Rect::new(240.0, 200.0, 284.0, 20.0), inter(FontWeight::SemiBold, 13.5), pal.ink, text(TextAlign::Center))?;
+        p.draw_text("It stays on your PC.", Rect::new(240.0, 222.0, 284.0, 18.0), inter(FontWeight::Regular, 12.0), pal.text_muted, text(TextAlign::Center))?;
+    }
+    let first = input.apps.first().map_or(1, |app| app.1.max(1));
+    for (i, (name, minutes)) in input.apps.iter().take(10).enumerate() {
+        let row = Rect::new(240.0, 46.0 + i as f32 * 40.0, 284.0, 36.0);
+        let line = Rect::new(row.x, row.y + 2.0, row.width, 18.0);
+        p.draw_text(name, Rect::new(line.x, line.y, line.width - 70.0, 18.0), inter(FontWeight::Regular, 12.5), pal.ink, text(TextAlign::Start))?;
+        p.draw_text(&time_text(*minutes), line, inter(FontWeight::Regular, 12.0), pal.text_muted, text(TextAlign::End))?;
+        p.draw_progress_line(Rect::new(row.x, row.y + 26.0, row.width, 4.0), *minutes as f32 / first as f32, pal.line, pal.accent)?;
+    }
+    Ok(())
+}
+
+pub fn paint_tools(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme, input: &Tools) -> Result<()> {
+    let pal = &theme.palette;
+    for (card, title) in [(Rect::new(16.0, 72.0, 244.0, 236.0), "Screenshot"), (Rect::new(268.0, 72.0, 256.0, 236.0), "Convert image")] {
+        p.fill_rounded_rect(card, 16.0, pal.line)?;
+        p.draw_text(title, Rect::new(card.x + 14.0, card.y + 10.0, card.width - 28.0, 20.0),
+            inter(FontWeight::SemiBold, 13.0), pal.ink, text(TextAlign::Start))?;
+    }
+    let shots = [(GLYPH_AREA, "Region"), (GLYPH_WINDOW, "Window"), (GLYPH_SCREEN, "Screen")];
+    for (i, (glyph, label)) in shots.into_iter().enumerate() {
+        let button = Rect::new(30.0 + i as f32 * 74.0, 110.0, 68.0, 76.0);
+        p.fill_rounded_rect(button, 10.0, pal.line)?;
+        p.draw_glyph(glyph, Rect::new(button.x, button.y + 14.0, button.width, 28.0), 22.0, pal.ink)?;
+        p.draw_text(label, Rect::new(button.x, button.y + 48.0, button.width, 18.0),
+            inter(FontWeight::SemiBold, 11.5), pal.ink, text(TextAlign::Center))?;
+        hits.push_rounded(HIT_SHOT + i as u32, button, 10.0, CursorKind::Hand);
+    }
+    p.draw_text("Shortcut", Rect::new(HOTKEY.x, HOTKEY.y - 24.0, HOTKEY.width, 18.0),
+        inter(FontWeight::Regular, 11.0), pal.text_muted, text(TextAlign::Start))?;
+    if !input.editing {
+        pill(p, hits, theme, HIT_HOTKEY, HOTKEY, &input.hotkey)?;
+    }
+    for (i, label) in ["To PNG", "To JPEG"].into_iter().enumerate() {
+        pill(p, hits, theme, HIT_CONVERT + i as u32, Rect::new(282.0, 110.0 + i as f32 * 42.0, 228.0, 34.0), label)?;
+    }
+    p.draw_text("Pick a picture, then where to save the copy.", Rect::new(282.0, 196.0, 228.0, 18.0),
+        inter(FontWeight::Regular, 11.0), pal.text_muted, text(TextAlign::Start))?;
+
+    let row = Rect::new(16.0, 318.0, 508.0, 40.0);
+    p.fill_rounded_rect(row, 12.0, pal.line)?;
+    p.draw_text("Press Space in Explorer to preview a file", Rect::new(row.x + 14.0, row.y, 380.0, 40.0),
+        inter(FontWeight::Regular, 12.5), pal.ink, text(TextAlign::Start))?;
+    let switch = Rect::new(row.right() - 54.0, row.y + 10.0, 40.0, 20.0);
+    p.fill_rounded_rect(switch, 10.0, if input.preview { pal.accent } else { pal.line })?;
+    let knob = if input.preview { switch.right() - 10.0 } else { switch.x + 10.0 };
+    p.fill_circle(Point::new(knob, switch.y + 10.0), 7.0, if input.preview { pal.solid } else { pal.ink })?;
+    hits.push_rounded(HIT_PREVIEW, row, 12.0, CursorKind::Hand);
+
+    p.draw_text(&input.status, Rect::new(16.0, 368.0, 508.0, 24.0), inter(FontWeight::Regular, 12.0), pal.text_muted, text(TextAlign::Center))?;
+    Ok(())
+}
+
+/// Where along `bar` a click fell, 0 to 1.
+fn along(bar: Rect, x: f32) -> f32 {
+    ((x - bar.x) / bar.width).clamp(0.0, 1.0)
 }
 
 pub fn pointer(tab: PanelId, event: PointerEvent) {
-    let PointerEvent::Click { id, .. } = event else { return };
+    let PointerEvent::Click { id, pos } = event else { return };
     let _ = crate::app::AppHandle.run_on_main_thread(move || {
         if island::tab_active() != Some(tab) { return; }
         match id {
-            804 => crate::audio_devices::step(1),
-            805 => crate::audio_devices::step(-1),
-            806 => quick::request(quick::Action::Brightness(-5)),
-            807 => quick::request(quick::Action::Brightness(5)),
-            808 => quick::request(quick::Action::Wifi),
+            HIT_MUTE => crate::audio_devices::toggle_mute(),
+            HIT_VOLUME => crate::audio_devices::set_volume(along(VOLUME_BAR, pos.x)),
+            HIT_BRIGHTNESS => {
+                if let Some(now) = quick::snapshot().brightness {
+                    let target = (along(BRIGHTNESS_BAR, pos.x) * 100.0).round() as i32;
+                    quick::request(quick::Action::Brightness(target - now as i32));
+                }
+            }
+            HIT_OUTPUT => next_output(),
+            HIT_TILE => quick::request(quick::Action::Wifi),
             809 => quick::request(quick::Action::Bluetooth),
             810 => quick::request(quick::Action::Microphone),
-            811 => { crate::launcher::open_settings_uri("ms-settings:network-airplanemode"); }
-            850 => {
-                let selected = CONFIRM.with(|slot| slot.borrow_mut().take());
-                if let Some(selected) = selected {
+            811 => open_settings("ms-settings:network-airplanemode"),
+            812 => open_settings("ms-settings:nightlight"),
+            813 => open_settings("ms-settings:display"),
+            HIT_CONFIRM => {
+                if let Some(selected) = CONFIRM.with(|slot| slot.borrow_mut().take()) {
                     STATUS.with(|s| *s.borrow_mut() = if task_manager::end(&selected) { "Task ended" } else { "Unable to end this task" }.into());
                     task_manager::sample();
                 }
             }
-            851 => { CONFIRM.with(|s| s.borrow_mut().take()); }
-            860..=869 => {
-                let selected = VISIBLE.with(|s| s.borrow().get((id - 860) as usize).cloned());
+            HIT_CANCEL => { CONFIRM.with(|s| s.borrow_mut().take()); }
+            HIT_END..=869 => {
+                let selected = VISIBLE.with(|s| s.borrow().get((id - HIT_END) as usize).cloned());
+                STATUS.with(|s| s.borrow_mut().clear());
                 CONFIRM.with(|s| *s.borrow_mut() = selected);
             }
-            880 => WEEK.set(!WEEK.get()),
-            890 => crate::screen_capture::start_region(),
+            HIT_TODAY => WEEK.set(false),
+            HIT_WEEK => WEEK.set(true),
+            HIT_SHOT => crate::screen_capture::start_region(),
             891 => crate::screen_capture::window(),
             892 => crate::screen_capture::screen(),
-            893 => edit_hotkey(),
-            894 => crate::image_conversion::pick(false),
+            HIT_HOTKEY => edit_hotkey(),
+            HIT_CONVERT => crate::image_conversion::pick(false),
             895 => crate::image_conversion::pick(true),
-            896 => {
+            HIT_PREVIEW => {
                 let config = crate::config::current_payload().config;
-                let _ = crate::config::update_config_key("tools", "explorer_preview", !config.tools.explorer_preview);
+                if let Err(error) = crate::config::update_config_key("tools", "explorer_preview", !config.tools.explorer_preview) {
+                    crate::logger::warn(error);
+                }
             }
             _ => {}
         }
@@ -169,10 +449,23 @@ pub fn pointer(tab: PanelId, event: PointerEvent) {
     });
 }
 
+fn open_settings(uri: &'static str) {
+    crate::launcher::open_settings_uri(uri);
+}
+
+/// Sends sound to the output after the current one.
+fn next_output() {
+    let outputs = crate::audio_devices::snapshot().output;
+    let current = outputs.iter().position(|d| d.selected).unwrap_or(0);
+    if let Some(next) = outputs.get((current + 1) % outputs.len().max(1)) {
+        crate::audio_devices::select(next.id.clone());
+    }
+}
+
 pub fn wheel(tab: PanelId, delta: i32) {
     if tab == PanelId::TaskManager {
         TASK_OFFSET.set(TASK_OFFSET.get().saturating_add_signed(if delta < 0 { 3 } else { -3 })
-            .min(task_manager::rows().len().saturating_sub(10)));
+            .min(task_manager::rows().len().saturating_sub(TASK_ROWS)));
         island::redraw_tab();
     }
 }
@@ -194,7 +487,7 @@ fn edit_hotkey() {
         island::redraw_tab();
     }, || {}, || {});
     if let Some(field) = field {
-        field.place(origin, dpi, Rect::new(14.0, 86.0, 512.0, 30.0));
+        field.place(origin, dpi, HOTKEY);
         if field.shared.focus() { FIELD.with(|f| *f.borrow_mut() = Some(field)); }
     }
 }

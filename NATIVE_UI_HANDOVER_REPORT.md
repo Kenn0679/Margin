@@ -441,3 +441,11 @@ Not checked live: the volume bar against a real player, seek drag, the wave's fr
 Known limits: quick starts show a music glyph instead of app logos; a mixer change to the player's level shows at the next track or volume event; a failed lyrics request reads as "No lyrics".
 
 The tab strip is now an icon row with wheel switching (paging is gone). The Widgets tab (`ui/panels/tiles.rs`) has PixelPerch's three tiles; Open-Meteo is now asked for apparent temperature and five days. Checked with `target/ui-gallery/widgets-tab-100.png` and `-125.png`; the live forecast, the countdown's sound and the wheel are not checked live.
+
+## Part 10: the other Island tabs after PixelPerch
+
+Calendar, Notes & Todo, Clipboard, File Shelf, Quick Controls, Task Manager, Screen Time and Tools now follow PixelPerch's layouts in Ink, with new actions: remove a reminder, delete one clipboard entry, clipboard kind chips, "clear" keeps pinned entries, drag all, clear shelf, show in folder, click-to-set volume and brightness bars, output switching, CPU and memory meters and seven day bars.
+
+Checked: clippy `-D warnings`, unit tests, release build, and the gallery sheets `calendar-tab-100.png`, `todo-tab-100.png`, `keep-tabs-100.png`, `system-tabs-100.png` (100% DPI only). Nothing here has been clicked in the running app.
+
+Not ported, on purpose: multi-line notes (needs a new notes.json shape), clipboard image thumbnails and copied files, shelf thumbnails, GPU, disk and network meters and app icons in Task Manager, app icons in Screen Time, per-app volume in Quick Controls, PixelPerch's document converter. Search is unchanged. AI, Notifications and Wallpapers tabs are out of scope.

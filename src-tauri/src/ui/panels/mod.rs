@@ -5,7 +5,7 @@ pub mod notes_todo;
 pub mod calendar;
 pub mod clipboard;
 pub mod shelf;
-mod system;
+pub mod system;
 
 use super::{draw::Painter, fonts::{TextOptions, VertAlign}, panel::PanelId,
     tokens::{FontWeight, Theme, TypeStyle}, window::{CursorKind, HitMap, PointerEvent}, Rect};

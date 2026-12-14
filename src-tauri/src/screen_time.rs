@@ -108,6 +108,15 @@ pub fn rows(week: bool) -> Vec<(String, u32)> {
     rows
 }
 
+/// Minutes counted on each of the last seven days, today last.
+pub fn days() -> [u32; 7] {
+    let today = crate::date_input::today();
+    STATE.with(|s| std::array::from_fn(|i| {
+        let day = today.saturating_sub(6 - i as u64);
+        s.borrow().as_ref().and_then(|s| s.totals.get(&day)).map_or(0, |apps| apps.values().sum())
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
