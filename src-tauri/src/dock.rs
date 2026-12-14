@@ -1466,6 +1466,7 @@ fn reorder_pins(id: u32, from: usize, to: usize) {
 /// Keeps the running apps of `prev` in their slots (dropping closed ones), appends newly seen
 /// apps on the right, and orders each app's windows first-seen. `fresh` comes in Z-order, which
 /// changes on every focus change, so without this the dock would shuffle.
+#[cfg(test)]
 pub fn stable_running(prev: &[Running], mut fresh: Vec<Running>) -> Vec<Running> {
     let mut out = Vec::with_capacity(fresh.len());
     for old in prev {
@@ -1479,6 +1480,140 @@ pub fn stable_running(prev: &[Running], mut fresh: Vec<Running>) -> Vec<Running>
     }
     out.extend(fresh);
     out
+}
+
+// Adapted from PixelPerch (MIT, (c) Rover1218)
+/// How long an unpinned app keeps its slot after its last window closes, so a recreated window
+/// does not jump to the end.
+pub const KEEP_PLACE: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone)]
+struct HeldSlot {
+    key: String,
+    windows: Vec<isize>,
+    /// `None` while at least one remembered window still exists and is cloaked (e.g. on another
+    /// virtual desktop); `Some(at)` once none does, starting the [`KEEP_PLACE`] countdown.
+    gone_at: Option<Instant>,
+}
+
+/// Slot order for running apps, holding a disappeared app's place for [`KEEP_PLACE`] (or without
+/// a time limit while any of its remembered windows is still cloaked on another virtual desktop).
+#[derive(Debug, Default)]
+struct RunningSlots {
+    order: Vec<String>,
+    held: Vec<HeldSlot>,
+}
+
+impl RunningSlots {
+    fn reconcile(
+        &mut self,
+        prev: &[Running],
+        mut fresh: Vec<Running>,
+        now: Instant,
+        is_cloaked: impl Fn(isize) -> bool,
+    ) -> Vec<Running> {
+        let mut expired = Vec::new();
+        self.held.retain_mut(|h| {
+            if fresh.iter().any(|r| r.key == h.key) {
+                return false;
+            }
+            if h.windows.iter().any(|&w| is_cloaked(w)) {
+                h.gone_at = None;
+                return true;
+            }
+            let at = *h.gone_at.get_or_insert(now);
+            if now.saturating_duration_since(at) >= KEEP_PLACE {
+                expired.push(h.key.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !expired.is_empty() {
+            self.order.retain(|k| !expired.contains(k));
+        }
+
+        let mut out = Vec::with_capacity(fresh.len());
+        let mut newly_held = Vec::new();
+        for key in &self.order {
+            if let Some(pos) = fresh.iter().position(|r| &r.key == key) {
+                let mut r = fresh.remove(pos);
+                if let Some(old) = prev.iter().find(|o| &o.key == key) {
+                    let mut windows: Vec<isize> = old.windows.iter().copied().filter(|h| r.windows.contains(h)).collect();
+                    windows.extend(r.windows.iter().copied().filter(|h| !old.windows.contains(h)));
+                    r.windows = windows;
+                }
+                out.push(r);
+            } else if !self.held.iter().any(|h| &h.key == key) {
+                let windows = prev.iter().find(|o| &o.key == key).map(|o| o.windows.clone()).unwrap_or_default();
+                let cloaked = windows.iter().any(|&w| is_cloaked(w));
+                newly_held.push(HeldSlot {
+                    key: key.clone(),
+                    windows,
+                    gone_at: if cloaked { None } else { Some(now) },
+                });
+            }
+        }
+        self.held.extend(newly_held);
+
+        for r in fresh {
+            self.order.push(r.key.clone());
+            out.push(r);
+        }
+        out
+    }
+
+    fn forget_gone(&mut self, now: Instant, is_cloaked: impl Fn(isize) -> bool) {
+        let mut expired = Vec::new();
+        self.held.retain_mut(|h| {
+            let Some(at) = h.gone_at else {
+                return true;
+            };
+            if now.saturating_duration_since(at) < KEEP_PLACE {
+                return true;
+            }
+            if h.windows.iter().any(|&w| is_cloaked(w)) {
+                h.gone_at = None;
+                return true;
+            }
+            expired.push(h.key.clone());
+            false
+        });
+        if !expired.is_empty() {
+            self.order.retain(|k| !expired.contains(k));
+        }
+    }
+
+    /// Time until the next timed held slot expires; `None` when nothing timed is held (untimed
+    /// cloaked slots are ignored so the worker never wakes while idle).
+    fn next_expiry(&self, now: Instant) -> Option<Duration> {
+        self.held
+            .iter()
+            .filter_map(|h| h.gone_at.map(|at| KEEP_PLACE.saturating_sub(now.saturating_duration_since(at))))
+            .min()
+    }
+
+    fn move_key(&mut self, from: &str, to: &str) {
+        if let (Some(a), Some(b)) = (
+            self.order.iter().position(|k| k == from),
+            self.order.iter().position(|k| k == to),
+        ) {
+            let item = self.order.remove(a);
+            self.order.insert(b, item);
+        }
+    }
+}
+
+fn is_window_still_cloaked(h: isize) -> bool {
+    let hwnd = HWND(h as *mut c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return false;
+        }
+        let mut cloaked = 0u32;
+        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, 4).is_ok()
+            && cloaked != 0
+    }
 }
 
 /// The pinned list after pinning or unpinning `name`.
@@ -1680,8 +1815,9 @@ struct WorkerState {
     unresolved_pins: HashSet<String>,
     /// (entry id, px) -> icon at the dock's size.
     icons: HashMap<(String, u32), Option<Arc<ImageData>>>,
-    /// Last running list, in dock order ([`stable_running`]).
+    /// Last running list, in dock order ([`RunningSlots`]).
     running: Vec<Running>,
+    slots: RunningSlots,
 }
 
 fn worker_main(rx: Receiver<()>) {
@@ -1694,8 +1830,23 @@ fn worker_main(rx: Receiver<()>) {
         unresolved_pins: HashSet::new(),
         icons: HashMap::new(),
         running: Vec::new(),
+        slots: RunningSlots::default(),
     };
-    while rx.recv().is_ok() {
+    loop {
+        let got = match st.slots.next_expiry(Instant::now()) {
+            Some(wait) => match rx.recv_timeout(wait) {
+                Ok(()) => true,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    st.slots.forget_gone(Instant::now(), is_window_still_cloaked);
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => false,
+            },
+            None => rx.recv().is_ok(),
+        };
+        if !got {
+            break;
+        }
         while rx.recv_timeout(REFRESH_DEBOUNCE).is_ok() {}
         let (items, pinned) = build_items(&mut st);
         let _ = AppHandle.run_on_main_thread(move || set_items(items, pinned));
@@ -1774,9 +1925,10 @@ fn build_items(st: &mut WorkerState) -> (Vec<DockItem>, usize) {
     }
 
     let fresh = enumerate_running(&mut st.resolver, px);
-    st.running = stable_running(&st.running, fresh);
+    st.running = st.slots.reconcile(&st.running, fresh, Instant::now(), is_window_still_cloaked);
     for (from, to) in std::mem::take(&mut *PENDING_MOVES.lock().unwrap_or_else(|p| p.into_inner())) {
         move_running(&mut st.running, &from, &to);
+        st.slots.move_key(&from, &to);
     }
     let running = st.running.clone();
     let wic = st.resolver.wic().cloned();
@@ -5030,6 +5182,67 @@ mod tests {
         assert!(!is_foreground_target(42, 99, 99), "different foreground window");
         assert!(!is_foreground_target(42, 0, 0), "no foreground window");
         assert!(!is_foreground_target(0, 0, 0), "null target never matches");
+    }
+
+    #[test]
+    fn running_slots_hold_closed_apps_briefly_and_cloaked_apps_indefinitely() {
+        let run = |k: &str, w: &[isize]| Running {
+            key: k.into(),
+            candidates: IdentityKeys::default(),
+            name: k.into(),
+            icon: None,
+            windows: w.to_vec(),
+        };
+        let keys = |l: &[Running]| l.iter().map(|r| r.key.clone()).collect::<Vec<_>>();
+        let t0 = Instant::now();
+        let mut slots = RunningSlots::default();
+        let cur = slots.reconcile(&[], vec![run("a", &[1]), run("b", &[2]), run("c", &[3])], t0, |_| false);
+        assert_eq!(keys(&cur), ["a", "b", "c"]);
+        assert_eq!(slots.next_expiry(t0), None);
+
+        // "b" closes (not cloaked): hidden immediately, slot held for KEEP_PLACE, next_expiry is Some.
+        let t1 = t0 + Duration::from_secs(1);
+        let cur = slots.reconcile(&cur, vec![run("a", &[1]), run("c", &[3])], t1, |_| false);
+        assert_eq!(keys(&cur), ["a", "c"]);
+        assert_eq!(slots.next_expiry(t1), Some(KEEP_PLACE));
+
+        // "b" returns within 5 s: reclaims its original middle slot.
+        let t2 = t1 + Duration::from_secs(3);
+        let cur = slots.reconcile(&cur, vec![run("c", &[3]), run("b", &[22]), run("a", &[1])], t2, |_| false);
+        assert_eq!(keys(&cur), ["a", "b", "c"]);
+        assert_eq!(slots.next_expiry(t2), None);
+
+        // "b" closes again and stays gone past 5 s: expires and appends at the end if reopened later.
+        let cur = slots.reconcile(&cur, vec![run("a", &[1]), run("c", &[3])], t2, |_| false);
+        let t3 = t2 + KEEP_PLACE + Duration::from_millis(1);
+        slots.forget_gone(t3, |_| false);
+        assert_eq!(slots.next_expiry(t3), None);
+        let cur = slots.reconcile(&cur, vec![run("a", &[1]), run("c", &[3]), run("b", &[23])], t3, |_| false);
+        assert_eq!(keys(&cur), ["a", "c", "b"]);
+
+        // "c" moves to another virtual desktop (window 3 is cloaked): untimed hold, next_expiry is None.
+        let t4 = t3 + Duration::from_secs(1);
+        let cur = slots.reconcile(&cur, vec![run("a", &[1]), run("b", &[23])], t4, |h| h == 3);
+        assert_eq!(keys(&cur), ["a", "b"]);
+        assert_eq!(slots.next_expiry(t4), None, "untimed cloaked slots never wake the worker");
+
+        // Still cloaked well past 5 s: stays held and returns to its middle slot when uncloaked.
+        let t5 = t4 + Duration::from_secs(60);
+        slots.forget_gone(t5, |h| h == 3);
+        let cur = slots.reconcile(&cur, vec![run("a", &[1]), run("b", &[23]), run("c", &[3])], t5, |h| h == 3);
+        assert_eq!(keys(&cur), ["a", "c", "b"]);
+
+        // Now "c" is cloaked again, then its window is destroyed: countdown starts on next refresh and expires after 5 s.
+        let cur = slots.reconcile(&cur, vec![run("a", &[1]), run("b", &[23])], t5, |h| h == 3);
+        assert_eq!(slots.next_expiry(t5), None);
+        let t6 = t5 + Duration::from_secs(30);
+        let cur = slots.reconcile(&cur, vec![run("a", &[1]), run("b", &[23])], t6, |_| false);
+        assert_eq!(slots.next_expiry(t6), Some(KEEP_PLACE), "destroyed cloaked window starts the 5 s timer");
+        let t7 = t6 + KEEP_PLACE + Duration::from_millis(1);
+        slots.forget_gone(t7, |_| false);
+        assert_eq!(slots.next_expiry(t7), None);
+        let cur = slots.reconcile(&cur, vec![run("a", &[1]), run("b", &[23]), run("c", &[30])], t7, |_| false);
+        assert_eq!(keys(&cur), ["a", "b", "c"], "expired after destruction");
     }
 }
 

@@ -392,7 +392,8 @@ Source of truth for scope and rules: `MIGRATION_PLAN.md`. Behaviours adapted fro
 | N16 | `b2cdec4` | Online wallpaper feeds (Wallhaven, Bing Daily, Picsum), cached per monitor |
 | N17 D1 | `7ca7ea0` | Window picker, End task, Power button, opt-in Alt+1..9 |
 | N17 D1b-D5 | see git log | More button, flash dots, Dock menu, previews, drag and drop, taskbar pin import, speed, this-screen filter, opt-in AppBar reserve, startup self-heal, Dock Settings page |
-| N17 sizing | see git log | Dock sizing (`height`, `icons`, `gap`, `width = fit\|full`) with full-width centring across all four edges and `monitor = "all"`, plus Settings > Dock preset controls. Adapted from PixelPerch (MIT, `src/config/mod.rs` `TaskbarCfg` and `src/taskbar/layout.rs` `stretch`): `DockWidth` in `config.rs`, `Metrics::from_config` and `stretch_layout` in `dock.rs`. |
+| N17 sizing | `0804924` | Dock sizing (`height`, `icons`, `gap`, `width = fit\|full`) with full-width centring across all four edges and `monitor = "all"`, plus Settings > Dock preset controls. Adapted from PixelPerch (MIT, `src/config/mod.rs` `TaskbarCfg` and `src/taskbar/layout.rs` `stretch`): `DockWidth` in `config.rs`, `Metrics::from_config` and `stretch_layout` in `dock.rs`. |
+| N17 parity | see git log | Unpinned slot retention (`KEEP_PLACE = 5s`, untimed while cloaked on another virtual desktop) adapted from PixelPerch `src/taskbar/tasks.rs` in `dock.rs` (`RunningSlots`). |
 
 ### Deviations from the plan
 - **Settings has a Dock page** (Dock visibility, monitor, speed, taskbar, Power, Alt+1..9, reserve,
