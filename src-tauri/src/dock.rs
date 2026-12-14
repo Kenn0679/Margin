@@ -1789,6 +1789,8 @@ struct Model {
     launcher: bool,
     /// The trailing Power button (`[dock] show_power_button`).
     power: bool,
+    /// The wheel steps the volume (`[dock] wheel_volume`).
+    wheel: bool,
     /// Slide target: on screen.
     shown: bool,
     /// Slide offset at the start of the running transition (0 = in place, 1 = hidden).
@@ -1834,6 +1836,13 @@ struct DockHandler {
 }
 
 impl WindowHandler for DockHandler {
+    fn on_wheel(&mut self, delta: i32, _hit: u32, _: &mut WindowCtx<'_>) {
+        // The Topbar's volume step; the Island OSD follows from the Core Audio callback.
+        if self.model.borrow().wheel {
+            crate::audio_devices::step(delta);
+        }
+    }
+
     fn paint(&mut self, p: &mut Painter<'_>, hits: &mut HitMap, ctx: &mut WindowCtx<'_>) -> Result<()> {
         let m = self.model.borrow();
         let progress = ctx.animations.eased_progress(SLIDE_ANIM, Instant::now());
@@ -2166,6 +2175,7 @@ fn new_dock(cfg: &DockConfig, lead: bool) -> Option<Dock> {
         hover: None,
         launcher: cfg.show_launcher_button,
         power: cfg.show_power_button,
+        wheel: cfg.wheel_volume,
         shown: false,
         from: 1.0,
         border_cursor: None,
@@ -2291,6 +2301,7 @@ pub fn apply_config(payload: &ConfigPayload) {
                 m.theme = theme;
                 m.launcher = cfg.show_launcher_button;
                 m.power = cfg.show_power_button;
+                m.wheel = cfg.wheel_volume;
                 m.metrics = metrics;
             }
             if old.monitor != cfg.monitor || old.visibility != cfg.visibility || old.edge != cfg.edge {

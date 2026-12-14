@@ -32,6 +32,7 @@ The HTML mockups under .claude/design record earlier iterations. This specificat
 | Dock Power button (`[dock] show_power_button`) | on, off | on |
 | Dock number keys (`[dock] number_hotkeys`) | on, off | off |
 | Dock speed (`[dock] speed`) | calm 260 ms, normal 160 ms, quick 90 ms | normal |
+| Dock wheel volume (`[dock] wheel_volume`) | on, off; the mouse wheel over the Dock steps the volume like the Topbar's volume item, with the Island OSD | off |
 | Dock reserve space (`[dock] reserve_space`) | on, off; only takes effect with always_show | off |
 | Dock apps on this screen only (`[dock] current_monitor_only`) | on, off | off |
 | Audio visualizer (`[widgets] audio_visualizer`) | on, off | off |
@@ -132,7 +133,7 @@ Glass uses translucent fill without backdrop blur. The App Launcher result surfa
   - Position and size snap to an 8px grid (Alt held: no snapping); cards keep a 12px margin from screen edges, the bar and the Dock. Positions saved before this rule stay until the card is moved.
   - Notes resizes freely from 240x160 to 520x440. Other cards resize in three steps, 100%, 125% and 150% of their size, scaling their content, so text never clips.
 - Settings: keep the ordinary, resizable native window with four sidebar pages. Use the neutral Solid palette, native Win32 controls, selected and hover treatments derived from Ink tokens, and a 2px Ink Red keyboard focus ring. Settings opens from the tray and the bar menu. Changes apply immediately through config.toml, including text-field saving on Enter or focus loss.
-  - The Dock page holds Dock visibility, monitor, position (edge), slide speed, the Windows taskbar toggle, the Power button and Alt+1..9 switches, Reserve screen space (greyed unless Always show), Apps on this screen only, and the Import Windows taskbar pins button.
+  - The Dock page holds Dock visibility, monitor, position (edge), slide speed, the Windows taskbar toggle, the Power button and Alt+1..9 switches, Reserve screen space (greyed unless Always show), Apps on this screen only, Mouse wheel changes volume, and the Import Windows taskbar pins button.
   - Appearance includes layout, material, theme and bar position, and a Wallpaper section for Mode, Shader preset, a native video picker for MP4 and WebM, Source, the Wallhaven section, Change daily and Refresh now (the last four apply to Static mode). The Settings window is 636x640 DIP by default.
   - Widgets includes the desktop master switch, each widget switch, the Edit Widgets action, Zen Rail chip switches the Audio visualizer toggle, and the Island tabs switches. The Music switch applies immediately through `[island] tabs` (default `["music", "widgets", "notes_todo"]` for new configurations).
   - Shortcuts & Location includes the Search, Edit widgets and Show Dock & Topbar shortcuts, weather city with its Auto toggle, and Start with Windows.

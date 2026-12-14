@@ -76,6 +76,7 @@ hide_windows_taskbar = true
 show_launcher_button = true # App Launcher button at the start of the dock
 show_power_button = true    # Power button at the end: Lock, Sleep, Restart, Shut down (confirmed)
 number_hotkeys = false      # Alt+1..9 open the first nine dock apps (Alt+Shift: new window)
+wheel_volume = false        # mouse wheel over the dock changes the volume
 speed = "normal"           # calm | normal | quick (slide time)
 reserve_space = false       # keep windows clear of the dock (only with visibility = "always_show")
 current_monitor_only = false # list only apps whose windows are on the dock's monitor
@@ -312,6 +313,8 @@ pub struct DockConfig {
     pub show_power_button: bool,
     /// `Alt+1..9` open the first nine Dock apps (`Shift` for a new window). Off by default.
     pub number_hotkeys: bool,
+    /// The mouse wheel over the dock steps the volume like the Topbar's volume item. Off by default.
+    pub wheel_volume: bool,
     /// Slide speed.
     pub speed: DockSpeed,
     /// Reserve screen space under the dock like a taskbar (only in `always_show`).
@@ -333,6 +336,7 @@ impl Default for DockConfig {
             show_launcher_button: true,
             show_power_button: true,
             number_hotkeys: false,
+            wheel_volume: false,
             speed: DockSpeed::default(),
             reserve_space: false,
             current_monitor_only: false,
@@ -3542,6 +3546,9 @@ mod tests {
         assert_eq!((quick.dock.speed.slide_ms(), quick.dock.reserve_space), (90, true));
         let keys = parse_and_validate("[dock]\nshow_power_button = false\nnumber_hotkeys = true\n").unwrap();
         assert!(!keys.dock.show_power_button && keys.dock.number_hotkeys);
+        assert_eq!((c.dock.edge, c.dock.wheel_volume), (BarEdge::Bottom, false), "bottom edge, wheel off by default");
+        let side = parse_and_validate("[dock]\nedge = \"left\"\nmonitor = \"all\"\nwheel_volume = true\n").unwrap();
+        assert_eq!((side.dock.edge, side.dock.monitor, side.dock.wheel_volume), (BarEdge::Left, DockMonitor::All, true));
         let off = parse_and_validate("[dock]\nhide_windows_taskbar = false\nshow_launcher_button = false\n").unwrap();
         assert!(!off.dock.hide_windows_taskbar && !off.dock.show_launcher_button);
         let p = patch_toml_value(DEFAULT_CONFIG_TOML, "dock", "hide_windows_taskbar", false).expect("patch");
