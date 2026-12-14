@@ -15,6 +15,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::{Once, OnceLock};
+use std::time::Instant;
 
 use crate::app::AppHandle;
 use windows::core::{w, Result, HSTRING, PCWSTR};
@@ -38,13 +39,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowTextLengthW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK,
     KBDLLHOOKSTRUCT, SWP_SHOWWINDOW, WH_KEYBOARD_LL, WM_APP, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_SYSKEYDOWN,
-    GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, MoveWindow, PostMessageW,
-    RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowPos, SetWindowTextW, ShowWindow,
+    GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MoveWindow, PostMessageW,
+    RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow,
     BM_CLICK, BN_CLICKED, BS_OWNERDRAW, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, HMENU, HWND_TOP,
     IDC_ARROW, MINMAXINFO, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWNA,
     WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_COMMAND,
     WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SIZE, WNDCLASSEXW, WS_CAPTION,
+    WM_KEYDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
     WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
     WS_TABSTOP, WS_THICKFRAME,
 };
@@ -1138,6 +1139,33 @@ pub fn paint_backdrop(
     Ok(())
 }
 
+const WALLPAPER_LOADER_TIMER: usize = 0x5750;
+const WALLPAPER_LOADER_MS: u32 = 33;
+
+/// 2px Ink Red indeterminate progress bar along the bottom edge of `preview`.
+fn loader_bar_rect(preview: Rect, elapsed_s: f32, animated: bool) -> Rect {
+    let h = 2.0_f32.min(preview.height.max(0.0));
+    let y = preview.bottom() - h;
+    let bar_w = (preview.width * 0.36).max(1.0);
+    if !animated {
+        return Rect::new(preview.x + (preview.width - bar_w) * 0.5, y, bar_w, h);
+    }
+    let t = (elapsed_s / 1.1).rem_euclid(1.0);
+    let ease = if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 };
+    let raw_left = (preview.x - bar_w) + ease * (preview.width + bar_w);
+    let left = raw_left.max(preview.x);
+    let right = (raw_left + bar_w).min(preview.right());
+    Rect::new(left, y, (right - left).max(0.0), h)
+}
+
+/// Neutral skeleton pulse alpha in `0.35..=0.75` (`0.50` when reduced motion is active).
+fn skeleton_alpha(elapsed_s: f32, animated: bool) -> f32 {
+    if !animated {
+        return 0.50;
+    }
+    0.55 + 0.20 * (elapsed_s * std::f32::consts::TAU / 1.2).sin()
+}
+
 fn paint_wallpaper(
     p: &Painter<'_>, theme: &Theme, layout: &SettingsLayout, view: &WallpaperView,
 ) -> Result<()> {
@@ -1159,8 +1187,20 @@ fn paint_wallpaper(
                 (WallpaperMode::Static, _, _, _) => "Apply to download",
                 (WallpaperMode::InkShader, _, _, _) => "Ink Shader",
             };
-            p.draw_text(message, preview.inset(10.0, 0.0), body(), colors.muted,
-                TextOptions { align: TextAlign::Center, valign: VertAlign::Center, ..TextOptions::single_line() })?;
+            if view.checking {
+                let alpha = skeleton_alpha(view.loader_elapsed_s, view.animated);
+                let fill = with_alpha(colors.muted, alpha);
+                let w1 = (preview.width * 0.54).min(240.0);
+                let w2 = (preview.width * 0.32).min(148.0);
+                let mid_y = preview.y + preview.height * 0.5;
+                p.fill_rounded_rect(Rect::new(preview.x + (preview.width - w1) * 0.5, mid_y - 22.0, w1, 9.0), 4.5, fill)?;
+                p.fill_rounded_rect(Rect::new(preview.x + (preview.width - w2) * 0.5, mid_y - 7.0, w2, 7.0), 3.5, with_alpha(colors.muted, alpha * 0.72))?;
+                p.draw_text(message, Rect::new(preview.x + 10.0, mid_y + 8.0, (preview.width - 20.0).max(1.0), 20.0), body(), colors.muted,
+                    TextOptions { align: TextAlign::Center, valign: VertAlign::Center, ..TextOptions::single_line() })?;
+            } else {
+                p.draw_text(message, preview.inset(10.0, 0.0), body(), colors.muted,
+                    TextOptions { align: TextAlign::Center, valign: VertAlign::Center, ..TextOptions::single_line() })?;
+            }
         }
         if view.mode == WallpaperMode::Video {
             if let Some(filename) = &view.filename {
@@ -1171,12 +1211,26 @@ fn paint_wallpaper(
                     TextOptions { valign: VertAlign::Center, ..TextOptions::single_line() })?;
             }
         }
+        if view.checking || view.saving {
+            let inner = preview.inset(1.0, 1.0);
+            p.with_rounded_clip(inner, 7.0, |p| {
+                let track = Rect::new(inner.x, inner.bottom() - 2.0, inner.width, 2.0);
+                p.fill_rect(track, colors.line)?;
+                let bar = loader_bar_rect(inner, view.loader_elapsed_s, view.animated);
+                if bar.width > 0.0 {
+                    p.fill_rect(bar, colors.accent)?;
+                }
+                Ok(())
+            })?;
+        }
         Ok(())
     })?;
     if let Some(footer) = layout.footer {
         p.draw_line(Point::new(footer.x, footer.y - 7.0), Point::new(footer.right(), footer.y - 7.0), 1.0, colors.line)?;
-        let message = if view.saving { "Applying wallpaper…" }
-            else if view.dirty { "Unapplied changes" }
+        let downloading = view.mode == WallpaperMode::Static && view.source != WallpaperSource::Local && view.image.is_none();
+        let message = if view.saving {
+            if downloading { "Downloading wallpaper…" } else { "Applying wallpaper…" }
+        } else if view.dirty { "Unapplied changes" }
             else { "Wallpaper applied" };
         p.draw_text(message, Rect::new(footer.x, footer.y, (footer.width - 172.0).max(1.0), footer.height),
             body(), colors.muted, TextOptions { valign: VertAlign::Center, ..TextOptions::single_line() })?;
@@ -1211,6 +1265,8 @@ struct WallpaperView {
     checking: bool,
     dirty: bool,
     saving: bool,
+    animated: bool,
+    loader_elapsed_s: f32,
     filename: Option<String>,
 }
 
@@ -1218,6 +1274,8 @@ impl From<&WallpaperDraft> for WallpaperView {
     fn from(draft: &WallpaperDraft) -> Self {
         Self { mode: draft.next.mode, source: draft.next.source, video: draft.video, image: draft.image.clone(),
             checking: draft.checking, dirty: draft.dirty(), saving: draft.saving,
+            animated: draft.loader_started.is_some(),
+            loader_elapsed_s: draft.loader_started.map_or(0.0, |t| t.elapsed().as_secs_f32()),
             filename: std::path::Path::new(&draft.next.video_path).file_name().map(|name| name.to_string_lossy().into_owned()) }
     }
 }
@@ -1659,6 +1717,7 @@ struct WallpaperDraft {
     generation: u64,
     checking: bool,
     saving: bool,
+    loader_started: Option<Instant>,
     video: VideoStatus,
     video_file: Option<crate::wallpaper::VideoFileStamp>,
     image: Option<std::sync::Arc<ImageData>>,
@@ -1668,7 +1727,7 @@ struct WallpaperDraft {
 impl WallpaperDraft {
     fn new(applied: &WallpaperConfig) -> Self {
         Self { base: applied.clone(), next: applied.clone(), generation: 0, checking: false,
-            saving: false, video: VideoStatus::Unselected, video_file: None, image: None, mixed: false }
+            saving: false, loader_started: None, video: VideoStatus::Unselected, video_file: None, image: None, mixed: false }
     }
 
     fn dirty(&self) -> bool { self.mixed || self.base != self.next }
@@ -2107,8 +2166,36 @@ fn refresh_controls(reload_fields: bool) {
             }
         }
     }
+    sync_wallpaper_loader_timer(hwnd);
     unsafe {
         let _ = InvalidateRect(hwnd, None, BOOL(0));
+    }
+}
+
+/// Runs the 30 fps loader timer only while Settings is on Wallpaper and checking/applying
+/// with Windows animations enabled (zero idle cost).
+fn sync_wallpaper_loader_timer(hwnd: HWND) {
+    let animate = crate::ui::system_animations_enabled();
+    let action = with_win(|w| {
+        let want = w.layout.page == Page::Wallpaper && (w.wallpaper.checking || w.wallpaper.saving) && animate;
+        match (want, w.wallpaper.loader_started.is_some()) {
+            (true, false) => {
+                w.wallpaper.loader_started = Some(Instant::now());
+                Some(true)
+            }
+            (false, true) => {
+                w.wallpaper.loader_started = None;
+                Some(false)
+            }
+            _ => None,
+        }
+    }).flatten();
+    unsafe {
+        match action {
+            Some(true) => { let _ = SetTimer(hwnd, WALLPAPER_LOADER_TIMER, WALLPAPER_LOADER_MS, None); }
+            Some(false) => { let _ = KillTimer(hwnd, WALLPAPER_LOADER_TIMER); }
+            None => {}
+        }
     }
 }
 
@@ -2931,6 +3018,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             paint_window(hwnd);
             return LRESULT(0);
         }
+        WM_TIMER if wparam.0 == WALLPAPER_LOADER_TIMER => {
+            let tick = with_win(|w| (w.dpi, w.layout.preview, w.wallpaper.loader_started.is_some()));
+            if let Some((dpi, Some(preview), true)) = tick {
+                let rect = px(dpi, preview);
+                let _ = InvalidateRect(hwnd, Some(&rect), BOOL(0));
+            } else {
+                let _ = KillTimer(hwnd, WALLPAPER_LOADER_TIMER);
+            }
+            return LRESULT(0);
+        }
         WM_ERASEBKGND => return LRESULT(1),
         WM_DRAWITEM => {
             if let Some(di) = (lparam.0 as *const DrawItem).as_ref() {
@@ -3055,6 +3152,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return LRESULT(0);
         }
         WM_DESTROY => {
+            let _ = KillTimer(hwnd, WALLPAPER_LOADER_TIMER);
             stop_recording();
             let old = WIN.with(|w| w.borrow_mut().take());
             if let Some(win) = old {
@@ -3568,5 +3666,23 @@ mod tests {
         assert!(off(Ctl::WallpaperSection(WallpaperSection::Calm), &cfg), "Picsum has no sections");
         cfg.wallpaper.mode = WallpaperMode::InkShader;
         assert!(off(Ctl::WallpaperSource(WallpaperSource::Picsum), &cfg) && off(Ctl::WallpaperDaily, &cfg), "shader and video modes ignore feeds");
+    }
+
+    #[test]
+    fn wallpaper_loader_bar_and_skeleton_respect_bounds_and_reduced_motion() {
+        let preview = Rect::new(20.0, 90.0, 400.0, 160.0);
+        let still = loader_bar_rect(preview, 0.4, false);
+        assert_eq!(still.height, 2.0);
+        assert_eq!(still.bottom(), preview.bottom());
+        assert!((still.x + still.width * 0.5 - (preview.x + preview.width * 0.5)).abs() < 0.01, "centered when reduced motion");
+        for step in 0..=20 {
+            let elapsed = step as f32 * 0.1;
+            let bar = loader_bar_rect(preview, elapsed, true);
+            assert!(bar.x >= preview.x - 0.01 && bar.right() <= preview.right() + 0.01, "clipped to preview at {elapsed}");
+            assert_eq!(bar.bottom(), preview.bottom());
+            let alpha = skeleton_alpha(elapsed, true);
+            assert!((0.35..=0.75).contains(&alpha), "alpha {alpha} out of range");
+        }
+        assert_eq!(skeleton_alpha(0.7, false), 0.50);
     }
 }
