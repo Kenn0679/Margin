@@ -2317,6 +2317,34 @@ fn draw_launcher_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
     Ok(out_path)
 }
 
+/// The Dock preview popup: cards, titles and the `×` (hovered card, and the `×` hovered).
+fn draw_dock_preview_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
+    use crate::dock_preview::{grid, paint_cards, Hit};
+    let out_path = gallery_dir().join(filename);
+    let (cells, size) = grid(3);
+    let titles: Vec<String> = ["Inbox - Mail", "Quarterly plan.xlsx", "A very long window title that must be cut with an ellipsis"].map(String::from).to_vec();
+    let themes = [Theme::new(ColorMode::Dark, Material::Solid, 38), Theme::new(ColorMode::Light, Material::Solid, 38)];
+    let hovers = [Some(Hit::Close(1)), Some(Hit::Card(0))];
+    let sheet_w = size.width + 32.0;
+    let sheet_h = (size.height + 40.0) * 2.0 + 48.0;
+    DibSurface::render_to_png(gfx.clone(), sheet_w, sheet_h, dpi, rgb(0x2A, 0x2C, 0x30), &out_path, |p| {
+        let mono = themes[0].text.widget_mono_detail;
+        p.draw_text(&format!("DOCK PREVIEW · {}% · TITLE + × ABOVE THE THUMBNAIL (DWM DRAWS THE BOXES)", dpi * 100 / 96), Rect::new(16.0, 12.0, sheet_w - 32.0, 16.0), mono, rgb(0xD4, 0xD4, 0xCE), TextOptions { ellipsis: true, ..TextOptions::single_line() })?;
+        for (i, theme) in themes.iter().enumerate() {
+            let y = 40.0 + (size.height + 40.0) * i as f32;
+            p.with_offset_scale(Point::new(16.0, y), 1.0, |p| {
+                p.fill_rounded_rect(Rect::new(0.0, 0.0, size.width, size.height), 12.0, theme.palette.solid)?;
+                for c in &cells {
+                    p.fill_rounded_rect(c.thumb, 6.0, theme.palette.surface())?;
+                }
+                paint_cards(p, theme, &cells, &titles, hovers[i], size)
+            })?;
+        }
+        Ok(())
+    })?;
+    Ok(out_path)
+}
+
 fn draw_dock_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
     use crate::dock::{layout_dock, paint_dock, ItemView, DOCK_H};
     let out_path = gallery_dir().join(filename);
@@ -2436,6 +2464,8 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
     let launcher_125 = draw_launcher_gallery(&gfx, 120, "launcher-125.png").expect("125% launcher PNG failed");
     let dock_100 = draw_dock_gallery(&gfx, 96, "dock-100.png").expect("100% dock PNG failed");
     let dock_125 = draw_dock_gallery(&gfx, 120, "dock-125.png").expect("125% dock PNG failed");
+    draw_dock_preview_gallery(&gfx, 96, "dock-preview-100.png").expect("100% dock preview PNG failed");
+    draw_dock_preview_gallery(&gfx, 120, "dock-preview-125.png").expect("125% dock preview PNG failed");
     let settings_sheet_h = {
         let bytes = std::fs::read(&settings_100).expect("settings PNG must exist");
         gfx.decode_image(&bytes).expect("decode settings PNG").height

@@ -2447,6 +2447,12 @@ mod tests {
     }
 
     #[test]
+    fn the_window_fits_a_1080p_laptop_at_150_percent_with_a_taskbar() {
+        // 1080 px / 1.5 = 720 DIP, minus a 48 px (32 DIP) taskbar and about 40 DIP of caption.
+        const { assert!(HEIGHT + 40.0 <= 1080.0 / 1.5 - 32.0) };
+    }
+
+    #[test]
     fn each_page_fits_at_the_minimum_and_preferred_window_sizes() {
         for page in Page::ALL {
             for width in [MIN_WIDTH, WIDTH, WIDTH + 240.0] {

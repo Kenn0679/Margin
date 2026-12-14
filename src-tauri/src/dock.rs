@@ -951,7 +951,7 @@ pub fn merge_pin_specs(current: &[String], found: &[String], max: usize) -> Vec<
 /// Executables pinned to the Windows taskbar, from its shortcut folder (the folder keeps no
 /// order, so they come sorted by shortcut name). Explorer and store-app shortcuts are skipped:
 /// the Dock pins by executable.
-fn taskbar_pin_specs() -> Vec<String> {
+fn taskbar_pin_specs(launcher_names: &[String]) -> Vec<String> {
     let Some(appdata) = std::env::var_os("APPDATA") else {
         return Vec::new();
     };
@@ -966,21 +966,43 @@ fn taskbar_pin_specs() -> Vec<String> {
     links.sort();
     let mut out = Vec::new();
     for link in links {
-        let Some(exe) = launcher::shortcut_identity(&link).and_then(|i| i.executable) else {
-            continue;
-        };
-        let path = PathBuf::from(&exe);
-        let explorer = path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe"));
-        if !explorer && local_executable(&path) && !out.contains(&exe) {
-            out.push(exe);
+        let stem = link.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let Some(id) = launcher::shortcut_identity(&link) else { continue };
+        let exe = id.executable.filter(|e| local_executable(Path::new(e)));
+        if let Some(spec) = classify_pin(&stem, exe.as_deref(), launcher_names) {
+            if !out.contains(&spec) {
+                out.push(spec);
+            }
         }
     }
     out
 }
 
+/// What to pin for one taskbar shortcut. A Chromium web app (Brave, Chrome, Edge) points at the
+/// shared `chrome_proxy.exe` launcher, so it is pinned by the shortcut's own name, and only when
+/// the App Launcher knows an app of that name; a bare proxy never becomes a pin. Explorer is
+/// skipped. Anything else is pinned by its executable.
+pub fn classify_pin(link_name: &str, exe: Option<&str>, launcher_names: &[String]) -> Option<String> {
+    let exe = exe?;
+    let file = Path::new(exe).file_name()?.to_string_lossy().to_ascii_lowercase();
+    match file.as_str() {
+        "explorer.exe" => None,
+        "chrome_proxy.exe" | "msedge_proxy.exe" | "brave_proxy.exe" => launcher_names
+            .iter()
+            .find(|n| same_name(n, link_name.trim()))
+            .filter(|_| !link_name.trim().is_empty())
+            .cloned(),
+        _ => Some(exe.to_owned()),
+    }
+}
+
+fn launcher_app_names() -> Option<Vec<String>> {
+    launcher::snapshot().map(|index| index.iter().map(|e| e.name.clone()).collect())
+}
+
 /// Settings action: adds the taskbar's pinned apps to the Dock.
 pub fn import_taskbar_pins() {
-    let found = taskbar_pin_specs();
+    let found = taskbar_pin_specs(&launcher_app_names().unwrap_or_default());
     if found.is_empty() {
         logger::info("dock: no Windows taskbar pins to import");
         return;
@@ -1010,8 +1032,11 @@ pub fn import_taskbar_pins() {
 fn auto_import_pins(cfg: &DockConfig) {
     if cfg.pinned.is_none() {
         post(|| {
+            // Web apps are matched by name against the App Launcher, so wait for its index
+            // (`index_updated` calls this again).
+            let Some(names) = launcher_app_names() else { return };
             if config::current_payload().config.dock.pinned.is_none() {
-                let found = taskbar_pin_specs();
+                let found = taskbar_pin_specs(&names);
                 if !found.is_empty() {
                     let list = merge_pin_specs(&[], &found, MAX_DOCK_PINNED);
                     let array: toml_edit::Array = list.iter().map(String::as_str).collect();
@@ -2013,6 +2038,9 @@ pub fn on_display_changed() {
 
 /// A new launcher index was published (names and icons of pinned apps).
 pub fn index_updated() {
+    if let Some(cfg) = DOCK.with(|d| d.borrow().as_ref().map(|d| d.cfg.clone())) {
+        auto_import_pins(&cfg);
+    }
     if ENABLED.load(Ordering::Relaxed) {
         request_refresh();
     }
@@ -3792,6 +3820,19 @@ mod tests {
         assert_eq!(pinned, 2);
         assert_eq!(out[0].windows, [1], "only this screen's windows");
         assert!(out[1].windows.is_empty(), "pinned stays as a launcher");
+    }
+
+    #[test]
+    fn web_app_shortcuts_keep_their_name_and_a_bare_proxy_never_leaks() {
+        let names = vec!["YouTube".to_string(), "Brave".to_string()];
+        let proxy = r"C:\Program Files\BraveSoftware\Brave-Browser\Application\chrome_proxy.exe";
+        assert_eq!(classify_pin("YouTube", Some(proxy), &names), Some("YouTube".to_string()), "PWA: the clean name");
+        assert_eq!(classify_pin("youtube ", Some(proxy), &names), Some("YouTube".to_string()), "matched like the Launcher");
+        assert_eq!(classify_pin("Unknown App", Some(proxy), &names), None, "no Launcher identity: skipped");
+        assert_eq!(classify_pin("", Some(proxy), &names), None);
+        assert_eq!(classify_pin("Brave", Some(r"C:\Brave\brave.exe"), &names), Some(r"C:\Brave\brave.exe".to_string()));
+        assert_eq!(classify_pin("Files", Some(r"C:\Windows\explorer.exe"), &names), None);
+        assert_eq!(classify_pin("Gone", None, &names), None);
     }
 
     #[test]

@@ -282,7 +282,7 @@ Locked defaults and guards:
       `HSHELL_GETMINRECT` minimise target (needs a live Windows 11 test; skipped).
 - [x] **D2 previews done:** DWM thumbnail popup (title per card, Solid fill, 1px hairline), 300 ms
       rest, 120 ms leave check over popup, Dock and gap, released on dismiss, hide and menu.
-      Deviations: no per-card close button (middle click closes), and the leave check uses a
+      Each card has a `×` close button (laptop-friendly; middle click stays as a shortcut). Deviation: the leave check uses a
       bounding gap box instead of PixelPerch's triangle aim test.
 - [x] **D3 drag and drop done:** drag-to-reorder pinned icons, drop files on an app to open with it,
       rest-to-raise (700 ms), program or shortcut dropped on the pill is pinned, one-time Windows

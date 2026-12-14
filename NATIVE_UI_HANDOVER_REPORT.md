@@ -396,13 +396,13 @@ Source of truth for scope and rules: `MIGRATION_PLAN.md`. Behaviours adapted fro
 ### Deviations from the plan
 - **Settings has a Dock page** (Dock visibility, monitor, speed, taskbar, Power, Alt+1..9, reserve,
   this screen, import pins). The Appearance page had no room left; the window is 636x640 DIP.
-- **Previews:** no per-card close button (middle click closes the window); the leave check uses a
+- **Previews:** each card has a `×` close button (middle click closes too); the leave check uses a
   bounding box over popup, Dock and gap instead of PixelPerch's triangle aim test.
 - **Dock menu** has Settings, Edit widgets, Always show, Windows taskbar and Quit. No Pause or
   Restart: Margin has no restart path.
 - **ABS_AUTOHIDE persistence** was not needed: Margin hides the taskbar window and never changes
   Windows' auto-hide setting. The guard already restores the hidden taskbar.
-- **Taskbar pin import** orders pins by shortcut name; Windows keeps the real order in a registry
+- **Taskbar pin import** pins Chromium web apps by shortcut name (when the App Launcher knows them) and skips a bare `chrome_proxy.exe`; it orders pins by shortcut name; Windows keeps the real order in a registry
   blob that is not read.
 - **Not built (N17 stays open):** Dock on any edge, Dock on all monitors, hide while a window is
   snapped under the Dock, and the `HSHELL_GETMINRECT` minimise target (needs a live Windows 11

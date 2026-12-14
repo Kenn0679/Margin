@@ -25,7 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::ui::fonts::{TextOptions, VertAlign};
 use crate::ui::surface::{shared_graphics, DibSurface};
 use crate::ui::tokens::Theme;
-use crate::ui::{DpiScale, Rect, Size};
+use crate::ui::{DpiScale, Point, Rect, Size};
+use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
 const CLASS: PCWSTR = w!("MarginDockPreview");
 const LEAVE_TIMER: usize = 1;
@@ -43,13 +44,19 @@ pub const ANCHOR_GAP: f32 = 6.0;
 const MAX_COLUMNS: usize = 4;
 pub const MAX_WINDOWS: usize = 8;
 
-/// One window's cell: the whole card, its thumbnail area and its title row (DIP, popup-relative).
+/// One window's cell: the whole card, its thumbnail area, its title row and the close button at
+/// the right end of that row (DIP, popup-relative). The row sits above the thumbnail so the DWM
+/// thumbnail never covers the button.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Cell {
     pub card: Rect,
     pub thumb: Rect,
     pub title: Rect,
+    pub close: Rect,
 }
+
+/// Close button hit area.
+pub const CLOSE_SIZE: f32 = 20.0;
 
 /// The grid of `count` cells (at most [`MAX_WINDOWS`], in rows of up to four) and its total size.
 pub fn grid(count: usize) -> (Vec<Cell>, Size) {
@@ -63,12 +70,27 @@ pub fn grid(count: usize) -> (Vec<Cell>, Size) {
             let card = Rect::new(PAD + col as f32 * card_w, PAD + row as f32 * card_h, card_w, card_h);
             Cell {
                 card,
-                thumb: Rect::new(card.x + CELL_GAP, card.y + CELL_GAP, THUMB_W, THUMB_H),
-                title: Rect::new(card.x + CELL_GAP, card.y + 2.0 * CELL_GAP + THUMB_H, THUMB_W, TITLE_H),
+                title: Rect::new(card.x + CELL_GAP, card.y + CELL_GAP, THUMB_W - CLOSE_SIZE - CELL_GAP, TITLE_H),
+                close: Rect::new(card.x + CELL_GAP + THUMB_W - CLOSE_SIZE, card.y + CELL_GAP, CLOSE_SIZE, CLOSE_SIZE),
+                thumb: Rect::new(card.x + CELL_GAP, card.y + 2.0 * CELL_GAP + TITLE_H, THUMB_W, THUMB_H),
             }
         })
         .collect();
     (cells, Size::new(2.0 * PAD + columns as f32 * card_w, 2.0 * PAD + rows as f32 * card_h))
+}
+
+/// What a pointer position (DIP) is over in the preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    /// The close button of card `i`: closes that window without bringing it forward.
+    Close(usize),
+    /// Card `i`: brings its window forward.
+    Card(usize),
+}
+
+pub fn hit(cells: &[Cell], x: f32, y: f32) -> Option<Hit> {
+    let i = cells.iter().position(|c| c.card.contains_point(x, y))?;
+    Some(if cells[i].close.contains_point(x, y) { Hit::Close(i) } else { Hit::Card(i) })
 }
 
 /// Largest rectangle of the source's aspect ratio inside `bounds`, centred. A source with no
@@ -106,7 +128,7 @@ struct State {
     thumbs: Vec<isize>,
     cells: Vec<Cell>,
     size: Size,
-    hover: Option<usize>,
+    hover: Option<Hit>,
     theme: Theme,
     dpi: u32,
     pill: RECT,
@@ -247,11 +269,35 @@ fn register(dest: HWND, src: HWND, thumb: Rect, scale: DpiScale) -> Option<isize
     }
 }
 
-fn cell_at(state: &State, lparam: LPARAM) -> Option<usize> {
+fn hit_at(state: &State, lparam: LPARAM) -> Option<Hit> {
     let s = DpiScale::from_dpi(state.dpi);
     let x = s.px_to_dip((lparam.0 & 0xFFFF) as i16 as i32);
     let y = s.px_to_dip(((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
-    state.cells.iter().position(|c| c.card.contains_point(x, y))
+    hit(&state.cells, x, y)
+}
+
+/// The popup's cards: hover fill, title row and `×`. The thumbnails themselves are DWM's.
+pub fn paint_cards(p: &crate::ui::draw::Painter<'_>, theme: &Theme, cells: &[Cell], titles: &[String], hover: Option<Hit>, size: Size) -> windows::core::Result<()> {
+    let pal = &theme.palette;
+    let full = Rect::new(0.0, 0.0, size.width, size.height);
+    for (i, cell) in cells.iter().enumerate() {
+        let on_card = matches!(hover, Some(Hit::Card(c) | Hit::Close(c)) if c == i);
+        if on_card {
+            p.fill_rounded_rect(cell.card, 8.0, pal.line)?;
+            let over_close = hover == Some(Hit::Close(i));
+            if over_close {
+                p.fill_rounded_rect(cell.close, 6.0, D2D1_COLOR_F { a: 0.20, ..pal.accent })?;
+            }
+            let c = cell.close.inset(6.0, 6.0);
+            let ink = if over_close { pal.accent } else { pal.ink };
+            p.draw_line(Point::new(c.x, c.y), Point::new(c.right(), c.bottom()), 1.5, ink)?;
+            p.draw_line(Point::new(c.right(), c.y), Point::new(c.x, c.bottom()), 1.5, ink)?;
+        }
+        let opts = TextOptions { valign: VertAlign::Center, ellipsis: true, ..TextOptions::single_line() };
+        let title = titles.get(i).map_or("", String::as_str);
+        p.draw_text(title, cell.title, theme.text.bar_module, pal.ink, opts)?;
+    }
+    p.stroke_rounded_rect(full, RADIUS, 1.0, pal.line)
 }
 
 fn paint(hwnd: HWND) {
@@ -266,18 +312,7 @@ fn paint(hwnd: HWND) {
             let _ = GetClientRect(hwnd, &mut rc);
             if let Ok(mut surf) = DibSurface::new_px(gfx, rc.right.max(1), rc.bottom.max(1), st.dpi) {
                 let pal = &st.theme.palette;
-                let ok = surf.render(pal.solid, |p| {
-                    let full = Rect::new(0.0, 0.0, st.size.width, st.size.height);
-                    for (i, cell) in st.cells.iter().enumerate() {
-                        if st.hover == Some(i) {
-                            p.fill_rounded_rect(cell.card, 8.0, pal.line)?;
-                        }
-                        let opts = TextOptions { valign: VertAlign::Center, ellipsis: true, ..TextOptions::single_line() };
-                        let title = st.titles.get(i).map_or("", String::as_str);
-                        p.draw_text(title, cell.title, st.theme.text.bar_module, pal.ink, opts)?;
-                    }
-                    p.stroke_rounded_rect(full, RADIUS, 1.0, pal.line)
-                });
+                let ok = surf.render(pal.solid, |p| paint_cards(p, &st.theme, &st.cells, &st.titles, st.hover, st.size));
                 if ok.is_ok() {
                     let _ = surf.blit_to(hdc, 0, 0);
                 }
@@ -297,7 +332,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             let changed = PREVIEW.with(|p| {
                 let mut guard = p.borrow_mut();
                 let st = guard.as_mut()?;
-                let hover = cell_at(st, lparam);
+                let hover = hit_at(st, lparam);
                 (st.hover != hover).then(|| st.hover = hover)
             });
             if changed.is_some() {
@@ -309,16 +344,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             let hit = PREVIEW.with(|p| {
                 let guard = p.borrow();
                 let st = guard.as_ref()?;
-                cell_at(st, lparam).map(|i| (st.windows[i], st.pick, st.close))
+                hit_at(st, lparam).map(|h| (h, st.windows[match h { Hit::Close(i) | Hit::Card(i) => i }], st.pick, st.close))
             });
-            if let Some((window, pick, close)) = hit {
-                if msg == WM_LBUTTONUP {
-                    dismiss();
-                    pick(window);
-                } else {
-                    // Middle click closes that window; the preview goes with it.
-                    dismiss();
-                    close(window);
+            if let Some((h, window, pick, close)) = hit {
+                dismiss();
+                match (msg == WM_LBUTTONUP, h) {
+                    // The × button, or a middle click anywhere on the card: close that window. It
+                    // is never brought forward first.
+                    (true, Hit::Close(_)) | (false, _) => close(window),
+                    (true, Hit::Card(_)) => pick(window),
                 }
             }
             LRESULT(0)
@@ -367,7 +401,31 @@ mod tests {
         assert_eq!(grid(40).0.len(), MAX_WINDOWS);
         assert!(grid(0).0.is_empty());
         for c in grid(8).0 {
-            assert!(c.thumb.right() <= c.card.right() && c.title.bottom() <= c.card.bottom());
+            assert!(c.thumb.right() <= c.card.right() && c.thumb.bottom() <= c.card.bottom());
+            assert!(c.close.right() <= c.card.right() && c.close.y >= c.card.y, "inside the card's top right");
+            assert!(c.close.bottom() <= c.thumb.y, "above the thumbnail, which DWM paints over everything");
+            assert!(c.title.right() <= c.close.x, "title never runs under the button");
+            assert_eq!((c.close.width, c.close.height), (20.0, 20.0));
+        }
+    }
+
+    #[test]
+    fn the_close_button_closes_and_the_rest_of_the_card_picks() {
+        let (cells, _) = grid(3);
+        let c = cells[1];
+        assert_eq!(hit(&cells, c.close.x + 10.0, c.close.y + 10.0), Some(Hit::Close(1)));
+        assert_eq!(hit(&cells, c.thumb.x + 20.0, c.thumb.y + 20.0), Some(Hit::Card(1)));
+        assert_eq!(hit(&cells, c.title.x + 4.0, c.title.y + 4.0), Some(Hit::Card(1)), "the title picks");
+        assert_eq!(hit(&cells, 2.0, 2.0), None, "outside every card");
+    }
+
+    #[test]
+    fn the_largest_preview_fits_a_1080p_laptop_at_125_and_150_percent() {
+        let (_, size) = grid(MAX_WINDOWS);
+        for dpi in [120u32, 144] {
+            let s = DpiScale::from_dpi(dpi);
+            assert!(s.dip_to_px(size.width) <= 1920 - 64, "{dpi}: {} px wide", s.dip_to_px(size.width));
+            assert!(s.dip_to_px(size.height) <= 1080 / 2, "{dpi}: {} px tall", s.dip_to_px(size.height));
         }
     }
 
