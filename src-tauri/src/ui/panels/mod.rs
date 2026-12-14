@@ -2,7 +2,7 @@ pub mod music;
 pub mod search;
 pub mod tiles;
 mod notes_todo;
-mod calendar;
+pub mod calendar;
 mod clipboard;
 mod shelf;
 mod system;
@@ -44,7 +44,7 @@ pub fn paint(tab: PanelId, painter: &Painter<'_>, hits: &mut HitMap, theme: &The
         PanelId::Widgets => tiles::paint_tab(painter, hits, theme),
         // The island paints Music itself: it needs the live media state.
         PanelId::Music => Ok(()),
-        PanelId::Calendar => calendar::paint(painter, hits, theme),
+        PanelId::Calendar => calendar::paint_tab(painter, hits, theme),
         PanelId::Clipboard => clipboard::paint(painter, hits, theme),
         PanelId::FileShelf => shelf::paint(painter, hits, theme),
         tab => system::paint(tab, painter, hits, theme),
@@ -79,6 +79,7 @@ pub fn button(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme, id: u32, rect: 
 pub fn wheel(tab: PanelId, delta: i32) {
     match tab {
         PanelId::Search => search::wheel(delta),
+        PanelId::Calendar => calendar::wheel(delta),
         PanelId::Clipboard => clipboard::wheel(delta),
         PanelId::FileShelf => shelf::wheel(delta),
         tab => system::wheel(tab, delta)

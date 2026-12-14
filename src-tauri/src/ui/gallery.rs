@@ -2427,6 +2427,33 @@ fn draw_dock_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> R
     Ok(out_path)
 }
 
+/// Calendar tab: a day with a reminder and an event.
+fn draw_calendar_tab_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
+    use crate::ui::panels::calendar;
+    let out_path = gallery_dir().join(filename);
+    let today = crate::date_input::from_parts(2026, 12, 14, 0, 0).unwrap() / 86_400;
+    let reminders: Vec<crate::reminders::Reminder> = serde_json::from_value(serde_json::json!([
+        { "title": "Stand-up with the team", "due": today * 86_400 + 34_200, "delivered": false },
+        { "title": "Pay rent", "due": (today + 3) * 86_400 + 64_800, "delivered": false },
+    ])).unwrap();
+    let events = [crate::ics::Event { start: today * 86_400 + 50_400, title: "Design review".into(), all_day: false }];
+    DibSurface::render_to_png(gfx.clone(), 1100.0, 480.0, dpi, rgb(0x1E, 0x20, 0x24), &out_path, |p| {
+        for (column, mode) in [ColorMode::Dark, ColorMode::Light].into_iter().enumerate() {
+            let theme = Theme::new(mode, Material::Solid, 38);
+            p.with_offset_scale(Point::new(5.0 + 550.0 * column as f32, 5.0), 1.0, |p| {
+                p.fill_rounded_rect(Rect::new(0.0, 0.0, 540.0, 470.0), 14.0, theme.palette.solid)?;
+                let mut hits = crate::ui::window::HitMap::default();
+                calendar::paint(p, &mut hits, &theme, &calendar::Input {
+                    today, selected: today, year: 2026, month: 12, events: &events, reminders: &reminders,
+                    field_open: false, feed_mode: false, note: "", save_feed: false,
+                })
+            })?;
+        }
+        Ok(())
+    })?;
+    Ok(out_path)
+}
+
 /// Widgets tab: forecast with an idle timer, and no city with a running one.
 fn draw_widgets_tab_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
     use crate::ui::panels::tiles;
@@ -2561,6 +2588,7 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         .expect("100% island PNG failed");
     draw_music_tab_gallery(&gfx, 96, "music-tab-100.png").expect("100% music tab PNG failed");
     draw_music_tab_gallery(&gfx, 120, "music-tab-125.png").expect("125% music tab PNG failed");
+    draw_calendar_tab_gallery(&gfx, 96, "calendar-tab-100.png").expect("100% calendar tab PNG failed");
     draw_widgets_tab_gallery(&gfx, 96, "widgets-tab-100.png").expect("100% widgets tab PNG failed");
     draw_widgets_tab_gallery(&gfx, 120, "widgets-tab-125.png").expect("125% widgets tab PNG failed");
     let island_125 = draw_island_states_gallery(&gfx, 120, "island-states-125.png")

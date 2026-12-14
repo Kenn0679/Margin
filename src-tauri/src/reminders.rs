@@ -46,9 +46,39 @@ pub fn summarize(raw: &str, now: u64) -> Option<(String, u64)> {
     Some((title.to_owned(), due))
 }
 
-pub fn add(raw: &str) -> Result<(), String> {
+/// The moment a line is read from: a picked later day, unless the line names its own.
+fn read_from(raw: &str, now: u64, picked: Option<u64>) -> u64 {
+    let own_day = raw.contains(" in ") || raw.split_whitespace().any(|word| {
+        ["today", "tomorrow", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+            .contains(&word.to_ascii_lowercase().as_str())
+    });
+    match picked {
+        Some(day) if !own_day && day > now / 86_400 => day * 86_400,
+        _ => now,
+    }
+}
+
+pub fn remove(due: u64, title: &str) -> Result<(), String> {
+    REMINDERS.with(|list| {
+        let mut list = list.borrow_mut();
+        let list = list.as_mut().ok_or("Reminders are disabled")?;
+        let Some(index) = list.iter().position(|r| r.event.is_none() && r.due == due && r.title == title) else {
+            return Ok(());
+        };
+        let removed = list.remove(index);
+        if let Err(error) = crate::kept::save(&path(), &list) {
+            list.insert(index, removed);
+            return Err(error);
+        }
+        Ok(())
+    })?;
+    poll();
+    Ok(())
+}
+
+pub fn add(raw: &str, picked: Option<u64>) -> Result<(), String> {
     let now = crate::date_input::local_seconds();
-    let (title, due) = summarize(raw, now).ok_or("Use a time like tomorrow 9:30 or in 5 min")?;
+    let (title, due) = summarize(raw, read_from(raw, now, picked)).ok_or("Use a time like tomorrow 9:30 or in 5 min")?;
     let title = crate::notes::sanitize_note_text(&title);
     if title.is_empty() || due < now { return Err("Choose a future time and a title".into()); }
     REMINDERS.with(|list| {
@@ -150,5 +180,7 @@ mod tests {
         assert_eq!(summarize("tea in 5 min", 12_000), Some(("tea".into(), 12_300)));
         assert_eq!(summarize("dentist tomorrow 9:30", 0), Some(("dentist".into(), 120_600)));
         assert!(summarize("call mum 28:30", 0).is_none());
+        assert_eq!(read_from("tea 9:30", 100, Some(3)), 3 * 86_400);
+        assert_eq!(read_from("tea tomorrow 9:30", 100, Some(3)), 100);
     }
 }
