@@ -2454,6 +2454,37 @@ fn draw_calendar_tab_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &s
     Ok(out_path)
 }
 
+/// Notes & Todo tab: open tasks with due days and an unfolded done task.
+fn draw_todo_tab_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
+    use crate::ui::panels::notes_todo::{self, Input, Row};
+    let out_path = gallery_dir().join(filename);
+    let row = |key, text: &str, done, due: Option<(&str, bool)>| Row { key, text: text.into(), done, due: due.map(|(d, late)| (d.into(), late)) };
+    let input = Input {
+        notes_mode: false,
+        rows: vec![
+            row(0, "Pay rent", false, Some(("Yesterday", true))),
+            row(1, "Send the design review notes to the team before the afternoon call", false, Some(("Tomorrow", false))),
+            row(2, "Buy milk", false, None),
+            row(3, "Book flights", true, None),
+        ],
+        done_open: true,
+        field_open: false,
+        error: false,
+        offset: 0,
+    };
+    DibSurface::render_to_png(gfx.clone(), 1100.0, 480.0, dpi, rgb(0x1E, 0x20, 0x24), &out_path, |p| {
+        for (column, mode) in [ColorMode::Dark, ColorMode::Light].into_iter().enumerate() {
+            let theme = Theme::new(mode, Material::Solid, 38);
+            p.with_offset_scale(Point::new(5.0 + 550.0 * column as f32, 5.0), 1.0, |p| {
+                p.fill_rounded_rect(Rect::new(0.0, 0.0, 540.0, 470.0), 14.0, theme.palette.solid)?;
+                notes_todo::paint(p, &mut crate::ui::window::HitMap::default(), &theme, &input)
+            })?;
+        }
+        Ok(())
+    })?;
+    Ok(out_path)
+}
+
 /// Widgets tab: forecast with an idle timer, and no city with a running one.
 fn draw_widgets_tab_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
     use crate::ui::panels::tiles;
@@ -2589,6 +2620,7 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
     draw_music_tab_gallery(&gfx, 96, "music-tab-100.png").expect("100% music tab PNG failed");
     draw_music_tab_gallery(&gfx, 120, "music-tab-125.png").expect("125% music tab PNG failed");
     draw_calendar_tab_gallery(&gfx, 96, "calendar-tab-100.png").expect("100% calendar tab PNG failed");
+    draw_todo_tab_gallery(&gfx, 96, "todo-tab-100.png").expect("100% todo tab PNG failed");
     draw_widgets_tab_gallery(&gfx, 96, "widgets-tab-100.png").expect("100% widgets tab PNG failed");
     draw_widgets_tab_gallery(&gfx, 120, "widgets-tab-125.png").expect("125% widgets tab PNG failed");
     let island_125 = draw_island_states_gallery(&gfx, 120, "island-states-125.png")

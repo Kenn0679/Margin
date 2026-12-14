@@ -1,50 +1,76 @@
-use std::cell::RefCell;
+// Adapted from PixelPerch (MIT, (c) Rover1218)
+//! The Island Panel's Notes & Todo tab: a line to write on, and the list under it.
+
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 
 use windows::core::Result;
 use windows::Win32::Foundation::HWND;
 
 use crate::island;
-use crate::ui::{draw::Painter, edit_host::{FieldHost, KeyAction}, panel::PanelId, tokens::Theme,
-    window::{HitMap, PointerEvent}, Rect};
-use super::{button, line};
+use crate::ui::draw::Painter;
+use crate::ui::edit_host::{FieldHost, KeyAction};
+use crate::ui::fonts::{TextAlign, TextOptions, VertAlign};
+use crate::ui::panel::PanelId;
+use crate::ui::tokens::{FontWeight, Theme, TypeStyle};
+use crate::ui::window::{CursorKind, HitMap, PointerEvent};
+use crate::ui::Rect;
 
-const INPUT: Rect = Rect { x: 14.0, y: 46.0, width: 512.0, height: 32.0 };
-const MODE: u32 = 520;
-const TASK: u32 = 530;
-const NOTE: u32 = 550;
+const HIT_WRITE: u32 = 521;
+const HIT_TODO: u32 = 522;
+const HIT_NOTES: u32 = 523;
+const HIT_DONE_LINE: u32 = 530;
+const HIT_CLEAR_DONE: u32 = 531;
+const HIT_TICK: u32 = 600;
+const HIT_REMOVE: u32 = 800;
+
+const PILL: Rect = Rect::new(16.0, 80.0, 508.0, 32.0);
+const INPUT: Rect = Rect::new(47.0, 82.0, 463.0, 28.0);
+const LIST: Rect = Rect::new(16.0, 120.0, 508.0, 336.0);
+const ROW: f32 = 30.0;
+const STEP: f32 = 33.0;
+
+const GLYPH_ADD: char = '\u{E710}';
+const GLYPH_OPEN: char = '\u{E739}';
+const GLYPH_TICKED: char = '\u{E73A}';
+const GLYPH_REMOVE: char = '\u{E711}';
+const GLYPH_FOLDED: char = '\u{E76C}';
+const GLYPH_UNFOLDED: char = '\u{E70D}';
 
 #[derive(Default)]
 struct State {
     field: Option<FieldHost>,
-    todo_mode: bool,
+    notes_mode: bool,
     tasks: Vec<crate::todo::Task>,
     done_open: bool,
     error: bool,
 }
 
-thread_local! { static STATE: RefCell<State> = RefCell::new(State::default()); }
+thread_local! {
+    static STATE: RefCell<State> = RefCell::new(State::default());
+    static OFFSET: Cell<usize> = const { Cell::new(0) };
+    /// The keys of the rows on screen: a task's index or a note's.
+    static SHOWN: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
 
 pub fn open() {
+    OFFSET.set(0);
     STATE.with(|state| {
-        let mut state = state.borrow_mut();
-        state.tasks = crate::kept::load(&crate::todo::path()).unwrap_or_default();
+        state.borrow_mut().tasks = crate::kept::load(&crate::todo::path()).unwrap_or_default();
     });
 }
 
 pub fn close() {
     STATE.with(|state| *state.borrow_mut() = State::default());
+    SHOWN.with(|shown| shown.borrow_mut().clear());
 }
 
 fn focus() {
-    if island::tab_active() != Some(PanelId::NotesTodo) {
-        return;
-    }
     let Some((origin, dpi)) = island::tab_origin() else { return };
     let theme = Theme::from_config(&crate::config::current_payload().config);
     STATE.with(|state| {
         let mut state = state.borrow_mut();
-        let placeholder = if state.todo_mode { "Add a task, e.g. pay rent Friday" } else { "Add a note" };
+        let placeholder = if state.notes_mode { "Add a note" } else { "Add a task, e.g. pay rent Friday" };
         let owner = HWND(island::hwnd() as *mut c_void);
         let field = FieldHost::create(owner, &theme, dpi, placeholder, 512, key, island::redraw_tab, || {});
         if let Some(field) = field {
@@ -64,108 +90,262 @@ fn key(action: KeyAction) {
         island::close_tab();
         return;
     }
-    if action == KeyAction::Launch {
-        STATE.with(|state| {
-            let mut state = state.borrow_mut();
-            let Some(text) = state.field.as_ref().map(|field| field.shared.text()) else { return };
-            let saved = if state.todo_mode {
-                let Some(task) = crate::todo::parse(&text) else { return };
-                if state.tasks.len() >= 200 {
-                    false
-                } else {
-                    state.tasks.push(task);
-                    if crate::kept::save(&crate::todo::path(), &state.tasks).is_ok() {
-                        true
-                    } else {
-                        state.tasks.pop();
-                        false
-                    }
+    if action != KeyAction::Launch {
+        return;
+    }
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        let Some(text) = state.field.as_ref().map(|field| field.shared.text()) else { return };
+        let saved = if state.notes_mode {
+            crate::notes::add_item(text).is_ok()
+        } else {
+            let Some(task) = crate::todo::parse(&text) else { return };
+            state.tasks.len() < 200 && {
+                state.tasks.push(task);
+                let saved = crate::kept::save(&crate::todo::path(), &state.tasks).is_ok();
+                if !saved {
+                    state.tasks.pop();
                 }
-            } else {
-                crate::notes::add_item(text).is_ok()
-            };
-            state.error = !saved;
-            if let Some(field) = state.field.as_ref().filter(|_| saved) {
-                field.shared.clear();
+                saved
             }
-        });
-        island::redraw_tab();
+        };
+        state.error = !saved;
+        if let Some(field) = state.field.as_ref().filter(|_| saved) {
+            field.shared.clear();
+        }
+    });
+    island::redraw_tab();
+}
+
+pub struct Row {
+    /// Index of the task or note in its list.
+    pub key: usize,
+    pub text: String,
+    pub done: bool,
+    /// The day it is due and whether that has passed.
+    pub due: Option<(String, bool)>,
+}
+
+pub struct Input {
+    pub notes_mode: bool,
+    /// Open rows first, then the done ones.
+    pub rows: Vec<Row>,
+    pub done_open: bool,
+    pub field_open: bool,
+    pub error: bool,
+    pub offset: usize,
+}
+
+fn due_text(due: u64, today: u64) -> String {
+    match due as i64 - today as i64 {
+        0 => "Today".into(),
+        1 => "Tomorrow".into(),
+        -1 => "Yesterday".into(),
+        _ => crate::date_input::label(due),
     }
 }
 
-pub fn paint(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme) -> Result<()> {
-    STATE.with(|state| {
+fn rows(state: &State) -> Vec<Row> {
+    let mut rows: Vec<Row> = if state.notes_mode {
+        crate::notes::current_payload().items.into_iter().enumerate()
+            .map(|(key, note)| Row { key, text: note.text, done: note.done, due: None })
+            .collect()
+    } else {
+        let today = crate::date_input::today();
+        state.tasks.iter().enumerate()
+            .map(|(key, task)| Row {
+                key,
+                text: task.text.clone(),
+                done: task.done,
+                due: task.due.filter(|_| !task.done).map(|due| (due_text(due, today), due < today)),
+            })
+            .collect()
+    };
+    rows.sort_by_key(|row| row.done);
+    rows
+}
+
+pub fn paint_tab(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme) -> Result<()> {
+    let input = STATE.with(|state| {
         let state = state.borrow();
-        if state.field.is_none() {
-            button(p, hits, theme, MODE + 1, INPUT, "Add a note or task")?;
+        Input {
+            notes_mode: state.notes_mode,
+            rows: rows(&state),
+            done_open: state.done_open,
+            field_open: state.field.is_some(),
+            error: state.error,
+            offset: OFFSET.get(),
         }
-        button(p, hits, theme, MODE, Rect::new(14.0, 86.0, 164.0, 28.0),
-            if state.todo_mode { "Show Notes" } else { "Show Todo" })?;
-        if state.error {
-            line(p, theme, Rect::new(188.0, 86.0, 330.0, 28.0), "Could not save", false)?;
+    });
+    paint(p, hits, theme, &input)
+}
+
+fn inter(weight: FontWeight, size: f32) -> TypeStyle {
+    TypeStyle::inter(weight, size, 1.25)
+}
+
+fn text(align: TextAlign) -> TextOptions {
+    TextOptions { align, valign: VertAlign::Center, ellipsis: true, ..TextOptions::single_line() }
+}
+
+/// One line of the list: a row, or the fold over the done ones.
+enum Line<'a> {
+    Item(&'a Row),
+    Fold(usize),
+}
+
+pub fn paint(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme, input: &Input) -> Result<()> {
+    let pal = &theme.palette;
+    for (id, label, x, on) in [(HIT_TODO, "Todo", 16.0, !input.notes_mode), (HIT_NOTES, "Notes", 80.0, input.notes_mode)] {
+        let tab = Rect::new(x, 46.0, 60.0, 26.0);
+        if on {
+            p.fill_rounded_rect(tab, 13.0, pal.line)?;
         }
-        if state.todo_mode {
-            let mut rows = 0;
-            let today = crate::date_input::today();
-            for (index, task) in state.tasks.iter().enumerate().filter(|(_, task)| !task.done || state.done_open).take(9) {
-                let row = Rect::new(14.0, 124.0 + rows as f32 * 32.0, 512.0, 28.0);
-                let checked = if task.done { "☑" } else { "☐" };
-                let due = task.due.map(crate::date_input::label).unwrap_or_default();
-                let text = format!("{checked}  {}  {due}", task.text);
-                button(p, hits, theme, 600 + index as u32, row, &text)?;
-                if task.due.is_some_and(|due| due < today) && !task.done {
-                    p.fill_rect(Rect::new(row.x, row.y + 4.0, 2.0, 20.0), theme.palette.accent)?;
+        p.draw_text(label, tab, inter(FontWeight::SemiBold, 12.0), if on { pal.ink } else { pal.text_muted }, text(TextAlign::Center))?;
+        hits.push_rounded(id, tab, 13.0, CursorKind::Hand);
+    }
+    if input.error {
+        p.draw_text("Could not save", Rect::new(152.0, 46.0, 372.0, 26.0), inter(FontWeight::Regular, 12.0), pal.accent, text(TextAlign::End))?;
+    }
+    p.fill_rounded_rect(PILL, 16.0, pal.line)?;
+    p.draw_glyph(GLYPH_ADD, Rect::new(PILL.x + 10.0, PILL.y, 14.0, PILL.height), 10.0, pal.accent)?;
+    if !input.field_open {
+        let hint = if input.notes_mode { "Add a note" } else { "Add a task, e.g. pay rent Friday" };
+        p.draw_text(hint, INPUT, inter(FontWeight::Regular, 12.5), pal.text_muted, text(TextAlign::Start))?;
+        hits.push_rounded(HIT_WRITE, PILL, 16.0, CursorKind::Hand);
+    }
+
+    let open = input.rows.iter().filter(|row| !row.done).count();
+    let done = input.rows.len() - open;
+    let lines: Vec<Line<'_>> = input.rows[..open].iter().map(Line::Item)
+        .chain((done > 0).then_some(Line::Fold(done)))
+        .chain(input.rows[open..].iter().filter(|_| input.done_open).map(Line::Item))
+        .collect();
+    if lines.is_empty() {
+        let empty = if input.notes_mode { "No notes yet" } else { "Nothing to do" };
+        p.draw_text(empty, Rect::new(LIST.x, LIST.y + 8.0, LIST.width, ROW), inter(FontWeight::Regular, 12.5), pal.text_muted, text(TextAlign::Center))?;
+    }
+    let fit = (LIST.height / STEP) as usize;
+    let mut shown = Vec::new();
+    for (slot, line) in lines.iter().skip(input.offset.min(lines.len().saturating_sub(1))).take(fit).enumerate() {
+        let row = Rect::new(LIST.x, LIST.y + STEP * slot as f32, LIST.width, ROW);
+        let tick = Rect::new(row.x, row.y, 30.0, ROW);
+        match line {
+            Line::Fold(done) => {
+                p.draw_glyph(if input.done_open { GLYPH_UNFOLDED } else { GLYPH_FOLDED }, tick, 10.0, pal.text_muted)?;
+                p.draw_text(&format!("{done} done"), Rect::new(row.x + 34.0, row.y, 120.0, ROW),
+                    inter(FontWeight::SemiBold, 12.0), pal.text_muted, text(TextAlign::Start))?;
+                hits.push_rect(HIT_DONE_LINE, Rect::new(row.x, row.y, row.width - 80.0, ROW), CursorKind::Hand);
+                if input.done_open {
+                    let clear = Rect::new(row.right() - 66.0, row.y + 3.0, 66.0, ROW - 6.0);
+                    p.fill_rounded_rect(clear, clear.height / 2.0, pal.line)?;
+                    p.draw_text("Clear", clear, inter(FontWeight::SemiBold, 11.5), pal.ink, text(TextAlign::Center))?;
+                    hits.push_rounded(HIT_CLEAR_DONE, clear, clear.height / 2.0, CursorKind::Hand);
                 }
-                rows += 1;
             }
-            let complete = state.tasks.iter().filter(|task| task.done).count();
-            if complete != 0 {
-                button(p, hits, theme, TASK, Rect::new(14.0, 124.0 + rows as f32 * 32.0, 120.0, 28.0),
-                    &format!("{complete} done"))?;
-            }
-        } else {
-            for (index, note) in crate::notes::current_payload().items.iter().take(10).enumerate() {
-                button(p, hits, theme, NOTE + index as u32, Rect::new(14.0, 124.0 + index as f32 * 32.0, 512.0, 28.0),
-                    &note.text)?;
+            Line::Item(item) => {
+                p.draw_glyph(if item.done { GLYPH_TICKED } else { GLYPH_OPEN }, tick, 14.0, if item.done { pal.accent } else { pal.ink })?;
+                let remove = Rect::new(row.right() - 26.0, row.y, 26.0, ROW);
+                let due_width = item.due.as_ref().map_or(0.0, |_| 84.0);
+                p.draw_text(&item.text, Rect::new(row.x + 34.0, row.y, remove.x - row.x - 40.0 - due_width, ROW),
+                    inter(FontWeight::Regular, 13.0), if item.done { pal.text_muted } else { pal.ink }, text(TextAlign::Start))?;
+                if let Some((due, late)) = &item.due {
+                    p.draw_text(due, Rect::new(remove.x - due_width - 2.0, row.y, due_width, ROW),
+                        inter(FontWeight::Regular, 11.5), if *late { pal.accent } else { pal.text_muted }, text(TextAlign::End))?;
+                }
+                p.draw_glyph(GLYPH_REMOVE, remove, 10.0, pal.text_muted)?;
+                let id = shown.len() as u32;
+                hits.push_rect(HIT_TICK + id, Rect::new(row.x, row.y, remove.x - row.x, ROW), CursorKind::Hand);
+                hits.push_rect(HIT_REMOVE + id, remove, CursorKind::Hand);
+                shown.push(item.key);
             }
         }
-        Ok(())
-    })
+    }
+    SHOWN.with(|s| *s.borrow_mut() = shown);
+    Ok(())
+}
+
+/// Applies a change to the tasks and keeps it only if it reaches the disk.
+fn change_tasks(change: impl FnOnce(&mut Vec<crate::todo::Task>)) {
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        change(&mut state.tasks);
+        state.error = crate::kept::save(&crate::todo::path(), &state.tasks).is_err();
+        if state.error {
+            state.tasks = crate::kept::load(&crate::todo::path()).unwrap_or_default();
+        }
+    });
+}
+
+fn shown_key(row: u32) -> Option<usize> {
+    SHOWN.with(|shown| shown.borrow().get(row as usize).copied())
+}
+
+fn note_id(row: u32) -> Option<String> {
+    let key = shown_key(row)?;
+    crate::notes::current_payload().items.get(key).map(|note| note.id.clone())
+}
+
+fn switch(notes_mode: bool) {
+    OFFSET.set(0);
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.field.take();
+        state.notes_mode = notes_mode;
+        state.error = false;
+    });
 }
 
 pub fn pointer(event: PointerEvent) {
     let PointerEvent::Click { id, .. } = event else { return };
     let _ = crate::app::AppHandle.run_on_main_thread(move || {
         if island::tab_active() != Some(PanelId::NotesTodo) { return; }
+        let notes_mode = STATE.with(|state| state.borrow().notes_mode);
         match id {
-            MODE => STATE.with(|state| {
-                let mut state = state.borrow_mut();
-                state.field.take();
-                state.todo_mode = !state.todo_mode;
-            }),
-            521 => focus(),
-            TASK => STATE.with(|state| {
+            HIT_WRITE => focus(),
+            HIT_TODO => switch(false),
+            HIT_NOTES => switch(true),
+            HIT_DONE_LINE => STATE.with(|state| {
                 let mut state = state.borrow_mut();
                 state.done_open = !state.done_open;
             }),
-            550..560 => {
-                if let Some(note) = crate::notes::current_payload().items.get((id - NOTE) as usize) {
-                    let _ = crate::notes::toggle_item(note.id.clone());
+            HIT_CLEAR_DONE if notes_mode => {
+                for note in crate::notes::current_payload().items.into_iter().filter(|note| note.done) {
+                    let failed = crate::notes::remove_item(note.id).is_err();
+                    STATE.with(|state| state.borrow_mut().error = failed);
                 }
             }
-            600..800 => STATE.with(|state| {
-                let mut state = state.borrow_mut();
-                let index = (id - 600) as usize;
-                if let Some(task) = state.tasks.get_mut(index) {
-                    task.done = !task.done;
-                    if crate::kept::save(&crate::todo::path(), &state.tasks).is_err() {
-                        state.tasks[index].done = !state.tasks[index].done;
-                        state.error = true;
-                    }
+            HIT_CLEAR_DONE => change_tasks(|tasks| tasks.retain(|task| !task.done)),
+            HIT_TICK..HIT_REMOVE if notes_mode => {
+                if let Some(note) = note_id(id - HIT_TICK) {
+                    let failed = crate::notes::toggle_item(note).is_err();
+                    STATE.with(|state| state.borrow_mut().error = failed);
                 }
-            }),
+            }
+            HIT_TICK..HIT_REMOVE => {
+                if let Some(key) = shown_key(id - HIT_TICK) {
+                    change_tasks(|tasks| if let Some(task) = tasks.get_mut(key) { task.done = !task.done });
+                }
+            }
+            HIT_REMOVE.. if notes_mode => {
+                if let Some(note) = note_id(id - HIT_REMOVE) {
+                    let failed = crate::notes::remove_item(note).is_err();
+                    STATE.with(|state| state.borrow_mut().error = failed);
+                }
+            }
+            HIT_REMOVE.. => {
+                if let Some(key) = shown_key(id - HIT_REMOVE) {
+                    change_tasks(|tasks| if key < tasks.len() { tasks.remove(key); });
+                }
+            }
             _ => {}
         }
         island::redraw_tab();
     });
+}
+
+pub fn wheel(delta: i32) {
+    let count = STATE.with(|state| rows(&state.borrow()).len());
+    OFFSET.set(OFFSET.get().saturating_add_signed(if delta < 0 { 1 } else { -1 }).min(count.saturating_sub(1)));
+    island::redraw_tab();
 }
