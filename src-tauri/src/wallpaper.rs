@@ -17,13 +17,88 @@ use windows::Win32::System::Threading::{CreateEventW, SetEvent, INFINITE};
 use windows::Win32::UI::HiDpi::{GetWindowDpiAwarenessContext, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config::{ColorMode, MarginConfig, WallpaperConfig, WallpaperMode};
+use crate::config::{ColorMode, MarginConfig, WallpaperConfig, WallpaperMode, WallpaperPreset};
 use crate::logger;
+use crate::ui::surface::ImageData;
 
 mod render;
 mod cache;
 pub(crate) mod feeds;
 mod video;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VideoStatus {
+    Unselected,
+    Missing,
+    Undecodable,
+    Ready,
+}
+
+pub(crate) fn settings_preview(config: &WallpaperConfig) -> (VideoStatus, Option<ImageData>) {
+    match config.mode {
+        WallpaperMode::Video if config.video_path.is_empty() => (VideoStatus::Unselected, None),
+        WallpaperMode::Video => {
+            let path = std::path::Path::new(&config.video_path);
+            if !path.is_file() { return (VideoStatus::Missing, None); }
+            let image = in_com(|| video::preview(path)).ok();
+            let status = if image.is_some() { VideoStatus::Ready } else { VideoStatus::Undecodable };
+            (status, image)
+        }
+        WallpaperMode::Static => {
+            let image = feeds::current(config).and_then(|path| in_com(|| {
+                let bounds = RECT { left: 0, top: 0, right: 640, bottom: 360 };
+                cache::raster(&path, bounds, &[bounds])
+            }).ok());
+            (VideoStatus::Unselected, image)
+        }
+        WallpaperMode::InkShader => (VideoStatus::Unselected, Some(shader_still(config.shader_preset))),
+    }
+}
+
+fn in_com<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()?; }
+    let _apartment = Apartment;
+    work()
+}
+
+pub(crate) fn shader_still(preset: WallpaperPreset) -> ImageData {
+    let (width, height) = (320, 180);
+    let mut pbgra = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        for x in 0..width {
+            let (u, v) = (x as f32 / width as f32, y as f32 / height as f32);
+            let strength = match preset {
+                WallpaperPreset::Topographic => {
+                    let f = (u * 8.0).sin() + (v * 7.0).cos() + ((u + v) * 9.0).sin() * 0.35;
+                    1.0 - (f * 14.0).sin().abs().min(1.0)
+                }
+                WallpaperPreset::InkEmbers => {
+                    let f = ((u * 18.0 + v * 7.0).sin() * (v * 23.0).cos()).abs();
+                    f.powi(10) * (1.0 - v)
+                }
+                WallpaperPreset::AudioWaves => {
+                    let band = ((v - 0.5) * 75.0 + (u * 13.0).sin() * 3.0).sin().abs();
+                    (1.0 - band).powi(4) * (1.0 - (v - 0.5).abs() * 2.0).powi(5)
+                }
+            };
+            pbgra.extend_from_slice(&[21 + (44.0 * strength) as u8, 20 + (47.0 * strength) as u8,
+                18 + (173.0 * strength) as u8, 255]);
+        }
+    }
+    ImageData { width: width as u32, height: height as u32, pbgra }
+}
+
+#[cfg(test)]
+#[test]
+fn settings_wallpaper_media_foundation_decodes_local_fixture() {
+    let Some(path) = std::env::var_os("MARGIN_WALLPAPER_SMOKE_VIDEO") else { return; };
+    let config = WallpaperConfig { mode: WallpaperMode::Video, video_path: path.to_string_lossy().into_owned(), ..WallpaperConfig::default() };
+    let (status, frame) = settings_preview(&config);
+    assert_eq!(status, VideoStatus::Ready, "{}", config.video_path);
+    let frame = frame.unwrap();
+    assert!(frame.width > 0 && frame.width <= 640 && frame.height > 0 && frame.height <= 360);
+    assert!(frame.pbgra.as_chunks::<4>().0.iter().any(|pixel| pixel[..3] != [0, 0, 0]));
+}
 
 const DESKTOP_SPAWN_WORKER: u32 = 0x052c;
 const SESSION_LOCK: usize = 0x7;

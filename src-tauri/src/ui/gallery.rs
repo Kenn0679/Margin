@@ -2162,7 +2162,7 @@ fn draw_zen_rail_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
 fn draw_settings_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
     use crate::settings::{
         city_list_rect, city_matches, edit_rect, kind, layout_settings, page_control_state,
-        paint_backdrop, paint_city_row, paint_control, paint_shortcut_pill, settings_theme,
+        paint_backdrop, paint_city_row, paint_control, paint_shortcut_pill, paint_wallpaper_sample, settings_theme,
         text_value, Ctl, Kind, Page, HEIGHT, MIN_WIDTH, WIDTH,
     };
     let out_path = gallery_dir().join(filename);
@@ -2178,7 +2178,7 @@ fn draw_settings_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
     light.widgets.weather.city = Some("Ho Chi Minh City".into());
     light.general.autostart = true;
     let sheet_w = WIDTH * 2.0 + 48.0;
-    let sheet_h = HEIGHT * 2.0 + 48.0;
+    let sheet_h = HEIGHT * 3.0 + 64.0;
     DibSurface::render_to_png(
         gfx.clone(),
         sheet_w,
@@ -2205,6 +2205,9 @@ fn draw_settings_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
                 // Shortcuts page: the launcher pill is recording and the city dropdown is open.
                 let field = (page == Page::Shortcuts).then_some(Ctl::City);
                 p.with_offset_scale(Point::new(x, y), 1.0, |wp| {
+                    if page == Page::Wallpaper {
+                        return paint_wallpaper_sample(wp, cfg, cfg.wallpaper.clone(), crate::wallpaper::VideoStatus::Unselected, HEIGHT);
+                    }
                     wp.fill_rect(layout.size, theme.palette.solid)?;
                     paint_backdrop(wp, &theme, &layout, "", field)?;
                     for &(ctl, r) in &layout.controls {
@@ -2689,6 +2692,31 @@ fn draw_music_tab_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str)
 #[test]
 fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
     let gfx = Graphics::new().expect("Graphics::new failed");
+    for (dpi, suffix) in [(96, "100"), (120, "125")] {
+        use crate::config::{WallpaperMode, WallpaperPreset};
+        use crate::settings::{paint_wallpaper_sample, HEIGHT, WIDTH};
+        use crate::wallpaper::VideoStatus;
+        let output = gallery_dir().join(format!("settings-wallpaper-{suffix}.png"));
+        DibSurface::render_to_png(gfx.clone(), WIDTH * 2.0 + 48.0, HEIGHT * 2.0 + 48.0,
+            dpi, rgb(42, 42, 46), &output, |p| {
+                let cfg = MarginConfig::default();
+                for (index, (mode, status, height)) in [
+                    (WallpaperMode::Video, VideoStatus::Unselected, HEIGHT),
+                    (WallpaperMode::Video, VideoStatus::Undecodable, HEIGHT),
+                    (WallpaperMode::InkShader, VideoStatus::Unselected, HEIGHT),
+                    (WallpaperMode::Video, VideoStatus::Ready, 520.0),
+                ].into_iter().enumerate() {
+                    let mut selected = cfg.wallpaper.clone();
+                    selected.mode = mode;
+                    selected.shader_preset = WallpaperPreset::Topographic;
+                    if status != VideoStatus::Unselected { selected.video_path = "desktop-loop.mp4".into(); }
+                    let x = 16.0 + (index % 2) as f32 * (WIDTH + 16.0);
+                    let y = 16.0 + (index / 2) as f32 * (HEIGHT + 16.0);
+                    p.with_offset_scale(Point::new(x, y), 1.0, |p| paint_wallpaper_sample(p, &cfg, selected, status, height))?;
+                }
+                Ok(())
+            }).expect("Wallpaper Settings PNG failed");
+    }
 
     // Verify PNG generation at both 100% (96 DPI) and 125% (120 DPI).
     let png_100 = render_sample_sheet(&gfx, 96, "sample-sheet-100.png").expect("100% PNG failed");
@@ -2708,9 +2736,13 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
     draw_music_tab_gallery(&gfx, 96, "music-tab-100.png").expect("100% music tab PNG failed");
     draw_music_tab_gallery(&gfx, 120, "music-tab-125.png").expect("125% music tab PNG failed");
     draw_calendar_tab_gallery(&gfx, 96, "calendar-tab-100.png").expect("100% calendar tab PNG failed");
+    draw_calendar_tab_gallery(&gfx, 120, "calendar-tab-125.png").expect("125% calendar tab PNG failed");
     draw_todo_tab_gallery(&gfx, 96, "todo-tab-100.png").expect("100% todo tab PNG failed");
+    draw_todo_tab_gallery(&gfx, 120, "todo-tab-125.png").expect("125% todo tab PNG failed");
     draw_keep_tabs_gallery(&gfx, 96, "keep-tabs-100.png").expect("100% keep tabs PNG failed");
+    draw_keep_tabs_gallery(&gfx, 120, "keep-tabs-125.png").expect("125% keep tabs PNG failed");
     draw_system_tabs_gallery(&gfx, 96, "system-tabs-100.png").expect("100% system tabs PNG failed");
+    draw_system_tabs_gallery(&gfx, 120, "system-tabs-125.png").expect("125% system tabs PNG failed");
     draw_widgets_tab_gallery(&gfx, 96, "widgets-tab-100.png").expect("100% widgets tab PNG failed");
     draw_widgets_tab_gallery(&gfx, 120, "widgets-tab-125.png").expect("125% widgets tab PNG failed");
     let island_125 = draw_island_states_gallery(&gfx, 120, "island-states-125.png")

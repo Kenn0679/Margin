@@ -23,6 +23,78 @@ impl Drop for Foundation {
     }
 }
 
+/// Decode a single video frame on the Settings worker. Only the small preview leaves the worker.
+pub(super) fn preview(path: &Path) -> Result<crate::ui::surface::ImageData> {
+    let path = std::path::absolute(path).map_err(|error| Error::new(E_FAIL, error.to_string()))?;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    unsafe {
+        MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)?;
+        let _foundation = Foundation;
+        let mut attributes = None;
+        MFCreateAttributes(&mut attributes, 1)?;
+        let attributes = attributes.ok_or(E_FAIL)?;
+        attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
+        let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attributes)?;
+        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+        reader.SetStreamSelection(STREAM, true)?;
+        let format = MFCreateMediaType()?;
+        format.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        format.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+        reader.SetCurrentMediaType(STREAM, None, &format)?;
+        for _ in 0..16 {
+            let mut flags = 0;
+            let mut sample = None;
+            reader.ReadSample(STREAM, 0, None, Some(&mut flags), None, Some(&mut sample))?;
+            if flags & READER_ERROR != 0 { break; }
+            if let Some(sample) = sample {
+                let format = reader.GetCurrentMediaType(STREAM)?;
+                let size = format.GetUINT64(&MF_MT_FRAME_SIZE)?;
+                let (width, height) = ((size >> 32) as u32, size as u32);
+                if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 34_000_000 {
+                    return Err(Error::from(E_FAIL));
+                }
+                let stride = format.GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                    .map(|stride| stride as i32)
+                    .unwrap_or(MFGetStrideForBitmapInfoHeader(MFVideoFormat_RGB32.data1, width)?);
+                let buffer = sample.ConvertToContiguousBuffer()?;
+                let mut start = std::ptr::null_mut();
+                let mut length = 0;
+                buffer.Lock(&mut start, None, Some(&mut length))?;
+                let result = if start.is_null() {
+                    Err(Error::from(E_FAIL))
+                } else {
+                    thumbnail(std::slice::from_raw_parts(start, length as usize), width, height, stride)
+                };
+                let _ = buffer.Unlock();
+                return result;
+            }
+            if flags & END != 0 { break; }
+        }
+    }
+    Err(Error::from(E_FAIL))
+}
+
+fn thumbnail(bytes: &[u8], width: u32, height: u32, stride: i32) -> Result<crate::ui::surface::ImageData> {
+    let pitch = stride.unsigned_abs() as usize;
+    let row_bytes = width as usize * 4;
+    if pitch < row_bytes || pitch * (height as usize - 1) + row_bytes > bytes.len() {
+        return Err(Error::from(E_FAIL));
+    }
+    let scale = (640.0 / f64::from(width)).min(360.0 / f64::from(height)).min(1.0);
+    let (w, h) = (((f64::from(width) * scale) as u32).max(1), ((f64::from(height) * scale) as u32).max(1));
+    let mut pbgra = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        let y = y * height / h;
+        let line = (if stride < 0 { height - 1 - y } else { y }) as usize * pitch;
+        for x in 0..w {
+            let offset = line + (x * width / w) as usize * 4;
+            pbgra.extend_from_slice(&bytes[offset..offset + 3]);
+            pbgra.push(255);
+        }
+    }
+    Ok(crate::ui::surface::ImageData { width: w, height: h, pbgra })
+}
+
 pub(super) struct Video {
     reader: IMFSourceReader,
     pipeline: Pipeline,

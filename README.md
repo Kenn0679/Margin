@@ -24,6 +24,12 @@ Unchanged from earlier builds: `config.toml` and `notes.json` in `%USERPROFILE%\
 
 `[dock]` in `config.toml`: `enabled` (default true), `visibility` = `always_show` | `smart_hide` (default) | `auto_hide`, `monitor` = `primary` (default) | `bottom_most`, and an optional `pinned` list of launcher app names (without it the 6 most-launched apps are pinned). Visibility and monitor are also in Settings. Right-click an icon to pin or unpin it.
 
+## Live wallpaper
+
+Open **Settings → Wallpaper**. Choose **Ink Shader** for an animated Topographic, Ink Embers or Audio Waves background. To use an MP4 or WebM, choose **Local Video** and then **Choose local video…**. When the preview reports Ready, select **Apply**. Windows Media Foundation handles decoding. MP4 with H.264 is the most compatible choice. Margin reads the video from its original location.
+
+Live wallpaper is optional. Choose **Static → Windows**, then **Apply**, to return to the Windows desktop picture and stop the wallpaper renderer. Margin renders live backgrounds under desktop icons with Direct3D 11 and pauses them when the session is locked or the desktop is covered.
+
 ## Live test
 
 `NATIVE_UI_HANDOVER_REPORT.md`, Part 7: how to swap the new build in, roll back, measure RAM, processes and CPU, and the checklist.

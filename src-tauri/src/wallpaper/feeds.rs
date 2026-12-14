@@ -20,6 +20,18 @@ pub fn current(config: &WallpaperConfig) -> Option<PathBuf> {
     cache::current(&cache::load(source, section))
 }
 
+/// Fill the cache before committing a newly selected online source or section.
+pub(crate) fn prepare(config: &WallpaperConfig) -> Result<(), String> {
+    let Some((source, section)) = selected(config) else { return Ok(()); };
+    if current(config).is_some() { return Ok(()); }
+    let (bytes, caption) = download(source, section)?;
+    super::in_com(|| {
+        cache::store(source, section, &bytes, caption)
+            .map_err(|error| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, error))
+    }).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 pub(crate) fn configure(config: &WallpaperConfig) {
     let hwnd = crate::app::dispatcher_window();
     let _ = unsafe { KillTimer(hwnd, TIMER) };
@@ -50,12 +62,18 @@ fn online() -> bool {
 pub(crate) fn request(manual: bool) {
     let config = crate::config::current_payload().config.wallpaper;
     let Some((source, section)) = selected(&config) else { return };
-    if PENDING.get().is_some() || !online() { return; }
+    if PENDING.get().is_some() || !online() {
+        if manual { crate::settings::wallpaper_refreshed(false); }
+        return;
+    }
     let day = crate::date_input::today();
     let mut record = cache::load(source, section);
     if !manual && record.attempt_day == Some(day) { return; }
     record.attempt_day = Some(day);
-    if cache::save(source, section, &record).is_err() { return; }
+    if cache::save(source, section, &record).is_err() {
+        if manual { crate::settings::wallpaper_refreshed(false); }
+        return;
+    }
     PENDING.set(Some((source, section)));
     let spawned = std::thread::Builder::new().name("margin-wallpaper-feed".into()).spawn(move || {
         use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
@@ -68,6 +86,7 @@ pub(crate) fn request(manual: bool) {
             if selected(&live.wallpaper) == Some((source, section)) {
                 if result.is_ok() { super::apply_config(&live); }
                 if manual {
+                    crate::settings::wallpaper_refreshed(result.is_ok());
                     crate::island::announce(if result.is_ok() { "Wallpaper updated" } else { "Wallpaper unavailable" }.into());
                 }
             } else {
@@ -75,7 +94,10 @@ pub(crate) fn request(manual: bool) {
             }
         });
     });
-    if spawned.is_err() { PENDING.set(None); }
+    if spawned.is_err() {
+        PENDING.set(None);
+        if manual { crate::settings::wallpaper_refreshed(false); }
+    }
 }
 
 fn remote(url: &str, allowed: &[&str]) -> Option<Vec<u8>> {

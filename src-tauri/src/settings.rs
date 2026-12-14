@@ -1,13 +1,12 @@
 //! Native Settings window: pure Rust and Win32, no web view.
 //!
-//! An ordinary focusable window with an opaque, warm surface. Every control is a real Win32 control, so Tab, Shift+Tab, Space, Enter and screen
+//! An ordinary focusable window with the opaque Ink surface. Every control is a real Win32 control, so Tab, Shift+Tab, Space, Enter and screen
 //! readers work: owner-drawn `BUTTON`s for segments, checkboxes, the Edit widgets button and the
 //! click-to-record shortcut pills, and an `EDIT` (with an owner-drawn `LISTBOX` dropdown) for the
 //! city. Owner drawing and the window background are rendered
 //! with the shared Direct2D painter into a DIB and copied onto the window DC.
 //!
-//! Changes are written to config.toml at once with [`config::update_config_key`]; the config
-//! watcher then reloads and applies them everywhere, including back into this window.
+//! The config watcher applies immediate settings and committed Wallpaper drafts from config.toml.
 //!
 //! Main thread only. Window procedures never hold the `WIN` borrow across a Win32 call that can
 //! send messages back (`SetWindowTextW`, `EnableWindow`, `SetFocus`, `DestroyWindow`, ...).
@@ -31,7 +30,7 @@ use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, RegisterHotKey, SetFocus,
     TrackMouseEvent, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
+    TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -45,13 +44,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_ARROW, MINMAXINFO, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNA,
     WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_COMMAND,
     WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SIZE, WNDCLASSEXW, WS_CAPTION,
+    WM_KEYDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SIZE, WNDCLASSEXW, WS_CAPTION,
     WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
     WS_TABSTOP, WS_THICKFRAME,
 };
 
 use crate::config::{
-    WallpaperMode, WallpaperPreset, WallpaperSection, WallpaperSource,
+    WallpaperConfig, WallpaperMode, WallpaperPreset, WallpaperSection, WallpaperSource,
     self, parse_hotkey, BarEdge, ColorMode, ConfigPayload, DockMonitor, DockSpeed, DockVisibility, DockWidth, LayoutMode, MarginConfig,
     Material,
     MAX_WEATHER_CITY_CHARS, format_hotkey,
@@ -59,9 +58,10 @@ use crate::config::{
 use crate::logger;
 use crate::ui::draw::{Icon, Painter};
 use crate::ui::fonts::{TextAlign, TextOptions, VertAlign};
-use crate::ui::surface::{shared_graphics, DibSurface};
+use crate::ui::surface::{shared_graphics, DibSurface, ImageData};
 use crate::ui::tokens::{radii, with_alpha, FontWeight, Theme, TypeStyle};
 use crate::ui::{DpiScale, Point, Rect};
+use crate::wallpaper::VideoStatus;
 
 // ---------------------------------------------------------------------------
 // Pure model: controls, their state and the config edit each one makes
@@ -71,6 +71,7 @@ use crate::ui::{DpiScale, Point, Rect};
 pub enum Page {
     #[default]
     Appearance,
+    Wallpaper,
     Dock,
     Widgets,
     Shortcuts,
@@ -78,8 +79,9 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Appearance,
+        Self::Wallpaper,
         Self::Dock,
         Self::Widgets,
         Self::Shortcuts,
@@ -89,6 +91,7 @@ impl Page {
     const fn name(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",
+            Self::Wallpaper => "Wallpaper",
             Self::Dock => "Dock",
             Self::Widgets => "Widgets",
             Self::Shortcuts => "Shortcuts & Location",
@@ -99,6 +102,7 @@ impl Page {
     const fn description(self) -> &'static str {
         match self {
             Self::Appearance => "Choose how Margin looks and where it sits.",
+            Self::Wallpaper => "Preview a background, then apply it to the desktop.",
             Self::Dock => "Choose how the app Dock shows, hides and behaves.",
             Self::Widgets => "Choose what appears on the desktop or in Zen Rail.",
             Self::Shortcuts => "Set your shortcuts, weather city, and startup preference.",
@@ -142,6 +146,8 @@ pub enum Ctl {
     WallpaperSection(WallpaperSection),
     WallpaperDaily,
     WallpaperRefresh,
+    WallpaperApply,
+    WallpaperDiscard,
     EditHotkey,
     LauncherHotkey,
     DockHotkey,
@@ -166,12 +172,14 @@ pub enum Kind {
 
 const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::Page(Page::Appearance), Page::Appearance.name()),
+    (Ctl::Page(Page::Wallpaper), Page::Wallpaper.name()),
+    (Ctl::Page(Page::Dock), Page::Dock.name()),
     (Ctl::Page(Page::Widgets), Page::Widgets.name()),
     (Ctl::Page(Page::Shortcuts), Page::Shortcuts.name()),
     (Ctl::Page(Page::About), Page::About.name()),
     (Ctl::Layout(LayoutMode::Canvas), "Canvas"),
     (Ctl::Layout(LayoutMode::ZenRail), "Zen Rail"),
-    (Ctl::EditWidgets, "Edit widgets"),
+    (Ctl::EditWidgets, "Edit on desktop"),
     (Ctl::Rail("weather"), "Weather"),
     (Ctl::Rail("system"), "CPU / RAM"),
     (Ctl::Rail("batteries"), "Battery"),
@@ -228,11 +236,11 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::DockWheel, "Mouse wheel changes volume"),
     (Ctl::WallpaperMode(WallpaperMode::Static), "Static"),
     (Ctl::WallpaperMode(WallpaperMode::InkShader), "Ink Shader"),
-    (Ctl::WallpaperMode(WallpaperMode::Video), "Video Loop"),
+    (Ctl::WallpaperMode(WallpaperMode::Video), "Local Video"),
     (Ctl::WallpaperPreset(WallpaperPreset::Topographic), "Topographic"),
     (Ctl::WallpaperPreset(WallpaperPreset::InkEmbers), "Ink Embers"),
     (Ctl::WallpaperPreset(WallpaperPreset::AudioWaves), "Audio Waves"),
-    (Ctl::WallpaperVideo, "Choose MP4 or WebM…"),
+    (Ctl::WallpaperVideo, "Choose local video…"),
     (Ctl::WallpaperSource(WallpaperSource::Local), "Windows"),
     (Ctl::WallpaperSource(WallpaperSource::Wallhaven), "Wallhaven"),
     (Ctl::WallpaperSource(WallpaperSource::BingDaily), "Bing Daily"),
@@ -243,6 +251,8 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::WallpaperSection(WallpaperSection::Space), "Space"),
     (Ctl::WallpaperDaily, "Change daily"),
     (Ctl::WallpaperRefresh, "Refresh now"),
+    (Ctl::WallpaperApply, "Apply"),
+    (Ctl::WallpaperDiscard, "Discard"),
     (Ctl::EditHotkey, "Edit widgets"),
     (Ctl::LauncherHotkey, "Search"),
     (Ctl::DockHotkey, "Show Dock & Topbar"),
@@ -250,7 +260,7 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::IslandTab(crate::ui::panel::PanelId::Widgets), "Widgets"),
     (Ctl::IslandTab(crate::ui::panel::PanelId::NotesTodo), "Notes & Todo"),
     (Ctl::IslandTab(crate::ui::panel::PanelId::Calendar), "Calendar"),
-    (Ctl::IslandTab(crate::ui::panel::PanelId::Clipboard), "Clipboard History"),
+    (Ctl::IslandTab(crate::ui::panel::PanelId::Clipboard), "Clipboard"),
     (Ctl::IslandTab(crate::ui::panel::PanelId::FileShelf), "File Shelf"),
     (Ctl::IslandLyrics, "Music lyrics"),
     (Ctl::CalendarAlerts, "Calendar alerts"),
@@ -258,7 +268,7 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::IslandTab(crate::ui::panel::PanelId::TaskManager), "Task Manager"),
     (Ctl::IslandTab(crate::ui::panel::PanelId::ScreenTime), "Screen Time"),
     (Ctl::IslandTab(crate::ui::panel::PanelId::Tools), "Tools"),
-    (Ctl::IslandOsd, "Island status popups"),
+    (Ctl::IslandOsd, "Island popups"),
     (Ctl::City, "Weather city"),
     (Ctl::AutoLocation, "Auto"),
     (Ctl::Autostart, "Start with Windows"),
@@ -273,7 +283,7 @@ pub const fn kind(ctl: Ctl) -> Kind {
         Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
             Kind::Segment
         }
-        Ctl::Page(_) | Ctl::EditWidgets | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::DockImportPins => Kind::Button,
+        Ctl::Page(_) | Ctl::EditWidgets | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::DockImportPins => Kind::Button,
         Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey => Kind::Shortcut,
         Ctl::City => Kind::Text,
         Ctl::Rail(_)
@@ -365,6 +375,7 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         ),
         Ctl::WallpaperDaily => (cfg.wallpaper.daily, online_wallpaper(&cfg.wallpaper)),
         Ctl::WallpaperRefresh => (false, online_wallpaper(&cfg.wallpaper)),
+        Ctl::WallpaperApply | Ctl::WallpaperDiscard => (false, false),
         Ctl::Autostart => (cfg.general.autostart, true),
         Ctl::AutoLocation => (cfg.weather.auto_location, true),
         Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City => (false, true),
@@ -471,11 +482,8 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::DockSpeed(v) => edit("dock", "speed", s(v.as_str())),
         Ctl::DockReserve => edit("dock", "reserve_space", EditValue::Bool(!st.on)),
         Ctl::DockThisScreen => edit("dock", "current_monitor_only", EditValue::Bool(!st.on)),
-        Ctl::WallpaperMode(m) => edit("wallpaper", "mode", s(m.as_str())),
-        Ctl::WallpaperPreset(p) => edit("wallpaper", "shader_preset", s(p.as_str())),
-        Ctl::WallpaperSource(v) => edit("wallpaper", "source", s(v.as_str())),
-        Ctl::WallpaperSection(v) => edit("wallpaper", "section", s(v.as_str())),
-        Ctl::WallpaperDaily => edit("wallpaper", "daily", EditValue::Bool(!st.on)),
+        Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_)
+        | Ctl::WallpaperSection(_) | Ctl::WallpaperDaily => None,
         Ctl::Rail(k) => edit("widgets.rail", k, EditValue::Bool(!st.on)),
         Ctl::WidgetsMaster => edit("widgets", "enabled", EditValue::Bool(!st.on)),
         Ctl::IslandTab(tab) => {
@@ -495,7 +503,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::DockWheel => edit("dock", "wheel_volume", EditValue::Bool(!st.on)),
         Ctl::Autostart => edit("general", "autostart", EditValue::Bool(!st.on)),
         Ctl::AutoLocation => edit("weather", "auto_location", EditValue::Bool(!st.on)),
-        Ctl::Page(_) | Ctl::EditWidgets | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::DockImportPins => None,
+        Ctl::Page(_) | Ctl::EditWidgets | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::DockImportPins => None,
     }
 }
 
@@ -608,6 +616,7 @@ pub fn city_list_rect(field: Rect, rows: usize) -> Rect {
 pub const WIDTH: f32 = 636.0;
 pub const HEIGHT: f32 = 640.0;
 pub const MIN_WIDTH: f32 = 624.0;
+const MIN_HEIGHT: f32 = 320.0;
 const SIDEBAR_W: f32 = 192.0;
 const PAD: f32 = 22.0;
 const ROW_H: f32 = 32.0;
@@ -623,11 +632,23 @@ pub struct SettingsLayout {
     pub controls: Vec<(Ctl, Rect)>,
     headings: Vec<(&'static str, Rect)>,
     labels: Vec<(&'static str, Rect)>,
+    preview: Option<Rect>,
+    footer: Option<Rect>,
+    scroll_max: f32,
+    scroll_offset: f32,
 }
 
 impl SettingsLayout {
     pub fn rect_of(&self, ctl: Ctl) -> Option<Rect> {
         self.controls.iter().find(|(c, _)| *c == ctl).map(|(_, r)| *r)
+    }
+
+    fn body_bottom(&self) -> f32 {
+        self.footer.map_or(self.size.height - 35.0, |footer| footer.y - 7.0)
+    }
+
+    fn body_fits(&self, rect: Rect) -> bool {
+        rect.y >= 85.0 && rect.bottom() <= self.body_bottom()
     }
 }
 
@@ -658,6 +679,10 @@ pub fn row_label(ctl: Ctl) -> &'static str {
 const AUTO_W: f32 = 88.0;
 
 pub fn layout_settings(page: Page, width: f32, height: f32) -> SettingsLayout {
+    layout_page(page, width, height, &WallpaperConfig::default(), 0.0)
+}
+
+fn layout_page(page: Page, width: f32, height: f32, wallpaper: &WallpaperConfig, scroll: f32) -> SettingsLayout {
     let left = SIDEBAR_W + PAD;
     let content_w = (width - left - PAD).max(1.0);
     let label_w = if page == Page::Shortcuts { 144.0 } else { LABEL_W };
@@ -678,6 +703,10 @@ pub fn layout_settings(page: Page, width: f32, height: f32) -> SettingsLayout {
             .collect(),
         headings: Vec::new(),
         labels: Vec::new(),
+        preview: None,
+        footer: None,
+        scroll_max: 0.0,
+        scroll_offset: 0.0,
     };
     let mut y = 91.0;
     let heading = |out: &mut SettingsLayout, y: &mut f32, text| {
@@ -702,14 +731,15 @@ pub fn layout_settings(page: Page, width: f32, height: f32) -> SettingsLayout {
     };
     let tiles = |out: &mut SettingsLayout, y: &mut f32, ctls: &[Ctl], columns: usize| {
         let col_w = (content_w - SEG_GAP * (columns - 1) as f32) / columns as f32;
+        let (row_h, step) = if page == Page::Widgets { (26.0, 34.0) } else { (ROW_H, ROW_STEP) };
         for chunk in ctls.chunks(columns) {
             for (i, &ctl) in chunk.iter().enumerate() {
                 out.controls.push((
                     ctl,
-                    Rect::new(left + i as f32 * (col_w + SEG_GAP), *y, col_w, ROW_H),
+                    Rect::new(left + i as f32 * (col_w + SEG_GAP), *y, col_w, row_h),
                 ));
             }
-            *y += ROW_STEP;
+            *y += step;
         }
     };
 
@@ -746,31 +776,51 @@ pub fn layout_settings(page: Page, width: f32, height: f32) -> SettingsLayout {
                     Ctl::Edge(BarEdge::Right),
                 ],
             );
-            heading(&mut out, &mut y, "Wallpaper");
-            row(&mut out, &mut y, &[
+        }
+        Page::Wallpaper => {
+            let preview_h = (height - 385.0).clamp(80.0, 178.0);
+            out.preview = Some(Rect::new(left, y, content_w, preview_h));
+            y += preview_h + 12.0;
+            tiles(&mut out, &mut y, &[
                 Ctl::WallpaperMode(WallpaperMode::Static),
                 Ctl::WallpaperMode(WallpaperMode::InkShader),
                 Ctl::WallpaperMode(WallpaperMode::Video),
+            ], 3);
+            let cards = out.controls.len() - 3;
+            for (_, r) in &mut out.controls[cards..] { r.height = 54.0; }
+            y += 22.0;
+            if wallpaper.mode == WallpaperMode::Static {
+                heading(&mut out, &mut y, "Source");
+                tiles(&mut out, &mut y, &[
+                    Ctl::WallpaperSource(WallpaperSource::Local), Ctl::WallpaperSource(WallpaperSource::Wallhaven),
+                    Ctl::WallpaperSource(WallpaperSource::BingDaily), Ctl::WallpaperSource(WallpaperSource::Picsum),
+                ], 4);
+                if wallpaper.source == WallpaperSource::Wallhaven {
+                    tiles(&mut out, &mut y, &[
+                        Ctl::WallpaperSection(WallpaperSection::Daily), Ctl::WallpaperSection(WallpaperSection::Calm),
+                        Ctl::WallpaperSection(WallpaperSection::Nature), Ctl::WallpaperSection(WallpaperSection::Space),
+                    ], 4);
+                }
+                if wallpaper.source != WallpaperSource::Local {
+                    tiles(&mut out, &mut y, &[Ctl::WallpaperDaily, Ctl::WallpaperRefresh], 2);
+                }
+            }
+            if wallpaper.mode == WallpaperMode::InkShader {
+                tiles(&mut out, &mut y, &[
+                    Ctl::WallpaperPreset(WallpaperPreset::Topographic), Ctl::WallpaperPreset(WallpaperPreset::InkEmbers),
+                    Ctl::WallpaperPreset(WallpaperPreset::AudioWaves),
+                ], 3);
+            }
+            if wallpaper.mode == WallpaperMode::Video {
+                tiles(&mut out, &mut y, &[Ctl::WallpaperVideo], 1);
+            }
+            let footer_y = height - 78.0;
+            let right = width - PAD;
+            out.footer = Some(Rect::new(left, footer_y, content_w, ROW_H));
+            out.controls.extend([
+                (Ctl::WallpaperDiscard, Rect::new(right - 156.0, footer_y, 74.0, ROW_H)),
+                (Ctl::WallpaperApply, Rect::new(right - 74.0, footer_y, 74.0, ROW_H)),
             ]);
-            row(&mut out, &mut y, &[
-                Ctl::WallpaperPreset(WallpaperPreset::Topographic),
-                Ctl::WallpaperPreset(WallpaperPreset::InkEmbers),
-                Ctl::WallpaperPreset(WallpaperPreset::AudioWaves),
-            ]);
-            row(&mut out, &mut y, &[Ctl::WallpaperVideo]);
-            row(&mut out, &mut y, &[
-                Ctl::WallpaperSource(WallpaperSource::Local),
-                Ctl::WallpaperSource(WallpaperSource::Wallhaven),
-                Ctl::WallpaperSource(WallpaperSource::BingDaily),
-                Ctl::WallpaperSource(WallpaperSource::Picsum),
-            ]);
-            row(&mut out, &mut y, &[
-                Ctl::WallpaperSection(WallpaperSection::Daily),
-                Ctl::WallpaperSection(WallpaperSection::Calm),
-                Ctl::WallpaperSection(WallpaperSection::Nature),
-                Ctl::WallpaperSection(WallpaperSection::Space),
-            ]);
-            tiles(&mut out, &mut y, &[Ctl::WallpaperDaily, Ctl::WallpaperRefresh], 2);
         }
         Page::Dock => {
             row(
@@ -834,17 +884,15 @@ pub fn layout_settings(page: Page, width: f32, height: f32) -> SettingsLayout {
             tiles(&mut out, &mut y, &[Ctl::DockWheel, Ctl::DockImportPins], 2);
         }
         Page::Widgets => {
+            heading(&mut out, &mut y, "Desktop widgets");
             tiles(&mut out, &mut y, &[Ctl::WidgetsMaster, Ctl::EditWidgets], 2);
             let widget_toggles: Vec<Ctl> = controls()
                 .iter()
                 .map(|(ctl, _)| *ctl)
-                .filter(|ctl| matches!(ctl, Ctl::Widget(_) | Ctl::AudioVisualizer))
+                .filter(|ctl| matches!(ctl, Ctl::Widget(_)))
                 .collect();
             tiles(&mut out, &mut y, &widget_toggles, 2);
-            heading(&mut out, &mut y, "Island tabs");
-            let tab_switches: Vec<_> = controls().iter().map(|(ctl, _)| *ctl)
-                .filter(|ctl| matches!(ctl, Ctl::IslandTab(_) | Ctl::IslandLyrics | Ctl::CalendarAlerts | Ctl::IslandOsd)).collect();
-            tiles(&mut out, &mut y, &tab_switches, 3);
+            tiles(&mut out, &mut y, &[Ctl::AudioVisualizer], 2);
             heading(&mut out, &mut y, "Zen Rail chips");
             tiles(
                 &mut out,
@@ -856,6 +904,10 @@ pub fn layout_settings(page: Page, width: f32, height: f32) -> SettingsLayout {
                 ],
                 3,
             );
+            heading(&mut out, &mut y, "Island tabs and popups");
+            let tab_switches: Vec<_> = controls().iter().map(|(ctl, _)| *ctl)
+                .filter(|ctl| matches!(ctl, Ctl::IslandTab(_) | Ctl::IslandLyrics | Ctl::CalendarAlerts | Ctl::IslandOsd)).collect();
+            tiles(&mut out, &mut y, &tab_switches, 3);
         }
         Page::Shortcuts => {
             row(&mut out, &mut y, &[Ctl::EditHotkey]);
@@ -872,7 +924,20 @@ pub fn layout_settings(page: Page, width: f32, height: f32) -> SettingsLayout {
         }
         Page::About => {}
     }
+    let bottom = out.footer.map_or(height - 37.0, |r| r.y - 10.0);
+    out.scroll_max = (y - bottom).max(0.0);
+    let offset = scroll.clamp(0.0, out.scroll_max);
+    out.scroll_offset = offset;
+    for (ctl, r) in &mut out.controls {
+        if !fixed(*ctl) { r.y -= offset; }
+    }
+    for (_, r) in out.headings.iter_mut().chain(out.labels.iter_mut()) { r.y -= offset; }
+    if let Some(preview) = &mut out.preview { preview.y -= offset; }
     out
+}
+
+fn fixed(ctl: Ctl) -> bool {
+    matches!(ctl, Ctl::Page(_) | Ctl::WallpaperApply | Ctl::WallpaperDiscard)
 }
 
 // ---------------------------------------------------------------------------
@@ -956,7 +1021,7 @@ pub fn paint_backdrop(
             TextOptions::default(),
         )?;
     }
-    for (text, r) in &layout.headings {
+    for (text, r) in layout.headings.iter().filter(|(_, r)| layout.body_fits(*r)) {
         p.draw_text(
             text,
             *r,
@@ -965,15 +1030,111 @@ pub fn paint_backdrop(
             one,
         )?;
     }
-    for (text, r) in &layout.labels {
+    for (text, r) in layout.labels.iter().filter(|(_, r)| layout.body_fits(*r)) {
         p.draw_text(text, *r, body(), pal.muted, one)?;
     }
     for (ctl, r) in &layout.controls {
-        if kind(*ctl) == Kind::Text {
+        if kind(*ctl) == Kind::Text && layout.body_fits(*r) {
             p.fill_and_stroke_rounded_rect(*r, radii::INPUT, pal.solid_layer(), pal.line)?;
             if focused_field == Some(*ctl) {
                 p.draw_focus_ring(*r, radii::INPUT, pal.accent)?;
             }
+        }
+    }
+    if layout.scroll_max > 0.0 {
+        let track = Rect::new(layout.size.width - 10.0, 85.0, 3.0, (layout.body_bottom() - 85.0).max(1.0));
+        let thumb_height = track.height * track.height / (track.height + layout.scroll_max);
+        let thumb_y = track.y + (track.height - thumb_height) * layout.scroll_offset / layout.scroll_max;
+        p.fill_rounded_rect(track, 1.5, pal.line)?;
+        p.fill_rounded_rect(Rect::new(track.x, thumb_y, track.width, thumb_height), 1.5, pal.muted)?;
+    }
+    Ok(())
+}
+
+fn paint_wallpaper(
+    p: &Painter<'_>, theme: &Theme, layout: &SettingsLayout, view: &WallpaperView,
+) -> Result<()> {
+    let Some(preview) = layout.preview else { return Ok(()); };
+    let colors = &theme.palette;
+    let body_bounds = Rect::new(preview.x, 83.0, preview.width, (layout.body_bottom() - 83.0).max(1.0));
+    p.with_rounded_clip(body_bounds, 0.0, |p| {
+        p.fill_and_stroke_rounded_rect(preview, 8.0, colors.solid_layer(), colors.line)?;
+        if let Some(image) = &view.image {
+            p.draw_image(image, preview.inset(1.0, 1.0), 7.0)?;
+        } else {
+            let message = match (view.mode, view.source, view.checking, view.video) {
+                (WallpaperMode::Video, _, true, _) => "Checking the video…",
+                (WallpaperMode::Video, _, _, VideoStatus::Missing) => "Video file not found",
+                (WallpaperMode::Video, _, _, VideoStatus::Undecodable) => "Could not decode the video. Try MP4 (H.264).",
+                (WallpaperMode::Video, _, _, _) => "Choose an MP4 or WebM video",
+                (WallpaperMode::Static, WallpaperSource::Local, _, _) => "Windows desktop background",
+                (WallpaperMode::Static, _, true, _) => "Checking for a cached image…",
+                (WallpaperMode::Static, _, _, _) => "Apply to download",
+                (WallpaperMode::InkShader, _, _, _) => "Ink Shader",
+            };
+            p.draw_text(message, preview.inset(10.0, 0.0), body(), colors.muted,
+                TextOptions { align: TextAlign::Center, valign: VertAlign::Center, ..TextOptions::single_line() })?;
+        }
+        if view.mode == WallpaperMode::Video {
+            if let Some(filename) = &view.filename {
+                let pill = Rect::new(preview.x + 7.0, preview.bottom() - 27.0, preview.width - 14.0, 20.0);
+                p.fill_rounded_rect(pill, 5.0, colors.solid)?;
+                let caption = if view.video == VideoStatus::Ready { format!("{filename} · Ready") } else { filename.clone() };
+                p.draw_text(&caption, pill.inset(6.0, 0.0), body(), colors.muted,
+                    TextOptions { valign: VertAlign::Center, ..TextOptions::single_line() })?;
+            }
+        }
+        Ok(())
+    })?;
+    if let Some(footer) = layout.footer {
+        p.draw_line(Point::new(footer.x, footer.y - 7.0), Point::new(footer.right(), footer.y - 7.0), 1.0, colors.line)?;
+        let message = if view.saving { "Applying wallpaper…" }
+            else if view.dirty { "Unapplied changes" }
+            else { "Wallpaper applied" };
+        p.draw_text(message, Rect::new(footer.x, footer.y, (footer.width - 172.0).max(1.0), footer.height),
+            body(), colors.muted, TextOptions { valign: VertAlign::Center, ..TextOptions::single_line() })?;
+    }
+    Ok(())
+}
+
+struct WallpaperView {
+    mode: WallpaperMode,
+    source: WallpaperSource,
+    video: VideoStatus,
+    image: Option<std::sync::Arc<ImageData>>,
+    checking: bool,
+    dirty: bool,
+    saving: bool,
+    filename: Option<String>,
+}
+
+impl From<&WallpaperDraft> for WallpaperView {
+    fn from(draft: &WallpaperDraft) -> Self {
+        Self { mode: draft.next.mode, source: draft.next.source, video: draft.video, image: draft.image.clone(),
+            checking: draft.checking, dirty: draft.dirty(), saving: draft.saving,
+            filename: std::path::Path::new(&draft.next.video_path).file_name().map(|name| name.to_string_lossy().into_owned()) }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn paint_wallpaper_sample(
+    p: &Painter<'_>, cfg: &MarginConfig, selected: WallpaperConfig, video: VideoStatus, height: f32,
+) -> Result<()> {
+    let mut draft = WallpaperDraft::new(&cfg.wallpaper);
+    draft.next = selected;
+    draft.video = video;
+    if draft.next.mode == WallpaperMode::InkShader || video == VideoStatus::Ready {
+        let preset = if video == VideoStatus::Ready { WallpaperPreset::InkEmbers } else { draft.next.shader_preset };
+        draft.image = Some(std::sync::Arc::new(crate::wallpaper::shader_still(preset)));
+    }
+    let theme = settings_theme(cfg);
+    let layout = layout_page(Page::Wallpaper, WIDTH, height, &draft.next, 0.0);
+    p.fill_rect(layout.size, theme.palette.solid)?;
+    paint_backdrop(p, &theme, &layout, "", None)?;
+    paint_wallpaper(p, &theme, &layout, &WallpaperView::from(&draft))?;
+    for &(ctl, rect) in &layout.controls {
+        if fixed(ctl) || layout.body_fits(rect) {
+            paint_control(p, &theme, ctl, rect, draft.state(ctl, cfg, false, layout.page), false, false)?;
         }
     }
     Ok(())
@@ -1029,6 +1190,30 @@ pub fn paint_control(
     } else {
         with_alpha(pal.ink, 0.045)
     };
+    if let Ctl::WallpaperMode(mode) = ctl {
+        let description = match mode {
+            WallpaperMode::Static => "Windows or online",
+            WallpaperMode::InkShader => "Animated presets",
+            WallpaperMode::Video => "MP4 or WebM",
+        };
+        let (background, border) = if state.on {
+            (with_alpha(pal.accent, 0.12), pal.accent)
+        } else { (fill, pal.line) };
+        p.fill_and_stroke_rounded_rect(visual, radius, background, border)?;
+        let inset = visual.inset(9.0, 0.0);
+        p.draw_text(label(ctl), Rect::new(inset.x, inset.y + 8.0, inset.width, 18.0),
+            TypeStyle::inter(FontWeight::SemiBold, 13.0, 1.0), fade(pal.ink), left)?;
+        p.draw_text(description, Rect::new(inset.x, inset.y + 28.0, inset.width, 16.0),
+            TypeStyle::inter(FontWeight::Regular, 11.0, 1.0), fade(pal.muted), left)?;
+        if focused && state.enabled { p.draw_focus_ring(visual, radius, pal.accent)?; }
+        return Ok(());
+    }
+    if ctl == Ctl::WallpaperApply && state.enabled {
+        p.fill_rounded_rect(visual, radius, pal.accent)?;
+        p.draw_text(label(ctl), visual, body(), pal.on_accent, center)?;
+        if focused { p.draw_focus_ring(visual, radius, pal.accent)?; }
+        return Ok(());
+    }
     match kind(ctl) {
         Kind::Segment | Kind::Button => {
             let nav = matches!(ctl, Ctl::Page(_));
@@ -1062,6 +1247,7 @@ pub fn paint_control(
                 );
                 match page {
                     Page::Appearance => p.draw_icon(Icon::WeatherClearDay, icon, color)?,
+                    Page::Wallpaper => p.stroke_rounded_rect(icon.inset(0.0, 2.0), 2.0, 1.0, color)?,
                     Page::Shortcuts => p.draw_icon(Icon::DeviceKeyboard, icon, color)?,
                     Page::Dock => p.stroke_rounded_rect(Rect::new(icon.x, icon.y + 4.0, 15.0, 8.0), 3.0, 1.0, color)?,
                     Page::Widgets => {
@@ -1113,10 +1299,12 @@ pub fn paint_control(
         }
         Kind::Toggle => {
             p.fill_and_stroke_rounded_rect(visual, radius, fill, fade(pal.line))?;
+            let tight = visual.width < 142.0 && visual.height < ROW_H;
+            let track_w = if tight { 22.0 } else { 28.0 };
             let track = Rect::new(
-                visual.right() - 36.0,
+                visual.right() - track_w - 8.0,
                 visual.y + (visual.height - 16.0) * 0.5,
-                28.0,
+                track_w,
                 16.0,
             );
             let track_color = fade(if state.on {
@@ -1136,8 +1324,9 @@ pub fn paint_control(
             };
             let thumb_color = fade(if state.on { pal.on_accent } else { pal.muted });
             p.fill_circle(Point::new(thumb_x, track.y + 8.0), 5.0, thumb_color)?;
-            let text_r = Rect::new(visual.x + 8.0, visual.y, visual.width - 48.0, visual.height);
-            p.draw_text(label(ctl), text_r, body(), fade(pal.ink), left)?;
+            let text_r = Rect::new(visual.x + 8.0, visual.y, visual.width - track_w - 17.0, visual.height);
+            let style = if tight { TypeStyle::inter(FontWeight::Regular, 11.5, 1.2) } else { body() };
+            p.draw_text(label(ctl), text_r, style, fade(pal.ink), left)?;
         }
         Kind::Text | Kind::Shortcut => {}
     }
@@ -1307,6 +1496,49 @@ struct Win {
     recording: Option<Ctl>,
     city_list: HWND,
     city_matches: Vec<&'static str>,
+    wallpaper: WallpaperDraft,
+    scroll: f32,
+}
+
+struct WallpaperDraft {
+    base: WallpaperConfig,
+    next: WallpaperConfig,
+    generation: u64,
+    checking: bool,
+    saving: bool,
+    video: VideoStatus,
+    image: Option<std::sync::Arc<ImageData>>,
+}
+
+impl WallpaperDraft {
+    fn new(applied: &WallpaperConfig) -> Self {
+        Self { base: applied.clone(), next: applied.clone(), generation: 0, checking: false,
+            saving: false, video: VideoStatus::Unselected, image: None }
+    }
+
+    fn dirty(&self) -> bool { self.base != self.next }
+
+    fn can_apply(&self) -> bool {
+        self.dirty() && !self.saving && (self.next.mode != WallpaperMode::Video
+            || (!self.checking && self.video == VideoStatus::Ready))
+    }
+
+    fn state(&self, ctl: Ctl, cfg: &MarginConfig, editing: bool, page: Page) -> CtlState {
+        let mut visible_cfg = cfg.clone();
+        visible_cfg.wallpaper = self.next.clone();
+        let mut st = page_control_state(ctl, &visible_cfg, editing, page);
+        match ctl {
+            Ctl::WallpaperApply => st.enabled = self.can_apply(),
+            Ctl::WallpaperDiscard => st.enabled = self.dirty() && !self.saving,
+            Ctl::WallpaperRefresh => st.enabled = online_wallpaper(&cfg.wallpaper) && !self.dirty() && !self.saving,
+            Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_)
+            | Ctl::WallpaperSection(_) | Ctl::WallpaperDaily | Ctl::WallpaperVideo => {
+                st.enabled &= !self.saving;
+            }
+            _ => {}
+        }
+        st
+    }
 }
 
 thread_local! {
@@ -1396,8 +1628,12 @@ fn create(visible: bool) -> Result<()> {
         .px_to_dip(work.right - work.left)
         .clamp(MIN_WIDTH + 16.0, WIDTH + 16.0)
         - 16.0;
-    let layout = layout_settings(Page::Appearance, width, HEIGHT);
     let ex = WS_EX_CONTROLPARENT;
+    let mut frame = RECT::default();
+    unsafe { let _ = AdjustWindowRectExForDpi(&mut frame, STYLE, false, ex, dpi); }
+    let height = DpiScale::from_dpi(dpi).px_to_dip(work.bottom - work.top - frame.bottom + frame.top - 16)
+        .clamp(MIN_HEIGHT, HEIGHT);
+    let layout = layout_settings(Page::Appearance, width, height);
     let mut outer = px(dpi, layout.size);
     unsafe {
         let _ = AdjustWindowRectExForDpi(&mut outer, STYLE, false, ex, dpi);
@@ -1452,6 +1688,8 @@ fn create(visible: bool) -> Result<()> {
                 recording: None,
                 city_list: HWND::default(),
                 city_matches: Vec::new(),
+                wallpaper: WallpaperDraft::new(&cfg.wallpaper),
+                scroll: 0.0,
             })
         });
         let mut children = Vec::new();
@@ -1587,7 +1825,7 @@ fn relayout() {
         return;
     };
     for (ctl, c) in children {
-        if let Some(r) = layout.rect_of(ctl) {
+        if let Some(r) = layout.rect_of(ctl).filter(|r| fixed(ctl) || layout.body_fits(*r)) {
             let rc = px(dpi, child_rect(ctl, r));
             unsafe {
                 let _ = MoveWindow(c, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, true);
@@ -1611,11 +1849,14 @@ fn resize_layout(hwnd: HWND) {
     }
     with_win(|w| {
         let scale = DpiScale::from_dpi(w.dpi);
-        w.layout = layout_settings(
+        w.layout = layout_page(
             w.layout.page,
             scale.px_to_dip(client.right),
             scale.px_to_dip(client.bottom),
+            &w.wallpaper.next,
+            w.scroll,
         );
+        w.scroll = w.scroll.min(w.layout.scroll_max);
     });
     relayout();
     unsafe {
@@ -1625,21 +1866,21 @@ fn resize_layout(hwnd: HWND) {
 
 /// Re-reads state into every control: enabled, accessible name, field text, repaint.
 fn refresh_controls(reload_fields: bool) {
-    let Some((hwnd, cfg, children, focused, page, recording)) = with_win(|w| {
+    let editing = crate::edit_mode::is_active();
+    let Some((hwnd, cfg, children, focused, recording)) = with_win(|w| {
         (
             w.hwnd,
             w.cfg.clone(),
-            w.children.clone(),
+            w.children.iter().map(|&(ctl, hwnd)| {
+                (ctl, hwnd, w.wallpaper.state(ctl, &w.cfg, editing, w.layout.page))
+            }).collect::<Vec<_>>(),
             w.focused_field,
-            w.layout.page,
             w.recording,
         )
     }) else {
         return;
     };
-    let editing = crate::edit_mode::is_active();
-    for (ctl, c) in children {
-        let st = page_control_state(ctl, &cfg, editing, page);
+    for (ctl, c, st) in children {
         unsafe {
             if kind(ctl) == Kind::Shortcut {
                 let name = shortcut_name(ctl, &text_value(ctl, &cfg), recording == Some(ctl));
@@ -1650,7 +1891,10 @@ fn refresh_controls(reload_fields: bool) {
                     let _ = SetWindowTextW(c, &HSTRING::from(text_value(ctl, &cfg)));
                 }
             } else {
-                let _ = SetWindowTextW(c, &HSTRING::from(accessible_name(ctl, st)));
+                let name = if ctl == Ctl::EditWidgets && cfg.widgets.layout_mode == LayoutMode::ZenRail {
+                    "Edit on desktop is available in Canvas".into()
+                } else { accessible_name(ctl, st) };
+                let _ = SetWindowTextW(c, &HSTRING::from(name));
                 let _ = EnableWindow(c, st.enabled);
                 let _ = InvalidateRect(c, None, BOOL(0));
             }
@@ -1663,10 +1907,13 @@ fn refresh_controls(reload_fields: bool) {
 
 /// Hot-reloaded config: refresh the window when it is open (main thread).
 pub fn apply_config(payload: &ConfigPayload) {
-    let Some(old_theme) = with_win(|w| {
+    let Some((old_theme, refresh_preview)) = with_win(|w| {
         let t = settings_theme(&w.cfg);
+        let changed = w.cfg.wallpaper != payload.config.wallpaper;
+        let reset = changed && !w.wallpaper.dirty() && !w.wallpaper.saving;
+        if reset { w.wallpaper = WallpaperDraft::new(&payload.config.wallpaper); }
         w.cfg = payload.config.clone();
-        t
+        (t, reset && w.layout.page == Page::Wallpaper)
     }) else {
         return;
     };
@@ -1675,6 +1922,7 @@ pub fn apply_config(payload: &ConfigPayload) {
         apply_theme(&theme);
     }
     refresh_controls(true);
+    if refresh_preview { update_wallpaper_page(); }
     weather_changed();
 }
 
@@ -1936,8 +2184,14 @@ fn write(edit: ConfigEdit) -> bool {
 
 fn on_click(ctl: Ctl) {
     if let Ctl::Page(page) = ctl {
+        if with_win(|w| w.layout.page == page) == Some(true) { return; }
         if let Some((hwnd, button)) = with_win(|w| {
-            w.layout = layout_settings(page, w.layout.size.width, w.layout.size.height);
+            if w.layout.page != page {
+                w.wallpaper = WallpaperDraft::new(&w.cfg.wallpaper);
+                w.scroll = 0.0;
+                w.status.clear();
+            }
+            w.layout.page = page;
             (
                 w.hwnd,
                 w.children.iter().find(|(c, _)| *c == ctl).map(|(_, h)| *h),
@@ -1948,8 +2202,9 @@ fn on_click(ctl: Ctl) {
                     let _ = SetFocus(button);
                 }
             }
-            relayout();
+            resize_layout(hwnd);
             refresh_controls(false);
+            if page == Page::Wallpaper { update_wallpaper_page(); }
             unsafe {
                 let _ = InvalidateRect(hwnd, None, BOOL(0));
             }
@@ -1969,7 +2224,34 @@ fn on_click(ctl: Ctl) {
         return;
     }
     if ctl == Ctl::WallpaperRefresh {
+        set_status("Refreshing wallpaper…".into());
         crate::wallpaper::feeds::request(true);
+        return;
+    }
+    if ctl == Ctl::WallpaperApply {
+        apply_wallpaper();
+        return;
+    }
+    if ctl == Ctl::WallpaperDiscard {
+        with_win(|w| w.wallpaper = WallpaperDraft::new(&w.cfg.wallpaper));
+        set_status(String::new());
+        update_wallpaper_page();
+        return;
+    }
+    if with_win(|w| {
+        let next = &mut w.wallpaper.next;
+        match ctl {
+            Ctl::WallpaperMode(mode) => { next.mode = mode; w.scroll = 0.0; }
+            Ctl::WallpaperPreset(preset) => next.shader_preset = preset,
+            Ctl::WallpaperSource(source) => next.source = source,
+            Ctl::WallpaperSection(section) => next.section = section,
+            Ctl::WallpaperDaily => next.daily = !next.daily,
+            _ => return false,
+        }
+        true
+    }).unwrap_or(false) {
+        set_status(String::new());
+        update_wallpaper_page();
         return;
     }
     if kind(ctl) == Kind::Shortcut {
@@ -1993,7 +2275,7 @@ fn pick_wallpaper_video() {
         CommDlgExtendedError, GetOpenFileNameW, OPENFILENAMEW, OFN_EXPLORER, OFN_FILEMUSTEXIST,
         OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
     };
-    let Some((hwnd, saved)) = with_win(|w| (w.hwnd, w.cfg.wallpaper.video_path.clone())) else {
+    let Some((hwnd, saved)) = with_win(|w| (w.hwnd, w.wallpaper.next.video_path.clone())) else {
         return;
     };
     let mut file = vec![0u16; 32_768];
@@ -2025,13 +2307,91 @@ fn pick_wallpaper_video() {
         set_status("Choose an MP4 or WebM file.".into());
         return;
     }
-    let name = std::path::Path::new(&path).file_name().and_then(|name| name.to_str()).unwrap_or("").to_string();
-    if write(ConfigEdit {
-        section: "wallpaper".into(),
-        key: "video_path",
-        value: EditValue::Str(path),
-    }) {
-        set_status(format!("Selected {name}"));
+    with_win(|w| w.wallpaper.next.video_path = path);
+    set_status(String::new());
+    update_wallpaper_page();
+}
+
+fn next_wallpaper_request() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn update_wallpaper_page() {
+    let Some((hwnd, token, next)) = with_win(|w| {
+        w.wallpaper.generation = next_wallpaper_request();
+        w.wallpaper.image = None;
+        w.wallpaper.video = VideoStatus::Unselected;
+        w.wallpaper.checking = true;
+        (w.hwnd, w.wallpaper.generation, w.wallpaper.next.clone())
+    }) else { return; };
+    resize_layout(hwnd);
+    refresh_controls(false);
+    let result = std::thread::Builder::new().name("margin-wallpaper-preview".into()).spawn(move || {
+        let (status, image) = crate::wallpaper::settings_preview(&next);
+        let _ = AppHandle.run_on_main_thread(move || finish_wallpaper_preview(token, status, image));
+    });
+    if result.is_err() { finish_wallpaper_preview(token, VideoStatus::Undecodable, None); }
+}
+
+fn finish_wallpaper_preview(token: u64, status: VideoStatus, image: Option<ImageData>) {
+    let active = with_win(|w| {
+        if w.wallpaper.generation != token { return false; }
+        w.wallpaper.checking = false;
+        w.wallpaper.video = status;
+        w.wallpaper.image = image.map(std::sync::Arc::new);
+        true
+    });
+    if active == Some(true) { refresh_controls(false); }
+}
+
+fn apply_wallpaper() {
+    let Some(Some((token, base, next))) = with_win(|w| {
+        if !w.wallpaper.can_apply() { return None; }
+        w.wallpaper.saving = true;
+        Some((w.wallpaper.generation, w.wallpaper.base.clone(), w.wallpaper.next.clone()))
+    }) else { return; };
+    refresh_controls(false);
+    let spawned = std::thread::Builder::new().name("margin-wallpaper-apply".into()).spawn(move || {
+        let result = if next.mode == WallpaperMode::Video {
+            match crate::wallpaper::settings_preview(&next).0 {
+                VideoStatus::Ready => Ok(()),
+                VideoStatus::Missing => Err("Video file not found. Choose the file again.".into()),
+                _ => Err("Could not decode the video. Try an MP4 encoded with H.264.".into()),
+            }
+        } else {
+            crate::wallpaper::feeds::prepare(&next)
+                .map_err(|_| "Could not download this wallpaper. The desktop wallpaper was kept.".to_owned())
+        }.and_then(|()| config::save_wallpaper(&base, &next));
+        let _ = AppHandle.run_on_main_thread(move || wallpaper_applied(token, result.map(|()| next)));
+    });
+    if spawned.is_err() { wallpaper_applied(token, Err("Could not start wallpaper Apply.".into())); }
+}
+
+fn wallpaper_applied(token: u64, result: std::result::Result<WallpaperConfig, String>) {
+    let message = with_win(|w| {
+        if w.wallpaper.generation != token { return None; }
+        w.wallpaper.saving = false;
+        Some(match result {
+            Ok(next) => {
+                let preview = online_wallpaper(&next);
+                w.wallpaper.base = next;
+                ("Wallpaper saved".into(), preview)
+            }
+            Err(error) => (error, w.wallpaper.next.mode == WallpaperMode::Video),
+        })
+    }).flatten();
+    if let Some((message, preview)) = message {
+        set_status(message);
+        if preview { update_wallpaper_page(); } else { refresh_controls(false); }
+    }
+}
+
+pub(crate) fn wallpaper_refreshed(success: bool) {
+    if with_win(|w| w.layout.page == Page::Wallpaper && !w.wallpaper.dirty()).unwrap_or(false) {
+        set_status(if success { "Wallpaper refreshed" } else { "Could not refresh the wallpaper" }.into());
+        if success { update_wallpaper_page(); }
     }
 }
 
@@ -2082,32 +2442,47 @@ fn move_focus(from: HWND, back: bool) {
         w.layout
             .controls
             .iter()
-            .filter_map(|(ctl, _)| w.children.iter().find(|(c, _)| *c == *ctl).map(|(_, h)| *h))
+            .filter_map(|(ctl, rect)| w.children.iter().find(|(c, _)| *c == *ctl).map(|(_, h)| (*h, *ctl, *rect)))
             .collect::<Vec<_>>()
     }) else {
         return;
     };
-    let order: Vec<HWND> = children
+    let order: Vec<_> = children
         .into_iter()
-        .filter(|c| unsafe { IsWindowEnabled(*c).as_bool() && IsWindowVisible(*c).as_bool() })
+        .filter(|(hwnd, _, _)| unsafe { IsWindowEnabled(*hwnd).as_bool() })
         .collect();
     if order.is_empty() {
         return;
     }
     let n = order.len();
-    let next = match order.iter().position(|c| *c == from) {
+    let (next, ctl, rect) = match order.iter().position(|(hwnd, _, _)| *hwnd == from) {
         Some(i) if back => order[(i + n - 1) % n],
         Some(i) => order[(i + 1) % n],
         None => order[0],
     };
+    if !fixed(ctl) {
+        let bottom = with_win(|w| w.layout.body_bottom()).unwrap_or_default();
+        if rect.y < 85.0 { scroll_body(rect.y - 85.0); }
+        else if rect.bottom() > bottom { scroll_body(rect.bottom() - bottom); }
+    }
     unsafe {
         let _ = SetFocus(next);
     }
 }
 
+fn scroll_body(delta: f32) {
+    let hwnd = with_win(|w| {
+        let next = (w.scroll + delta).clamp(0.0, w.layout.scroll_max);
+        if (next - w.scroll).abs() < 0.01 { return None; }
+        w.scroll = next;
+        Some(w.hwnd)
+    }).flatten();
+    if let Some(hwnd) = hwnd { resize_layout(hwnd); }
+}
+
 fn paint_window(hwnd: HWND) {
-    let Some((dpi, layout, cfg, status, focused)) =
-        with_win(|w| (w.dpi, w.layout.clone(), w.cfg.clone(), w.status.clone(), w.focused_field))
+    let Some((dpi, layout, cfg, status, focused, wallpaper)) =
+        with_win(|w| (w.dpi, w.layout.clone(), w.cfg.clone(), w.status.clone(), w.focused_field, WallpaperView::from(&w.wallpaper)))
     else {
         return;
     };
@@ -2119,7 +2494,10 @@ fn paint_window(hwnd: HWND) {
         let _ = GetClientRect(hwnd, &mut rc);
         if let Some(gfx) = shared_graphics() {
             if let Ok(mut surf) = DibSurface::new_px(gfx, rc.right.max(1), rc.bottom.max(1), dpi) {
-                let ok = surf.render(theme.palette.solid, |p| paint_backdrop(p, &theme, &layout, &status, focused));
+                let ok = surf.render(theme.palette.solid, |p| {
+                    paint_backdrop(p, &theme, &layout, &status, focused)?;
+                    paint_wallpaper(p, &theme, &layout, &wallpaper)
+                });
                 if ok.is_ok() {
                     let _ = surf.blit_to(hdc, 0, 0);
                 }
@@ -2161,13 +2539,13 @@ fn draw_item(di: &DrawItem) {
     let Some(ctl) = ctl_from_id(di.ctl_id as u16) else {
         return;
     };
-    let Some((dpi, cfg, page, hovered, recording)) =
-        with_win(|w| (w.dpi, w.cfg.clone(), w.layout.page, w.hovered, w.recording))
+    let Some((dpi, cfg, hovered, recording, mut st)) =
+        with_win(|w| (w.dpi, w.cfg.clone(), w.hovered, w.recording,
+            w.wallpaper.state(ctl, &w.cfg, crate::edit_mode::is_active(), w.layout.page)))
     else {
         return;
     };
     let theme = settings_theme(&cfg);
-    let mut st = page_control_state(ctl, &cfg, crate::edit_mode::is_active(), page);
     st.enabled = unsafe { IsWindowEnabled(di.hwnd_item).as_bool() };
     // ODS_NOFOCUSRECT is ignored: without a dialog manager Windows may keep focus cues hidden,
     // and the 2px ring is the only focus indicator.
@@ -2294,7 +2672,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_GETMINMAXINFO => {
             if let Some(info) = (lparam.0 as *mut MINMAXINFO).as_mut() {
                 let dpi = GetDpiForWindow(hwnd).max(96);
-                let mut min = px(dpi, Rect::from_size(MIN_WIDTH, HEIGHT));
+                let mut min = px(dpi, Rect::from_size(MIN_WIDTH, MIN_HEIGHT));
                 let _ = AdjustWindowRectExForDpi(&mut min, STYLE, false, WS_EX_CONTROLPARENT, dpi);
                 info.ptMinTrackSize.x = min.right - min.left;
                 info.ptMinTrackSize.y = min.bottom - min.top;
@@ -2303,6 +2681,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_SIZE if wparam.0 != 1 => {
             resize_layout(hwnd);
+        }
+        WM_MOUSEWHEEL => {
+            let delta = (wparam.0 >> 16) as i16;
+            scroll_body(-f32::from(delta) / 120.0 * ROW_STEP * 2.0);
+            return LRESULT(0);
         }
         WM_DPICHANGED => {
             let dpi = (wparam.0 & 0xFFFF) as u32;
@@ -2402,6 +2785,11 @@ unsafe extern "system" fn child_proc(
                 }
             }
             match wparam.0 as u16 {
+                k if !is_text && (k == VK_PRIOR.0 || k == VK_NEXT.0) => {
+                    let delta = if k == VK_PRIOR.0 { -200.0 } else { 200.0 };
+                    scroll_body(delta);
+                    return LRESULT(0);
+                }
                 k if k == VK_TAB.0 => {
                     move_focus(hwnd, GetKeyState(VK_SHIFT.0 as i32) < 0);
                     return LRESULT(0);
@@ -2510,22 +2898,56 @@ mod tests {
 
     #[test]
     fn all_settings_have_unique_ids_and_a_page() {
-        assert_eq!(controls().len(), 97);
+        let cases = [WallpaperMode::Static, WallpaperMode::InkShader, WallpaperMode::Video]
+            .map(|mode| WallpaperConfig { mode, source: WallpaperSource::Wallhaven, ..WallpaperConfig::default() });
         for (ctl, label) in controls() {
             assert!(!label.is_empty());
             assert_eq!(ctl_from_id(ctl_id(*ctl)), Some(*ctl));
             let visible_pages = Page::ALL
                 .into_iter()
-                .filter(|&page| layout_settings(page, WIDTH, HEIGHT).rect_of(*ctl).is_some())
+                .filter(|&page| cases.iter().any(|cfg| layout_page(page, WIDTH, HEIGHT, cfg, 0.0).rect_of(*ctl).is_some()))
                 .count();
             assert_eq!(
                 visible_pages,
-                if matches!(ctl, Ctl::Page(_)) { 5 } else { 1 },
+                if matches!(ctl, Ctl::Page(_)) { Page::ALL.len() } else { 1 },
                 "{ctl:?}"
             );
         }
         assert_eq!(ctl_from_id(99), None);
         assert_eq!(ctl_from_id(100 + controls().len() as u16), None);
+    }
+
+    #[test]
+    fn wallpaper_apply_requires_a_changed_and_verified_draft() {
+        let applied = WallpaperConfig::default();
+        let mut draft = WallpaperDraft::new(&applied);
+        assert!(!draft.can_apply());
+        draft.next.mode = WallpaperMode::Video;
+        for status in [VideoStatus::Unselected, VideoStatus::Missing, VideoStatus::Undecodable] {
+            draft.video = status;
+            assert!(!draft.can_apply());
+        }
+        draft.video = VideoStatus::Ready;
+        draft.next.video_path = "loop.mp4".into();
+        assert!(draft.can_apply());
+        draft.checking = true;
+        assert!(!draft.can_apply());
+        draft.next.mode = WallpaperMode::InkShader;
+        assert!(draft.can_apply());
+        draft.saving = true;
+        assert!(!draft.can_apply());
+    }
+
+    #[test]
+    fn compact_wallpaper_pins_apply_and_scrolls_to_online_controls() {
+        let cfg = WallpaperConfig { source: WallpaperSource::Wallhaven, ..WallpaperConfig::default() };
+        let normal = layout_page(Page::Wallpaper, WIDTH, HEIGHT, &cfg, 0.0);
+        let compact = layout_page(Page::Wallpaper, WIDTH, 440.0, &cfg, 0.0);
+        assert!(compact.preview.unwrap().height < normal.preview.unwrap().height);
+        assert!(compact.scroll_max > 0.0);
+        let end = layout_page(Page::Wallpaper, WIDTH, 440.0, &cfg, compact.scroll_max);
+        assert_eq!(compact.rect_of(Ctl::WallpaperApply), end.rect_of(Ctl::WallpaperApply));
+        assert!(end.body_fits(end.rect_of(Ctl::WallpaperRefresh).unwrap()));
     }
 
     #[test]
@@ -2776,16 +3198,11 @@ mod tests {
         }
         assert!(off(Ctl::WallpaperDaily, &cfg) && off(Ctl::WallpaperRefresh, &cfg), "Windows source: nothing to refresh");
         assert!(off(Ctl::WallpaperSection(WallpaperSection::Calm), &cfg), "sections are Wallhaven only");
-        assert_eq!(
-            click_edit(Ctl::WallpaperSource(WallpaperSource::BingDaily), &cfg),
-            edit("wallpaper", "source", EditValue::Str("bing_daily".into()))
-        );
+        assert_eq!(click_edit(Ctl::WallpaperSource(WallpaperSource::BingDaily), &cfg), None);
         cfg.wallpaper.source = WallpaperSource::Wallhaven;
-        assert_eq!(
-            click_edit(Ctl::WallpaperSection(WallpaperSection::Space), &cfg),
-            edit("wallpaper", "section", EditValue::Str("space".into()))
-        );
-        assert_eq!(click_edit(Ctl::WallpaperDaily, &cfg), edit("wallpaper", "daily", EditValue::Bool(true)));
+        assert!(!off(Ctl::WallpaperSection(WallpaperSection::Space), &cfg));
+        assert_eq!(click_edit(Ctl::WallpaperSection(WallpaperSection::Space), &cfg), None);
+        assert_eq!(click_edit(Ctl::WallpaperDaily, &cfg), None);
         cfg.wallpaper.source = WallpaperSource::Picsum;
         assert!(off(Ctl::WallpaperSection(WallpaperSection::Calm), &cfg), "Picsum has no sections");
         cfg.wallpaper.mode = WallpaperMode::InkShader;

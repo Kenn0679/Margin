@@ -1752,6 +1752,52 @@ pub fn update_config_key(
     key: &str,
     value: impl Into<toml_edit::Value>,
 ) -> Result<(), String> {
+    edit_config_file(|raw| patch_setting(raw, section, key, value.into()), false)
+}
+
+pub(crate) fn save_wallpaper(
+    expected: &WallpaperConfig,
+    next: &WallpaperConfig,
+) -> Result<(), String> {
+    edit_config_file(|raw| patch_wallpaper(raw, expected, next), true)
+}
+
+fn patch_wallpaper(raw: &str, expected: &WallpaperConfig, next: &WallpaperConfig) -> Result<String, String> {
+    if &parse_and_validate(raw)?.wallpaper != expected {
+        return Err("Wallpaper settings changed on disk. Reopen Settings and try again.".into());
+    }
+    let values: [(bool, &str, toml_edit::Value); 6] = [
+        (expected.mode != next.mode, "mode", next.mode.as_str().into()),
+        (expected.source != next.source, "source", next.source.as_str().into()),
+        (expected.section != next.section, "section", next.section.as_str().into()),
+        (expected.daily != next.daily, "daily", next.daily.into()),
+        (expected.shader_preset != next.shader_preset, "shader_preset", next.shader_preset.as_str().into()),
+        (expected.video_path != next.video_path, "video_path", next.video_path.as_str().into()),
+    ];
+    let updated = values.into_iter().filter(|(changed, _, _)| *changed)
+        .try_fold(raw.to_owned(), |text, (_, key, value)| patch_toml_value(&text, "wallpaper", key, value))?;
+    parse_and_validate(&updated)?;
+    Ok(updated)
+}
+
+#[cfg(test)]
+#[test]
+fn wallpaper_patch_keeps_other_settings_and_rejects_a_stale_draft() {
+    let raw = "[wallpaper]\nmode = 'static' # user choice\nfps_cap = 24\n\n[dock]\nenabled = false\n";
+    let current = parse_and_validate(raw).unwrap().wallpaper;
+    let next = WallpaperConfig { mode: WallpaperMode::Video, video_path: "D:\\Videos\\scene.mp4".into(), ..current.clone() };
+    let patched = patch_wallpaper(raw, &current, &next).unwrap();
+    assert_eq!(parse_and_validate(&patched).unwrap().wallpaper, next);
+    assert!(patched.contains("# user choice"));
+    assert!(patched.contains("[dock]\nenabled = false"));
+    assert!(!patched.contains("daily ="));
+    assert!(patch_wallpaper(&patched, &current, &next).is_err());
+}
+
+fn edit_config_file(
+    patch: impl FnOnce(&str) -> Result<String, String>,
+    atomic: bool,
+) -> Result<(), String> {
     let _io_guard = config_io_lock().lock().unwrap_or_else(|p| p.into_inner());
 
     // Do not overwrite config.toml while it currently has a validation error.
@@ -1767,13 +1813,16 @@ pub fn update_config_key(
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     parse_and_validate(&raw)?;
 
-    let updated = patch_setting(&raw, section, key, value.into())?;
+    let updated = patch(&raw)?;
     {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         guard.clear_self_write();
     }
-    fs::write(&path, updated).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
-    Ok(())
+    if atomic {
+        crate::kept::write_bytes_atomic(&path, updated.as_bytes())
+    } else {
+        fs::write(&path, updated).map_err(|e| format!("failed to write {}: {e}", path.display()))
+    }
 }
 
 /// Persists a single widget's position to `config.toml` while preserving user comments and
