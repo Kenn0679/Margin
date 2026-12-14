@@ -9,7 +9,8 @@ use windows::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCE
 use crate::logger;
 
 /// Last written bar HWNDs and whether Margin hid the Windows taskbar (both go in one file).
-static WRITE_LOCK: OnceLock<Mutex<(Vec<isize>, bool, Vec<isize>)>> = OnceLock::new();
+type WrittenState = (Vec<isize>, bool, Vec<isize>);
+static WRITE_LOCK: OnceLock<Mutex<WrittenState>> = OnceLock::new();
 
 /// State file line telling margin-guard to show the taskbar again. Older guards skip it (it is
 /// not hex), and older files without it still parse.

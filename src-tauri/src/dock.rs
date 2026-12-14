@@ -186,7 +186,7 @@ impl Metrics {
     }
 
     /// A point in the dock window (DIPs) in the layout frame.
-    fn to_layout(&self, p: Point) -> Point {
+    fn in_layout(&self, p: Point) -> Point {
         let o = self.pill_origin();
         self.tr_pt(Point::new(p.x - o.x, p.y - o.y))
     }
@@ -2079,7 +2079,7 @@ impl WindowHandler for DockHandler {
         }
         let id = self.id;
         let m = self.model.borrow();
-        let dip = m.metrics.to_layout(Point::new(ctx.dpi.px_to_dip(pt.x), ctx.dpi.px_to_dip(pt.y)));
+        let dip = m.metrics.in_layout(Point::new(ctx.dpi.px_to_dip(pt.x), ctx.dpi.px_to_dip(pt.y)));
         let layout = m.layout();
         if power_at(layout, dip) {
             post(move || show_power_menu(id));
@@ -3416,7 +3416,7 @@ fn drop_probe(screen: POINT) -> (Option<usize>, bool) {
             }
             DROP_DOCK.with(|c| c.set(dock.id));
             let s = DpiScale::from_dpi(p.dpi);
-            let dip = m.metrics.to_layout(Point::new(s.px_to_dip(pt.x), s.px_to_dip(pt.y)));
+            let dip = m.metrics.in_layout(Point::new(s.px_to_dip(pt.x), s.px_to_dip(pt.y)));
             let on_pill = dip.x >= 0.0 && dip.x < m.layout.width && dip.y >= 0.0 && dip.y < m.layout.thick;
             return (slot_at(&m.layout, dip).filter(|&i| i < m.items.len()), on_pill);
         }
@@ -4822,7 +4822,7 @@ mod tests {
         assert_eq!(m.pill_origin(), Point::new(8.0, 0.0));
         assert_eq!(m.tr(Rect::new(10.0, 2.0, 32.0, 30.0)), Rect::new(2.0, 10.0, 30.0, 32.0));
         // A window point on the pill maps back to the layout frame.
-        assert_eq!(m.to_layout(Point::new(30.0, 100.0)), Point::new(100.0, 22.0));
+        assert_eq!(m.in_layout(Point::new(30.0, 100.0)), Point::new(100.0, 22.0));
         assert_eq!(m.slide(1.0), Point::new(-60.0, 0.0), "slides toward the left edge");
         assert_eq!(edge(BarEdge::Right).slide(0.5), Point::new(30.0, 0.0));
         assert_eq!(edge(BarEdge::Top).slide(1.0), Point::new(0.0, -60.0));
@@ -4835,7 +4835,7 @@ mod tests {
         let l = add_trailing(layout_dock(true, 2, 1), false, true);
         let probe = Point::new(l.slots[1].x + 4.0, DOCK_H / 2.0);
         let (w, o) = (m.tr_pt(probe), m.pill_origin());
-        assert_eq!(slot_at(&l, m.to_layout(Point::new(w.x + o.x, w.y + o.y))), Some(1));
+        assert_eq!(slot_at(&l, m.in_layout(Point::new(w.x + o.x, w.y + o.y))), Some(1));
     }
 
     #[test]
