@@ -3080,6 +3080,11 @@ fn covered_by_any(p: &Placement) -> bool {
     })
 }
 
+/// Active-monitor docks that hide must watch the pointer for another monitor's edge.
+fn follows_pointer(cfg: &DockConfig, many_monitors: bool) -> bool {
+    many_monitors && cfg.monitor == DockMonitor::Active && cfg.visibility != DockVisibility::AlwaysShow
+}
+
 fn evaluate() {
     let fg = unsafe { GetForegroundWindow() };
     let root = unsafe { GetAncestor(fg, GA_ROOTOWNER) };
@@ -3088,6 +3093,9 @@ fn evaluate() {
     let menu_open = dock_menu::is_open();
     let summoned = crate::overlay::target();
     let ids = dock_ids();
+    let many_monitors = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_CMONITORS)
+    } > 1;
     if let Some(&lead) = ids.first() {
         update_active_display(lead, fg, overlap_rect.is_some(), cursor);
     }
@@ -3121,7 +3129,7 @@ fn evaluate() {
             if !empty && menu_open && !sample.fullscreen {
                 decision.shown = true;
             }
-            if !override_visibility && !empty && dock.cfg.monitor == DockMonitor::Active && dock.cfg.visibility != DockVisibility::AlwaysShow {
+            if !override_visibility && !empty && follows_pointer(&dock.cfg, many_monitors) {
                 decision.poll_ms = Some(if dock.edge_candidate.is_some() { POLL_DWELL_MS } else { decision.poll_ms.unwrap_or(POLL_MS) });
             }
             Some(decision)
@@ -5236,3 +5244,15 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod follow_pointer_tests {
+    use super::*;
+
+    #[test]
+    fn one_monitor_never_forces_the_pointer_poll() {
+        let cfg = DockConfig { monitor: DockMonitor::Active, visibility: DockVisibility::SmartHide, ..DockConfig::default() };
+        assert!(follows_pointer(&cfg, true));
+        assert!(!follows_pointer(&cfg, false));
+        assert!(!follows_pointer(&DockConfig { visibility: DockVisibility::AlwaysShow, ..cfg }, true));
+    }
+}

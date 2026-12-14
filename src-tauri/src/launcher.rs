@@ -1246,11 +1246,23 @@ fn indexer_main(rx: Receiver<()>, tx: Sender<()>, app: AppHandle) {
     }
 }
 
+fn changes_index(event: &notify::Event) -> bool {
+    use notify::{event::ModifyKind, EventKind};
+    match event.kind {
+        EventKind::Access(_) => false,
+        EventKind::Modify(ModifyKind::Name(_)) => true,
+        EventKind::Modify(_) => event.paths.iter().any(|path| {
+            path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("url"))
+        }),
+        _ => true,
+    }
+}
+
 fn start_watcher(tx: Sender<()>) -> Option<notify::RecommendedWatcher> {
     use notify::{RecursiveMode, Watcher};
     let tx = Mutex::new(tx);
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if res.is_ok() {
+        if res.is_ok_and(|event| changes_index(&event)) {
             let _ = tx.lock().unwrap_or_else(|p| p.into_inner()).send(());
         }
     })
@@ -2004,5 +2016,20 @@ mod tests {
                 entry.target.extract_icon(ICON_PX, &wic).is_some()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod watcher_filter_tests {
+    use notify::event::{CreateKind, DataChange, ModifyKind};
+    use notify::{Event, EventKind};
+
+    #[test]
+    fn only_new_removed_renamed_or_shortcut_changes_rebuild_the_index() {
+        let data = EventKind::Modify(ModifyKind::Data(DataChange::Any));
+        let event = |kind, path: &str| Event::new(kind).add_path(path.into());
+        assert!(!super::changes_index(&event(data, "a.log")));
+        assert!(super::changes_index(&event(data, "a.LNK")));
+        assert!(super::changes_index(&event(EventKind::Create(CreateKind::Any), "a.log")));
     }
 }

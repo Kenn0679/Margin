@@ -269,18 +269,18 @@ pub fn format_source_app_fallback(aumid: &str) -> String {
     } else {
         let file = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
         // Reverse-DNS ids ("com.riotgames.RiotClient"): the last part is the readable one.
-        if file.len() > 4 && file[..4].eq_ignore_ascii_case("com.") {
+        if file.len() > 4 && file.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("com.")) {
             file.rsplit('.').next().unwrap_or(file)
         } else {
             file
         }
     };
 
-    let without_exe = if candidate.len() > 4 && candidate[candidate.len() - 4..].eq_ignore_ascii_case(".exe") {
-        &candidate[..candidate.len() - 4]
-    } else {
-        candidate
-    };
+    let without_exe = candidate
+        .len()
+        .checked_sub(4)
+        .filter(|&at| at > 0 && candidate.get(at..).is_some_and(|s| s.eq_ignore_ascii_case(".exe")))
+        .map_or(candidate, |at| &candidate[..at]);
 
     let friendly = match without_exe.to_ascii_lowercase().as_str() {
         "msedge" => "Microsoft Edge",
@@ -1662,5 +1662,15 @@ mod tests {
         let mut oversized = vec![0u8; MAX_COVER_ART_BYTES + 1];
         oversized[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
         assert!(decode_cover_art_bounded(&oversized, &wic).is_none());
+    }
+}
+
+#[cfg(test)]
+mod non_ascii_source_tests {
+    #[test]
+    fn non_ascii_app_ids_do_not_split_a_character() {
+        assert_eq!(super::format_source_app_fallback("Nhạc.exe"), "Nhạc");
+        assert_eq!(super::format_source_app_fallback("abcạ"), "abcạ");
+        assert_eq!(super::format_source_app_fallback("ạ.EXE"), "ạ");
     }
 }

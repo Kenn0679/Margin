@@ -182,7 +182,8 @@ pub fn refresh() {
         }
         let audio = crate::audio_devices::snapshot();
         let endpoint = audio.output.iter().find(|d| d.selected);
-        if viz.capture.as_ref().map(|c| c.endpoint.as_str()) == endpoint.map(|d| d.id.as_str()) {
+        let live = viz.capture.as_ref().filter(|c| c.worker.as_ref().is_some_and(|w| !w.is_finished()));
+        if live.map(|c| c.endpoint.as_str()) == endpoint.map(|d| d.id.as_str()) {
             return;
         }
         viz.capture = None;

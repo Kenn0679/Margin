@@ -27,7 +27,9 @@ fn app_name(hwnd: HWND) -> Option<String> {
     (!stem.is_empty()).then_some(stem)
 }
 
-fn add(state: &mut State, name: &str, mut start: u64, end: u64) {
+/// True when a whole minute was added, i.e. the saved totals changed.
+fn add(state: &mut State, name: &str, mut start: u64, end: u64) -> bool {
+    let mut changed = false;
     while start < end {
         let day = start / 86_400;
         let next = end.min((day + 1) * 86_400);
@@ -37,9 +39,11 @@ fn add(state: &mut State, name: &str, mut start: u64, end: u64) {
             let minutes = state.totals.entry(day).or_default().entry(name.to_owned()).or_default();
             *minutes = minutes.saturating_add(*seconds / 60);
             *seconds %= 60;
+            changed = true;
         }
         start = next;
     }
+    changed
 }
 
 fn retain(totals: &mut Totals, day: u64) {
@@ -53,14 +57,17 @@ pub fn foreground(hwnd: HWND) {
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         let Some(s) = s.as_mut() else { return };
-        if let Some((current, started)) = s.active.take() {
-            add(s, &current, started, now.min(started + 65));
-        }
+        let mut changed = match s.active.take() {
+            Some((current, started)) => add(s, &current, started, now.min(started + 65)),
+            None => false,
+        };
         if !s.locked { s.active = app.map(|name| (name, now)); }
         let day = now / 86_400;
+        let days = s.totals.len();
         retain(&mut s.totals, day);
+        changed |= s.totals.len() != days;
         s.remainder.retain(|(date, _), _| *date >= day.saturating_sub(13));
-        let _ = crate::kept::save(&path(), &s.totals);
+        if changed { let _ = crate::kept::save(&path(), &s.totals); }
     });
     if crate::island::tab_active() == Some(crate::ui::panel::PanelId::ScreenTime) {
         crate::island::redraw_tab();

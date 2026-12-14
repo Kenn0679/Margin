@@ -2344,8 +2344,17 @@ pub fn create_native_widget_on_main_thread(
         slot.borrow_mut()
             .insert(id, NativeWidgetHandle { window, state });
     });
+    sync_mouse_watch();
 
     Some((hwnd, effective_owner, logical_w, logical_h, initial_visible))
+}
+
+/// Card windows were created, destroyed or paused: match the raw mouse registration to them.
+fn sync_mouse_watch() {
+    let live = NATIVE_WIDGETS.with(|slot| {
+        slot.borrow().values().any(|h| !h.state.borrow().paused_for_fullscreen)
+    });
+    crate::app::watch_desktop_mouse(live);
 }
 
 /// Fast check on the UI thread: whether any desktop widget card is currently visible and not
@@ -2416,6 +2425,7 @@ pub fn destroy_native_widget_on_main_thread(id: WidgetId) {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
         drop(handle);
+        sync_mouse_watch();
     }
 }
 
@@ -2434,6 +2444,7 @@ pub fn destroy_all_native_widgets() {
         }
         drop(handle);
     }
+    sync_mouse_watch();
 }
 
 /// Moves and/or resizes a native widget window to `(rect, logical_w, logical_h, dpi)`.
@@ -2716,6 +2727,7 @@ pub fn sync_fullscreen_paused_on_main_thread(paused_states: &[(WidgetId, bool)])
             }
         }
     });
+    sync_mouse_watch();
 }
 
 /// Pushes an updated media snapshot to the live native Now Playing widget on the main UI thread.

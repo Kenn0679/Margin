@@ -83,7 +83,6 @@ fn main() {
         return;
     };
     let app = AppHandle;
-    app::register_desktop_mouse(dispatcher);
     file_shelf::init();
 
     active_window::init(app);

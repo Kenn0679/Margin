@@ -22,6 +22,7 @@ struct State {
     candidate: Option<Feed>,
     busy: bool,
     message: String,
+    attempted: std::collections::HashMap<String, u64>,
 }
 thread_local! { static STATE: RefCell<State> = RefCell::new(State::default()); }
 
@@ -162,15 +163,32 @@ pub fn save_candidate() {
 pub fn poll() {
     if crate::island::tab_active() != Some(crate::ui::panel::PanelId::Calendar) { return; }
     let now = crate::date_input::local_seconds();
-    let refresh = STATE.with(|s| s.borrow().feeds.iter()
-        .min_by_key(|feed| feed.fetched).filter(|f| now.saturating_sub(f.fetched) >= REFRESH)
-        .map(|f| f.url.clone()));
+    let refresh = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.busy { return None; }
+        let url = next_stale(s.feeds.iter().map(|f| (f.url.as_str(), f.fetched)), &s.attempted, now)?.to_owned();
+        s.attempted.insert(url.clone(), now);
+        Some(url)
+    });
     if let Some(url) = refresh {
         request(url, false);
     }
     unsafe {
         windows::Win32::UI::WindowsAndMessaging::SetTimer(crate::app::dispatcher_window(), TIMER, (REFRESH * 1000) as u32, None);
     }
+}
+
+/// The feed tried longest ago that is due. Attempts count, so a failing feed waits its turn.
+fn next_stale<'a>(
+    feeds: impl Iterator<Item = (&'a str, u64)>,
+    attempted: &std::collections::HashMap<String, u64>,
+    now: u64,
+) -> Option<&'a str> {
+    feeds
+        .map(|(url, fetched)| (url, fetched.max(attempted.get(url).copied().unwrap_or(0))))
+        .min_by_key(|&(_, last)| last)
+        .filter(|&(_, last)| now.saturating_sub(last) >= REFRESH)
+        .map(|(url, _)| url)
 }
 
 pub fn cached_events() -> Vec<Event> {
@@ -228,5 +246,20 @@ mod tests {
         assert!(endpoint("http://calendar.example/feed").is_none());
         assert!(endpoint("https://calendar.example@other.example/feed").is_none());
         assert!(endpoint("https://calendar.example/feed#part").is_none());
+    }
+}
+
+#[cfg(test)]
+mod refresh_order_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_attempt_lets_the_next_feed_refresh() {
+        let feeds = [("dead", 0), ("good", 10)];
+        let mut attempted = std::collections::HashMap::new();
+        let now = REFRESH * 2;
+        assert_eq!(next_stale(feeds.into_iter(), &attempted, now), Some("dead"));
+        attempted.insert("dead".to_owned(), now);
+        assert_eq!(next_stale(feeds.into_iter(), &attempted, now), Some("good"));
     }
 }

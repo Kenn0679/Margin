@@ -188,19 +188,31 @@ thread_local! {
 
 const MOUSE_BORDER_THROTTLE: std::time::Duration = std::time::Duration::from_millis(16);
 
-/// Observe movement over desktop cards while their hit areas remain click-through.
-pub fn register_desktop_mouse(hwnd: HWND) {
-    use windows::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK};
+/// Observe movement over desktop cards while their hit areas remain click-through. Registered
+/// only while a card is live, so no mouse packet wakes Margin otherwise. Main thread only.
+pub fn watch_desktop_mouse(on: bool) {
+    use windows::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE};
+    thread_local! { static WATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+    if WATCHING.replace(on) == on {
+        return;
+    }
     let devices = [RAWINPUTDEVICE {
         usUsagePage: 1,
         usUsage: 2,
-        dwFlags: RIDEV_INPUTSINK,
-        hwndTarget: hwnd,
+        dwFlags: if on { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+        hwndTarget: if on { dispatcher_window() } else { HWND::default() },
     }];
     let result = unsafe { RegisterRawInputDevices(&devices, std::mem::size_of::<RAWINPUTDEVICE>() as u32) };
     if let Err(error) = result {
         logger::warn(format!("desktop mouse input: {error}"));
     }
+}
+
+fn resync_wall_clock() {
+    let _ = AppHandle.run_on_main_thread(|| {
+        crate::reminders::poll();
+        crate::wallpaper::feeds::due();
+    });
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -256,6 +268,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 _ => {}
             }
         }
+        // Timers do not count sleep or follow clock changes: re-arm the wall-clock ones.
+        windows::Win32::UI::WindowsAndMessaging::WM_TIMECHANGE => resync_wall_clock(),
+        // 0x12 = PBT_APMRESUMEAUTOMATIC
+        windows::Win32::UI::WindowsAndMessaging::WM_POWERBROADCAST if wparam.0 == 0x12 => resync_wall_clock(),
         windows::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE => {
             let _ = AppHandle.run_on_main_thread(|| {
                 crate::overlay::dismiss();

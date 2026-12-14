@@ -170,6 +170,7 @@ struct Controller {
     registered: bool,
     locked: bool,
     maximized: Vec<String>,
+    failures: BTreeMap<String, u8>,
 }
 
 struct Worker {
@@ -181,6 +182,7 @@ struct Signal {
     wake: OwnedHandle,
     pause: AtomicBool,
     stop: AtomicBool,
+    failed: AtomicBool,
 }
 
 impl Signal {
@@ -295,6 +297,7 @@ impl Controller {
     fn reconcile(&mut self, requests: BTreeMap<String, Request>) {
         let stale: Vec<_> = self.displays.iter().filter(|(display, (active, worker))| {
             requests.get(*display) != Some(active) || worker.thread.is_finished()
+                || worker.signal.failed.load(Ordering::Acquire)
         }).map(|(display, _)| display.clone()).collect();
         for display in stale {
             if let Some((_, worker)) = self.displays.remove(&display) { worker.stop(); }
@@ -322,12 +325,15 @@ impl Worker {
             wake: unsafe { OwnedHandle::from_raw_handle(event.0) },
             stop: AtomicBool::new(false),
             pause: AtomicBool::new(paused),
+            failed: AtomicBool::new(false),
         });
         let run_signal = signal.clone();
         let thread = thread::Builder::new().name(format!("margin-wallpaper-{display}"))
             .spawn(move || {
+                let started = Instant::now();
                 if let Err(error) = run(&display, &request, &run_signal) {
                     logger::warn(format!("wallpaper renderer on {display}: {error}"));
+                    retry_later(display, started.elapsed(), &run_signal);
                 }
             }).map_err(|error| Error::new(E_FAIL, error.to_string()))?;
         Ok(Self { signal, thread })
@@ -338,6 +344,39 @@ impl Worker {
         self.signal.wake();
         let _ = self.thread.join();
     }
+}
+
+const RETRY_DELAY: Duration = Duration::from_secs(5);
+
+/// Runs on the dying worker: give the driver time to come back, then ask for a new renderer.
+fn retry_later(display: String, ran: Duration, signal: &Signal) {
+    signal.failed.store(true, Ordering::Release);
+    let wake = windows::Win32::Foundation::HANDLE(signal.wake.as_raw_handle());
+    let deadline = Instant::now() + RETRY_DELAY;
+    while !signal.stop.load(Ordering::Acquire) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            let _ = crate::app::AppHandle.run_on_main_thread(move || {
+                let again = CONTROLLER.with(|c| {
+                    allow_retry(c.borrow_mut().failures.entry(display).or_default(), ran)
+                });
+                if again {
+                    display_changed();
+                }
+            });
+            return;
+        }
+        unsafe { windows::Win32::System::Threading::WaitForSingleObject(wake, left.as_millis() as u32) };
+    }
+}
+
+/// Three quick failures in a row stop the retries, so a broken video cannot loop.
+fn allow_retry(failures: &mut u8, ran: Duration) -> bool {
+    if ran > Duration::from_secs(60) {
+        *failures = 0;
+    }
+    *failures = failures.saturating_add(1);
+    *failures <= 3
 }
 
 fn show_host(hwnd: HWND, display: &str, bounds: RECT) -> Result<()> {
@@ -654,6 +693,16 @@ unsafe extern "system" fn wallpaper_window_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_broken_renderer_stops_retrying_and_a_healthy_run_resets_the_count() {
+        let mut failures = 0;
+        let quick = Duration::from_secs(1);
+        assert!((0..3).all(|_| allow_retry(&mut failures, quick)));
+        assert!(!allow_retry(&mut failures, quick));
+        assert!(allow_retry(&mut failures, Duration::from_secs(3600)));
+    }
+
 
     #[test]
     fn only_unoccluded_and_unlocked_wallpaper_renders() {
