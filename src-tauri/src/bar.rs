@@ -45,6 +45,7 @@ const HIT_CLOCK: u32 = 3;
 /// Search button: opens the App Launcher.
 const HIT_LAUNCHER: u32 = 4;
 const HIT_TRAY: u32 = 5;
+const HIT_AUDIO: u32 = 6;
 const TRAY_BUTTON_SIZE: f32 = 24.0;
 
 const SHORT_DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -307,6 +308,7 @@ pub enum ModuleKind {
     ActiveApp,
     Clock,
     Tray,
+    Audio,
     ConfigError,
     /// A Zen Rail chip in the end zone, before the clock.
     Chip(RailChip),
@@ -370,6 +372,7 @@ pub fn layout_bar(input: &BarLayoutInput<'_>) -> BarLayout {
             ModuleKind::ActiveApp => spacing::APP_PILL_MAIN,
             ModuleKind::ConfigError | ModuleKind::Launcher => m.module_thickness,
             ModuleKind::Tray => TRAY_BUTTON_SIZE,
+            ModuleKind::Audio => if is_side { 57.0 } else { 67.0 },
             ModuleKind::Chip(chip) => input
                 .chips
                 .iter()
@@ -407,6 +410,7 @@ pub fn layout_bar(input: &BarLayoutInput<'_>) -> BarLayout {
                 }
                 "clock" => {
                     if !tray_placed {
+                        out.push((ModuleKind::Audio, module_main_len(ModuleKind::Audio)));
                         out.push((ModuleKind::Tray, TRAY_BUTTON_SIZE));
                         tray_placed = true;
                     }
@@ -434,6 +438,7 @@ pub fn layout_bar(input: &BarLayoutInput<'_>) -> BarLayout {
     let center_items = collect_zone(input.modules_center, false);
     let mut end_items = collect_zone(input.modules_right, true);
     if !tray_placed {
+        end_items.push((ModuleKind::Audio, module_main_len(ModuleKind::Audio)));
         end_items.push((ModuleKind::Tray, TRAY_BUTTON_SIZE));
     }
 
@@ -888,7 +893,8 @@ pub fn paint_bar_scene(
     hits: Option<&mut HitMap>,
 ) -> Result<BarLayout> {
     paint_bar_scene_with_chips(
-        painter, theme, cfg, edge, bar_size, clock_text, app_frame, has_config_error, &[], hits,
+        painter, theme, cfg, edge, bar_size, clock_text, app_frame, has_config_error, &[], false,
+        hits,
     )
 }
 
@@ -904,6 +910,7 @@ pub fn paint_bar_scene_with_chips(
     app_frame: Option<&AppCrossfadeFrame<'_>>,
     has_config_error: bool,
     chips: &[(RailChip, ChipContent)],
+    tray_open: bool,
     mut hits: Option<&mut HitMap>,
 ) -> Result<BarLayout> {
     let clock_content_size = measure_clock_content(painter, theme, edge, clock_text);
@@ -942,8 +949,18 @@ pub fn paint_bar_scene_with_chips(
                     hit_map.push_rounded(HIT_CLOCK, item.rect, item.radius, CursorKind::Hand);
                 }
             }
+            ModuleKind::Audio => {
+                #[cfg(not(test))]
+                let audio = crate::audio_devices::snapshot();
+                #[cfg(test)]
+                let audio = crate::audio_popup::preview();
+                crate::audio_popup::pill(painter, theme, item.rect, is_side_edge(edge), &audio)?;
+                if let Some(hit_map) = hits.as_deref_mut() {
+                    hit_map.push_rounded(HIT_AUDIO, item.rect, item.radius, CursorKind::Hand);
+                }
+            }
             ModuleKind::Tray => {
-                crate::systray::paint_toggle(painter, theme, item.rect)?;
+                crate::systray::paint_toggle(painter, theme, item.rect, edge, tray_open)?;
                 if let Some(hit_map) = hits.as_deref_mut() {
                     hit_map.push_rounded(HIT_TRAY, item.rect, item.radius, CursorKind::Hand);
                 }
@@ -1163,6 +1180,7 @@ struct BarState {
     last_error_pill_rect: Option<Rect>,
     last_chip_rects: Vec<(RailChip, Rect)>,
     last_tray_rect: Option<Rect>,
+    last_audio_rect: Option<Rect>,
     tooltip_hover: TooltipHoverState,
 }
 
@@ -1320,11 +1338,13 @@ impl WindowHandler for BarWindowHandler {
             app_frame.as_ref(),
             st.config_error.is_some(),
             &chips,
+            crate::systray::open_on(st.monitor_bounds),
             Some(hits),
         )?;
 
         st.last_app_pill_rect = layout.find(ModuleKind::ActiveApp).map(|m| m.rect);
         st.last_error_pill_rect = layout.find(ModuleKind::ConfigError).map(|m| m.rect);
+        st.last_audio_rect = layout.find(ModuleKind::Audio).map(|m| m.rect);
         st.last_tray_rect = layout.find(ModuleKind::Tray).map(|m| m.rect);
         st.last_chip_rects = layout
             .items
@@ -1351,8 +1371,9 @@ impl WindowHandler for BarWindowHandler {
                     crate::systray::quick_settings();
                     return;
                 }
-                PointerEvent::Click { id: HIT_TRAY, .. } => {
-                    if let Some(rect) = st.last_tray_rect {
+                PointerEvent::Click { id: id @ (HIT_AUDIO | HIT_TRAY), .. } => {
+                    let rect = if id == HIT_AUDIO { st.last_audio_rect } else { st.last_tray_rect };
+                    if let Some(rect) = rect {
                         let anchor = ChipAnchor {
                             chip_rect: st.pill_screen_rect(rect),
                             edge: st.edge,
@@ -1360,7 +1381,13 @@ impl WindowHandler for BarWindowHandler {
                             dpi: st.dpi.dpi(),
                         };
                         let theme = st.theme;
-                        let _ = crate::app::AppHandle.run_on_main_thread(move || crate::systray::toggle(anchor, theme));
+                        let _ = crate::app::AppHandle.run_on_main_thread(move || {
+                            if id == HIT_AUDIO {
+                                crate::audio_popup::toggle(crate::audio_popup::Source::Bar, anchor, theme);
+                            } else {
+                                crate::systray::toggle(anchor, theme);
+                            }
+                        });
                     }
                     return;
                 }
@@ -1399,6 +1426,18 @@ impl WindowHandler for BarWindowHandler {
         };
 
         execute_tooltip_action(ctx.hwnd, action, target);
+    }
+
+    fn on_wheel(&mut self, delta: i32, hit: u32, _: &mut WindowCtx<'_>) {
+        if hit == HIT_AUDIO {
+            crate::audio_devices::step(delta);
+        }
+    }
+
+    fn on_middle_click(&mut self, hit: u32, _: &mut WindowCtx<'_>) {
+        if hit == HIT_AUDIO {
+            crate::audio_devices::toggle_mute();
+        }
     }
 
     fn on_context_menu(&mut self, screen_pt: POINT, ctx: &mut WindowCtx<'_>) {
@@ -1605,6 +1644,7 @@ pub fn create_bar_window(
         last_error_pill_rect: None,
         last_chip_rects: Vec::new(),
         last_tray_rect: None,
+        last_audio_rect: None,
         tooltip_hover: TooltipHoverState::default(),
     }));
 
@@ -1715,6 +1755,9 @@ pub fn hide_bar_window(hwnd: HWND) {
     let key = hwnd.0 as isize;
     rail::close();
     crate::systray::close();
+    if crate::audio_popup::is_open(crate::audio_popup::Source::Bar) {
+        crate::audio_popup::close();
+    }
     NATIVE_BARS.with(|bars| {
         let map = bars.borrow();
         if let Some(handle) = map.get(&key) {
@@ -1737,6 +1780,9 @@ pub fn hide_bar_window(hwnd: HWND) {
 /// Destroys a single native bar window on the main UI thread (e.g. monitor unplugged/demoted).
 pub fn destroy_bar_window(hwnd: HWND) {
     crate::systray::close();
+    if crate::audio_popup::is_open(crate::audio_popup::Source::Bar) {
+        crate::audio_popup::close();
+    }
     let key = hwnd.0 as isize;
     hide_tooltip_for_bar(key);
     NATIVE_BARS.with(|bars| {
@@ -1753,6 +1799,9 @@ pub fn destroy_bar_window(hwnd: HWND) {
 /// Destroys all native bar windows and the tooltip window on the main UI thread (shutdown).
 pub fn destroy_all_bars() {
     crate::systray::close();
+    if crate::audio_popup::is_open(crate::audio_popup::Source::Bar) {
+        crate::audio_popup::close();
+    }
     hide_tooltip_for_bar(0);
     TOOLTIP_HOST.with(|slot| {
         *slot.borrow_mut() = None;
@@ -1782,6 +1831,9 @@ struct TooltipTarget {
 /// state) to every live native bar window on the main UI thread.
 pub fn apply_config_to_all_bars(payload: &ConfigPayload) {
     crate::systray::close();
+    if crate::audio_popup::is_open(crate::audio_popup::Source::Bar) {
+        crate::audio_popup::close();
+    }
     let theme = Theme::from_config(&payload.config);
     let now_st = current_local_time();
 
@@ -1823,6 +1875,20 @@ pub fn apply_config_to_all_bars(payload: &ConfigPayload) {
     for (hwnd, action, target) in tooltip_updates {
         execute_tooltip_action(hwnd, action, target);
     }
+}
+
+/// Repaints every visible bar, e.g. after the tray popover opened or closed (main thread).
+pub fn redraw_all_bars() {
+    NATIVE_BARS.with(|bars| {
+        let Ok(bars) = bars.try_borrow() else {
+            return;
+        };
+        for handle in bars.values() {
+            if handle.state.try_borrow().is_ok_and(|st| !st.hidden) {
+                handle.window.request_redraw();
+            }
+        }
+    });
 }
 
 /// Repaints every visible bar that shows Zen Rail chips (main thread).
@@ -1950,7 +2016,7 @@ mod tests {
             chips: &[],
             clock_content_size: Size::new(36.0, 13.0),
         });
-        assert_eq!(top.items.len(), 3);
+        assert_eq!(top.items.len(), 4);
         let app = top.find(ModuleKind::ActiveApp).unwrap();
         assert_eq!(app.rect, Rect::new(5.0, 5.0, 46.0, 28.0));
         assert_eq!(app.radius, 10.0);
@@ -1976,7 +2042,7 @@ mod tests {
             chips: &[],
             clock_content_size: Size::new(36.0, 13.0),
         });
-        assert_eq!(bottom_empty.items.len(), 2);
+        assert_eq!(bottom_empty.items.len(), 3);
         assert!(bottom_empty.find(ModuleKind::ActiveApp).is_none());
         assert!(bottom_empty.find(ModuleKind::Clock).is_some());
 
@@ -1994,7 +2060,7 @@ mod tests {
                 chips: &[],
                 clock_content_size: Size::new(16.0, 28.0),
             });
-            assert_eq!(side_layout.items.len(), 4);
+            assert_eq!(side_layout.items.len(), 5);
             let app_s = side_layout.find(ModuleKind::ActiveApp).unwrap();
             assert_eq!(app_s.rect, Rect::new(5.0, 5.0, 28.0, 46.0));
             let err_s = side_layout.find(ModuleKind::ConfigError).unwrap();
@@ -2003,7 +2069,9 @@ mod tests {
             assert_eq!(clk_s.rect.width, 28.0);
             assert!((clk_s.rect.bottom() - (1080.0 - 5.0)).abs() < 1e-4);
             let tray_s = side_layout.find(ModuleKind::Tray).unwrap();
-            assert_eq!(err_s.rect.bottom() + metrics.gap, tray_s.rect.y);
+            let audio_s = side_layout.find(ModuleKind::Audio).unwrap();
+            assert_eq!(err_s.rect.bottom() + metrics.gap, audio_s.rect.y);
+            assert_eq!(audio_s.rect.bottom() + metrics.gap, tray_s.rect.y);
             assert_eq!(tray_s.rect.bottom() + metrics.gap, clk_s.rect.y);
         }
 
@@ -2073,6 +2141,7 @@ mod tests {
                 ModuleKind::Chip(RailChip::Weather),
                 ModuleKind::Chip(RailChip::System),
                 ModuleKind::Chip(RailChip::Batteries),
+                ModuleKind::Audio,
                 ModuleKind::Tray,
                 ModuleKind::Clock,
             ]
@@ -2083,7 +2152,9 @@ mod tests {
         assert_eq!(bat.rect.width, 60.0);
         assert_eq!(sys.rect.height, 28.0);
         let tray = top.find(ModuleKind::Tray).unwrap();
-        assert_eq!(bat.rect.right() + metrics.gap, tray.rect.x);
+        let audio = top.find(ModuleKind::Audio).unwrap();
+        assert_eq!(bat.rect.right() + metrics.gap, audio.rect.x);
+        assert_eq!(audio.rect.right() + metrics.gap, tray.rect.x);
         assert_eq!(tray.rect.right() + metrics.gap, clk.rect.x);
         assert!((sys.rect.right() + metrics.gap - bat.rect.x).abs() < 1e-4);
         assert!((clk.rect.right() - 1915.0).abs() < 1e-4);
@@ -2105,7 +2176,9 @@ mod tests {
             let clk = l.find(ModuleKind::Clock).unwrap();
             let tray = l.find(ModuleKind::Tray).unwrap();
             assert_eq!(tray.rect, Rect::new(7.0, clk.rect.y - metrics.gap - 24.0, 24.0, 24.0));
-            assert_eq!(chip.rect, Rect::new(5.0, tray.rect.y - metrics.gap - 62.0, 28.0, 62.0));
+            let audio = l.find(ModuleKind::Audio).unwrap();
+            assert_eq!(audio.rect.bottom() + metrics.gap, tray.rect.y);
+            assert_eq!(chip.rect, Rect::new(5.0, audio.rect.y - metrics.gap - 62.0, 28.0, 62.0));
         }
     }
 
@@ -2337,7 +2410,7 @@ mod tests {
         // The tray toggle and clock remain interactive when no app pill is present.
         assert!((0..400).all(|x| hits
             .hit_test_dip(Point::new(x as f32, 19.0), DpiScale::STANDARD)
-            .is_none_or(|h| matches!(h.id, HIT_CLOCK | HIT_TRAY))));
+            .is_none_or(|h| matches!(h.id, HIT_CLOCK | HIT_TRAY | HIT_AUDIO))));
         assert!((0..400).any(|x| hits
             .hit_test_dip(Point::new(x as f32, 19.0), DpiScale::STANDARD)
             .is_some_and(|h| h.id == HIT_CLOCK)));

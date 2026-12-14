@@ -179,8 +179,49 @@ fn ordinal(n: u16) -> PCSTR {
     PCSTR(n as usize as *const u8)
 }
 
+thread_local! {
+    static DESKTOP_CURSOR: std::cell::Cell<Option<windows::Win32::Foundation::POINT>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Observe movement over desktop cards while their hit areas remain click-through.
+pub fn register_desktop_mouse(hwnd: HWND) {
+    use windows::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK};
+    let devices = [RAWINPUTDEVICE {
+        usUsagePage: 1,
+        usUsage: 2,
+        dwFlags: RIDEV_INPUTSINK,
+        hwndTarget: hwnd,
+    }];
+    let result = unsafe { RegisterRawInputDevices(&devices, std::mem::size_of::<RAWINPUTDEVICE>() as u32) };
+    if let Err(error) = result {
+        logger::warn(format!("desktop mouse input: {error}"));
+    }
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        windows::Win32::UI::WindowsAndMessaging::WM_INPUT => {
+            let mut point = windows::Win32::Foundation::POINT::default();
+            if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point).is_ok() {
+                DESKTOP_CURSOR.with(|old| {
+                    if old.replace(Some(point)) != Some(point) {
+                        crate::ui::widgets::update_border_cursor(point);
+                    }
+                });
+            }
+        }
+
+        windows::Win32::UI::WindowsAndMessaging::WM_WTSSESSION_CHANGE => {
+            crate::wallpaper::session_changed(wparam.0);
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE => {
+            let _ = AppHandle.run_on_main_thread(crate::wallpaper::display_changed);
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_CLOSE => {
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
         WM_HOTKEY if crate::dock::on_hotkey(wparam.0 as i32, lparam.0) => return LRESULT(0),
         WM_APP_TASK => {
             let task = Box::from_raw(wparam.0 as *mut Task);

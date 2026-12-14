@@ -1599,6 +1599,12 @@ mod tests {
         assert!(host.shared.empty.get());
 
         let send = |msg: u32, wp: usize| unsafe {
+            if msg == WM_KEYDOWN {
+                // These synthetic keys have no modifiers. Isolate the test thread's input
+                // state from keyboard activity on the interactive desktop.
+                windows::Win32::UI::Input::KeyboardAndMouse::SetKeyboardState(&[0; 256])
+                    .expect("reset synthetic keyboard state");
+            }
             SendMessageW(edit, msg, WPARAM(wp), LPARAM(0));
         };
         let type_str = |s: &str| {

@@ -41,7 +41,7 @@ use windows::Win32::Networking::WinHttp::{
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 
-use crate::config::{self, SaveWeatherCityOutcome, WeatherUnits, WidgetsConfig};
+use crate::config::{self, MarginConfig, SaveWeatherCityOutcome, WeatherUnits, WidgetsConfig};
 use crate::logger;
 
 pub const GEOCODING_HOST: &str = "geocoding-api.open-meteo.com";
@@ -886,13 +886,23 @@ impl CachedReading {
 
 #[derive(Debug, Clone, PartialEq)]
 struct WeatherConfigSnapshot {
+    /// The saved `[widgets.weather] city`.
     city: Option<String>,
     units: WeatherUnits,
     config_active: bool,
     config_valid: bool,
+    /// `[weather] auto_location`: the detected city drives the card; the saved one is kept.
+    auto_location: bool,
 }
 
 impl WeatherConfigSnapshot {
+    fn from_config(cfg: &MarginConfig, config_valid: bool) -> Self {
+        Self {
+            auto_location: cfg.weather.auto_location,
+            ..Self::from_widgets_config(&cfg.widgets, config_valid)
+        }
+    }
+
     fn from_widgets_config(cfg: &WidgetsConfig, config_valid: bool) -> Self {
         let city = cfg
             .weather
@@ -904,6 +914,7 @@ impl WeatherConfigSnapshot {
             units: cfg.weather.units,
             config_active: cfg.is_widget_active("weather"),
             config_valid,
+            auto_location: false,
         }
     }
 }
@@ -924,11 +935,15 @@ struct WeatherEngine {
     generation: u64,
     auto_detect_attempted: bool,
     auto_detect_in_flight: bool,
+    auto_location: bool,
+    /// `configured_city` came from Auto (detection or the region fallback), not from config.
+    auto_city: bool,
 }
 
 impl WeatherEngine {
     fn new(initial: WeatherConfigSnapshot) -> Self {
-        let already_configured = initial.config_valid && initial.city.is_some();
+        let already_configured =
+            initial.config_valid && initial.city.is_some() && !initial.auto_location;
         Self {
             active: false,
             config_active: initial.config_active,
@@ -942,6 +957,8 @@ impl WeatherEngine {
             generation: 0,
             auto_detect_attempted: already_configured,
             auto_detect_in_flight: false,
+            auto_location: initial.auto_location,
+            auto_city: false,
         }
     }
 
@@ -949,7 +966,7 @@ impl WeatherEngine {
         self.active
             && self.config_active
             && self.config_valid
-            && self.configured_city.is_none()
+            && (self.auto_location || self.configured_city.is_none())
             && !self.auto_detect_attempted
     }
 
@@ -967,7 +984,7 @@ impl WeatherEngine {
             && self.active
             && self.config_active
             && self.config_valid
-            && self.configured_city.is_none()
+            && (self.auto_location || self.configured_city.is_none())
     }
 
     fn on_auto_detect_committed(
@@ -976,6 +993,11 @@ impl WeatherEngine {
         location: GeocodedCity,
         now_ms: u64,
     ) -> bool {
+        self.on_auto_city(city, Some(location), now_ms)
+    }
+
+    /// A detected city (or, for Auto, the region fallback without coordinates) takes over.
+    fn on_auto_city(&mut self, city: String, location: Option<GeocodedCity>, now_ms: u64) -> bool {
         if !self.can_commit_auto_detect() {
             self.auto_detect_in_flight = false;
             return false;
@@ -988,7 +1010,8 @@ impl WeatherEngine {
         self.auto_detect_in_flight = false;
         self.generation = self.generation.wrapping_add(1);
         self.configured_city = Some(cleaned.clone());
-        self.resolved_location = Some((cleaned, location));
+        self.auto_city = self.auto_location;
+        self.resolved_location = location.map(|loc| (cleaned, loc));
         self.last_good = None;
         self.offline = false;
         self.scheduler.on_config_changed(now_ms, self.active, true);
@@ -1050,15 +1073,30 @@ impl WeatherEngine {
     }
 
     fn apply_config(&mut self, next: WeatherConfigSnapshot, now_ms: u64) -> bool {
-        let city_changed = self.configured_city != next.city;
+        if next.auto_location && !self.auto_location {
+            // Turning Auto on detects again, right away.
+            self.auto_detect_attempted = false;
+        }
+        self.auto_location = next.auto_location;
+        if !self.auto_location {
+            self.auto_city = false;
+        }
+        // Auto keeps its detected city; the saved city returns when Auto is turned off.
+        let next_city = if self.auto_city {
+            self.configured_city.clone()
+        } else {
+            next.city
+        };
+        let city_changed = self.configured_city != next_city;
         let units_changed = self.units != next.units;
+        let manual_city = next_city.is_some() && !self.auto_location;
 
         self.config_active = next.config_active;
         self.config_valid = next.config_valid;
-        if next.config_valid && next.city.is_some() {
+        if next.config_valid && manual_city {
             self.auto_detect_attempted = true;
         }
-        if !next.config_active || !next.config_valid || next.city.is_some() {
+        if !next.config_active || !next.config_valid || manual_city {
             self.auto_detect_in_flight = false;
         }
 
@@ -1077,7 +1115,7 @@ impl WeatherEngine {
         self.generation = self.generation.wrapping_add(1);
 
         if city_changed {
-            self.configured_city = next.city;
+            self.configured_city = next_city;
             self.units = next.units;
             self.resolved_location = None;
             self.last_good = None;
@@ -1615,8 +1653,8 @@ fn latest_lock() -> &'static Mutex<WeatherPayload> {
     LATEST.get_or_init(|| Mutex::new(WeatherPayload::default()))
 }
 
-pub fn init(app: AppHandle, initial_cfg: &WidgetsConfig, config_valid: bool) {
-    let snapshot = WeatherConfigSnapshot::from_widgets_config(initial_cfg, config_valid);
+pub fn init(app: AppHandle, initial_cfg: &MarginConfig, config_valid: bool) {
+    let snapshot = WeatherConfigSnapshot::from_config(initial_cfg, config_valid);
     let initial_engine = WeatherEngine::new(snapshot);
     {
         let mut guard = latest_lock().lock().unwrap_or_else(|p| p.into_inner());
@@ -1646,15 +1684,69 @@ pub fn set_active(active: bool) {
     }
 }
 
-pub fn apply_config(cfg: &WidgetsConfig) {
+pub fn apply_config(cfg: &MarginConfig) {
     if SHUTTING_DOWN.load(Ordering::SeqCst) {
         return;
     }
     if let Some(tx) = CMD_TX.get() {
-        let _ = tx.send(WeatherCmd::ApplyConfig(
-            WeatherConfigSnapshot::from_widgets_config(cfg, true),
-        ));
+        let _ = tx.send(WeatherCmd::ApplyConfig(WeatherConfigSnapshot::from_config(cfg, true)));
     }
+}
+
+/// Major cities and regions for the Settings city list, keyed by ISO 3166 region code. The first
+/// city of each region is its fallback when Auto has no location fix.
+pub const MAJOR_CITIES: &[(&str, &str)] = &[
+    ("VN", "Hanoi"), ("VN", "Ho Chi Minh City"), ("VN", "Da Nang"), ("VN", "Hai Phong"), ("VN", "Can Tho"),
+    ("US", "New York"), ("US", "Los Angeles"), ("US", "Chicago"), ("US", "San Francisco"),
+    ("US", "Seattle"), ("US", "Washington"), ("US", "Houston"), ("US", "Miami"),
+    ("CA", "Toronto"), ("CA", "Vancouver"), ("CA", "Montreal"), ("MX", "Mexico City"),
+    ("BR", "São Paulo"), ("BR", "Rio de Janeiro"), ("AR", "Buenos Aires"), ("CL", "Santiago"),
+    ("CO", "Bogotá"), ("PE", "Lima"),
+    ("GB", "London"), ("GB", "Manchester"), ("IE", "Dublin"), ("FR", "Paris"), ("DE", "Berlin"),
+    ("DE", "Munich"), ("NL", "Amsterdam"), ("BE", "Brussels"), ("ES", "Madrid"), ("ES", "Barcelona"),
+    ("PT", "Lisbon"), ("IT", "Rome"), ("IT", "Milan"), ("CH", "Zurich"), ("AT", "Vienna"),
+    ("SE", "Stockholm"), ("NO", "Oslo"), ("DK", "Copenhagen"), ("FI", "Helsinki"), ("PL", "Warsaw"),
+    ("CZ", "Prague"), ("HU", "Budapest"), ("RO", "Bucharest"), ("GR", "Athens"), ("UA", "Kyiv"),
+    ("RU", "Moscow"), ("TR", "Istanbul"),
+    ("EG", "Cairo"), ("MA", "Casablanca"), ("NG", "Lagos"), ("KE", "Nairobi"), ("ZA", "Johannesburg"),
+    ("ZA", "Cape Town"), ("AE", "Dubai"), ("SA", "Riyadh"), ("IL", "Tel Aviv"), ("QA", "Doha"),
+    ("IN", "New Delhi"), ("IN", "Mumbai"), ("IN", "Bengaluru"), ("PK", "Karachi"), ("BD", "Dhaka"),
+    ("CN", "Beijing"), ("CN", "Shanghai"), ("CN", "Shenzhen"), ("HK", "Hong Kong"), ("TW", "Taipei"),
+    ("JP", "Tokyo"), ("JP", "Osaka"), ("KR", "Seoul"), ("KR", "Busan"), ("TH", "Bangkok"),
+    ("MY", "Kuala Lumpur"), ("SG", "Singapore"), ("ID", "Jakarta"), ("PH", "Manila"),
+    ("KH", "Phnom Penh"), ("LA", "Vientiane"), ("MM", "Yangon"),
+    ("AU", "Sydney"), ("AU", "Melbourne"), ("NZ", "Auckland"),
+];
+
+/// The fallback city for a Windows region code (`GetUserDefaultGeoName`), if listed.
+pub fn city_for_region(code: &str) -> Option<&'static str> {
+    MAJOR_CITIES
+        .iter()
+        .find(|(region, _)| region.eq_ignore_ascii_case(code.trim()))
+        .map(|(_, city)| *city)
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetUserDefaultGeoName(geo_name: *mut u16, geo_name_count: i32) -> i32;
+}
+
+fn region_fallback_city() -> Option<&'static str> {
+    let mut buf = [0u16; 16];
+    let len = unsafe { GetUserDefaultGeoName(buf.as_mut_ptr(), buf.len() as i32) };
+    let code = String::from_utf16_lossy(&buf[..(len.max(1) as usize - 1).min(buf.len())]);
+    city_for_region(&code)
+}
+
+static FALLBACK_CITY: Mutex<Option<&'static str>> = Mutex::new(None);
+
+fn set_fallback_city(city: Option<&'static str>) {
+    *FALLBACK_CITY.lock().unwrap_or_else(|p| p.into_inner()) = city;
+}
+
+/// The region city Auto fell back to because Windows location gave no fix, if it did.
+pub fn fallback_city() -> Option<&'static str> {
+    *FALLBACK_CITY.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 pub fn on_system_resume() {
@@ -1693,6 +1785,8 @@ fn publish_and_emit(app: &AppHandle, payload: WeatherPayload) {
     }
 
     crate::ui::widgets::notify_weather_updated(app, payload);
+    // Settings notes a region fallback under the city field.
+    let _ = app.run_on_main_thread(crate::settings::weather_changed);
 }
 
 fn apply_cmd(
@@ -1732,6 +1826,39 @@ fn handle_auto_detect_result(
     if !engine.can_commit_auto_detect() {
         engine.on_auto_detect_failed();
         return false;
+    }
+
+    // Auto: the detected city drives the card without touching the saved one.
+    if engine.auto_location {
+        return match result {
+            Ok((city, location)) => {
+                set_fallback_city(None);
+                logger::info("weather: using the detected city (Auto)");
+                engine.on_auto_city(city, Some(location), now_ms)
+            }
+            Err(AutoDetectError::LocationCancelled) => {
+                engine.on_auto_detect_failed();
+                false
+            }
+            Err(err) => match region_fallback_city() {
+                Some(city) => {
+                    logger::info(format!(
+                        "weather: location unavailable ({}); using the region's main city",
+                        err.log_label()
+                    ));
+                    set_fallback_city(Some(city));
+                    engine.on_auto_city(city.to_string(), None, now_ms)
+                }
+                None => {
+                    logger::warn(format!(
+                        "weather: location unavailable ({}) and no city for this region",
+                        err.log_label()
+                    ));
+                    engine.on_auto_detect_failed();
+                    false
+                }
+            },
+        };
     }
 
     match result {
@@ -1981,6 +2108,51 @@ fn run_worker(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn auto_location_drives_the_card_keeps_the_saved_city_and_falls_back_by_region() {
+        let snap = |city: Option<&str>, auto: bool| WeatherConfigSnapshot {
+            city: city.map(str::to_string),
+            units: WeatherUnits::Celsius,
+            config_active: true,
+            config_valid: true,
+            auto_location: auto,
+        };
+        let hanoi = GeocodedCity { name: "Hanoi".into(), latitude: 21.03, longitude: 105.85 };
+
+        // Off: a saved city never triggers detection (unchanged behaviour).
+        let mut off = WeatherEngine::new(snap(Some("London"), false));
+        off.set_active(true, 1_000);
+        assert!(!off.should_start_auto_detect());
+
+        // On: detects even with a saved city, and the detected city takes over at once.
+        let mut auto = WeatherEngine::new(snap(Some("London"), true));
+        auto.set_active(true, 1_000);
+        assert!(auto.begin_auto_detect());
+        assert!(auto.on_auto_city("Hanoi".into(), Some(hanoi.clone()), 2_000));
+        assert_eq!(auto.payload().configured_city.as_deref(), Some("Hanoi"));
+        assert_eq!(auto.cached_location_for_current_city(), Some(hanoi));
+        // A config reload with the saved city does not replace the detected one...
+        assert!(!auto.apply_config(snap(Some("London"), true), 3_000));
+        assert_eq!(auto.payload().configured_city.as_deref(), Some("Hanoi"));
+        // ...and turning Auto off returns to the saved city.
+        assert!(auto.apply_config(snap(Some("London"), false), 4_000));
+        assert_eq!(auto.payload().configured_city.as_deref(), Some("London"));
+        // Turning it back on detects again.
+        auto.apply_config(snap(Some("London"), true), 5_000);
+        assert!(auto.begin_auto_detect());
+
+        // Denied location: the region's main city, geocoded later by name.
+        let mut denied = WeatherEngine::new(snap(None, true));
+        denied.set_active(true, 1_000);
+        assert!(denied.begin_auto_detect());
+        assert!(denied.on_auto_city(city_for_region("vn").unwrap().into(), None, 2_000));
+        assert_eq!(denied.payload().configured_city.as_deref(), Some("Hanoi"));
+        assert_eq!(denied.cached_location_for_current_city(), None);
+        assert_eq!(city_for_region("US"), Some("New York"));
+        assert_eq!(city_for_region("XX"), None);
+    }
+
     use super::*;
 
     #[test]
@@ -2315,6 +2487,7 @@ mod tests {
             units: WeatherUnits::Celsius,
             config_active: true,
             config_valid: true,
+            auto_location: false,
         });
         assert_eq!(engine.payload().status, WeatherStatus::NoCity);
 
@@ -2329,6 +2502,7 @@ mod tests {
                 units: WeatherUnits::Celsius,
                 config_active: true,
                 config_valid: true,
+                auto_location: false,
             },
             2_000
         ));
@@ -2405,6 +2579,7 @@ mod tests {
                 units: WeatherUnits::Fahrenheit,
                 config_active: true,
                 config_valid: true,
+                auto_location: false,
             },
             40_000 + REFRESH_INTERVAL_MS
         ));
@@ -2440,6 +2615,7 @@ mod tests {
                 units: WeatherUnits::Fahrenheit,
                 config_active: true,
                 config_valid: true,
+                auto_location: false,
             },
             50_000 + REFRESH_INTERVAL_MS
         ));
@@ -2454,6 +2630,7 @@ mod tests {
                 units: WeatherUnits::Fahrenheit,
                 config_active: false,
                 config_valid: true,
+                auto_location: false,
             },
             51_000 + REFRESH_INTERVAL_MS,
         );
@@ -2468,6 +2645,7 @@ mod tests {
                 units: WeatherUnits::Fahrenheit,
                 config_active: true,
                 config_valid: true,
+                auto_location: false,
             },
             53_000 + REFRESH_INTERVAL_MS
         ));
@@ -2704,6 +2882,7 @@ mod tests {
             units: WeatherUnits::Celsius,
             config_active: true,
             config_valid: true,
+            auto_location: false,
         });
         preconfigured.set_active(true, 1_000);
         assert!(!preconfigured.should_start_auto_detect());
@@ -2714,6 +2893,7 @@ mod tests {
                 units: WeatherUnits::Celsius,
                 config_active: true,
                 config_valid: true,
+                auto_location: false,
             },
             2_000,
         );
@@ -2725,6 +2905,7 @@ mod tests {
             units: WeatherUnits::Celsius,
             config_active: true,
             config_valid: false,
+            auto_location: false,
         });
         broken.set_active(true, 1_000);
         assert!(!broken.should_start_auto_detect());
@@ -2735,6 +2916,7 @@ mod tests {
                 units: WeatherUnits::Celsius,
                 config_active: true,
                 config_valid: true,
+                auto_location: false,
             },
             2_000,
         );
@@ -2746,6 +2928,7 @@ mod tests {
             units: WeatherUnits::Celsius,
             config_active: true,
             config_valid: false,
+            auto_location: false,
         });
         broken_then_empty.set_active(true, 1_000);
         assert!(!broken_then_empty.should_start_auto_detect());
@@ -2755,6 +2938,7 @@ mod tests {
                 units: WeatherUnits::Celsius,
                 config_active: true,
                 config_valid: true,
+                auto_location: false,
             },
             2_000,
         );
@@ -2766,6 +2950,7 @@ mod tests {
             units: WeatherUnits::Celsius,
             config_active: false,
             config_valid: true,
+            auto_location: false,
         });
         assert!(!deferred.should_start_auto_detect());
         deferred.apply_config(
@@ -2774,6 +2959,7 @@ mod tests {
                 units: WeatherUnits::Celsius,
                 config_active: true,
                 config_valid: true,
+                auto_location: false,
             },
             1_000,
         );
@@ -2797,6 +2983,7 @@ mod tests {
             units: WeatherUnits::Celsius,
             config_active: true,
             config_valid: true,
+            auto_location: false,
         });
         success.set_active(true, 1_000);
         assert!(success.begin_auto_detect());
@@ -2807,6 +2994,7 @@ mod tests {
                 units: WeatherUnits::Fahrenheit,
                 config_active: true,
                 config_valid: true,
+                auto_location: false,
             },
             1_500,
         );
@@ -2829,6 +3017,7 @@ mod tests {
             units: WeatherUnits::Celsius,
             config_active: true,
             config_valid: true,
+            auto_location: false,
         });
         race.set_active(true, 1_000);
         assert!(race.begin_auto_detect());
@@ -2838,6 +3027,7 @@ mod tests {
                 units: WeatherUnits::Celsius,
                 config_active: true,
                 config_valid: true,
+                auto_location: false,
             },
             1_500,
         );

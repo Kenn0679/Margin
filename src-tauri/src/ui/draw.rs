@@ -151,6 +151,34 @@ impl<'a> Painter<'a> {
         Ok(())
     }
 
+    pub fn stroke_proximity_border(
+        &self,
+        rect: Rect,
+        radius: f32,
+        cursor: Point,
+        ink: D2D1_COLOR_F,
+    ) -> Result<()> {
+        let (rect, stroke) = self.scale.snap_border_rect(rect, 1.0);
+        let radius = (radius - stroke * 0.5).max(0.0);
+        let rr = D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius };
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { a: 0.27, ..ink } },
+            D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { a: 0.0, ..ink } },
+        ];
+        let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+            center: cursor.to_d2d(),
+            gradientOriginOffset: Default::default(),
+            radiusX: 42.0,
+            radiusY: 42.0,
+        };
+        unsafe {
+            let stops = self.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+            let brush = self.rt.CreateRadialGradientBrush(&props, None, &stops)?;
+            self.rt.DrawRoundedRectangle(&rr, &brush, stroke, None);
+        }
+        Ok(())
+    }
+
     /// Strokes a dashed inside border (4px dash, 3px gap) for Edit Widgets mode.
     pub fn stroke_dashed_rounded_rect(
         &self,

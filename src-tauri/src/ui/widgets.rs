@@ -736,6 +736,16 @@ pub fn paint_system_card(
     origin: Point,
     stats: &SystemStatsPayload,
 ) -> Result<Size> {
+    paint_system_meter(painter, theme, origin, stats, None)
+}
+
+pub(crate) fn paint_system_meter(
+    painter: &Painter<'_>,
+    theme: &Theme,
+    origin: Point,
+    stats: &SystemStatsPayload,
+    motion: Option<(&SystemStatsPayload, f32)>,
+) -> Result<Size> {
     let pal = &theme.palette;
     let layout = layout_system_card(origin);
     let live = stats.cpu_percent.is_some() || stats.ram_total_bytes > 0;
@@ -785,16 +795,25 @@ pub fn paint_system_card(
     );
     let step = graph.width / (crate::system_stats::CPU_HISTORY_LEN - 1) as f32;
     let base_x = graph.right() - step * stats.cpu_history.len().saturating_sub(1) as f32;
-    for (i, pair) in stats.cpu_history.windows(2).enumerate() {
-        let point = |index, percent: u8| {
-            Point::new(
-                base_x + step * index as f32,
-                graph.bottom() - graph.height * f32::from(percent.min(100)) / 100.0,
-            )
-        };
-        painter.draw_line(point(i, pair[0]), point(i + 1, pair[1]), 1.0, pal.accent)?;
+    let point = |index: usize| {
+        let percent = stats.cpu_history[index];
+        let (previous, progress) = motion.map_or((percent, 1.0), |(from, progress)| {
+            let offset = stats.cpu_history.len() - index;
+            let previous = from.cpu_history.len().checked_sub(offset)
+                .and_then(|i| from.cpu_history.get(i)).copied().unwrap_or(percent);
+            (previous, progress)
+        });
+        let percent = interpolate_percent(previous, percent, progress);
+        Point::new(base_x + step * index as f32, graph.bottom() - graph.height * percent)
+    };
+    for i in 1..stats.cpu_history.len() {
+        painter.draw_line(point(i - 1), point(i), 1.0, pal.accent)?;
     }
-    let cpu = f32::from(stats.cpu_percent.unwrap_or(0).min(100)) / 100.0;
+    let percent = stats.cpu_percent.unwrap_or(0);
+    let (previous, progress) = motion.map_or((percent, 1.0), |(from, progress)| {
+        (from.cpu_percent.unwrap_or(0), progress)
+    });
+    let cpu = interpolate_percent(previous, percent, progress);
     painter.draw_progress_line(layout.cpu.track_rect, cpu, pal.line, pal.accent)?;
 
     let track = layout.ram.track_rect;
@@ -836,11 +855,26 @@ pub fn paint_system_card(
     Ok(Size::new(layout.card.width, layout.card.height))
 }
 
+fn interpolate_percent(from: u8, to: u8, progress: f32) -> f32 {
+    let from = f32::from(from.min(100));
+    (from + (f32::from(to.min(100)) - from) * progress) / 100.0
+}
+
 pub fn paint_batteries_card(
     painter: &Painter<'_>,
     theme: &Theme,
     origin: Point,
     payload: &BatteriesPayload,
+) -> Result<Size> {
+    paint_power_meter(painter, theme, origin, payload, None)
+}
+
+pub(crate) fn paint_power_meter(
+    painter: &Painter<'_>,
+    theme: &Theme,
+    origin: Point,
+    payload: &BatteriesPayload,
+    motion: Option<(u8, f32)>,
 ) -> Result<Size> {
     let pal = &theme.palette;
     let fallback = BatteriesPayload::default();
@@ -889,7 +923,10 @@ pub fn paint_batteries_card(
         center,
         BATTERY_RING_SIZE,
         BATTERY_RING_STROKE,
-        pct.map(|percent| f32::from(percent) / 100.0),
+        pct.map(|percent| {
+            let (from, progress) = motion.unwrap_or((percent, 1.0));
+            interpolate_percent(from, percent, progress)
+        }),
         pal.line,
         pal.accent,
     )?;
@@ -1404,6 +1441,9 @@ struct NativeWidgetState {
     paused_for_fullscreen: bool,
     dirty_while_paused: bool,
     hovered_hit: Option<u32>,
+    border_cursor: Option<Point>,
+    prior_cpu: Option<SystemStatsPayload>,
+    prior_charge: Option<u8>,
     clock_timer_armed: bool,
     drag_timer_armed: bool,
     grace_timer_armed: bool,
@@ -1600,15 +1640,20 @@ enum NotesClick {
     Field(Rc<FieldShared>, Rect),
 }
 
+pub(crate) const TELEMETRY_ANIMATION: u32 = 20;
+pub(crate) const TELEMETRY_DURATION: std::time::Duration = std::time::Duration::from_millis(180);
+
 impl WindowHandler for NativeWidgetHandler {
     fn paint(
         &mut self,
         painter: &mut Painter<'_>,
         hits: &mut HitMap,
-        _ctx: &mut WindowCtx<'_>,
+        ctx: &mut WindowCtx<'_>,
     ) -> Result<()> {
         let st = self.state.borrow();
         let now_ms = monotonic_now_ms();
+        let progress = ctx.animations.eased_progress(TELEMETRY_ANIMATION, std::time::Instant::now());
+        let progress = if ctx.animations.animations_enabled() && !st.paused_for_fullscreen { progress } else { 1.0 };
         match &st.content {
             NativeWidgetContent::Clock { time, date } => {
                 let size = paint_clock_card(painter, &st.theme, Point::default(), time, date)?;
@@ -1645,7 +1690,7 @@ impl WindowHandler for NativeWidgetHandler {
                 );
             }
             NativeWidgetContent::System(stats) => {
-                let size = paint_system_card(painter, &st.theme, Point::default(), stats)?;
+                let size = paint_system_meter(painter, &st.theme, Point::default(), stats, st.prior_cpu.as_ref().map(|from| (from, progress)))?;
                 if !st.locked {
                     hits.push_rounded(
                         HIT_WIDGET_CARD,
@@ -1656,7 +1701,7 @@ impl WindowHandler for NativeWidgetHandler {
                 }
             }
             NativeWidgetContent::Batteries(payload) => {
-                let size = paint_batteries_card(painter, &st.theme, Point::default(), payload)?;
+                let size = paint_power_meter(painter, &st.theme, Point::default(), payload, st.prior_charge.map(|from| (from, progress)))?;
                 if !st.locked {
                     hits.push_rounded(
                         HIT_WIDGET_CARD,
@@ -1700,6 +1745,12 @@ impl WindowHandler for NativeWidgetHandler {
                     HIT_WIDGET_CARD,
                 );
             }
+        }
+        if let Some(cursor) = st.border_cursor {
+            let size = st.content.logical_size();
+            painter.stroke_proximity_border(
+                Rect::from_size(size.width, size.height), CARD_RADIUS, cursor, st.theme.palette.ink,
+            )?;
         }
         if !st.locked {
             let size = st.content.logical_size();
@@ -2222,6 +2273,9 @@ pub fn create_native_widget_on_main_thread(
         paused_for_fullscreen,
         dirty_while_paused: false,
         hovered_hit: None,
+        border_cursor: None,
+        prior_cpu: None,
+        prior_charge: None,
         clock_timer_armed: false,
         drag_timer_armed: false,
         grace_timer_armed: false,
@@ -2291,6 +2345,48 @@ pub fn create_native_widget_on_main_thread(
     });
 
     Some((hwnd, effective_owner, logical_w, logical_h, initial_visible))
+}
+
+/// Raw mouse movement also reaches click-through desktop cards without giving them a hit area.
+pub fn update_border_cursor(screen: windows::Win32::Foundation::POINT) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetClassNameW, GetWindowRect, IsWindowVisible, WindowFromPoint, GA_ROOT};
+    NATIVE_WIDGETS.with(|slot| {
+        let Ok(map) = slot.try_borrow() else { return };
+        if map.is_empty() {
+            return;
+        }
+        let hit = unsafe { WindowFromPoint(screen) };
+        let root = unsafe { GetAncestor(hit, GA_ROOT) };
+        let mut class = [0u16; 128];
+        let len = unsafe { GetClassNameW(root, &mut class) };
+        let desktop = crate::active_window::is_desktop_or_shell_surface(
+            &String::from_utf16_lossy(&class[..len.max(0) as usize]),
+        );
+        for handle in map.values() {
+            let hwnd = handle.window.hwnd();
+            let Ok(mut state) = handle.state.try_borrow_mut() else { continue };
+            let mut rect = RECT::default();
+            let cursor = if (root == hwnd || desktop)
+                && !state.paused_for_fullscreen
+                && unsafe { IsWindowVisible(hwnd).as_bool() && GetWindowRect(hwnd, &mut rect).is_ok() }
+                && crate::dock::contains(rect, screen)
+            {
+                let size = state.content.logical_size();
+                let pos = Point::new(
+                    (screen.x - rect.left) as f32 * size.width / (rect.right - rect.left) as f32,
+                    (screen.y - rect.top) as f32 * size.height / (rect.bottom - rect.top) as f32,
+                );
+                let dist = pos.x.min(pos.y).min(size.width - pos.x).min(size.height - pos.y);
+                (dist < 42.0).then_some(pos)
+            } else {
+                None
+            };
+            if state.border_cursor != cursor {
+                state.border_cursor = cursor;
+                handle.window.request_redraw();
+            }
+        }
+    });
 }
 
 /// Destroys a single native widget window on the main UI thread (outside any `RefCell` borrow).
@@ -2470,6 +2566,18 @@ pub fn set_edit_mode_on_main_thread(on: bool) {
             };
             if redraw {
                 handle.window.request_redraw();
+            }
+            // Topmost while editing (over fullscreen and maximised windows), bottom again after.
+            unsafe {
+                let _ = SetWindowPos(
+                    handle.window.hwnd(),
+                    crate::ui::window::pinned_insert_after(on),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
             }
         }
     });
@@ -2678,6 +2786,14 @@ pub fn notify_system_stats_updated(app: &AppHandle, payload: SystemStatsPayload)
                 if !changed {
                     false
                 } else {
+                    st.prior_cpu = match &st.content {
+                        NativeWidgetContent::System(previous) if !st.paused_for_fullscreen
+                            && (previous.cpu_percent != payload.cpu_percent || previous.cpu_history != payload.cpu_history) =>
+                        {
+                            Some(previous.clone())
+                        }
+                        _ => None,
+                    };
                     st.content = NativeWidgetContent::System(payload);
                     if st.paused_for_fullscreen {
                         st.dirty_while_paused = true;
@@ -2688,6 +2804,9 @@ pub fn notify_system_stats_updated(app: &AppHandle, payload: SystemStatsPayload)
                 }
             };
             if needs_redraw {
+                if handle.state.borrow().prior_cpu.is_some() {
+                    handle.window.start_transition(TELEMETRY_ANIMATION, TELEMETRY_DURATION, std::time::Instant::now());
+                }
                 handle.window.request_redraw();
             }
         });
@@ -2712,6 +2831,13 @@ pub fn notify_batteries_updated(app: &AppHandle, payload: BatteriesPayload) {
                     (false, None)
                 } else {
                     let prev_h = st.content.logical_size().height;
+                    let charge = |payload: &BatteriesPayload| payload.devices.first()
+                        .and_then(|device| clamp_battery_percent(device.percent));
+                    st.prior_charge = match &st.content {
+                        NativeWidgetContent::Batteries(previous) if !st.paused_for_fullscreen
+                            && charge(previous) != charge(&payload) => Some(charge(previous).unwrap_or(0)),
+                        _ => None,
+                    };
                     st.content = NativeWidgetContent::Batteries(payload);
                     let next_h = st.content.logical_size().height;
                     let h_opt = if (prev_h - next_h).abs() > 0.01 {
@@ -2727,6 +2853,9 @@ pub fn notify_batteries_updated(app: &AppHandle, payload: BatteriesPayload) {
                     }
                 }
             };
+            if needs_redraw && handle.state.borrow().prior_charge.is_some() {
+                handle.window.start_transition(TELEMETRY_ANIMATION, TELEMETRY_DURATION, std::time::Instant::now());
+            }
             if needs_redraw && height_changed.is_none() {
                 handle.window.request_redraw();
             }

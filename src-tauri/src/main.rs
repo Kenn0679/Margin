@@ -2,6 +2,8 @@
 
 mod active_window;
 mod app;
+mod audio_devices;
+mod audio_popup;
 mod appbar;
 mod autostart;
 mod bar;
@@ -24,6 +26,7 @@ mod tray;
 mod systray;
 #[allow(dead_code)]
 mod ui;
+mod wallpaper;
 mod weather;
 mod widgets;
 
@@ -56,14 +59,16 @@ fn main() {
         return;
     };
     let app = AppHandle;
+    app::register_desktop_mouse(dispatcher);
 
     active_window::init(app);
+    audio_devices::init();
     media::init(app);
     system_stats::init(app);
     batteries::init(app);
     pomodoro::init(app, &initial_cfg.widgets);
     notes::init(app);
-    weather::init(app, &initial_cfg.widgets, config_loaded);
+    weather::init(app, &initial_cfg, config_loaded);
 
     let initial_payload = config::current_payload();
     let island_hwnd = island::init(app, &initial_payload);
@@ -78,6 +83,8 @@ fn main() {
     settings::init(app);
     launcher::init(app, &initial_cfg.launcher);
     dock::init(&initial_cfg.dock);
+    ui::visualizer::apply_config(&initial_cfg);
+    wallpaper::init(dispatcher, &initial_cfg);
     // A broken config must not remove the user's autostart entry.
     if config_loaded {
         autostart::apply(initial_cfg.general.autostart);
@@ -97,6 +104,12 @@ fn main() {
 fn on_exit() {
     dock::restore_windows_taskbar();
     logger::info("App exiting; removing AppBars");
+    // Cards go back to the bottom band before anything else is torn down.
+    edit_mode::set(false);
+    audio_popup::close();
+    wallpaper::shutdown();
+    ui::visualizer::shutdown();
+    audio_devices::shutdown();
     active_window::shutdown();
     widgets::shutdown();
     ui::widgets::destroy_all_native_widgets();

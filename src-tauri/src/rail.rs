@@ -36,8 +36,8 @@ use crate::ui::draw::{Icon, Painter};
 use crate::ui::fonts::{TextAlign, TextOptions, VertAlign};
 use crate::ui::tokens::{BarMetrics, Theme};
 use crate::ui::widgets::{
-    batteries_card_height, format_cpu_percent, format_temperature, paint_batteries_card,
-    paint_system_card, paint_weather_card, system_card_height, weather_card_height,
+    batteries_card_height, format_cpu_percent, format_temperature, paint_weather_card,
+    system_card_height, weather_card_height,
     weather_icon_glyph, CARD_RADIUS,
 };
 use crate::ui::window::{
@@ -286,6 +286,7 @@ pub fn card_size(chip: RailChip, batteries: &BatteriesPayload) -> Size {
 }
 
 /// Paints the card a chip opens (the same card Canvas shows on the desktop).
+#[cfg(test)]
 pub fn paint_card(
     painter: &Painter<'_>,
     theme: &Theme,
@@ -296,8 +297,8 @@ pub fn paint_card(
 ) -> Result<Size> {
     match chip {
         RailChip::Weather => paint_weather_card(painter, theme, Point::default(), weather),
-        RailChip::System => paint_system_card(painter, theme, Point::default(), stats),
-        RailChip::Batteries => paint_batteries_card(painter, theme, Point::default(), batteries),
+        RailChip::System => crate::ui::widgets::paint_system_card(painter, theme, Point::default(), stats),
+        RailChip::Batteries => crate::ui::widgets::paint_batteries_card(painter, theme, Point::default(), batteries),
     }
 }
 
@@ -314,9 +315,46 @@ pub fn press_dismisses(pt: POINT, card: RECT, chip: RECT) -> bool {
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
 
+#[derive(Default)]
+struct PopupMotion {
+    prior_cpu: Option<SystemStatsPayload>,
+    cpu: SystemStatsPayload,
+    prior_charge: Option<u8>,
+    charge: Option<u8>,
+}
+
+impl PopupMotion {
+    fn update(&mut self, chip: RailChip, batteries: &BatteriesPayload) -> bool {
+        match chip {
+            RailChip::System => {
+                let next = crate::system_stats::current_payload();
+                if self.cpu.cpu_percent == next.cpu_percent && self.cpu.cpu_history == next.cpu_history {
+                    return false;
+                }
+                self.prior_cpu = Some(std::mem::replace(&mut self.cpu, next));
+                true
+            }
+            RailChip::Batteries => {
+                let next = batteries.devices.first().and_then(|device| {
+                    crate::ui::widgets::clamp_battery_percent(device.percent)
+                });
+                if next == self.charge {
+                    return false;
+                }
+                self.prior_charge = Some(self.charge.unwrap_or(0));
+                self.charge = next;
+                true
+            }
+            RailChip::Weather => false,
+        }
+    }
+}
+
 struct PopupHandler {
     chip: RailChip,
     theme: Theme,
+    motion: std::rc::Rc<RefCell<PopupMotion>>,
+    cursor: Option<Point>,
 }
 
 impl WindowHandler for PopupHandler {
@@ -324,24 +362,44 @@ impl WindowHandler for PopupHandler {
         &mut self,
         painter: &mut Painter<'_>,
         hits: &mut HitMap,
-        _ctx: &mut WindowCtx<'_>,
+        ctx: &mut WindowCtx<'_>,
     ) -> Result<()> {
-        let size = paint_card(
-            painter,
-            &self.theme,
-            self.chip,
-            &crate::weather::current_payload(),
-            &crate::system_stats::current_payload(),
-            &crate::batteries::current_payload(),
-        )?;
-        // The card swallows its own clicks so they never reach the window below.
-        hits.push_rounded(
-            HIT_POPUP_CARD,
-            Rect::from_size(size.width, size.height),
-            CARD_RADIUS,
-            CursorKind::Arrow,
-        );
+        use crate::ui::widgets::{paint_power_meter, paint_system_meter, TELEMETRY_ANIMATION};
+        let motion = self.motion.borrow();
+        let progress = ctx.animations.eased_progress(TELEMETRY_ANIMATION, std::time::Instant::now());
+        let size = match self.chip {
+            RailChip::Weather => paint_weather_card(painter, &self.theme, Point::default(), &crate::weather::current_payload()),
+            RailChip::System => paint_system_meter(
+                painter, &self.theme, Point::default(), &crate::system_stats::current_payload(),
+                motion.prior_cpu.as_ref().map(|from| (from, progress)),
+            ),
+            RailChip::Batteries => paint_power_meter(
+                painter, &self.theme, Point::default(), &crate::batteries::current_payload(),
+                motion.prior_charge.map(|from| (from, progress)),
+            ),
+        }?;
+        let rect = Rect::from_size(size.width, size.height);
+        if let Some(cursor) = self.cursor {
+            painter.stroke_proximity_border(rect, CARD_RADIUS, cursor, self.theme.palette.ink)?;
+        }
+        hits.push_rounded(HIT_POPUP_CARD, rect, CARD_RADIUS, CursorKind::Arrow);
         Ok(())
+    }
+
+    fn on_pointer(&mut self, event: crate::ui::window::PointerEvent, ctx: &mut WindowCtx<'_>) {
+        use crate::ui::window::PointerEvent;
+        let next = match event {
+            PointerEvent::HoverEnter { pos, .. } | PointerEvent::HoverMove { pos, .. } => {
+                let distance = pos.x.min(pos.y).min(ctx.logical_size.width - pos.x).min(ctx.logical_size.height - pos.y);
+                (distance < 42.0).then_some(pos)
+            }
+            PointerEvent::HoverLeave { .. } => None,
+            _ => return,
+        };
+        if next != self.cursor {
+            self.cursor = next;
+            ctx.request_redraw();
+        }
     }
 }
 
@@ -359,6 +417,7 @@ struct Open {
     anchor: ChipAnchor,
     window: LayeredWindow,
     dismiss: DismissHooks,
+    motion: std::rc::Rc<RefCell<PopupMotion>>,
 }
 
 thread_local! {
@@ -395,6 +454,47 @@ impl DismissHooks {
 
     pub(crate) fn set_card_rect(&self, card: RECT) {
         self.rects.lock().unwrap_or_else(|p| p.into_inner()).0 = card;
+    }
+}
+
+/// Popover triggers are mutually exclusive. The outside-press hook also observes clicks on
+/// other triggers, but it posts asynchronously, so close the previous panel before opening.
+pub(crate) fn dismiss_open_popovers() {
+    close();
+    crate::systray::close();
+    crate::audio_popup::close();
+}
+
+#[cfg(test)]
+pub(crate) fn test_popover(
+    card: RECT,
+    anchor: RECT,
+    handler: impl WindowHandler + 'static,
+) -> (LayeredWindow, DismissHooks) {
+    let cfg = WindowConfig {
+        title: "Margin popover test".into(),
+        mode: WindowMode::Topmost,
+        position_px: POINT { x: card.left, y: card.top },
+        logical_size: Size::new((card.right - card.left) as f32, (card.bottom - card.top) as f32),
+        dpi: 96,
+        visible: false,
+    };
+    let window = LayeredWindow::create(crate::ui::surface::shared_graphics().unwrap(), cfg, handler)
+        .expect("create test popover");
+    let dismiss = DismissHooks {
+        thread: 0,
+        rects: std::sync::Arc::new(Mutex::new((card, anchor))),
+    };
+    (window, dismiss)
+}
+
+#[cfg(test)]
+pub(crate) fn click_test_popover(hwnd: windows::Win32::Foundation::HWND, x: i32, y: i32) {
+    use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_LBUTTONUP};
+    let pos = LPARAM(((y << 16) | x) as isize);
+    unsafe {
+        SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(1), pos);
+        SendMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), pos);
     }
 }
 
@@ -436,11 +536,11 @@ pub fn request_toggle(chip: RailChip, anchor: ChipAnchor, theme: Theme) {
 /// Opens `chip`'s card beside the chip, or closes it when it is already open.
 pub fn toggle(chip: RailChip, anchor: ChipAnchor, theme: Theme) {
     let was_open = OPEN.with(|o| o.borrow().as_ref().map(|op| op.chip));
-    close();
     if was_open == Some(chip) {
+        close();
         return;
     }
-    crate::systray::close();
+    dismiss_open_popovers();
     let Some(gfx) = crate::ui::surface::shared_graphics() else {
         return;
     };
@@ -453,7 +553,12 @@ pub fn toggle(chip: RailChip, anchor: ChipAnchor, theme: Theme) {
         dpi: anchor.dpi,
         visible: true,
     };
-    let window = match LayeredWindow::create(gfx, cfg, PopupHandler { chip, theme }) {
+    let mut motion = PopupMotion::default();
+    motion.update(chip, &crate::batteries::current_payload());
+    motion.prior_cpu = None;
+    motion.prior_charge = None;
+    let motion = std::rc::Rc::new(RefCell::new(motion));
+    let window = match LayeredWindow::create(gfx, cfg, PopupHandler { chip, theme, motion: motion.clone(), cursor: None }) {
         Ok(w) => w,
         Err(e) => {
             logger::warn(format!("rail: card popup failed: {e}"));
@@ -461,7 +566,7 @@ pub fn toggle(chip: RailChip, anchor: ChipAnchor, theme: Theme) {
         }
     };
     let dismiss = DismissHooks::new(rect, anchor.chip_rect, close);
-    OPEN.with(|o| *o.borrow_mut() = Some(Open { chip, anchor, window, dismiss }));
+    OPEN.with(|o| *o.borrow_mut() = Some(Open { chip, anchor, window, dismiss, motion }));
 }
 
 /// Closes the open card, if any (main thread).
@@ -491,6 +596,10 @@ pub fn on_data_changed() {
     OPEN.with(|o| {
         let guard = o.borrow();
         let Some(op) = guard.as_ref() else { return };
+        if op.motion.borrow_mut().update(op.chip, &crate::batteries::current_payload()) {
+            use crate::ui::widgets::{TELEMETRY_ANIMATION, TELEMETRY_DURATION};
+            op.window.start_transition(TELEMETRY_ANIMATION, TELEMETRY_DURATION, std::time::Instant::now());
+        }
         let (pos, size, rect) = place(op.chip, &op.anchor);
         op.window.sync_bounds_dip(pos, size, op.anchor.dpi, true);
         op.dismiss.set_card_rect(rect);

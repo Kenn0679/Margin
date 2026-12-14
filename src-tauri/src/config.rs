@@ -78,12 +78,16 @@ show_launcher_button = true # App Launcher button at the start of the dock
 # smart_hide: hides while the active window covers it; push the pointer to the bottom edge.
 # auto_hide: hidden until you push the pointer to the bottom edge.
 visibility = "smart_hide" # always_show | smart_hide | auto_hide
-monitor = "primary"       # primary | bottom_most
+monitor = "primary"       # primary | bottom_most | active
 # Pinned apps by their name in the App Launcher. Without this key the dock pins your most
 # launched apps. Right-click a dock icon to pin or unpin it (this list is then written here).
 # pinned = ["Firefox", "Visual Studio Code"]
 
-# Not built yet: a future `wallpaper_mode` setting (live wallpaper) will get its own section.
+[wallpaper]
+mode = "static"                 # static | ink_shader | video
+shader_preset = "topographic"   # topographic | ink_embers | audio_waves
+video_path = ""                 # local MP4 or WebM
+fps_cap = 30
 
 # When city is empty and the Weather widget is enabled, Margin detects your city once via
 # Windows location (rounded to 2 decimals, reverse-geocoded via BigDataCloud) and writes it here.
@@ -91,6 +95,11 @@ monitor = "primary"       # primary | bottom_most
 # [widgets.weather]
 # city = "Ho Chi Minh City"
 # units = "celsius"         # celsius | fahrenheit
+
+# Follow Windows location for the Weather card instead of the city above (which is kept for
+# when this is off). Without a location fix, the main city of your Windows region is used.
+# [weather]
+# auto_location = false
 "##;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,6 +233,7 @@ pub enum DockMonitor {
     #[default]
     Primary,
     BottomMost,
+    Active,
 }
 
 impl DockMonitor {
@@ -231,12 +241,13 @@ impl DockMonitor {
         match self {
             Self::Primary => "primary",
             Self::BottomMost => "bottom_most",
+            Self::Active => "active",
         }
     }
 }
 
 pub const DEFAULT_DOCK_HOTKEY: &str = "Alt+B";
-pub const MAX_DOCK_PINNED: usize = 24;
+pub const MAX_DOCK_PINNED: usize = 32;
 const MAX_DOCK_PIN_CHARS: usize = 120;
 
 /// `[dock]`: the floating App Dock.
@@ -279,6 +290,79 @@ pub struct MarginConfig {
     pub widgets: WidgetsConfig,
     pub launcher: LauncherConfig,
     pub dock: DockConfig,
+    pub weather: WeatherConfig,
+    pub wallpaper: WallpaperConfig,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WallpaperMode {
+    #[default]
+    Static,
+    InkShader,
+    Video,
+}
+
+impl WallpaperMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Static => "static",
+            Self::InkShader => "ink_shader",
+            Self::Video => "video",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WallpaperPreset {
+    #[default]
+    Topographic,
+    InkEmbers,
+    AudioWaves,
+}
+
+impl WallpaperPreset {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Topographic => "topographic",
+            Self::InkEmbers => "ink_embers",
+            Self::AudioWaves => "audio_waves",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WallpaperConfig {
+    pub mode: WallpaperMode,
+    pub shader_preset: WallpaperPreset,
+    pub video_path: String,
+    pub fps_cap: u32,
+}
+
+impl Default for WallpaperConfig {
+    fn default() -> Self {
+        Self {
+            mode: WallpaperMode::Static,
+            shader_preset: WallpaperPreset::Topographic,
+            video_path: String::new(),
+            fps_cap: 30,
+        }
+    }
+}
+
+pub fn wallpaper_video_extension(path: &std::path::Path) -> bool {
+    path.extension().and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("webm"))
+}
+
+/// `[weather]`: where the Weather city comes from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WeatherConfig {
+    /// Follow Windows location; `[widgets.weather] city` is kept and returns when this is off.
+    pub auto_location: bool,
 }
 
 fn default_true() -> bool {
@@ -379,6 +463,29 @@ pub fn parse_hotkey(spec: &str) -> Result<(u32, u32), String> {
         Some(vk) if mods != 0 => Ok((mods, vk)),
         _ => Err(invalid()),
     }
+}
+
+/// Formats a captured key combination like `Ctrl+Alt+W` (modifier bits as in [`parse_hotkey`]).
+/// `None` without a modifier or for a key the shortcut fields do not take (A-Z, 0-9, Space,
+/// Grave, F1-F12).
+pub fn format_hotkey(mods: u32, vk: u32) -> Option<String> {
+    let key = match vk {
+        0x30..=0x39 | 0x41..=0x5A => char::from(vk as u8).to_string(),
+        0x20 => "Space".to_string(),
+        0xC0 => "Grave".to_string(),
+        0x70..=0x7B => format!("F{}", vk - 0x6F),
+        _ => return None,
+    };
+    let mut parts: Vec<&str> = [(0x2, "Ctrl"), (0x1, "Alt"), (0x4, "Shift"), (0x8, "Win")]
+        .into_iter()
+        .filter(|(bit, _)| mods & bit != 0)
+        .map(|(_, name)| name)
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    parts.push(&key);
+    Some(parts.join("+"))
 }
 
 fn validate_card_size(
@@ -606,6 +713,7 @@ impl WeatherWidgetConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct WidgetsConfig {
     pub enabled: bool,
+    pub audio_visualizer: bool,
     /// Kept so older config files still load; cards are locked unless Edit Widgets mode is on.
     pub locked: bool,
     pub edit_hotkey: String,
@@ -624,6 +732,7 @@ impl Default for WidgetsConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            audio_visualizer: false,
             locked: false,
             edit_hotkey: DEFAULT_EDIT_HOTKEY.to_string(),
             layout_mode: LayoutMode::Canvas,
@@ -1101,6 +1210,14 @@ pub fn parse_and_validate_with_warnings(
         }) {
             return Err(format!("dock.pinned names must be 1..={MAX_DOCK_PIN_CHARS} characters"));
         }
+    }
+
+    if !(1..=120).contains(&cfg.wallpaper.fps_cap) {
+        return Err("wallpaper.fps_cap must be in 1..=120".into());
+    }
+    let path = &cfg.wallpaper.video_path;
+    if !path.is_empty() && (path.contains('\0') || !wallpaper_video_extension(std::path::Path::new(path))) {
+        return Err("wallpaper.video_path must name an MP4 or WebM file".into());
     }
 
     Ok((cfg, removed))
@@ -1668,7 +1785,7 @@ fn reload_from_disk(dir: &Path, started_at: Instant, allow_suppress: bool) {
     if reload_ok {
         crate::autostart::apply(payload.config.general.autostart);
         crate::pomodoro::apply_config(&payload.config.widgets);
-        crate::weather::apply_config(&payload.config.widgets);
+        crate::weather::apply_config(&payload.config);
         crate::widgets::apply_config(&payload.config.widgets);
     }
 
@@ -1684,6 +1801,8 @@ fn reload_from_disk(dir: &Path, started_at: Instant, allow_suppress: bool) {
         crate::launcher::apply_config(&payload_for_main.config.launcher);
         crate::ui::launcher_panel::apply_config(&payload_for_main);
         crate::dock::apply_config(&payload_for_main);
+        crate::ui::visualizer::apply_config(&payload_for_main.config);
+        crate::wallpaper::apply_config(&payload_for_main.config);
     }) {
         logger::warn(format!("config reload: run_on_main_thread failed: {e}"));
     }
@@ -1769,6 +1888,38 @@ pub fn start_watcher() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_location_defaults_off_round_trips_and_keeps_the_saved_city() {
+        // An old config without [weather] loads unchanged.
+        let old = "[widgets.weather]\ncity = \"Hanoi\"\n";
+        let cfg = parse_and_validate(old).unwrap();
+        assert!(!cfg.weather.auto_location);
+        // The writer adds the new section; the saved city is untouched.
+        let on = patch_toml_value(old, "weather", "auto_location", true).unwrap();
+        let cfg = parse_and_validate(&on).unwrap();
+        assert!(cfg.weather.auto_location);
+        assert_eq!(cfg.widgets.weather.city.as_deref(), Some("Hanoi"));
+        let off = patch_toml_value(&on, "weather", "auto_location", false).unwrap();
+        assert!(!parse_and_validate(&off).unwrap().weather.auto_location);
+        assert!(parse_and_validate("[weather]\nauto_location = true\nmystery = 1\n").is_err());
+    }
+
+    #[test]
+    fn captured_key_combos_format_like_the_config_and_need_a_modifier() {
+        assert_eq!(format_hotkey(0x2 | 0x1, 0x57).as_deref(), Some("Ctrl+Alt+W"));
+        assert_eq!(format_hotkey(0x8 | 0x4, 0x20).as_deref(), Some("Shift+Win+Space"));
+        assert_eq!(format_hotkey(0x1, 0xC0).as_deref(), Some("Alt+Grave"));
+        assert_eq!(format_hotkey(0x2, 0x7B).as_deref(), Some("Ctrl+F12"));
+        assert_eq!(format_hotkey(0x1, 0x35).as_deref(), Some("Alt+5"));
+        assert_eq!(format_hotkey(0, 0x57), None, "a modifier is required");
+        assert_eq!(format_hotkey(0x1, 0x09), None, "Tab is not a shortcut key");
+        assert_eq!(format_hotkey(0x1, 0x7C), None, "F13 is outside F1-F12");
+        for (mods, vk) in [(0x3, 0x57), (0xC, 0x20), (0x1, 0xC0), (0x2, 0x70), (0xF, 0x30)] {
+            let spec = format_hotkey(mods, vk).unwrap();
+            assert_eq!(parse_hotkey(&spec), Ok((mods, vk)), "{spec}");
+        }
+    }
 
     #[test]
     fn valid_default_config_parses_and_validates() {
@@ -3176,7 +3327,7 @@ mod tests {
         assert!(cfg.dock.enabled && cfg.dock.pinned.is_none());
         assert_eq!(cfg.dock.visibility, DockVisibility::SmartHide);
         assert_eq!(cfg.dock.monitor, DockMonitor::Primary);
-        assert!(DEFAULT_CONFIG_TOML.contains("wallpaper_mode"));
+        assert_eq!(cfg.wallpaper, WallpaperConfig::default());
         // Configs from before N10 load with the same defaults.
         assert_eq!(parse_and_validate("[launcher]\nhotkey = \"Alt+Space\"\n").unwrap().dock, DockConfig::default());
 

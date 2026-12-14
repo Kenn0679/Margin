@@ -39,7 +39,10 @@ fn pad4(b: &mut Vec<u8>) {
 }
 
 fn utf16z(s: &str) -> Vec<u8> {
-    s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
+    s.encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect()
 }
 
 /// One `.res` entry with numeric type and name.
@@ -82,7 +85,12 @@ fn ver_string(key: &str, value: &str) -> Vec<u8> {
 }
 
 fn version_info() -> Vec<u8> {
-    let part = |k: &str| env::var(k).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    let part = |k: &str| {
+        env::var(k)
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0)
+    };
     let (major, minor, patch) = (
         part("CARGO_PKG_VERSION_MAJOR"),
         part("CARGO_PKG_VERSION_MINOR"),
@@ -120,17 +128,29 @@ fn version_info() -> Vec<u8> {
     .map(|(k, v)| ver_string(k, v));
     let table = ver_node("040904b0", true, &[], 0, &strings);
     let sfi = ver_node("StringFileInfo", true, &[], 0, &[table]);
-    let translation: Vec<u8> = [LANG_EN_US, 0x04B0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let translation: Vec<u8> = [LANG_EN_US, 0x04B0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
     let var = ver_node("Translation", false, &translation, 4, &[]);
     let vfi = ver_node("VarFileInfo", true, &[], 0, &[var]);
-    ver_node("VS_VERSION_INFO", false, &fixed, fixed.len() as u16, &[sfi, vfi])
+    ver_node(
+        "VS_VERSION_INFO",
+        false,
+        &fixed,
+        fixed.len() as u16,
+        &[sfi, vfi],
+    )
 }
 
 /// Splits an `.ico` file into `RT_ICON` images plus the `RT_GROUP_ICON` directory.
 fn icon_entries(out: &mut Vec<u8>, ico: &[u8]) {
     let u16_at = |o: usize| u16::from_le_bytes([ico[o], ico[o + 1]]);
     let u32_at = |o: usize| u32::from_le_bytes([ico[o], ico[o + 1], ico[o + 2], ico[o + 3]]);
-    assert!(ico.len() >= 6 && u16_at(2) == 1, "icon.ico is not an icon file");
+    assert!(
+        ico.len() >= 6 && u16_at(2) == 1,
+        "icon.ico is not an icon file"
+    );
     let count = u16_at(4) as usize;
     let mut group = Vec::new();
     group.extend(0u16.to_le_bytes());
@@ -168,5 +188,19 @@ fn main() {
 
     let path = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("margin.res");
     fs::write(&path, res).expect("write margin.res");
+    // The static wallpaper mode never invokes these entry points. Delay loading keeps the
+    // renderer and video decoder libraries out of a default process until the user opts in.
+    println!("cargo:rustc-link-lib=delayimp");
+    // The unit-test linker discards unused rendering entry points.
+    println!("cargo:rustc-link-arg=/IGNORE:4199");
+    for library in [
+        "d3d11.dll",
+        "d3dcompiler_47.dll",
+        "dcomp.dll",
+        "mfplat.dll",
+        "mfreadwrite.dll",
+    ] {
+        println!("cargo:rustc-link-arg=/DELAYLOAD:{library}");
+    }
     println!("cargo:rustc-link-arg={}", path.display());
 }

@@ -87,6 +87,7 @@ const HIT_HOVER_CARD: u32 = 2;
 const HIT_BTN_PREV: u32 = 10;
 const HIT_BTN_PLAY_PAUSE: u32 = 11;
 const HIT_BTN_NEXT: u32 = 12;
+const HIT_AUDIO: u32 = 13;
 
 /// Invisible `alpha = 1/255` premultiplied hit-capture backing so `UpdateLayeredWindow` routes
 /// `WM_NCHITTEST` / `WM_MOUSEMOVE` in the 5px top-edge hover bridge and across Hover during its
@@ -1279,7 +1280,7 @@ pub fn paint_island_scene(
     painter.fill_rounded_rect(pill, g.radius, pal.surface)?;
 
     // 3. Pill interior content (strictly clipped to animated rounded rect during 220ms ease)
-    let mut open_buttons: Option<[(u32, Rect, bool); 3]> = None;
+    let mut open_buttons: Option<[(u32, Rect, bool); 4]> = None;
     let mut draw_interior = |p: &Painter<'_>| -> Result<()> {
         match input.view.kind {
             IslandViewKind::Hidden => Ok(()),
@@ -1500,7 +1501,7 @@ fn paint_open_content(
     theme: &Theme,
     pill: Rect,
     input: &IslandPaintInput<'_>,
-) -> Result<[(u32, Rect, bool); 3]> {
+) -> Result<[(u32, Rect, bool); 4]> {
     let pal = &theme.palette;
     let is_idle = input.view.status == PlaybackState::Idle;
     let is_playing = input.view.status == PlaybackState::Playing;
@@ -1682,10 +1683,19 @@ fn paint_open_content(
         painter.draw_icon(icon, icon_rect, icon_color)?;
     }
 
+    let audio_rect = Rect::new(card_x + card_w - 81.0, ctl_y, 67.0, 28.0);
+    if is_playing {
+        #[cfg(not(test))]
+        let audio = crate::audio_devices::snapshot();
+        #[cfg(test)]
+        let audio = crate::audio_popup::preview();
+        crate::audio_popup::pill(painter, theme, audio_rect, false, &audio)?;
+    }
     Ok([
         (specs[0].0, specs[0].3, specs[0].4),
         (specs[1].0, specs[1].3, specs[1].4),
         (specs[2].0, specs[2].3, specs[2].4),
+        (HIT_AUDIO, audio_rect, is_playing && !input.is_animating_size),
     ])
 }
 
@@ -2163,6 +2173,27 @@ impl WindowHandler for IslandWindowHandler {
                     ctx.request_redraw();
                 }
             }
+            PointerEvent::Click { id: HIT_AUDIO, .. } => {
+                let st = self.state.borrow();
+                let Some(mon) = monitor::resolve_primary_monitor(ctx.hwnd) else { return };
+                let Some(bounds) = get_window_rect(ctx.hwnd) else { return };
+                let card = open_visible_rect();
+                let anchor = crate::rail::ChipAnchor {
+                    chip_rect: RECT {
+                        left: bounds.left + ctx.dpi.dip_to_px((card.x + card.width - 81.0) as f32),
+                        top: bounds.top + ctx.dpi.dip_to_px((card.y + card.height - 45.0) as f32),
+                        right: bounds.left + ctx.dpi.dip_to_px((card.x + card.width - 14.0) as f32),
+                        bottom: bounds.top + ctx.dpi.dip_to_px((card.y + card.height) as f32),
+                    },
+                    edge: BarEdge::Top,
+                    monitor_bounds: mon.bounds,
+                    dpi: ctx.dpi.dpi(),
+                };
+                let theme = st.theme;
+                let _ = AppHandle.run_on_main_thread(move || {
+                    crate::audio_popup::toggle(crate::audio_popup::Source::Island, anchor, theme);
+                });
+            }
             PointerEvent::Click { id, .. } => {
                 let action = match id {
                     HIT_BTN_PREV => Some(MediaAction::Previous),
@@ -2229,7 +2260,8 @@ impl WindowHandler for IslandWindowHandler {
                 let should_sync = {
                     let mut st = self.state.borrow_mut();
                     st.kill_close_timer(ctx.hwnd);
-                    if st.hovered_region.is_none() && (st.controller.hovered || st.controller.hover_open_locked) {
+                    if !crate::audio_popup::is_open(crate::audio_popup::Source::Island)
+                        && st.hovered_region.is_none() && (st.controller.hovered || st.controller.hover_open_locked) {
                         st.controller = reduce_hover_change(st.controller.clone(), false, now_ms);
                         true
                     } else {
@@ -2614,6 +2646,25 @@ pub fn init(app: AppHandle, initial_payload: &ConfigPayload) -> HWND {
 }
 
 /// Destroys the native Island window cleanly on the main UI thread (called on app exit).
+pub fn redraw_audio() {
+    ISLAND_HOST.with(|slot| {
+        if let Some(host) = slot.borrow().as_ref() {
+            host.window.request_redraw();
+        }
+    });
+}
+
+pub fn audio_popup_closed() {
+    ISLAND_HOST.with(|slot| {
+        if let Some(host) = slot.borrow().as_ref() {
+            let mut st = host.state.borrow_mut();
+            if st.visible && st.hovered_region.is_none() {
+                st.arm_close_timer(host.window.hwnd());
+            }
+        }
+    });
+}
+
 pub fn destroy() {
     ISLAND_HWND.store(0, Ordering::SeqCst);
     EXPECTED_RECT.with(|r| r.set(RECT::default()));
@@ -2666,6 +2717,9 @@ fn reposition_inner(force: bool) {
     });
 
     if prev_visible && !want_visible {
+        if crate::audio_popup::is_open(crate::audio_popup::Source::Island) {
+            crate::audio_popup::close();
+        }
         let now_inst = Instant::now();
         ISLAND_HOST.with(|slot| {
             if let Some(host) = slot.borrow().as_ref() {

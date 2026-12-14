@@ -168,6 +168,15 @@ pub fn resolve_primary_monitor(hwnd_fallback: HWND) -> Option<MonitorInfo> {
     }
 }
 
+/// Monitor details for a handle from `MonitorFrom*` (None for a null handle).
+pub fn info_for(hmon: HMONITOR) -> Option<MonitorInfo> {
+    if hmon.0.is_null() {
+        None
+    } else {
+        read_monitor_info(hmon, None)
+    }
+}
+
 /// The monitor showing most of `hwnd` (the primary one for no window or the bare desktop).
 pub fn monitor_for_window(hwnd: HWND) -> Option<MonitorInfo> {
     let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY) };

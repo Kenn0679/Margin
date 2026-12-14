@@ -411,7 +411,7 @@ pub fn on_name_change(hwnd: HWND) {
     }
 }
 
-fn is_desktop_or_shell_surface(class: &str) -> bool {
+pub(crate) fn is_desktop_or_shell_surface(class: &str) -> bool {
     matches!(
         class,
         "Progman"
@@ -1097,7 +1097,7 @@ pub(crate) fn extract_shell_item_icon(
     }
 }
 
-fn hicon_to_image_data(hicon: HICON, target_px: u32, wic: &IWICImagingFactory) -> Option<ImageData> {
+pub(crate) fn hicon_to_image_data(hicon: HICON, target_px: u32, wic: &IWICImagingFactory) -> Option<ImageData> {
     unsafe {
         let bmp = wic.CreateBitmapFromHICON(hicon).ok()?;
         let src: IWICBitmapSource = windows::core::Interface::cast(&bmp).ok()?;
@@ -1323,7 +1323,7 @@ pub fn format_app_tooltip(app_name: &str, window_title: &str) -> String {
     }
 }
 
-fn window_class_name(hwnd: HWND) -> String {
+pub(crate) fn window_class_name(hwnd: HWND) -> String {
     let mut buf = [0u16; 256];
     let len = unsafe { GetClassNameW(hwnd, &mut buf) };
     if len > 0 {

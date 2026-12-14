@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::core::{w, Interface, Result, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, ERROR_SUCCESS, HWND, LPARAM, POINT, RECT, WPARAM};
@@ -22,18 +22,19 @@ use windows::Win32::UI::Accessibility::{
     UIA_ButtonControlTypeId, UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-    VK_A, VK_LWIN,
+    GetDoubleClickTime, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_KEYUP, VK_A, VK_LWIN,
 };
 use windows::Win32::UI::Shell::{
     SHGetKnownFolderPath, Shell_NotifyIconGetRect, KF_FLAG_DONT_VERIFY, NOTIFYICONIDENTIFIER,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, FindWindowExW, FindWindowW, GetClassNameW, PostMessageW, ShowWindowAsync,
-    SW_HIDE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    SW_HIDE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
 use crate::app::AppHandle;
+use crate::config::BarEdge;
 use crate::rail::{ChipAnchor, DismissHooks};
 use crate::ui::draw::Painter;
 use crate::ui::fonts::{TextAlign, TextOptions, VertAlign};
@@ -57,14 +58,46 @@ const FIRST_ITEM_HIT: u32 = 2;
 const XAML_BRIDGE: PCWSTR = w!("Windows.UI.Composition.DesktopWindowContentBridge");
 static OVERFLOW_QUERY: Mutex<()> = Mutex::new(());
 
-pub(crate) fn paint_toggle(p: &Painter<'_>, theme: &Theme, rect: Rect) -> Result<()> {
-    p.fill_rounded_rect(rect, 10.0, theme.palette.surface)?;
-    p.stroke_rounded_rect(rect, 10.0, 1.0, theme.palette.line)?;
-    let x = rect.x + rect.width / 2.0;
-    let y = rect.y + rect.height / 2.0;
-    let peak = Point::new(x, y - 2.5);
-    p.draw_line(Point::new(x - 4.0, y + 1.5), peak, 1.4, theme.palette.ink)?;
-    p.draw_line(peak, Point::new(x + 4.0, y + 1.5), 1.4, theme.palette.ink)
+/// Unit direction the tray chevron points: away from the bar toward the popover while closed,
+/// turned 180 degrees back toward the bar while open.
+pub(crate) fn chevron_direction(edge: BarEdge, open: bool) -> (f32, f32) {
+    let (x, y) = match edge {
+        BarEdge::Top => (0.0, 1.0),
+        BarEdge::Bottom => (0.0, -1.0),
+        BarEdge::Left => (1.0, 0.0),
+        BarEdge::Right => (-1.0, 0.0),
+    };
+    if open {
+        (-x, -y)
+    } else {
+        (x, y)
+    }
+}
+
+pub(crate) fn paint_toggle(
+    p: &Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    edge: BarEdge,
+    open: bool,
+) -> Result<()> {
+    let pal = &theme.palette;
+    p.fill_rounded_rect(rect, 10.0, pal.surface)?;
+    if open {
+        p.fill_rounded_rect(rect, 10.0, crate::ui::tokens::with_alpha(pal.accent, 0.12))?;
+    }
+    p.stroke_rounded_rect(rect, 10.0, 1.0, if open { pal.accent } else { pal.line })?;
+    let (dx, dy) = chevron_direction(edge, open);
+    let c = Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+    let peak = Point::new(c.x + dx * 2.5, c.y + dy * 2.5);
+    let arm = |side: f32| {
+        Point::new(
+            c.x - dx * 1.5 - dy * 4.0 * side,
+            c.y - dy * 1.5 + dx * 4.0 * side,
+        )
+    };
+    p.draw_line(arm(1.0), peak, 1.4, pal.ink)?;
+    p.draw_line(peak, arm(-1.0), 1.4, pal.ink)
 }
 
 pub(crate) fn quick_settings() {
@@ -156,7 +189,7 @@ fn paint(p: &Painter<'_>, theme: &Theme, view: &View, mut hits: Option<&mut HitM
     let size = view.size();
     let panel = Rect::from_size(size.width, size.height);
     let pal = &theme.palette;
-    p.fill_rounded_rect(panel, RADIUS, pal.surface)?;
+    p.fill_rounded_rect(panel, RADIUS, crate::ui::launcher_panel::launcher_fill(pal))?;
     p.stroke_rounded_rect(panel, RADIUS, 1.0, pal.line)?;
     if let Some(hits) = hits.as_deref_mut() {
         hits.push_rounded(1, panel, RADIUS, CursorKind::Arrow);
@@ -246,30 +279,83 @@ pub(crate) fn paint_preview(p: &Painter<'_>, theme: &Theme, icons: Vec<TrayIcon>
     paint(p, theme, &view, None)
 }
 
-#[derive(Clone, Copy)]
-struct Action {
-    index: usize,
-    right: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Single,
+    Double,
+    ContextMenu,
+}
+
+enum Input {
+    Left { index: usize, when: Instant },
+    Right(usize),
+    Flush,
+}
+
+struct ClickSequence {
+    interval: Duration,
+    pending: Option<(usize, Instant)>,
+}
+
+impl ClickSequence {
+    fn flush(&mut self, dispatch: &mut impl FnMut(usize, Action)) {
+        if let Some((index, _)) = self.pending.take() {
+            dispatch(index, Action::Single);
+        }
+    }
+
+    fn input(&mut self, input: Input, dispatch: &mut impl FnMut(usize, Action)) {
+        if let Input::Left { index, when } = input {
+            if self.pending.is_some_and(|(previous, first)| {
+                previous == index && when.saturating_duration_since(first) <= self.interval
+            }) {
+                self.pending = None;
+                dispatch(index, Action::Double);
+            } else {
+                self.flush(dispatch);
+                self.pending = Some((index, when));
+            }
+        } else {
+            self.flush(dispatch);
+            if let Input::Right(index) = input {
+                dispatch(index, Action::ContextMenu);
+            }
+        }
+    }
+}
+
+fn dispatch_tray_input(
+    inputs: mpsc::Receiver<Input>,
+    interval: Duration,
+    mut dispatch: impl FnMut(usize, Action),
+) {
+    let mut clicks = ClickSequence {
+        interval,
+        pending: None,
+    };
+    loop {
+        let input = if let Some((_, first)) = clicks.pending {
+            inputs.recv_timeout(interval.saturating_sub(first.elapsed()))
+        } else {
+            inputs
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        };
+        match input {
+            Ok(input) => clicks.input(input, &mut dispatch),
+            Err(mpsc::RecvTimeoutError::Timeout) => clicks.flush(&mut dispatch),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                clicks.flush(&mut dispatch);
+                break;
+            }
+        }
+    }
 }
 
 struct Popup {
     view: Rc<RefCell<View>>,
     theme: Theme,
-    actions: mpsc::Sender<Action>,
-    generation: u64,
-}
-
-impl Popup {
-    fn activate(&self, index: usize, right: bool) {
-        let actions = self.actions.clone();
-        let generation = self.generation;
-        let _ = AppHandle.run_on_main_thread(move || {
-            if is_current(generation) {
-                close();
-                let _ = actions.send(Action { index, right });
-            }
-        });
-    }
+    inputs: mpsc::Sender<Input>,
 }
 
 impl WindowHandler for Popup {
@@ -288,9 +374,11 @@ impl WindowHandler for Popup {
             PointerEvent::HoverEnter { id, .. } | PointerEvent::HoverMove { id, .. } => index(id),
             PointerEvent::HoverLeave { .. } => None,
             PointerEvent::Click { id, .. } => {
-                if let Some(i) = index(id) {
-                    self.activate(i, false);
-                }
+                let input = index(id).map_or(Input::Flush, |index| Input::Left {
+                    index,
+                    when: Instant::now(),
+                });
+                let _ = self.inputs.send(input);
                 return;
             }
             _ => return,
@@ -306,7 +394,7 @@ impl WindowHandler for Popup {
         if unsafe { ScreenToClient(ctx.hwnd, &mut pt) }.as_bool() {
             let pos = Point::new(ctx.dpi.px_to_dip(pt.x), ctx.dpi.px_to_dip(pt.y));
             if let Some(index) = self.view.borrow().icon_at(pos) {
-                self.activate(index, true);
+                let _ = self.inputs.send(Input::Right(index));
             }
         }
     }
@@ -325,6 +413,7 @@ impl WindowHandler for Popup {
         };
         let next = next.min(rows.saturating_sub(view.rows));
         if next != view.first_row {
+            let _ = self.inputs.send(Input::Flush);
             view.first_row = next;
             view.hover = None;
             ctx.request_redraw();
@@ -337,6 +426,8 @@ struct Open {
     window: LayeredWindow,
     view: Rc<RefCell<View>>,
     dismiss: DismissHooks,
+    /// The bar monitor whose chevron shows the open state.
+    monitor_bounds: RECT,
 }
 
 thread_local! {
@@ -344,17 +435,22 @@ thread_local! {
     static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-fn is_current(generation: u64) -> bool {
-    OPEN.with(|o| {
-        o.borrow()
-            .as_ref()
-            .is_some_and(|op| op.generation == generation)
-    })
-}
-
 pub(crate) fn close() {
     let prior = OPEN.with(|o| o.borrow_mut().take());
-    drop(prior);
+    if prior.is_some() {
+        drop(prior);
+        bar::redraw_all_bars();
+    }
+}
+
+/// True while the popover is open from the bar on the monitor with these bounds.
+pub(crate) fn open_on(monitor_bounds: RECT) -> bool {
+    OPEN.with(|o| {
+        o.try_borrow().is_ok_and(|op| {
+            op.as_ref()
+                .is_some_and(|op| op.monitor_bounds == monitor_bounds)
+        })
+    })
 }
 
 fn place(anchor: ChipAnchor, size: Size) -> RECT {
@@ -373,7 +469,7 @@ pub(crate) fn toggle(anchor: ChipAnchor, theme: Theme) {
         close();
         return;
     }
-    rail::close();
+    rail::dismiss_open_popovers();
     let Some(gfx) = crate::ui::surface::shared_graphics() else {
         return;
     };
@@ -408,8 +504,7 @@ pub(crate) fn toggle(anchor: ChipAnchor, theme: Theme) {
         Popup {
             view: view.clone(),
             theme,
-            actions: tx,
-            generation,
+            inputs: tx,
         },
     ) {
         Ok(window) => window,
@@ -425,8 +520,10 @@ pub(crate) fn toggle(anchor: ChipAnchor, theme: Theme) {
             window,
             view,
             dismiss,
+            monitor_bounds: anchor.monitor_bounds,
         })
     });
+    bar::redraw_all_bars();
     if let Err(error) = std::thread::Builder::new()
         .name("margin-tray-bridge".into())
         .spawn(move || run_bridge(generation, anchor, rx))
@@ -499,44 +596,70 @@ impl Drop for ComApartment {
     }
 }
 
+const SINGLE_CLICK: [(u32, usize); 2] = [(WM_LBUTTONDOWN, 1), (WM_LBUTTONUP, 0)];
+const DOUBLE_CLICK: [(u32, usize); 4] = [
+    (WM_LBUTTONDOWN, 1),
+    (WM_LBUTTONUP, 0),
+    (WM_LBUTTONDBLCLK, 1),
+    (WM_LBUTTONUP, 0),
+];
+const RIGHT_CLICK: [(u32, usize); 2] = [(WM_RBUTTONDOWN, 2), (WM_RBUTTONUP, 0)];
+
+fn post_tray_clicks(hwnd: HWND, coord: LPARAM, messages: &[(u32, usize)]) -> Result<()> {
+    for &(msg, flags) in messages {
+        unsafe { PostMessageW(hwnd, msg, WPARAM(flags), coord)? };
+    }
+    Ok(())
+}
+
 struct Target {
     element: IUIAutomationElement,
     toolbar: Option<HWND>,
 }
 
 impl Target {
-    fn click(&self, right: bool) -> Result<()> {
-        unsafe {
-            if let Some(toolbar) = self.toolbar {
-                if !right && self.invoke().is_ok() {
-                    return Ok(());
-                }
-                let r = self.element.CurrentBoundingRectangle()?;
-                let mut pt = POINT {
-                    x: r.left + (r.right - r.left) / 2,
-                    y: r.top + (r.bottom - r.top) / 2,
-                };
-                if r.left >= r.right
-                    || r.top >= r.bottom
-                    || !ScreenToClient(toolbar, &mut pt).as_bool()
-                {
-                    return Err(windows::core::Error::from_win32());
-                }
-                let coord = LPARAM(((pt.x as u16 as u32) | ((pt.y as u16 as u32) << 16)) as isize);
-                let (down, up, flag) = if right {
-                    (WM_RBUTTONDOWN, WM_RBUTTONUP, 2)
-                } else {
-                    (WM_LBUTTONDOWN, WM_LBUTTONUP, 1)
-                };
-                PostMessageW(toolbar, down, WPARAM(flag), coord)?;
-                PostMessageW(toolbar, up, WPARAM(0), coord)
-            } else if right {
+    fn click(&self, action: Action) -> Result<()> {
+        match action {
+            Action::Double => self.post_clicks(&DOUBLE_CLICK).or_else(|_| self.invoke()),
+            Action::Single => self.invoke().or_else(|_| self.post_clicks(&SINGLE_CLICK)),
+            Action::ContextMenu if self.toolbar.is_some() => self.post_clicks(&RIGHT_CLICK),
+            Action::ContextMenu => unsafe {
                 self.element
                     .cast::<IUIAutomationElement3>()?
                     .ShowContextMenu()
-            } else {
-                self.invoke()
+            },
+        }
+    }
+
+    fn native_target(&self) -> Option<HWND> {
+        // A XAML bridge HWND is a container. Explorer can accept a posted mouse message
+        // there without delivering it to the icon. Use the toolbar or the icon's own HWND.
+        self.toolbar.or_else(|| unsafe {
+            self.element
+                .CurrentNativeWindowHandle()
+                .ok()
+                .filter(|hwnd| !hwnd.is_invalid())
+        })
+    }
+
+    fn post_clicks(&self, messages: &[(u32, usize)]) -> Result<()> {
+        let hwnd = self
+            .native_target()
+            .ok_or(windows::Win32::Foundation::E_NOINTERFACE)?;
+        unsafe {
+            let r = self.element.CurrentBoundingRectangle()?;
+            let mut pt = POINT {
+                x: r.left + (r.right - r.left) / 2,
+                y: r.top + (r.bottom - r.top) / 2,
+            };
+            if r.left >= r.right || r.top >= r.bottom {
+                return Err(windows::Win32::Foundation::E_FAIL.into());
             }
+            if !ScreenToClient(hwnd, &mut pt).as_bool() {
+                return Err(windows::core::Error::from_win32());
+            }
+            let coord = LPARAM((u32::from(pt.x as u16) | (u32::from(pt.y as u16) << 16)) as isize);
+            post_tray_clicks(hwnd, coord, messages)
         }
     }
 
@@ -575,7 +698,7 @@ impl Target {
     }
 }
 
-fn run_bridge(generation: u64, anchor: ChipAnchor, actions: mpsc::Receiver<Action>) {
+fn run_bridge(generation: u64, anchor: ChipAnchor, inputs: mpsc::Receiver<Input>) {
     let bridge = ComApartment::enter().and_then(|apartment| {
         let ui: IUIAutomation =
             unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
@@ -601,15 +724,16 @@ fn run_bridge(generation: u64, anchor: ChipAnchor, actions: mpsc::Receiver<Actio
         }
     };
     let _ = AppHandle.run_on_main_thread(move || receive_icons(generation, anchor, icons));
-    if let Ok(action) = actions.recv() {
-        if let Some(target) = targets.get(action.index) {
-            if let Err(error) = target.click(action.right) {
+    let interval = Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }));
+    dispatch_tray_input(inputs, interval, |index, action| {
+        if let Some(target) = targets.get(index) {
+            if let Err(error) = target.click(action) {
                 logger::warn(format!(
                     "system tray: Explorer rejected tray action: {error}"
                 ));
             }
         }
-    }
+    });
     drop(targets);
     drop(apartment);
 }
@@ -638,7 +762,8 @@ fn enumerate(ui: &IUIAutomation) -> Vec<Target> {
         return Vec::new();
     };
     let mut targets = Vec::new();
-    let promoted = bridge_host(taskbar)
+    let promoted_host = bridge_host(taskbar);
+    let promoted = promoted_host
         .and_then(|hwnd| descendants(ui, hwnd).ok())
         .unwrap_or_default();
     let overflow = {
@@ -647,8 +772,8 @@ fn enumerate(ui: &IUIAutomation) -> Vec<Target> {
         let _query = OVERFLOW_QUERY.lock().unwrap_or_else(|p| p.into_inner());
         overflow_host().or_else(|| open_overflow(ui, &promoted))
     };
-    let hidden = overflow
-        .and_then(bridge_host)
+    let hidden_host = overflow.and_then(bridge_host);
+    let hidden = hidden_host
         .and_then(|hwnd| descendants(ui, hwnd).ok())
         .unwrap_or_default();
     for element in promoted.into_iter().chain(hidden) {
@@ -978,6 +1103,339 @@ fn bitmap_for(label: &str, bitmaps: &[TrayBitmap]) -> Option<Arc<ImageData>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chevron_points_toward_the_popover_when_closed_and_back_at_the_bar_when_open() {
+        for (edge, closed) in [
+            (BarEdge::Top, (0.0, 1.0)),
+            (BarEdge::Bottom, (0.0, -1.0)),
+            (BarEdge::Left, (1.0, 0.0)),
+            (BarEdge::Right, (-1.0, 0.0)),
+        ] {
+            assert_eq!(chevron_direction(edge, false), closed, "{edge:?} closed");
+            assert_eq!(
+                chevron_direction(edge, true),
+                (-closed.0, -closed.1),
+                "{edge:?} open"
+            );
+        }
+    }
+
+    #[test]
+    fn same_item_within_double_click_time_dispatches_one_native_double_click() {
+        let interval = Duration::from_millis(500);
+        let t = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        for (index, delay) in [(3, 0), (3, 220), (2, 240), (4, 300), (4, 900)] {
+            tx.send(Input::Left {
+                index,
+                when: t + Duration::from_millis(delay),
+            })
+            .unwrap();
+        }
+        tx.send(Input::Right(1)).unwrap();
+        drop(tx);
+        let mut actions = Vec::new();
+        dispatch_tray_input(rx, interval, |index, action| actions.push((index, action)));
+        assert_eq!(
+            actions,
+            [
+                (3, Action::Double),
+                (2, Action::Single),
+                (4, Action::Single),
+                (4, Action::Single),
+                (1, Action::ContextMenu),
+            ]
+        );
+        assert_eq!(
+            DOUBLE_CLICK,
+            [
+                (WM_LBUTTONDOWN, 1),
+                (WM_LBUTTONUP, 0),
+                (WM_LBUTTONDBLCLK, 1),
+                (WM_LBUTTONUP, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn native_forwarder_posts_the_four_messages_in_order() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, PeekMessageW, HWND_MESSAGE, MSG, PM_REMOVE,
+            WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                None,
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let coord = LPARAM(0x000b_000c);
+        let posted = post_tray_clicks(hwnd, coord, &DOUBLE_CLICK);
+        let mut msg = MSG::default();
+        let mut received = Vec::new();
+        while unsafe {
+            PeekMessageW(&mut msg, hwnd, WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, PM_REMOVE).as_bool()
+        } {
+            received.push((msg.message, msg.wParam.0, msg.lParam));
+        }
+        let _ = unsafe { DestroyWindow(hwnd) };
+        posted.unwrap();
+        assert_eq!(
+            received,
+            [
+                (WM_LBUTTONDOWN, 1, coord),
+                (WM_LBUTTONUP, 0, coord),
+                (WM_LBUTTONDBLCLK, 1, coord),
+                (WM_LBUTTONUP, 0, coord),
+            ]
+        );
+    }
+
+    #[test]
+    fn tray_actions_keep_drawer_open_and_chevron_still_toggles_it() {
+        use crate::config::{ColorMode, Material};
+        let bounds = RECT {
+            left: 0,
+            top: 0,
+            right: 1024,
+            bottom: 800,
+        };
+        let trigger = RECT {
+            left: 200,
+            top: 4,
+            right: 224,
+            bottom: 28,
+        };
+        let card = RECT {
+            left: 200,
+            top: 34,
+            right: 440,
+            bottom: 130,
+        };
+        let anchor = ChipAnchor {
+            chip_rect: trigger,
+            edge: BarEdge::Top,
+            monitor_bounds: bounds,
+            dpi: 96,
+        };
+        let theme = Theme::new(ColorMode::Dark, Material::Glass, 38);
+        let install = || {
+            let view = Rc::new(RefCell::new(View {
+                icons: Some(vec![TrayIcon {
+                    label: "Test icon".into(),
+                    bitmap: None,
+                }]),
+                first_row: 0,
+                rows: 1,
+                footer_height: 34.0,
+                hover: None,
+            }));
+            let (inputs, rx) = mpsc::channel();
+            let (window, dismiss) = rail::test_popover(
+                card,
+                trigger,
+                Popup {
+                    view: view.clone(),
+                    theme,
+                    inputs,
+                },
+            );
+            let hwnd = window.hwnd();
+            OPEN.with(|o| {
+                *o.borrow_mut() = Some(Open {
+                    generation: 0,
+                    window,
+                    view,
+                    dismiss,
+                    monitor_bounds: bounds,
+                })
+            });
+            (hwnd, rx)
+        };
+        let (hwnd, rx) = install();
+        rail::click_test_popover(hwnd, 30, 26);
+        assert!(open_on(bounds));
+        rail::click_test_popover(hwnd, 30, 26);
+        assert!(open_on(bounds));
+        toggle(anchor, theme);
+        assert!(!open_on(bounds));
+        let mut actions = Vec::new();
+        dispatch_tray_input(rx, Duration::from_secs(1), |index, action| {
+            actions.push((index, action))
+        });
+        assert_eq!(actions, [(0, Action::Double)]);
+
+        let (hwnd, rx) = install();
+        rail::click_test_popover(hwnd, 30, 26);
+        assert!(open_on(bounds));
+        assert!(!rail::press_dismisses(
+            POINT { x: 230, y: 60 },
+            card,
+            trigger
+        ));
+        assert!(!rail::press_dismisses(
+            POINT { x: 210, y: 15 },
+            card,
+            trigger
+        ));
+        assert!(rail::press_dismisses(POINT { x: 10, y: 10 }, card, trigger));
+        close(); // Shared Escape and outside-press callback.
+        assert!(!open_on(bounds));
+        let mut actions = Vec::new();
+        dispatch_tray_input(rx, Duration::from_secs(1), |index, action| {
+            actions.push((index, action))
+        });
+        assert_eq!(actions, [(0, Action::Single)]);
+    }
+
+    #[test]
+    #[ignore = "requires a live Windows Explorer notification area"]
+    fn live_explorer_dispatches_double_click_or_uia_fallback_to_fixture_icon() {
+        use windows::Win32::UI::Shell::{
+            Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        const CALLBACK: u32 = WM_APP + 41;
+        const LABEL: &str = "Margin double-click verification";
+        thread_local! {
+            static EVENTS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+        }
+        unsafe extern "system" fn fixture(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            if msg == CALLBACK {
+                EVENTS.with(|events| events.borrow_mut().push(lp.0 as u32));
+                return windows::Win32::Foundation::LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+
+        struct Fixture(NOTIFYICONDATAW);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &self.0);
+                    let _ = DestroyWindow(self.0.hWnd);
+                }
+            }
+        }
+        let _apartment = ComApartment::enter().unwrap();
+        let ui: IUIAutomation =
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap() };
+        let icon = unsafe {
+            let instance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
+                .unwrap()
+                .into();
+            let class = w!("MarginTrayClickFixture");
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(fixture),
+                hInstance: instance,
+                lpszClassName: class,
+                ..Default::default()
+            });
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class,
+                class,
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                instance,
+                None,
+            )
+            .unwrap();
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: 1,
+                uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+                uCallbackMessage: CALLBACK,
+                hIcon: LoadIconW(None, IDI_APPLICATION).unwrap(),
+                ..Default::default()
+            };
+            for (unit, utf16) in nid.szTip.iter_mut().zip(LABEL.encode_utf16()) {
+                *unit = utf16;
+            }
+            let icon = Fixture(nid);
+            assert!(Shell_NotifyIconW(NIM_ADD, &icon.0).as_bool());
+            icon
+        };
+        let until = Instant::now() + Duration::from_secs(3);
+        let target = loop {
+            if let Some(target) = enumerate(&ui)
+                .into_iter()
+                .find(|target| target.label().contains(LABEL))
+            {
+                break target;
+            }
+            assert!(
+                Instant::now() < until,
+                "Explorer did not expose the fixture icon"
+            );
+            std::thread::sleep(Duration::from_millis(60));
+        };
+        let native = target.native_target().is_some();
+        let (tx, rx) = mpsc::channel();
+        let when = Instant::now();
+        for delta in [Duration::ZERO, Duration::from_millis(90)] {
+            tx.send(Input::Left {
+                index: 0,
+                when: when + delta,
+            })
+            .unwrap();
+        }
+        drop(tx);
+        dispatch_tray_input(rx, Duration::from_millis(500), |index, action| {
+            assert_eq!((index, action), (0, Action::Double));
+            target.click(action).unwrap();
+        });
+        let expected = if native {
+            vec![WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP]
+        } else {
+            vec![WM_LBUTTONDOWN, WM_LBUTTONUP]
+        };
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, icon.0.hWnd, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+            }
+            let events = EVENTS.with(|events| events.borrow().clone());
+            if events
+                .windows(expected.len())
+                .any(|received| received == expected)
+            {
+                println!("Explorer fixture received {events:?}, native target={native}");
+                return;
+            }
+            assert!(
+                Instant::now() < until,
+                "Explorer did not deliver {expected:?}, received {events:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     #[test]
     #[ignore = "requires a live Windows Explorer notification area"]

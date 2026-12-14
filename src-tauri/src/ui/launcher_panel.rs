@@ -626,7 +626,18 @@ fn activate(pos: usize) {
         return;
     };
     let name = entry.name.clone();
-    launcher::launch(entry, move |ok| post(move || launch_finished(ok, name)));
+    launcher::open(entry, move |opened| {
+        post(move || match opened {
+            launcher::Opened::Running(hwnd) => {
+                // Close first so the panel's field does not take the foreground back.
+                close(false);
+                if !crate::dock::focus_window(hwnd) {
+                    logger::warn("launcher: Windows refused to bring the running app forward");
+                }
+            }
+            launcher::Opened::Launched(ok) => launch_finished(ok, name),
+        })
+    });
 }
 
 fn launch_finished(ok: bool, name: String) {

@@ -744,6 +744,7 @@ fn draw_bar_pill_edge_gallery(
 }
 
 fn draw_bar_tray_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
+    use crate::bar::paint_bar_scene_with_chips;
     use crate::systray::{paint_preview, TrayIcon};
     let out = gallery_dir().join(filename);
     DibSurface::render_to_png(gfx.clone(), 624.0, 220.0, dpi, rgb(45, 47, 55), &out, |p| {
@@ -754,9 +755,10 @@ fn draw_bar_tray_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
             let theme = Theme::new(mode, material, 38);
             let mut bar = DibSurface::new(gfx.clone(), 294.0, 38.0, dpi)?;
             bar.render(crate::ui::tokens::TRANSPARENT, |bp| {
-                paint_bar_scene(
+                // The popover is open: the chevron turns back toward the bar with the accent tint.
+                paint_bar_scene_with_chips(
                     bp, &theme, &MarginConfig::default(), BarEdge::Top,
-                    Size::new(294.0, 38.0), "16:47", None, false, None,
+                    Size::new(294.0, 38.0), "16:47", None, false, &[], true, None,
                 ).map(|_| ())
             })?;
             p.draw_image(
@@ -783,6 +785,25 @@ fn draw_bar_tray_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
             p.draw_image(
                 &ImageData { width: panel.width_px() as u32, height: panel.height_px() as u32, pbgra: panel.pixels_pbgra().to_vec() },
                 Rect::new(x + 45.0, 46.0, 240.0, 130.0),
+                0.0,
+            )?;
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+fn draw_audio_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
+    let out = gallery_dir().join(filename);
+    DibSurface::render_to_png(gfx.clone(), 592.0, 240.0, dpi, rgb(45, 47, 55), &out, |p| {
+        let size = Size::new(crate::audio_popup::WIDTH, 218.0);
+        for (x, mode) in [(8.0, ColorMode::Dark), (304.0, ColorMode::Light)] {
+            let theme = Theme::new(mode, Material::Glass, 38);
+            let mut panel = DibSurface::new(gfx.clone(), size.width, size.height, dpi)?;
+            panel.render(crate::ui::tokens::TRANSPARENT, |pp| crate::audio_popup::paint_preview(pp, &theme, size))?;
+            p.draw_image(
+                &ImageData { width: panel.width_px() as u32, height: panel.height_px() as u32, pbgra: panel.pixels_pbgra().to_vec() },
+                Rect::new(x, 10.0, size.width, size.height),
                 0.0,
             )?;
         }
@@ -2083,7 +2104,7 @@ fn draw_zen_rail_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
         heading("TOP BAR · DARK GLASS · LAPTOP (BATTERY 84%) · WEATHER CARD OPEN", 16.0, 36.0)?;
         p.with_offset_scale(Point::new(16.0, 54.0), 1.0, |bp| {
             paint_bar_scene_with_chips(
-                bp, &dark, &cfg, BarEdge::Top, Size::new(848.0, 38.0), "14:28", None, false, &laptop_chips, None,
+                bp, &dark, &cfg, BarEdge::Top, Size::new(848.0, 38.0), "14:28", None, false, &laptop_chips, false, None,
             )
             .map(|_| ())
         })?;
@@ -2095,7 +2116,7 @@ fn draw_zen_rail_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
         heading("BOTTOM BAR · LIGHT SOLID · DESKTOP (PLUG, NO BATTERY)", 16.0, 330.0)?;
         p.with_offset_scale(Point::new(16.0, 348.0), 1.0, |bp| {
             paint_bar_scene_with_chips(
-                bp, &light, &cfg, BarEdge::Bottom, Size::new(848.0, 38.0), "14:28", None, false, &desktop_chips, None,
+                bp, &light, &cfg, BarEdge::Bottom, Size::new(848.0, 38.0), "14:28", None, false, &desktop_chips, false, None,
             )
             .map(|_| ())
         })?;
@@ -2104,7 +2125,7 @@ fn draw_zen_rail_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
         for (x, edge, theme) in [(16.0f32, BarEdge::Left, &dark), (70.0, BarEdge::Right, &light)] {
             p.with_offset_scale(Point::new(x, 418.0), 1.0, |bp| {
                 paint_bar_scene_with_chips(
-                    bp, theme, &cfg, edge, Size::new(38.0, 202.0), "14:28", None, false, &laptop_chips[..2], None,
+                    bp, theme, &cfg, edge, Size::new(38.0, 202.0), "14:28", None, false, &laptop_chips[..2], false, None,
                 )
                 .map(|_| ())
             })?;
@@ -2120,13 +2141,18 @@ fn draw_zen_rail_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
 
 fn draw_settings_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
     use crate::settings::{
-        edit_rect, kind, layout_settings, page_control_state, paint_backdrop, paint_control,
-        settings_theme, text_value, Ctl, Kind, Page, HEIGHT, MIN_WIDTH, WIDTH,
+        city_list_rect, city_matches, edit_rect, kind, layout_settings, page_control_state,
+        paint_backdrop, paint_city_row, paint_control, paint_shortcut_pill, settings_theme,
+        text_value, Ctl, Kind, Page, HEIGHT, MIN_WIDTH, WIDTH,
     };
     let out_path = gallery_dir().join(filename);
     let mut dark = MarginConfig::default();
     dark.widgets.layout_mode = crate::config::LayoutMode::ZenRail;
     dark.widgets.rail.batteries = false;
+    dark.widgets.audio_visualizer = true;
+    dark.dock.monitor = crate::config::DockMonitor::Active;
+    dark.wallpaper.mode = crate::config::WallpaperMode::InkShader;
+    dark.wallpaper.shader_preset = crate::config::WallpaperPreset::InkEmbers;
     let mut light = MarginConfig::default();
     light.appearance.mode = ColorMode::Light;
     light.widgets.weather.city = Some("Ho Chi Minh City".into());
@@ -2156,12 +2182,23 @@ fn draw_settings_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
                 let layout = layout_settings(page, width, HEIGHT);
                 let x = 16.0 + (i % 2) as f32 * (WIDTH + 16.0);
                 let y = 16.0 + (i / 2) as f32 * (HEIGHT + 16.0);
-                let field = (page == Page::Shortcuts).then_some(Ctl::DockHotkey);
+                // Shortcuts page: the launcher pill is recording and the city dropdown is open.
+                let field = (page == Page::Shortcuts).then_some(Ctl::City);
                 p.with_offset_scale(Point::new(x, y), 1.0, |wp| {
                     wp.fill_rect(layout.size, theme.palette.solid)?;
                     paint_backdrop(wp, &theme, &layout, "", field)?;
                     for &(ctl, r) in &layout.controls {
-                        if kind(ctl) == Kind::Text {
+                        if kind(ctl) == Kind::Shortcut {
+                            paint_shortcut_pill(
+                                wp,
+                                &theme,
+                                r,
+                                &text_value(ctl, cfg),
+                                ctl == Ctl::LauncherHotkey,
+                                false,
+                                ctl == Ctl::DockHotkey,
+                            )?;
+                        } else if kind(ctl) == Kind::Text {
                             wp.draw_text(
                                 &text_value(ctl, cfg),
                                 edit_rect(r),
@@ -2183,6 +2220,14 @@ fn draw_settings_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
                                 ctl == Ctl::Rail("weather"),
                                 false,
                             )?;
+                        }
+                    }
+                    if let (Page::Shortcuts, Some(city)) = (page, layout.rect_of(Ctl::City)) {
+                        let rows = city_matches("ha");
+                        let list = city_list_rect(city, rows.len());
+                        for (i, name) in rows.iter().enumerate() {
+                            let row = Rect::new(list.x, list.y + i as f32 * (list.height / rows.len() as f32), list.width, list.height / rows.len() as f32);
+                            paint_city_row(wp, &theme, row, name, i == 1, i, rows.len())?;
                         }
                     }
                     Ok(())
@@ -2301,7 +2346,7 @@ fn draw_dock_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> R
         (&dark_glass, items(1, Some(0), None), 1, None, "DARK GLASS · ONE APP: 52 X 52"),
     ];
     let sheet_w = 640.0;
-    let row_h = 18.0 + DOCK_H + 26.0;
+    let row_h = 18.0 + DOCK_H + 34.0;
     let sheet_h = ((44.0 + row_h * rows.len() as f32) / 4.0).ceil() * 4.0;
     DibSurface::render_to_png(gfx.clone(), sheet_w, sheet_h, dpi, rgb(0x2A, 0x2C, 0x30), &out_path, |p| {
         let label = rgb(0xD4, 0xD4, 0xCE);
@@ -2314,8 +2359,18 @@ fn draw_dock_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> R
             let y = 44.0 + row_h * i as f32;
             heading(p, title, 16.0, y)?;
             let w = layout_dock(true, *pinned, views.len() - pinned).width;
-            p.with_offset_scale(Point::new(((sheet_w - w) / 2.0).round(), y + 18.0), 1.0, |p| {
-                paint_dock(p, theme, true, views, *pinned, *hover, true)
+            if i == 0 {
+                p.with_offset_scale(Point::new((sheet_w - 132.0) / 2.0, y + 18.0), 1.0, |p| {
+                    crate::ui::visualizer::paint_preview(p, **theme)
+                })?;
+            }
+            let top = y + if i == 0 { 48.0 } else { 18.0 };
+            p.with_offset_scale(Point::new(((sheet_w - w) / 2.0).round(), top), 1.0, |p| {
+                paint_dock(p, theme, true, views, *pinned, *hover, true)?;
+                if i == 1 {
+                    p.stroke_proximity_border(Rect::new(0.0, 0.0, w, DOCK_H), 14.0, Point::new(w * 0.8, 5.0), theme.palette.ink)?;
+                }
+                Ok(())
             })?;
         }
         Ok(())
@@ -2338,6 +2393,8 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         draw_bar_tray_gallery(&gfx, 96, "bar-tray-100.png").expect("100% tray PNG failed");
     let bar_tray_125 =
         draw_bar_tray_gallery(&gfx, 120, "bar-tray-125.png").expect("125% tray PNG failed");
+    draw_audio_gallery(&gfx, 96, "bar-audio-100.png").expect("100% audio PNG failed");
+    draw_audio_gallery(&gfx, 120, "bar-audio-125.png").expect("125% audio PNG failed");
     let island_100 = draw_island_states_gallery(&gfx, 96, "island-states-100.png")
         .expect("100% island PNG failed");
     let island_125 = draw_island_states_gallery(&gfx, 120, "island-states-125.png")
@@ -2404,8 +2461,8 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         (&settings_125, 1650u32, settings_sheet_h * 5 / 4),
         (&launcher_100, 1136u32, 684u32),
         (&launcher_125, 1420u32, 855u32),
-        (&dock_100, 640u32, 524u32),
-        (&dock_125, 800u32, 655u32),
+        (&dock_100, 640u32, 564u32),
+        (&dock_125, 800u32, 705u32),
     ] {
         let bytes = std::fs::read(path).expect("sample sheet PNG must exist");
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "valid PNG signature");

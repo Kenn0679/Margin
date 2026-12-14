@@ -305,6 +305,7 @@ pub fn on_message(hwnd: HWND, msg: u32, _wparam: WPARAM, lparam: LPARAM) -> Opti
     let tb = TASKBAR_CREATED.load(Ordering::SeqCst);
     if tb != 0 && msg == tb && TRAY_HWND.load(Ordering::SeqCst) == hwnd.0 as isize {
         logger::info("tray: TaskbarCreated; re-adding the tray icon");
+        let _ = crate::app::AppHandle.run_on_main_thread(crate::wallpaper::shell_changed);
         add_icon(hwnd, &config::current_payload().config);
         // Not consumed: other handlers may want the broadcast too.
         return None;

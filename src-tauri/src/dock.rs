@@ -7,7 +7,7 @@
 //! name in the bar's tooltip. Click follows the Windows taskbar ([`click_action`]); right-click
 //! opens an owner-drawn Ink menu (window list, New window, Pin/Unpin, Close).
 //!
-//! - **Pinned apps:** `[dock] pinned` names App Launcher entries. Without the key the dock pins
+//! - **Pinned apps:** `[dock] pinned` accepts Launcher names, executables and app IDs. Without the key the dock pins
 //!   the most launched apps from the launcher history, topped up with common apps (File
 //!   Explorer, the default browser, a terminal, an editor) while fewer than four. Pin/Unpin in
 //!   the menu writes the list.
@@ -39,7 +39,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -50,7 +50,7 @@ use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
-use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, ScreenToClient};
+use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, MonitorFromPoint, ScreenToClient, MONITOR_DEFAULTTONULL};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -115,7 +115,7 @@ const TASKBAR_SLIVER_DIP: f32 = 4.0;
 const SIDE_MARGIN_DIP: f32 = 16.0;
 pub const POLL_MS: u32 = 100;
 pub const POLL_DWELL_MS: u32 = 50;
-pub const MAX_ITEMS: usize = 24;
+const MAX_ITEMS: usize = 32;
 pub const FALLBACK_PINS: usize = 6;
 
 const HIT_PILL: u32 = 1;
@@ -157,7 +157,7 @@ impl From<&monitor::MonitorInfo> for MonitorSlot {
 /// primary, then the leftmost).
 pub fn select_monitor(mons: &[MonitorSlot], which: DockMonitor) -> Option<usize> {
     match which {
-        DockMonitor::Primary => mons.iter().position(|m| m.primary).or(if mons.is_empty() { None } else { Some(0) }),
+        DockMonitor::Primary | DockMonitor::Active => mons.iter().position(|m| m.primary).or(if mons.is_empty() { None } else { Some(0) }),
         DockMonitor::BottomMost => (0..mons.len()).max_by(|&a, &b| {
             let (ma, mb) = (&mons[a], &mons[b]);
             ma.bounds
@@ -210,8 +210,13 @@ pub fn taskbar_lift(m: &MonitorSlot, taskbars: &[RECT]) -> i32 {
 }
 
 /// `taskbars`: screen rects of the visible taskbars (an auto-hide one that pops up raises the dock).
+#[cfg(test)]
 pub fn place(mons: &[MonitorSlot], which: DockMonitor, width_dip: f32, taskbars: &[RECT]) -> Option<Placement> {
     let idx = select_monitor(mons, which)?;
+    Some(place_on(mons, idx, width_dip, taskbars))
+}
+
+fn place_on(mons: &[MonitorSlot], idx: usize, width_dip: f32, taskbars: &[RECT]) -> Placement {
     let m = &mons[idx];
     let s = DpiScale::from_dpi(m.dpi);
     let w = s.dip_to_px(width_dip).min(m.work.right - m.work.left);
@@ -233,7 +238,7 @@ pub fn place(mons: &[MonitorSlot], which: DockMonitor, width_dip: f32, taskbars:
         right: (pill.right + margin).max(strip.right),
         bottom: m.bounds.bottom,
     };
-    Some(Placement { monitor: idx, monitor_name: m.name.clone(), dpi: m.dpi, window, pill, strip, hot, needs_dwell })
+    Placement { monitor: idx, monitor_name: m.name.clone(), dpi: m.dpi, window, pill, strip, hot, needs_dwell }
 }
 
 pub fn contains(r: RECT, p: POINT) -> bool {
@@ -290,11 +295,18 @@ enum HotkeyAction {
     Pulse,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct FullscreenReveal {
+    window: isize,
+    monitor: String,
+}
+
 #[derive(Debug, Default)]
 pub struct AutoHide {
     in_strip_since: Option<Instant>,
     revealed: bool,
     manual: ManualVisibility,
+    fullscreen_reveal: Option<FullscreenReveal>,
 }
 
 impl AutoHide {
@@ -322,6 +334,33 @@ impl AutoHide {
         HotkeyAction::Reevaluate
     }
 
+    fn toggle_fullscreen(&mut self, reveal: FullscreenReveal) {
+        let opening = self.fullscreen_reveal.as_ref() != Some(&reveal);
+        *self = Self {
+            fullscreen_reveal: opening.then_some(reveal),
+            ..Self::default()
+        };
+    }
+
+    fn retain_fullscreen_reveal(
+        &mut self,
+        foreground: isize,
+        menu_open: bool,
+        exclusive: bool,
+        covering_window: impl FnOnce(&str) -> Option<isize>,
+    ) {
+        if self.fullscreen_reveal.as_ref().is_some_and(|reveal| {
+            exclusive || (!menu_open && foreground != reveal.window)
+                || covering_window(&reveal.monitor) != Some(reveal.window)
+        }) {
+            self.fullscreen_reveal = None;
+        }
+    }
+
+    fn has_keyboard_reveal(&self) -> bool {
+        self.fullscreen_reveal.is_some() || matches!(self.manual, ManualVisibility::Revealed { .. })
+    }
+
     fn hide_manually(&mut self) {
         *self = Self {
             manual: ManualVisibility::Hidden { edge_armed: false },
@@ -330,7 +369,9 @@ impl AutoHide {
     }
 
     fn dismiss_reveal(&mut self) -> bool {
-        if matches!(self.manual, ManualVisibility::Revealed { .. }) {
+        if self.fullscreen_reveal.take().is_some() {
+            true
+        } else if matches!(self.manual, ManualVisibility::Revealed { .. }) {
             self.hide_manually();
             true
         } else {
@@ -339,6 +380,9 @@ impl AutoHide {
     }
 
     pub fn update(&mut self, s: &Sample, now: Instant) -> Decision {
+        if self.fullscreen_reveal.is_some() {
+            return Decision { shown: true, poll_ms: None };
+        }
         if s.fullscreen || s.mode == DockVisibility::AlwaysShow {
             *self = Self::default();
             return Decision {
@@ -422,6 +466,7 @@ impl AutoHide {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DockLayout {
     pub width: f32,
+    gap: f32,
     /// The leading App Launcher button, when shown.
     pub launcher: Option<Rect>,
     /// Item slots (pinned, then running).
@@ -433,31 +478,50 @@ pub struct DockLayout {
 /// An optional launcher button, then icon slots for `pinned` + `running` items; each divider
 /// only when there is something on both sides of it.
 pub fn layout_dock(launcher: bool, pinned: usize, running: usize) -> DockLayout {
+    layout_slots(launcher, pinned, running, ICON, ICON_GAP)
+}
+
+fn layout_slots(launcher: bool, pinned: usize, running: usize, icon: f32, gap: f32) -> DockLayout {
     let mut slots = Vec::with_capacity(pinned + running);
     let mut x = PAD_X;
-    let top = (DOCK_H - ICON) / 2.0;
+    let top = (DOCK_H - icon) / 2.0;
     let mut dividers = Vec::new();
     let mut launcher_slot = None;
     if launcher {
-        launcher_slot = Some(Rect::new(x, top, ICON, ICON));
-        x += ICON + ICON_GAP;
+        launcher_slot = Some(Rect::new(x, top, icon, icon));
+        x += icon + gap;
     }
     for i in 0..pinned + running {
         if (launcher && i == 0) || (i == pinned && pinned > 0) {
             dividers.push(x);
-            x += DIVIDER_W + ICON_GAP;
+            x += DIVIDER_W + gap;
         }
-        slots.push(Rect::new(x, top, ICON, ICON));
-        x += ICON + ICON_GAP;
+        slots.push(Rect::new(x, top, icon, icon));
+        x += icon + gap;
     }
-    let width = if slots.is_empty() && !launcher { 0.0 } else { x - ICON_GAP + PAD_X };
-    DockLayout { width, launcher: launcher_slot, slots, dividers }
+    let width = if slots.is_empty() && !launcher { 0.0 } else { x - gap + PAD_X };
+    DockLayout { width, gap, launcher: launcher_slot, slots, dividers }
 }
 
-/// How many icons fit across a monitor `width_dip` wide (with side margins and a divider).
-pub fn fit_count(width_dip: f32) -> usize {
-    let avail = width_dip - SIDE_MARGIN_DIP * 2.0 - PAD_X * 2.0 - DIVIDER_W - ICON_GAP + ICON_GAP;
-    ((avail / (ICON + ICON_GAP)).floor().max(0.0) as usize).min(MAX_ITEMS)
+fn fit_layout(width: f32, launcher: bool, pinned: usize, running: usize) -> DockLayout {
+    let budget = (width - 2.0 * SIDE_MARGIN_DIP).max(0.0);
+    let cap = MAX_ITEMS.saturating_sub(usize::from(launcher)).max(pinned);
+    let count = (pinned + running).min(cap);
+    let layouts = [(ICON, ICON_GAP), (ICON, 4.0), (ICON, 2.0), (28.0, 2.0)];
+    let layout_for = |count: usize, icon, gap| {
+        layout_slots(launcher, pinned.min(count), count.saturating_sub(pinned), icon, gap)
+    };
+    for (icon, gap) in layouts {
+        let layout = layout_for(count, icon, gap);
+        if layout.width <= budget {
+            return layout;
+        }
+    }
+    (0..count)
+        .rev()
+        .map(|count| layout_for(count, 28.0, 2.0))
+        .find(|layout| layout.width <= budget)
+        .unwrap_or_else(|| layout_dock(false, 0, 0))
 }
 
 pub struct ItemView<'a> {
@@ -474,33 +538,34 @@ pub fn indicator_dots(slot: Rect, windows: usize) -> Vec<Point> {
     let n = windows.min(MAX_DOTS);
     let span = n as f32 * DOT + n.saturating_sub(1) as f32 * DOT_GAP;
     let cy = slot.bottom() + DOT_TOP_GAP + DOT / 2.0;
-    let x0 = slot.x + (ICON - span) / 2.0 + DOT / 2.0;
+    let x0 = slot.x + (slot.width - span) / 2.0 + DOT / 2.0;
     (0..n).map(|k| Point::new(x0 + k as f32 * (DOT + DOT_GAP), cy)).collect()
 }
 
 /// The icon slot under a point (DIPs, pill origin): the slot plus half the gap on each side,
 /// the full pill height (the same area as its hit region).
 pub fn slot_at(layout: &DockLayout, pt: Point) -> Option<usize> {
-    layout.slots.iter().position(|s| in_slot(*s, pt))
+    layout.slots.iter().position(|s| in_slot(*s, layout.gap, pt))
 }
 
 /// The point is on the launcher button (same hit area as an icon slot).
 pub fn launcher_at(layout: &DockLayout, pt: Point) -> bool {
-    layout.launcher.is_some_and(|s| in_slot(s, pt))
+    layout.launcher.is_some_and(|s| in_slot(s, layout.gap, pt))
 }
 
-fn in_slot(slot: Rect, pt: Point) -> bool {
-    let r = slot_hit_rect(slot);
+fn in_slot(slot: Rect, gap: f32, pt: Point) -> bool {
+    let r = slot_hit_rect(slot, gap);
     pt.x >= r.x && pt.x < r.right() && pt.y >= r.y && pt.y < r.bottom()
 }
 
-fn slot_hit_rect(slot: Rect) -> Rect {
-    slot.inset(-ICON_GAP / 2.0, -(DOCK_H - ICON) / 2.0)
+fn slot_hit_rect(slot: Rect, gap: f32) -> Rect {
+    slot.inset(-gap / 2.0, -(DOCK_H - slot.height) / 2.0)
 }
 
 /// Paints the pill at the origin (live window and gallery). `hover` raises that icon by 2px
 /// when `rise` (Windows animations on). `launcher` adds the leading search button (the bar's
 /// 16px search icon in ink).
+#[cfg(test)]
 pub fn paint_dock(
     p: &Painter<'_>,
     theme: &Theme,
@@ -510,8 +575,19 @@ pub fn paint_dock(
     hover: Option<usize>,
     rise: bool,
 ) -> Result<()> {
-    let pal = &theme.palette;
     let layout = layout_dock(launcher, pinned.min(items.len()), items.len().saturating_sub(pinned));
+    paint_layout(p, theme, &layout, items, hover, rise)
+}
+
+fn paint_layout(
+    p: &Painter<'_>,
+    theme: &Theme,
+    layout: &DockLayout,
+    items: &[ItemView<'_>],
+    hover: Option<usize>,
+    rise: bool,
+) -> Result<()> {
+    let pal = &theme.palette;
     let pill = Rect::new(0.0, 0.0, layout.width, DOCK_H);
     p.fill_rounded_rect(pill, DOCK_RADIUS, pal.surface)?;
     for x in &layout.dividers {
@@ -519,7 +595,7 @@ pub fn paint_dock(
     }
     if let Some(slot) = layout.launcher {
         let s = 16.0;
-        let icon = Rect::new(slot.x + (ICON - s) / 2.0, slot.y + (ICON - s) / 2.0, s, s);
+        let icon = Rect::new(slot.x + (slot.width - s) / 2.0, slot.y + (slot.height - s) / 2.0, s, s);
         p.draw_icon(crate::ui::draw::Icon::Search, icon, pal.ink)?;
     }
     for (i, (item, slot)) in items.iter().zip(&layout.slots).enumerate() {
@@ -527,8 +603,8 @@ pub fn paint_dock(
         let r = Rect::new(slot.x, slot.y - lift, slot.width, slot.height);
         if item.active {
             let glow = item.glow.unwrap_or(crate::active_window::FALLBACK_GLOW_COLOR);
-            let centre = Point::new(r.x + ICON / 2.0, r.y + ICON / 2.0);
-            p.draw_radial_glow(pill, DOCK_RADIUS, centre, ICON * 1.1, glow, crate::bar::app_glow_peak(pal))?;
+            let centre = Point::new(r.x + r.width / 2.0, r.y + r.height / 2.0);
+            p.draw_radial_glow(pill, DOCK_RADIUS, centre, r.width * 1.1, glow, crate::bar::app_glow_peak(pal))?;
         }
         match item.icon {
             Some(img) => p.draw_image(img, r, 0.0)?,
@@ -555,6 +631,7 @@ pub struct DockItem {
     pub icon: Option<Arc<ImageData>>,
     /// The launcher entry (pinned items; running items that the index knows).
     pub entry: Option<Arc<Entry>>,
+    pin_specs: Vec<String>,
     /// Open windows in first-seen order.
     pub windows: Vec<isize>,
     pub glow: Option<D2D1_COLOR_F>,
@@ -687,42 +764,115 @@ const STARTER_PINS: [&[&str]; 4] = [
 ];
 const STARTER_BELOW: usize = 4;
 
-/// Launcher entries to pin: the configured names in order (unknown names skipped, duplicates
-/// once), or without a list the most launched apps, topped up with [`STARTER_PINS`] (one per
-/// category, `browser` first among browsers) while fewer than four.
-pub fn pinned_entries(index: &[Arc<Entry>], pinned: Option<&[String]>, history: &History, browser: Option<&str>) -> Vec<Arc<Entry>> {
-    match pinned {
-        Some(names) => {
-            let mut seen = HashSet::new();
-            names
-                .iter()
-                .filter_map(|n| index.iter().find(|e| same_name(&e.name, n)))
-                .filter(|e| seen.insert(e.id.clone()))
-                .take(MAX_DOCK_PINNED)
-                .cloned()
-                .collect()
-        }
-        None => {
-            let mut out: Vec<Arc<Entry>> = launcher::rank(index, "", history)
-                .into_iter()
-                .map(|i| index[i].clone())
-                .filter(|e| history.get(&e.id).is_some_and(|r| r.count > 0))
-                .take(FALLBACK_PINS)
-                .collect();
-            if out.len() < STARTER_BELOW {
-                for names in STARTER_PINS {
-                    let preferred = browser.filter(|b| names.iter().any(|n| same_name(n, b)));
-                    let taken = out.iter().any(|e| names.iter().any(|n| same_name(n, &e.name)));
-                    let pick = preferred.into_iter().chain(names.iter().copied()).find_map(|n| index.iter().find(|e| same_name(&e.name, n)));
-                    if let Some(e) = pick.filter(|e| !taken && !out.iter().any(|o| o.id == e.id)) {
-                        out.push(e.clone());
-                    }
-                }
-                out.truncate(FALLBACK_PINS);
+/// Without an explicit list, keep the history and starter-category defaults.
+fn default_pins(index: &[Arc<Entry>], history: &History, browser: Option<&str>) -> Vec<Arc<Entry>> {
+    let mut out: Vec<Arc<Entry>> = launcher::rank(index, "", history)
+        .into_iter()
+        .map(|i| index[i].clone())
+        .filter(|e| history.get(&e.id).is_some_and(|r| r.count > 0))
+        .take(FALLBACK_PINS)
+        .collect();
+    if out.len() < STARTER_BELOW {
+        for names in STARTER_PINS {
+            let preferred = browser.filter(|b| names.iter().any(|n| same_name(n, b)));
+            let taken = out.iter().any(|e| names.iter().any(|n| same_name(n, &e.name)));
+            let pick = preferred.into_iter().chain(names.iter().copied()).find_map(|n| index.iter().find(|e| same_name(&e.name, n)));
+            if let Some(e) = pick.filter(|e| !taken && !out.iter().any(|o| o.id == e.id)) {
+                out.push(e.clone());
             }
-            out
+        }
+        out.truncate(FALLBACK_PINS);
+    }
+    out
+}
+
+fn indexed_pin<'a>(spec: &str, index: &'a [Arc<Entry>], keys: &HashMap<String, IdentityKeys>) -> Option<&'a Arc<Entry>> {
+    if let Some(entry) = index.iter().find(|entry| same_name(&entry.name, spec)) {
+        return Some(entry);
+    }
+    let path = Path::new(spec);
+    let key = if path.is_absolute() {
+        format!("exe_path:{}", normalize_executable(spec)?)
+    } else if is_executable_filename(path) {
+        format!("exe_name:{}", spec.to_lowercase())
+    } else {
+        format!("aumid:{}", spec.to_lowercase())
+    };
+    index.iter().find(|entry| keys.get(&entry.id).is_some_and(|keys| {
+        keys.0.contains(&key) || key.strip_prefix("exe_name:").is_some_and(|name| {
+            keys.0.iter().any(|item| item.strip_prefix("exe_path:")
+                .is_some_and(|path| path.rsplit('\\').next() == Some(name)))
+        })
+    }))
+}
+
+fn is_executable_filename(path: &Path) -> bool {
+    path.file_name() == Some(path.as_os_str())
+        && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+}
+
+fn local_executable(path: &Path) -> bool {
+    launcher::is_local_absolute(path)
+        && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        && path.is_file()
+}
+
+fn registered_executable(name: &str) -> Option<PathBuf> {
+    use windows::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    };
+    let key: Vec<u16> = format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{name}")
+        .encode_utf16().chain([0]).collect();
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let mut value = vec![0u16; 32768];
+        let mut len = std::mem::size_of_val(value.as_slice()) as u32;
+        let status = unsafe {
+            RegGetValueW(root, PCWSTR(key.as_ptr()), PCWSTR::null(), RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+                None, Some(value.as_mut_ptr().cast()), Some(&mut len))
+        };
+        if status.is_ok() {
+            let path = String::from_utf16_lossy(&value[..(len as usize / 2).saturating_sub(1)]);
+            let path = PathBuf::from(path.trim().trim_matches('"'));
+            if local_executable(&path) {
+                return Some(path);
+            }
         }
     }
+    None
+}
+
+fn executable_pin(path: PathBuf) -> Option<Entry> {
+    if !local_executable(&path) {
+        return None;
+    }
+    // Keep the original Windows path for ShellExecute and shell icon extraction.
+    let name = crate::active_window::query_file_description(&path.to_string_lossy())
+        .or_else(|| path.file_stem().map(|name| name.to_string_lossy().into_owned()))?;
+    Some(Entry::new(&name, Target::Executable(path)))
+}
+
+fn resolve_unindexed_pin(spec: &str) -> Option<Entry> {
+    let path = Path::new(spec);
+    if path.is_absolute() {
+        return executable_pin(path.to_owned());
+    }
+    if is_executable_filename(path) {
+        let from_path = || std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths).map(|dir| dir.join(path)).find(|file| local_executable(file))
+        });
+        let from_windows = || std::env::var_os("SystemRoot").and_then(|root| {
+            let root = PathBuf::from(root);
+            [root.join("System32"), root]
+                .into_iter()
+                .map(|dir| dir.join(path))
+                .find(|file| local_executable(file))
+        });
+        return registered_executable(spec)
+            .or_else(from_windows)
+            .or_else(from_path)
+            .and_then(executable_pin);
+    }
+    launcher::resolve_app_id(spec)
 }
 
 /// Launcher name of the default web browser (from its `https` ProgId), if it is a known one.
@@ -775,6 +925,7 @@ fn merge_items(
                     name: entry.name.clone(),
                     icon,
                     entry: Some(entry),
+                    pin_specs: Vec::new(),
                     windows: Vec::new(),
                     glow: None,
                 },
@@ -814,6 +965,7 @@ fn merge_items(
                 .map(|(_, entry)| entry.clone());
             items.push(DockItem {
                 entry,
+                pin_specs: Vec::new(),
                 key: group.key,
                 name: group.name,
                 icon: group.icon,
@@ -974,6 +1126,8 @@ struct WorkerState {
     /// Rebuilt when the launcher publishes a new index, including retargeted shortcuts.
     index: Option<launcher::Index>,
     keys: HashMap<String, IdentityKeys>,
+    direct_pins: HashMap<String, Option<Arc<Entry>>>,
+    unresolved_pins: HashSet<String>,
     /// (entry id, px) -> icon at the dock's size.
     icons: HashMap<(String, u32), Option<Arc<ImageData>>>,
     /// Last running list, in dock order ([`stable_running`]).
@@ -986,6 +1140,8 @@ fn worker_main(rx: Receiver<()>) {
         resolver: crate::active_window::AppResolver::new(),
         index: None,
         keys: HashMap::new(),
+        direct_pins: HashMap::new(),
+        unresolved_pins: HashSet::new(),
         icons: HashMap::new(),
         running: Vec::new(),
     };
@@ -1019,8 +1175,6 @@ fn build_items(st: &mut WorkerState) -> (Vec<DockItem>, usize) {
     let index = launcher::snapshot();
     let entries: &[Arc<Entry>] = index.as_deref().map_or(&[], |v| v.as_slice());
     let pinned_cfg = config::current_payload().config.dock.pinned;
-    let browser = if pinned_cfg.is_none() { default_browser() } else { None };
-    let pinned = launcher::with_history(|h| pinned_entries(entries, pinned_cfg.as_deref(), h, browser));
 
     let same_index = match (&st.index, &index) {
         (Some(old), Some(new)) => Arc::ptr_eq(old, new),
@@ -1030,7 +1184,36 @@ fn build_items(st: &mut WorkerState) -> (Vec<DockItem>, usize) {
     if !same_index {
         st.keys = entries.iter().map(|e| (e.id.clone(), entry_keys(&e.target))).collect();
         st.index = index.clone();
+        st.direct_pins.clear();
+        st.icons.clear();
     }
+    let mut pin_specs: HashMap<String, Vec<String>> = HashMap::new();
+    let configured = pinned_cfg.as_deref().unwrap_or_default();
+    st.direct_pins.retain(|spec, _| configured.contains(spec));
+    st.unresolved_pins.retain(|spec| configured.contains(spec));
+    let pinned = if pinned_cfg.is_some() {
+        let mut pinned = Vec::new();
+        for spec in configured {
+            let entry = indexed_pin(spec.trim(), entries, &st.keys).cloned().or_else(|| {
+                st.direct_pins.entry(spec.clone())
+                    .or_insert_with(|| resolve_unindexed_pin(spec.trim()).map(Arc::new)).clone()
+            });
+            if let Some(entry) = entry {
+                st.unresolved_pins.remove(spec);
+                let specs = pin_specs.entry(entry.id.clone()).or_default();
+                if specs.is_empty() {
+                    pinned.push(entry);
+                }
+                specs.push(spec.clone());
+            } else if index.is_some() && st.unresolved_pins.insert(spec.clone()) {
+                logger::warn(format!("dock: unresolved pinned entry {spec:?}"));
+            }
+        }
+        pinned
+    } else {
+        let browser = default_browser();
+        launcher::with_history(|h| default_pins(entries, h, browser))
+    };
     let mut index_by_key = HashMap::new();
     for e in entries {
         if let Some(keys) = st.keys.get(&e.id) {
@@ -1047,13 +1230,13 @@ fn build_items(st: &mut WorkerState) -> (Vec<DockItem>, usize) {
     let pinned: Vec<PinnedItem> = pinned
         .into_iter()
         .map(|e| {
-            let key = st.keys.get(&e.id).cloned().unwrap_or_default();
+            let key = st.keys.get(&e.id).cloned().unwrap_or_else(|| entry_keys(&e.target));
             let icon = st
                 .icons
                 .entry((e.id.clone(), px))
                 .or_insert_with(|| {
                     wic.as_ref()
-                        .and_then(|w| crate::active_window::extract_shell_item_icon(&e.target.parsing_name(), px, w))
+                        .and_then(|w| e.target.extract_icon(px, w))
                         .map(Arc::new)
                         .or_else(|| e.icon.clone())
                 })
@@ -1064,6 +1247,11 @@ fn build_items(st: &mut WorkerState) -> (Vec<DockItem>, usize) {
     st.icons.retain(|(id, size), _| *size == px && pinned.iter().any(|(e, ..)| &e.id == id));
     let (mut items, pinned) = merge_items(pinned, running, &index_by_key, MAX_ITEMS);
     for it in &mut items {
+        if let Some(entry) = &it.entry {
+            if let Some(specs) = pin_specs.remove(&entry.id) {
+                it.pin_specs = specs;
+            }
+        }
         it.glow = it.icon.as_deref().map(crate::active_window::extract_dominant_color);
     }
     (items, pinned)
@@ -1071,12 +1259,41 @@ fn build_items(st: &mut WorkerState) -> (Vec<DockItem>, usize) {
 
 fn entry_keys(target: &Target) -> IdentityKeys {
     match target {
+        Target::Executable(path) => IdentityKeys::new(None, path.to_str()),
         Target::Store(aumid) => IdentityKeys::new(Some(aumid), None),
+        Target::FolderApp(id) => {
+            let target = Path::new(id).is_absolute().then(|| id.clone());
+            let identity = launcher::ShortcutIdentity::from_target(target, Some(id.clone()));
+            IdentityKeys::new(identity.aumid.as_deref(), identity.executable.as_deref())
+        }
+        Target::Protocol { .. } => IdentityKeys::default(),
         Target::Shortcut(path) => {
             let identity = launcher::shortcut_identity(path).unwrap_or_default();
             IdentityKeys::new(identity.aumid.as_deref(), identity.executable.as_deref())
         }
     }
+}
+
+/// Windows of the running apps that `keys` identifies, by the same rules that fold running
+/// groups into Dock pins.
+fn matching_windows(keys: &IdentityKeys, running: &[Running]) -> Vec<isize> {
+    running
+        .iter()
+        .filter(|r| keys.match_strength(&r.candidates).is_some())
+        .flat_map(|r| r.windows.iter().copied())
+        .collect()
+}
+
+/// The most recently used taskbar window of `entry`'s app, if it is running. Works whether or not
+/// the Dock is enabled. Worker thread with COM initialised: enumeration resolves every window.
+pub(crate) fn running_window_for(entry: &Entry) -> Option<isize> {
+    let keys = entry_keys(&entry.target);
+    if keys.0.is_empty() {
+        return None;
+    }
+    let mut resolver = crate::active_window::AppResolver::new();
+    let running = enumerate_running(&mut resolver, 16);
+    most_recent(&matching_windows(&keys, &running))
 }
 
 fn enumerate_running(resolver: &mut crate::active_window::AppResolver, px: u32) -> Vec<Running> {
@@ -1139,6 +1356,7 @@ struct Model {
     theme: Theme,
     items: Vec<DockItem>,
     pinned: usize,
+    layout: DockLayout,
     active: Option<usize>,
     hover: Option<usize>,
     /// The leading App Launcher button (`[dock] show_launcher_button`).
@@ -1148,11 +1366,12 @@ struct Model {
     /// Slide offset at the start of the running transition (0 = in place, 1 = hidden).
     from: f32,
     static_pulse: bool,
+    border_cursor: Option<Point>,
 }
 
 impl Model {
-    fn layout(&self) -> DockLayout {
-        layout_dock(self.launcher, self.pinned, self.items.len() - self.pinned)
+    fn layout(&self) -> &DockLayout {
+        &self.layout
     }
 
     fn size(&self) -> Size {
@@ -1182,6 +1401,7 @@ impl WindowHandler for DockHandler {
         let views: Vec<ItemView<'_>> = m
             .items
             .iter()
+            .take(m.layout.slots.len())
             .enumerate()
             .map(|(i, it)| ItemView {
                 icon: it.icon.as_deref(),
@@ -1193,13 +1413,18 @@ impl WindowHandler for DockHandler {
         let rise = ctx.animations.animations_enabled();
         let pulse = ctx.animations.eased_progress(PULSE_ANIM, Instant::now());
         p.with_offset_scale(Point::new(0.0, dy), 1.0, |p| {
-            paint_dock(p, &m.theme, m.launcher, &views, m.pinned, m.hover, rise)?;
+            paint_layout(p, &m.theme, m.layout(), &views, m.hover, rise)?;
+            if let Some(cursor) = m.border_cursor {
+                p.stroke_proximity_border(
+                    Rect::new(0.0, 0.0, m.size().width, DOCK_H), DOCK_RADIUS, cursor, m.theme.palette.ink,
+                )?;
+            }
             if m.static_pulse || pulse < 1.0 {
                 let layout = m.layout();
                 let progress = if m.static_pulse { 0.4 } else { pulse };
                 let color = crate::ui::tokens::with_alpha(m.theme.palette.accent, (1.0 - progress) * 0.75);
-                if let Some(index) = m.active {
-                    for center in indicator_dots(layout.slots[index], m.items[index].windows.len()) {
+                if let Some((slot, item)) = m.active.and_then(|i| layout.slots.get(i).zip(m.items.get(i))) {
+                    for center in indicator_dots(*slot, item.windows.len()) {
                         p.stroke_circle(center, DOT / 2.0 + 0.5 + progress, 1.0, color)?;
                     }
                 } else {
@@ -1213,10 +1438,10 @@ impl WindowHandler for DockHandler {
             let layout = m.layout();
             hits.push_rounded(HIT_PILL, Rect::new(0.0, 0.0, layout.width, DOCK_H), DOCK_RADIUS, CursorKind::Arrow);
             if let Some(slot) = layout.launcher {
-                hits.push_rect(HIT_LAUNCHER, slot_hit_rect(slot), CursorKind::Hand);
+                hits.push_rect(HIT_LAUNCHER, slot_hit_rect(slot, layout.gap), CursorKind::Hand);
             }
             for (i, slot) in layout.slots.iter().enumerate() {
-                hits.push_rect(HIT_ITEM_BASE + i as u32, slot_hit_rect(*slot), CursorKind::Hand);
+                hits.push_rect(HIT_ITEM_BASE + i as u32, slot_hit_rect(*slot, layout.gap), CursorKind::Hand);
             }
         }
         Ok(())
@@ -1224,6 +1449,22 @@ impl WindowHandler for DockHandler {
 
     fn on_pointer(&mut self, event: PointerEvent, ctx: &mut WindowCtx<'_>) {
         let item = |id: u32| id.checked_sub(HIT_ITEM_BASE).map(|i| i as usize);
+        match event {
+            PointerEvent::HoverEnter { pos, .. } | PointerEvent::HoverMove { pos, .. } => {
+                let mut model = self.model.borrow_mut();
+                let distance = pos.x.min(pos.y).min(model.size().width - pos.x).min(DOCK_H - pos.y);
+                let cursor = (distance < 42.0).then_some(pos);
+                if model.border_cursor != cursor {
+                    model.border_cursor = cursor;
+                    ctx.request_redraw();
+                }
+            }
+            PointerEvent::HoverLeave { .. } => {
+                self.model.borrow_mut().border_cursor = None;
+                ctx.request_redraw();
+            }
+            _ => {}
+        }
         match event {
             PointerEvent::HoverEnter { id, .. } | PointerEvent::HoverMove { id, .. } => {
                 if matches!(event, PointerEvent::HoverEnter { .. }) {
@@ -1266,7 +1507,7 @@ impl WindowHandler for DockHandler {
         let dip = Point::new(ctx.dpi.px_to_dip(pt.x), ctx.dpi.px_to_dip(pt.y));
         let m = self.model.borrow();
         let layout = m.layout();
-        if launcher_at(&layout, dip) {
+        if launcher_at(layout, dip) {
             // The launcher button gets the bar's menu (Edit widgets, Settings, Quit Margin).
             post(move || {
                 if let Some(host) = DOCK.with(|d| d.borrow().as_ref().map(|d| d.host)) {
@@ -1275,7 +1516,7 @@ impl WindowHandler for DockHandler {
             });
             return;
         }
-        if let Some(key) = slot_at(&layout, dip).and_then(|i| m.items.get(i)).map(|it| it.key.clone()) {
+        if let Some(key) = slot_at(layout, dip).and_then(|i| m.items.get(i)).map(|it| it.key.clone()) {
             post(move || show_menu(key, screen_pt));
         }
     }
@@ -1312,6 +1553,8 @@ struct Dock {
     escape_requested: bool,
     escape_registered: bool,
     placement: Option<Placement>,
+    active_display: Option<String>,
+    edge_candidate: Option<(String, Instant)>,
     autohide: AutoHide,
     visible: bool,
     poll_ms: Option<u32>,
@@ -1419,6 +1662,15 @@ const POLL_TIMER: usize = 1;
 static REGISTER_HOST: Once = Once::new();
 
 /// Logical height kept free at the bottom of `monitor_name`'s work area for the dock.
+pub fn visualizer_anchor() -> Option<(RECT, u32)> {
+    DOCK.with(|slot| {
+        let slot = slot.borrow();
+        let placement = slot.as_ref()?.placement.as_ref()?;
+        (!crate::appbar::is_monitor_fullscreen(&placement.monitor_name))
+            .then_some((placement.pill, placement.dpi))
+    })
+}
+
 pub fn reserved_bottom_dip(monitor_name: &str) -> f64 {
     let guard = RESERVED.lock().unwrap_or_else(|p| p.into_inner());
     if guard.as_deref() == Some(monitor_name) {
@@ -1426,6 +1678,24 @@ pub fn reserved_bottom_dip(monitor_name: &str) -> f64 {
     } else {
         0.0
     }
+}
+
+/// Releases the Dock shortcut while Settings records a shortcut, and takes it back after (main
+/// thread). Nothing to do while the Dock is off.
+pub fn suspend_hotkey(suspended: bool) {
+    DOCK.with(|d| {
+        let Ok(mut guard) = d.try_borrow_mut() else {
+            return;
+        };
+        let Some(dock) = guard.as_mut() else {
+            return;
+        };
+        if !suspended {
+            dock.rebind_hotkey();
+        } else if let Some((id, _)) = dock.hotkey.take() {
+            let _ = unsafe { UnregisterHotKey(dock.hotkey_window, id) };
+        }
+    });
 }
 
 /// Main thread, once at startup.
@@ -1447,12 +1717,14 @@ fn enable(cfg: DockConfig) {
         theme,
         items: Vec::new(),
         pinned: 0,
+        layout: layout_dock(cfg.show_launcher_button, 0, 0),
         active: None,
         hover: None,
         launcher: cfg.show_launcher_button,
         shown: false,
         from: 1.0,
         static_pulse: false,
+        border_cursor: None,
     }));
     let wcfg = WindowConfig {
         title: "Margin Dock".to_string(),
@@ -1482,6 +1754,8 @@ fn enable(cfg: DockConfig) {
             escape_requested: false,
             escape_registered: false,
             placement: None,
+            active_display: None,
+            edge_candidate: None,
             autohide: AutoHide::default(),
             visible: false,
             poll_ms: None,
@@ -1510,6 +1784,7 @@ fn disable() {
         logger::info("dock: disabled");
     }
     drop(dock);
+    crate::appbar::show_fullscreen_topbar(None);
 }
 
 /// Exit cleanup.
@@ -1545,6 +1820,8 @@ pub fn apply_config(payload: &ConfigPayload) {
         }
         if dock.cfg.monitor != cfg.monitor || dock.cfg.visibility != cfg.visibility {
             dock.autohide = AutoHide::default();
+            dock.active_display = None;
+            dock.edge_candidate = None;
         }
         dock.cfg = cfg;
         dock.rebind_hotkey();
@@ -1606,6 +1883,11 @@ fn set_items(items: Vec<DockItem>, pinned: usize) {
 
 /// Recomputes the monitor and size, moves the window, then re-evaluates visibility.
 fn replace() {
+    replace_geometry();
+    evaluate();
+}
+
+fn replace_geometry() {
     let monitors: Vec<MonitorSlot> = monitor::enumerate_monitors().iter().map(MonitorSlot::from).collect();
     let suppressed = TASKBAR_SUPPRESSED.load(Ordering::SeqCst);
     if suppressed {
@@ -1638,27 +1920,21 @@ fn replace() {
             }
             dock.taskbar_pid = tray_pid;
         }
-        let (count, pinned) = {
-            let m = dock.model.borrow();
-            (m.items.len(), m.pinned)
-        };
         let which = dock.cfg.monitor;
-        let mon_w = select_monitor(&monitors, which).map(|i| {
+        let index = dock.active_display.as_deref()
+            .filter(|_| which == DockMonitor::Active)
+            .and_then(|name| monitors.iter().position(|m| m.name == name))
+            .or_else(|| select_monitor(&monitors, which));
+        let mon_w = index.map(|i| {
             let m = &monitors[i];
             DpiScale::from_dpi(m.dpi).px_to_dip(m.work.right - m.work.left)
         });
-        // Too many apps for the monitor: keep pinned ones first and drop running ones at the end.
-        if let Some(w) = mon_w {
-            let launcher = dock.model.borrow().launcher;
-            let fit = fit_count(w).saturating_sub(launcher as usize);
+        let size = {
             let mut m = dock.model.borrow_mut();
-            if count > fit {
-                m.items.truncate(fit);
-                m.pinned = pinned.min(fit);
-            }
-        }
-        let size = dock.model.borrow().size();
-        let placement = place(&monitors, which, size.width, &taskbars);
+            m.layout = fit_layout(mon_w.unwrap_or(f32::INFINITY), m.launcher, m.pinned, m.items.len() - m.pinned);
+            m.size()
+        };
+        let placement = index.map(|i| place_on(&monitors, i, size.width, &taskbars));
         *RESERVED.lock().unwrap_or_else(|p| p.into_inner()) = placement.as_ref().map(|p| p.monitor_name.clone());
         if let Some(p) = &placement {
             dock.window.sync_bounds_dip(POINT { x: p.window.left, y: p.window.top }, size, p.dpi, true);
@@ -1672,7 +1948,6 @@ fn replace() {
             request_refresh();
         }
     }
-    evaluate();
 }
 
 /// The launcher, Edit Widgets and modal menus have first claim on Escape.
@@ -1736,19 +2011,36 @@ pub fn on_hotkey(id: i32, data: isize) -> bool {
 }
 
 fn toggle_from_hotkey(id: i32, keys: (u32, u32)) {
-    let exclusive = launcher::game_running();
+    if launcher::game_running() {
+        return;
+    }
+    let valid = DOCK.with(|slot| slot.borrow().as_ref().is_some_and(|dock| dock.hotkey == Some((id, keys))));
+    if !valid {
+        return;
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    let foreground = foreground_display(fg, crate::appbar::foreground_app_rect().is_some());
+    let fullscreen = foreground.as_ref().filter(|monitor| {
+        crate::appbar::fullscreen_window(monitor) == Some(fg.0 as isize)
+    });
+    let target = shortcut_display(foreground.as_deref(), fullscreen.is_some());
+    let moved = target.is_some_and(|name| move_active_display(name, None));
     let action = DOCK.with(|d| {
         let mut guard = d.borrow_mut();
         let dock = guard.as_mut()?;
         let placement = dock.placement.as_ref()?;
+        if let Some(monitor) = fullscreen {
+            dock.autohide.toggle_fullscreen(FullscreenReveal { window: fg.0 as isize, monitor: monitor.clone() });
+            return Some(HotkeyAction::Reevaluate);
+        }
         let model = dock.model.borrow();
-        if dock.hotkey != Some((id, keys)) || (model.items.is_empty() && !model.launcher) {
+        if model.items.is_empty() && !model.launcher {
             return None;
         }
         let fullscreen = crate::appbar::is_monitor_fullscreen(&placement.monitor_name);
         Some(
             dock.autohide
-                .toggle(dock.cfg.visibility, model.shown, exclusive, fullscreen),
+                .toggle(dock.cfg.visibility, model.shown && !moved, false, fullscreen),
         )
     });
     match action {
@@ -1782,26 +2074,143 @@ fn finish_static_pulse() {
     });
 }
 
+fn cursor_position() -> Option<POINT> {
+    let mut position = POINT::default();
+    unsafe { GetCursorPos(&mut position) }.ok().map(|_| position)
+}
+
+fn cursor_monitor(point: POINT) -> Option<monitor::MonitorInfo> {
+    monitor::info_for(unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONULL) })
+}
+
+fn foreground_display(hwnd: HWND, app: bool) -> Option<String> {
+    let mut name = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut name) };
+    let class = String::from_utf16_lossy(&name[..len.max(0) as usize]);
+    if foreground_sets_display(&class, app) {
+        monitor::monitor_for_window(hwnd).map(|m| m.name)
+    } else {
+        None
+    }
+}
+
+fn foreground_sets_display(class: &str, real_app: bool) -> bool {
+    real_app && !class.is_empty() && !crate::active_window::is_desktop_or_shell_surface(class)
+}
+
+fn shortcut_display(foreground: Option<&str>, fullscreen: bool) -> Option<String> {
+    let eligible = DOCK.with(|slot| slot.borrow().as_ref().is_some_and(|dock| {
+        dock.cfg.monitor == DockMonitor::Active
+            && (fullscreen || (dock.cfg.visibility != DockVisibility::AlwaysShow
+                && !dock.autohide.has_keyboard_reveal()))
+    }));
+    if !eligible {
+        return None;
+    }
+    foreground.map(str::to_owned).or_else(|| cursor_position().and_then(cursor_monitor).map(|m| m.name))
+}
+
+fn move_active_display(name: String, edge_start: Option<Instant>) -> bool {
+    let changed = DOCK.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(dock) = slot.as_mut() else { return false };
+        if dock.placement.as_ref().is_some_and(|p| p.monitor_name == name) {
+            dock.active_display = Some(name);
+            return false;
+        }
+        dock.active_display = Some(name);
+        dock.edge_candidate = None;
+        dock.autohide = AutoHide { in_strip_since: edge_start, ..AutoHide::default() };
+        let mut model = dock.model.borrow_mut();
+        model.hover = None;
+        true
+    });
+    if changed {
+        show_tooltip(None);
+        replace_geometry();
+        request_refresh();
+    }
+    changed
+}
+
+fn update_active_display(fg: HWND, overlap: bool, cursor: Option<POINT>) {
+    let target = DOCK.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let dock = slot.as_mut()?;
+        let placement = dock.placement.as_ref()?;
+        if dock.cfg.monitor != DockMonitor::Active || MENU_OPEN.load(Ordering::Relaxed) {
+            return None;
+        }
+        if dock.autohide.has_keyboard_reveal() {
+            return None;
+        }
+        if dock.cfg.visibility == DockVisibility::AlwaysShow {
+            return foreground_display(fg, overlap).map(|name| (name, None));
+        }
+        if let Some(point) = cursor {
+            if (dock.visible || dock.autohide.revealed) && contains(placement.hot, point)
+                && cursor_monitor(point).is_some_and(|m| m.name == placement.monitor_name)
+            {
+                dock.edge_candidate = None;
+                return None;
+            }
+            if let Some(mon) = cursor_monitor(point) {
+                let max_strip = DpiScale::from_dpi(mon.dpi).dip_to_px(STRIP_SHARED_DIP);
+                if mon.name != placement.monitor_name && point.y >= mon.bounds.bottom - max_strip
+                    && !crate::appbar::is_monitor_fullscreen(&mon.name)
+                {
+                    let monitors: Vec<_> = monitor::enumerate_monitors().iter().map(MonitorSlot::from).collect();
+                    if let Some(index) = monitors.iter().position(|m| m.name == mon.name) {
+                        let candidate = place_on(&monitors, index, dock.model.borrow().size().width, &[]);
+                        if contains(candidate.strip, point) {
+                            let now = Instant::now();
+                            let pending = dock.edge_candidate.get_or_insert_with(|| (mon.name.clone(), now));
+                            if pending.0 != mon.name {
+                                *pending = (mon.name.clone(), now);
+                            }
+                            return (!candidate.needs_dwell || now.duration_since(pending.1) >= DWELL)
+                                .then_some((mon.name, Some(pending.1)));
+                        }
+                    }
+                }
+            }
+        }
+        dock.edge_candidate = None;
+        foreground_display(fg, overlap).map(|name| (name, None))
+    });
+    if let Some((name, start)) = target {
+        move_active_display(name, start);
+    }
+}
+
 fn evaluate() {
     let fg = unsafe { GetForegroundWindow() };
     let root = unsafe { GetAncestor(fg, GA_ROOTOWNER) };
-    let mut cursor = POINT::default();
-    let cursor = unsafe { GetCursorPos(&mut cursor) }.ok().map(|_| cursor);
+    let cursor = cursor_position();
     let overlap_rect = crate::appbar::foreground_app_rect();
+    let menu_open = MENU_OPEN.load(Ordering::SeqCst);
+    DOCK.with(|slot| {
+        if let Some(dock) = slot.borrow_mut().as_mut() {
+            let exclusive = dock.autohide.fullscreen_reveal.is_some() && launcher::game_running();
+            dock.autohide.retain_fullscreen_reveal(
+                fg.0 as isize, menu_open, exclusive, crate::appbar::fullscreen_window,
+            );
+        }
+    });
+    update_active_display(fg, overlap_rect.is_some(), cursor);
     let action = DOCK.with(|d| {
         let mut guard = d.borrow_mut();
         let dock = guard.as_mut()?;
         let p = dock.placement.clone()?;
-        let menu_open = MENU_OPEN.load(Ordering::SeqCst);
         let empty = {
             let mut m = dock.model.borrow_mut();
-            let active = active_index(&m.items, fg.0 as isize, root.0 as isize);
+            let active = active_index(&m.items[..m.layout.slots.len()], fg.0 as isize, root.0 as isize);
             // While the menu is open its owner (the host) is in front; keep the app's dot.
             if !menu_open && m.active != active {
                 m.active = active;
                 dock.window.request_redraw();
             }
-            m.items.is_empty() && !m.launcher
+            m.layout.slots.is_empty() && m.layout.launcher.is_none()
         };
         let sample = Sample {
             mode: dock.cfg.visibility,
@@ -1815,13 +2224,23 @@ fn evaluate() {
             was_shown: dock.visible,
         };
         let mut decision = dock.autohide.update(&sample, Instant::now());
-        if empty {
+        let reveal = dock.autohide.fullscreen_reveal.as_ref();
+        let reveal_on_dock = reveal.is_some_and(|reveal| {
+            !sample.fullscreen || p.monitor_name == reveal.monitor
+        });
+        if empty || (reveal.is_some() && !reveal_on_dock) {
             decision = Decision { shown: false, poll_ms: None };
         } else if menu_open && !sample.fullscreen {
             decision.shown = true;
         }
-        dock.sync_escape(decision.shown
-            && matches!(dock.autohide.manual, ManualVisibility::Revealed { .. })
+        if !empty && dock.cfg.monitor == DockMonitor::Active && dock.cfg.visibility != DockVisibility::AlwaysShow {
+            decision.poll_ms = Some(if dock.edge_candidate.is_some() { POLL_DWELL_MS } else { decision.poll_ms.unwrap_or(POLL_MS) });
+        }
+        let monitor = reveal.map(|reveal| reveal.monitor.clone());
+        let raise = (reveal_on_dock && decision.shown && !dock.model.borrow().shown)
+            .then(|| dock.window.hwnd());
+        dock.sync_escape((decision.shown || monitor.is_some())
+            && dock.autohide.has_keyboard_reveal()
             && !menu_open
             && !crate::edit_mode::is_active()
             && !crate::ui::launcher_panel::is_open());
@@ -1838,11 +2257,18 @@ fn evaluate() {
             }
             dock.poll_ms = decision.poll_ms;
         }
-        Some(decision.shown)
+        Some((decision.shown, monitor, raise))
     });
-    if let Some(shown) = action {
+    if let Some((shown, monitor, raise)) = action {
         set_shown(shown);
+        if let Some(hwnd) = raise {
+            crate::appbar::raise_overlay(hwnd);
+        }
+        crate::appbar::show_fullscreen_topbar(monitor.as_deref());
+    } else {
+        crate::appbar::show_fullscreen_topbar(None);
     }
+    crate::ui::visualizer::refresh();
 }
 
 /// Starts the 160ms slide towards `shown` (instant with Windows animations off).
@@ -1864,6 +2290,7 @@ fn set_shown(shown: bool) {
             m.shown = shown;
             if !shown {
                 m.hover = None;
+                m.border_cursor = None;
             }
         }
         if shown && !dock.visible {
@@ -1963,7 +2390,7 @@ fn most_recent(windows: &[isize]) -> Option<isize> {
 
 /// Brings `h` to the front from the never-activating dock: restore if minimised, then attach
 /// to the foreground thread's input for the call so the foreground lock lets it through.
-fn focus_window(h: isize) -> bool {
+pub(crate) fn focus_window(h: isize) -> bool {
     let hwnd = HWND(h as *mut c_void);
     unsafe {
         if !IsWindow(hwnd).as_bool() || IsHungAppWindow(hwnd).as_bool() {
@@ -2040,16 +2467,21 @@ fn set_pin(key: &str, pin: bool) {
             Some(list) => list.clone(),
             None => m.items[..m.pinned].iter().map(|it| it.name.clone()).collect(),
         };
-        Some((item.entry.clone(), current))
+        Some((item.entry.clone(), current, item.pin_specs.clone()))
     });
-    let Some((entry, current)) = info else {
+    let Some((entry, mut current, specs)) = info else {
         return;
     };
     let Some(entry) = entry else {
         logger::info("dock: this app is not in the App Launcher index, so it cannot be pinned");
         return;
     };
-    let list = edit_pins(current, &entry.name, pin);
+    let list = if !pin && !specs.is_empty() {
+        current.retain(|value| !specs.contains(value));
+        current
+    } else {
+        edit_pins(current, &entry.name, pin)
+    };
     let array: toml_edit::Array = list.iter().map(String::as_str).collect();
     if let Err(e) = config::update_config_key("dock", "pinned", array) {
         logger::warn(format!("dock: could not save pinned apps: {e}"));
@@ -2439,6 +2871,17 @@ mod tests {
     }
 
     #[test]
+    fn active_display_ignores_desktop_and_other_non_application_windows() {
+        assert!(foreground_sets_display("Notepad", true));
+        assert!(!foreground_sets_display("Progman", true));
+        assert!(!foreground_sets_display("WorkerW", true));
+        assert!(!foreground_sets_display("Margin", false));
+        let cfg: crate::config::MarginConfig = toml::from_str("[dock]\nmonitor = \"active\"").unwrap();
+        assert_eq!(cfg.dock.monitor, DockMonitor::Active);
+        assert_eq!(cfg.dock.monitor.as_str(), "active");
+    }
+
+    #[test]
     fn monitor_selection_primary_and_bottom_most() {
         let m = stacked();
         assert_eq!(select_monitor(&m, DockMonitor::Primary), Some(0));
@@ -2675,6 +3118,59 @@ mod tests {
     }
 
     #[test]
+    fn borderless_keyboard_reveal_overrides_all_dock_modes_until_dismissed() {
+        let placement = place(&stacked(), DockMonitor::Primary, 320.0, &[]).unwrap();
+        let new_reveal = || FullscreenReveal {
+            window: 42,
+            monitor: placement.monitor_name.clone(),
+        };
+        let now = Instant::now();
+        for mode in [DockVisibility::SmartHide, DockVisibility::AutoHide, DockVisibility::AlwaysShow] {
+            let mut state = AutoHide::default();
+            let mut s = sample(mode, &placement);
+            s.fullscreen = true;
+            s.cursor = Some(POINT { x: s.strip.left, y: s.strip.top });
+            assert!(!state.update(&s, now).shown, "the pointer cannot reveal it in fullscreen");
+
+            state.toggle_fullscreen(new_reveal());
+            assert!(state.has_keyboard_reveal());
+            assert!(state.update(&s, now).shown);
+            state.toggle_fullscreen(new_reveal());
+            assert!(!state.update(&s, now).shown);
+
+            state.toggle_fullscreen(new_reveal());
+            assert!(state.dismiss_reveal(), "Esc or choosing a Dock app");
+            assert!(!state.update(&s, now).shown);
+        }
+    }
+
+    #[test]
+    fn borderless_keyboard_reveal_ends_when_focus_or_coverage_changes() {
+        let mut state = AutoHide::default();
+        let reveal = || FullscreenReveal { window: 42, monitor: "DISPLAY1".into() };
+        state.toggle_fullscreen(reveal());
+        state.retain_fullscreen_reveal(42, false, false, |monitor| {
+            assert_eq!(monitor, "DISPLAY1");
+            Some(42)
+        });
+        assert!(state.has_keyboard_reveal());
+        state.retain_fullscreen_reveal(7, true, false, |_| Some(42));
+        assert!(state.has_keyboard_reveal(), "Dock menu owns focus");
+
+        for (foreground, exclusive, covering) in [
+            (7, false, Some(42)),
+            (42, false, None),
+            (42, false, Some(17)),
+            (42, true, Some(42)),
+        ] {
+            let mut state = AutoHide::default();
+            state.toggle_fullscreen(reveal());
+            state.retain_fullscreen_reveal(foreground, false, exclusive, |_| covering);
+            assert!(!state.has_keyboard_reveal());
+        }
+    }
+
+    #[test]
     fn modes_follow_overlap_and_fullscreen_per_monitor() {
         let p = place(&stacked(), DockMonitor::Primary, 300.0, &[]).unwrap();
         let t = Instant::now();
@@ -2787,9 +3283,6 @@ mod tests {
         assert_eq!(l.slots[2].x, d + 1.0 + 6.0);
         assert_eq!(l.width, l.slots[4].right() + 10.0);
         assert!(layout_dock(false, 0, 3).dividers.is_empty() && layout_dock(false, 3, 0).dividers.is_empty());
-        assert_eq!(fit_count(1920.0), 24);
-        assert_eq!(fit_count(400.0), 9);
-        assert!(layout_dock(false, fit_count(400.0) - 1, 1).width <= 400.0 - 2.0 * SIDE_MARGIN_DIP + 0.01);
 
         // The launcher button leads, then the same 1px divider before the apps.
         let only = layout_dock(true, 0, 0);
@@ -2811,6 +3304,70 @@ mod tests {
         Arc::new(Entry::new(name, Target::Store(format!("Pub.{}_x!App", name.replace(' ', "")))))
     }
 
+    #[test]
+    fn large_pin_lists_compact_before_truncation_and_restore_slots_on_wider_displays() {
+        let pinned = 22;
+        let running = 8;
+        for (width, icon, gap) in [(1280.0, 32.0, 6.0), (1180.0, 32.0, 4.0),
+            (1115.0, 32.0, 2.0), (1020.0, 28.0, 2.0)] {
+            let layout = fit_layout(width, true, pinned, running);
+            assert_eq!(layout.slots.len(), pinned + running);
+            assert_eq!(layout.gap, gap);
+            assert_eq!(layout.slots[0].width, icon);
+            assert_eq!(layout.launcher.unwrap().width, icon);
+            assert_eq!(layout.dividers.len(), 2);
+            assert!(layout.width + 2.0 * SIDE_MARGIN_DIP <= width);
+            let slot = layout.slots[1];
+            assert_eq!(slot_at(&layout, Point::new(slot.x - gap / 2.0, 2.0)), Some(1));
+        }
+        let smaller = fit_layout(760.0, true, pinned, running);
+        assert!(smaller.slots.len() >= pinned && smaller.slots.len() < pinned + running);
+        assert_eq!(fit_layout(1920.0, true, pinned, 32).slots.len(), 31);
+        assert_eq!(fit_layout(1920.0, true, 32, 5).slots.len(), 32);
+    }
+
+    #[test]
+    fn pins_match_indexed_executable_paths_filenames_and_app_ids() {
+        let code = entry("Visual Studio Code");
+        let store = entry("Calculator");
+        let index = [code.clone(), store.clone()];
+        let path = r"C:\Users\Me\Apps\Code.exe";
+        let keys = HashMap::from([
+            (code.id.clone(), IdentityKeys::new(Some("Microsoft.VisualStudioCode"), Some(path))),
+            (store.id.clone(), key(&store)),
+        ]);
+        for spec in [path, "Code.EXE", "microsoft.visualstudiocode"] {
+            assert!(Arc::ptr_eq(indexed_pin(spec, &index, &keys).unwrap(), &code));
+        }
+        let Target::Store(id) = &store.target else { unreachable!() };
+        assert!(Arc::ptr_eq(indexed_pin(&id.to_uppercase(), &index, &keys).unwrap(), &store));
+        assert!(indexed_pin(r"C:\Other\Code.exe", &index, &keys).is_none());
+    }
+
+    #[test]
+    fn absolute_executable_pin_resolves_outside_the_index() {
+        let path = std::env::current_exe().unwrap();
+        let spec = path.to_str().unwrap();
+        let entry = resolve_unindexed_pin(spec).expect("resolve the local test executable");
+        assert_eq!(entry.target, Target::Executable(path.clone()));
+        assert!(key(&entry).0.contains(&format!("exe_path:{}", normalize_executable(spec).unwrap())));
+        assert!(resolve_unindexed_pin(&path.with_extension("missing.exe").to_string_lossy()).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows shell with Calculator installed"]
+    fn live_pins_load_executable_and_app_id_icons_without_the_launcher_index() {
+        let _com = ComGuard::init();
+        let resolver = crate::active_window::AppResolver::new();
+        let wic = resolver.wic().expect("Windows Imaging Component");
+        for spec in ["explorer.exe", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"] {
+            let pin = resolve_unindexed_pin(spec).unwrap_or_else(|| panic!("resolve {spec}"));
+            assert!(pin.target.extract_icon(32, wic).is_some(), "load icon for {spec}");
+        }
+        let explorer = resolve_unindexed_pin("Microsoft.Windows.Explorer").expect("Explorer AppUserModelID");
+        assert!(key(&explorer).0.contains(&"exe_name:explorer.exe".to_string()));
+    }
+
     fn key(e: &Entry) -> IdentityKeys {
         entry_keys(&e.target)
     }
@@ -2827,15 +3384,15 @@ mod tests {
         let index: Vec<Arc<Entry>> = ["Alpha", "Beta", "Gamma", "Tiếng Việt"].iter().map(|n| entry(n)).collect();
         let mut h = History::empty();
         let names = |v: Vec<Arc<Entry>>| v.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
-        assert!(pinned_entries(&index, None, &h, None).is_empty(), "no history: nothing pinned");
+        assert!(default_pins(&index, &h, None).is_empty(), "no history: nothing pinned");
         for _ in 0..3 {
             h.record(&index[2].id, 10).unwrap();
         }
         h.record(&index[0].id, 20).unwrap();
-        assert_eq!(names(pinned_entries(&index, None, &h, None)), ["Gamma", "Alpha"]);
-        let cfg = vec!["tieng viet".to_string(), "BETA".to_string(), "Missing".to_string(), "beta".to_string()];
-        assert_eq!(names(pinned_entries(&index, Some(&cfg), &h, None)), ["Tiếng Việt", "Beta"]);
-        assert!(pinned_entries(&index, Some(&[]), &h, None).is_empty(), "an empty list pins nothing");
+        assert_eq!(names(default_pins(&index, &h, None)), ["Gamma", "Alpha"]);
+        let cfg = ["tieng viet", "BETA", "Missing", "beta"];
+        let matches = cfg.iter().filter_map(|n| indexed_pin(n, &index, &HashMap::new()).cloned()).collect();
+        assert_eq!(names(matches), ["Tiếng Việt", "Beta", "Beta"]);
     }
 
     #[test]
@@ -2855,24 +3412,23 @@ mod tests {
         let names = |v: Vec<Arc<Entry>>| v.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
         let mut h = History::empty();
         assert_eq!(
-            names(pinned_entries(&index, None, &h, None)),
+            names(default_pins(&index, &h, None)),
             ["File Explorer", "Google Chrome", "Terminal", "Visual Studio Code"],
             "no history: one per category"
         );
-        assert_eq!(names(pinned_entries(&index, None, &h, Some("Brave")))[1], "Brave", "the default browser first");
+        assert_eq!(names(default_pins(&index, &h, Some("Brave")))[1], "Brave", "the default browser first");
         // History first; a launched browser fills the browser category; no duplicates.
         h.record(&index[1].id, 10).unwrap();
         h.record(&index[4].id, 20).unwrap();
         h.record(&index[2].id, 30).unwrap();
         assert_eq!(
-            names(pinned_entries(&index, None, &h, Some("Brave"))),
+            names(default_pins(&index, &h, Some("Brave"))),
             ["File Explorer", "Microsoft Edge", "Discord", "Terminal", "Visual Studio Code"]
         );
         // Four or more launched apps: history only.
         h.record(&index[5].id, 40).unwrap();
-        assert_eq!(pinned_entries(&index, None, &h, None).len(), 4);
+        assert_eq!(default_pins(&index, &h, None).len(), 4);
         // An explicit list is used as is.
-        assert!(pinned_entries(&index, Some(&[]), &h, None).is_empty());
     }
 
     #[test]
@@ -3047,6 +3603,24 @@ mod tests {
             [1],
             "the browser pin does not swallow the web app"
         );
+    }
+
+    #[test]
+    fn launcher_matching_finds_running_windows_but_not_web_apps_or_generic_hosts() {
+        let code = IdentityKeys::new(None, Some(r"C:\Users\Me\Apps\Code.EXE"));
+        let chrome = IdentityKeys::new(Some("Chrome"), Some(r"C:\Apps\chrome.exe"));
+        let running = [
+            running("aumid:microsoft.visualstudiocode", Some(r"C:\Program Files\Microsoft VS Code\Code.exe"), &[11, 12]),
+            // A Chrome web app keeps its own identity.
+            running("aumid:chrome._crx_abc", Some(r"C:\Apps\chrome.exe"), &[21]),
+            running("exe:powershell", Some(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"), &[31]),
+        ];
+        // VS Code is running: its windows are raised instead of launching another instance.
+        assert_eq!(matching_windows(&code, &running), [11, 12]);
+        // Chrome itself is not running: only its web app is, so the launcher launches Chrome.
+        assert!(matching_windows(&chrome, &running).is_empty());
+        // A Store app with no running window launches.
+        assert!(matching_windows(&key(&entry("Calculator")), &running).is_empty());
     }
 
     #[test]

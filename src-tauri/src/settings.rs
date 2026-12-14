@@ -1,8 +1,9 @@
 //! Native Settings window: pure Rust and Win32, no web view.
 //!
 //! An ordinary focusable window with an opaque, warm surface. Every control is a real Win32 control, so Tab, Shift+Tab, Space, Enter and screen
-//! readers work: owner-drawn `BUTTON`s for segments, checkboxes and the Edit widgets button, and
-//! `EDIT`s for the hotkeys and the city. Owner drawing and the window background are rendered
+//! readers work: owner-drawn `BUTTON`s for segments, checkboxes, the Edit widgets button and the
+//! click-to-record shortcut pills, and an `EDIT` (with an owner-drawn `LISTBOX` dropdown) for the
+//! city. Owner drawing and the window background are rendered
 //! with the shared Direct2D painter into a DIB and copied onto the window DC.
 //!
 //! Changes are written to config.toml at once with [`config::update_config_key`]; the config
@@ -11,14 +12,14 @@
 //! Main thread only. Window procedures never hold the `WIN` borrow across a Win32 call that can
 //! send messages back (`SetWindowTextW`, `EnableWindow`, `SetFocus`, `DestroyWindow`, ...).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::{Once, OnceLock};
 
 use crate::app::AppHandle;
 use windows::core::{w, Result, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Gdi::{
@@ -28,12 +29,16 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, SetFocus, TrackMouseEvent, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
+    EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, RegisterHotKey, SetFocus,
+    TrackMouseEvent, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowTextLengthW,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
+    GetForegroundWindow, GetWindowTextLengthW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK,
+    KBDLLHOOKSTRUCT, SWP_SHOWWINDOW, WH_KEYBOARD_LL, WM_APP, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_SYSKEYDOWN,
     GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, MoveWindow, PostMessageW,
     RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowPos, SetWindowTextW, ShowWindow,
     BM_CLICK, BN_CLICKED, BS_OWNERDRAW, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, HMENU, HWND_TOP,
@@ -41,14 +46,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_COMMAND,
     WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO,
     WM_KEYDOWN, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SIZE, WNDCLASSEXW, WS_CAPTION,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
     WS_TABSTOP, WS_THICKFRAME,
 };
 
 use crate::config::{
+    WallpaperMode, WallpaperPreset,
     self, parse_hotkey, BarEdge, ColorMode, ConfigPayload, DockMonitor, DockVisibility, LayoutMode, MarginConfig,
     Material,
-    MAX_WEATHER_CITY_CHARS,
+    MAX_WEATHER_CITY_CHARS, format_hotkey,
 };
 use crate::logger;
 use crate::ui::draw::{Icon, Painter};
@@ -105,6 +111,7 @@ pub enum Ctl {
     EditWidgets,
     Rail(&'static str),
     WidgetsMaster,
+    AudioVisualizer,
     Widget(&'static str),
     Material(Material),
     Mode(ColorMode),
@@ -112,10 +119,14 @@ pub enum Ctl {
     DockVisibility(DockVisibility),
     DockMonitor(DockMonitor),
     HideTaskbar,
+    WallpaperMode(WallpaperMode),
+    WallpaperPreset(WallpaperPreset),
+    WallpaperVideo,
     EditHotkey,
     LauncherHotkey,
     DockHotkey,
     City,
+    AutoLocation,
     Autostart,
 }
 
@@ -125,6 +136,8 @@ pub enum Kind {
     Toggle,
     Button,
     Text,
+    /// A click-to-record shortcut pill (owner-drawn `BUTTON`).
+    Shortcut,
 }
 
 const CONTROLS: &[(Ctl, &str)] = &[
@@ -139,6 +152,7 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::Rail("system"), "CPU / RAM"),
     (Ctl::Rail("batteries"), "Battery"),
     (Ctl::WidgetsMaster, "Show desktop widgets"),
+    (Ctl::AudioVisualizer, "Audio visualizer"),
     (Ctl::Widget("clock"), "Clock"),
     (Ctl::Widget("weather"), "Weather"),
     (Ctl::Widget("now_playing"), "Now playing"),
@@ -159,11 +173,20 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::DockVisibility(DockVisibility::AutoHide), "Auto hide"),
     (Ctl::DockMonitor(DockMonitor::Primary), "Primary"),
     (Ctl::DockMonitor(DockMonitor::BottomMost), "Bottom-most"),
+    (Ctl::DockMonitor(DockMonitor::Active), "Active"),
     (Ctl::HideTaskbar, "Hide Windows Taskbar while Margin runs"),
+    (Ctl::WallpaperMode(WallpaperMode::Static), "Static"),
+    (Ctl::WallpaperMode(WallpaperMode::InkShader), "Ink Shader"),
+    (Ctl::WallpaperMode(WallpaperMode::Video), "Video Loop"),
+    (Ctl::WallpaperPreset(WallpaperPreset::Topographic), "Topographic"),
+    (Ctl::WallpaperPreset(WallpaperPreset::InkEmbers), "Ink Embers"),
+    (Ctl::WallpaperPreset(WallpaperPreset::AudioWaves), "Audio Waves"),
+    (Ctl::WallpaperVideo, "Choose MP4 or WebM…"),
     (Ctl::EditHotkey, "Edit widgets"),
     (Ctl::LauncherHotkey, "App launcher"),
     (Ctl::DockHotkey, "Dock"),
     (Ctl::City, "Weather city"),
+    (Ctl::AutoLocation, "Auto"),
     (Ctl::Autostart, "Start with Windows"),
 ];
 
@@ -173,12 +196,19 @@ pub fn controls() -> &'static [(Ctl, &'static str)] {
 
 pub const fn kind(ctl: Ctl) -> Kind {
     match ctl {
-        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) => {
+        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) => {
             Kind::Segment
         }
-        Ctl::Page(_) | Ctl::EditWidgets => Kind::Button,
-        Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City => Kind::Text,
-        Ctl::Rail(_) | Ctl::WidgetsMaster | Ctl::Widget(_) | Ctl::HideTaskbar | Ctl::Autostart => {
+        Ctl::Page(_) | Ctl::EditWidgets | Ctl::WallpaperVideo => Kind::Button,
+        Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey => Kind::Shortcut,
+        Ctl::City => Kind::Text,
+        Ctl::Rail(_)
+        | Ctl::WidgetsMaster
+        | Ctl::AudioVisualizer
+        | Ctl::Widget(_)
+        | Ctl::HideTaskbar
+        | Ctl::AutoLocation
+        | Ctl::Autostart => {
             Kind::Toggle
         }
     }
@@ -212,6 +242,7 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::EditWidgets => (editing, w.cards_shown()),
         Ctl::Rail(k) => (w.rail.chip_on(k), true),
         Ctl::WidgetsMaster => (w.enabled, true),
+        Ctl::AudioVisualizer => (w.audio_visualizer, w.enabled),
         Ctl::Widget(k) => (w.is_widget_enabled(k), w.enabled),
         Ctl::Material(m) => (cfg.appearance.material == m, true),
         Ctl::Mode(m) => (cfg.appearance.mode == m, true),
@@ -219,7 +250,11 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::DockVisibility(v) => (cfg.dock.visibility == v, cfg.dock.enabled),
         Ctl::DockMonitor(m) => (cfg.dock.monitor == m, cfg.dock.enabled),
         Ctl::HideTaskbar => (cfg.dock.hide_windows_taskbar, cfg.dock.enabled),
+        Ctl::WallpaperMode(mode) => (cfg.wallpaper.mode == mode, true),
+        Ctl::WallpaperPreset(preset) => (cfg.wallpaper.shader_preset == preset, cfg.wallpaper.mode == WallpaperMode::InkShader),
+        Ctl::WallpaperVideo => (false, cfg.wallpaper.mode == WallpaperMode::Video),
         Ctl::Autostart => (cfg.general.autostart, true),
+        Ctl::AutoLocation => (cfg.weather.auto_location, true),
         Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City => (false, true),
     };
     CtlState { on, enabled }
@@ -229,7 +264,7 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
 pub fn accessible_name(ctl: Ctl, state: CtlState) -> String {
     let l = label(ctl);
     match ctl {
-        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) => {
+        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) => {
             let group = match ctl {
                 Ctl::DockVisibility(_) => "Dock visibility",
                 Ctl::DockMonitor(_) => "Dock monitor",
@@ -239,9 +274,13 @@ pub fn accessible_name(ctl: Ctl, state: CtlState) -> String {
         }
         Ctl::Rail(_) => format!("{l} chip, {}", if state.on { "on" } else { "off" }),
         Ctl::Widget(_) => format!("{l} widget, {}", if state.on { "on" } else { "off" }),
-        Ctl::WidgetsMaster | Ctl::HideTaskbar | Ctl::Autostart => {
+        Ctl::WidgetsMaster | Ctl::AudioVisualizer | Ctl::HideTaskbar | Ctl::Autostart => {
             format!("{l}, {}", if state.on { "on" } else { "off" })
         }
+        Ctl::AutoLocation => format!(
+            "Weather city from location (Auto), {}",
+            if state.on { "on" } else { "off" }
+        ),
         Ctl::Page(_) if state.on => format!("{l}, current page"),
         _ => l.to_string(),
     }
@@ -277,7 +316,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
     }
     let s = |v: &str| EditValue::Str(v.to_string());
     match ctl {
-        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_)
+        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_)
             if st.on =>
         {
             None
@@ -288,12 +327,16 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::Edge(e) => edit("bar", "edge", s(e.as_str())),
         Ctl::DockVisibility(v) => edit("dock", "visibility", s(v.as_str())),
         Ctl::DockMonitor(m) => edit("dock", "monitor", s(m.as_str())),
+        Ctl::WallpaperMode(m) => edit("wallpaper", "mode", s(m.as_str())),
+        Ctl::WallpaperPreset(p) => edit("wallpaper", "shader_preset", s(p.as_str())),
         Ctl::Rail(k) => edit("widgets.rail", k, EditValue::Bool(!st.on)),
         Ctl::WidgetsMaster => edit("widgets", "enabled", EditValue::Bool(!st.on)),
+        Ctl::AudioVisualizer => edit("widgets", "audio_visualizer", EditValue::Bool(!st.on)),
         Ctl::Widget(k) => edit(format!("widgets.{k}"), "enabled", EditValue::Bool(!st.on)),
         Ctl::HideTaskbar => edit("dock", "hide_windows_taskbar", EditValue::Bool(!st.on)),
         Ctl::Autostart => edit("general", "autostart", EditValue::Bool(!st.on)),
-        Ctl::Page(_) | Ctl::EditWidgets | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City => None,
+        Ctl::AutoLocation => edit("weather", "auto_location", EditValue::Bool(!st.on)),
+        Ctl::Page(_) | Ctl::EditWidgets | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City | Ctl::WallpaperVideo => None,
     }
 }
 
@@ -347,12 +390,64 @@ pub fn text_edit(
     }
 }
 
+const SHORTCUT_HINT: &str =
+    "Use Ctrl, Alt, Shift or Win with a letter, a digit, Space, Grave or F1-F12. Esc cancels.";
+
+/// Screen-reader name of a shortcut pill.
+pub fn shortcut_name(ctl: Ctl, value: &str, recording: bool) -> String {
+    if recording {
+        format!("{} shortcut, recording. Press the new shortcut, or Esc to cancel", label(ctl))
+    } else {
+        format!("{} shortcut, {value}. Press Space to change", label(ctl))
+    }
+}
+
+/// The edit a recorded key combination makes for a shortcut pill: `Ok(None)` when it is the
+/// current one, an error when it is not a valid shortcut or another Margin shortcut has it.
+pub fn shortcut_edit(
+    ctl: Ctl,
+    mods: u32,
+    vk: u32,
+    cfg: &MarginConfig,
+) -> std::result::Result<Option<ConfigEdit>, String> {
+    let spec = format_hotkey(mods, vk).ok_or_else(|| SHORTCUT_HINT.to_string())?;
+    let keys = Ok((mods, vk));
+    if parse_hotkey(&text_value(ctl, cfg)) == keys {
+        return Ok(None);
+    }
+    for other in [Ctl::EditHotkey, Ctl::LauncherHotkey, Ctl::DockHotkey] {
+        if other != ctl && parse_hotkey(&text_value(other, cfg)) == keys {
+            return Err(format!("{spec} is already the {} shortcut.", label(other)));
+        }
+    }
+    text_edit(ctl, &spec, cfg)
+}
+
+/// Cities in the dropdown for what is typed: name starts first, then other matches. Accents and
+/// spaces are ignored ("sao paulo" finds "São Paulo").
+pub fn city_matches(query: &str) -> Vec<&'static str> {
+    let q = crate::launcher::fold_query(query);
+    let folded = |c: &str| crate::launcher::fold_query(c);
+    let all = crate::weather::MAJOR_CITIES.iter().map(|(_, c)| *c);
+    let starts = all.clone().filter(|c| folded(c).starts_with(&q));
+    let within = all.filter(|c| !folded(c).starts_with(&q) && folded(c).windows(q.len().max(1)).any(|w| w == q.as_slice()));
+    starts.chain(within).take(CITY_ROWS).collect()
+}
+
+pub const CITY_ROWS: usize = 6;
+const CITY_ROW_H: f32 = 28.0;
+
+/// Where the city dropdown opens for `rows` matches: under the city field.
+pub fn city_list_rect(field: Rect, rows: usize) -> Rect {
+    Rect::new(field.x, field.bottom() + 4.0, field.width, rows as f32 * CITY_ROW_H)
+}
+
 // ---------------------------------------------------------------------------
 // Pure layout (logical DIPs)
 // ---------------------------------------------------------------------------
 
 pub const WIDTH: f32 = 636.0;
-pub const HEIGHT: f32 = 420.0;
+pub const HEIGHT: f32 = 560.0;
 pub const MIN_WIDTH: f32 = 624.0;
 const SIDEBAR_W: f32 = 192.0;
 const PAD: f32 = 22.0;
@@ -385,10 +480,15 @@ pub fn row_label(ctl: Ctl) -> &'static str {
         Ctl::Edge(_) => "Bar position",
         Ctl::DockVisibility(_) => "Dock visibility",
         Ctl::DockMonitor(_) => "Dock monitor",
+        Ctl::WallpaperMode(_) => "Mode",
+        Ctl::WallpaperPreset(_) => "Shader preset",
+        Ctl::WallpaperVideo => "Video file",
         Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::City => label(ctl),
         _ => "",
     }
 }
+
+const AUTO_W: f32 = 88.0;
 
 pub fn layout_settings(page: Page, width: f32, height: f32) -> SettingsLayout {
     let left = SIDEBAR_W + PAD;
@@ -493,16 +593,29 @@ pub fn layout_settings(page: Page, width: f32, height: f32) -> SettingsLayout {
                 &[
                     Ctl::DockMonitor(DockMonitor::Primary),
                     Ctl::DockMonitor(DockMonitor::BottomMost),
+                    Ctl::DockMonitor(DockMonitor::Active),
                 ],
             );
             tiles(&mut out, &mut y, &[Ctl::HideTaskbar], 1);
+            heading(&mut out, &mut y, "Wallpaper");
+            row(&mut out, &mut y, &[
+                Ctl::WallpaperMode(WallpaperMode::Static),
+                Ctl::WallpaperMode(WallpaperMode::InkShader),
+                Ctl::WallpaperMode(WallpaperMode::Video),
+            ]);
+            row(&mut out, &mut y, &[
+                Ctl::WallpaperPreset(WallpaperPreset::Topographic),
+                Ctl::WallpaperPreset(WallpaperPreset::InkEmbers),
+                Ctl::WallpaperPreset(WallpaperPreset::AudioWaves),
+            ]);
+            row(&mut out, &mut y, &[Ctl::WallpaperVideo]);
         }
         Page::Widgets => {
             tiles(&mut out, &mut y, &[Ctl::WidgetsMaster, Ctl::EditWidgets], 2);
             let widget_toggles: Vec<Ctl> = controls()
                 .iter()
                 .map(|(ctl, _)| *ctl)
-                .filter(|ctl| matches!(ctl, Ctl::Widget(_)))
+                .filter(|ctl| matches!(ctl, Ctl::Widget(_) | Ctl::AudioVisualizer))
                 .collect();
             tiles(&mut out, &mut y, &widget_toggles, 2);
             heading(&mut out, &mut y, "Zen Rail chips");
@@ -522,6 +635,12 @@ pub fn layout_settings(page: Page, width: f32, height: f32) -> SettingsLayout {
             row(&mut out, &mut y, &[Ctl::LauncherHotkey]);
             row(&mut out, &mut y, &[Ctl::DockHotkey]);
             row(&mut out, &mut y, &[Ctl::City]);
+            // The Auto toggle shares the city row, at its right end.
+            if let Some((_, city)) = out.controls.last_mut() {
+                city.width -= AUTO_W + SEG_GAP;
+                let auto = Rect::new(city.right() + SEG_GAP, city.y, AUTO_W, ROW_H);
+                out.controls.push((Ctl::AutoLocation, auto));
+            }
             tiles(&mut out, &mut y, &[Ctl::Autostart], 1);
         }
         Page::About => {}
@@ -792,10 +911,97 @@ pub fn paint_control(
             let text_r = Rect::new(visual.x + 8.0, visual.y, visual.width - 48.0, visual.height);
             p.draw_text(label(ctl), text_r, body(), fade(pal.ink), left)?;
         }
-        Kind::Text => {}
+        Kind::Text | Kind::Shortcut => {}
     }
     if focused {
         p.draw_focus_ring(visual, radius, pal.accent)?;
+    }
+    Ok(())
+}
+
+/// A shortcut pill: the combination in JetBrains Mono, or "Press shortcut…" with a 2px Ink Red
+/// border while recording.
+pub fn paint_shortcut_pill(
+    p: &Painter<'_>,
+    theme: &Theme,
+    visual: Rect,
+    value: &str,
+    recording: bool,
+    focused: bool,
+    hovered: bool,
+) -> Result<()> {
+    let pal = &theme.palette;
+    let radius = 8.0;
+    let fill = with_alpha(pal.ink, if hovered && !recording { 0.13 } else { 0.045 });
+    p.fill_rounded_rect(visual, radius, fill)?;
+    if recording {
+        p.stroke_rounded_rect(visual.inset(1.0, 1.0), radius - 1.0, 2.0, pal.accent)?;
+    } else {
+        p.stroke_rounded_rect(visual, radius, 1.0, pal.line)?;
+    }
+    let one = TextOptions {
+        valign: VertAlign::Center,
+        ..TextOptions::single_line()
+    };
+    let hint_w = 96.0;
+    let text_r = Rect::new(visual.x + 12.0, visual.y, visual.width - 24.0 - hint_w, visual.height);
+    if recording {
+        p.draw_text("Press shortcut\u{2026}", text_r, body(), pal.ink, one)?;
+    } else {
+        p.draw_text(value, text_r, TypeStyle::mono(12.0, 1.2), pal.ink, one)?;
+    }
+    let hint_r = Rect::new(visual.right() - 12.0 - hint_w, visual.y, hint_w, visual.height);
+    p.draw_text(
+        if recording { "Esc cancels" } else { "Change" },
+        hint_r,
+        TypeStyle::inter(FontWeight::Regular, 12.0, 1.2),
+        pal.muted,
+        TextOptions {
+            align: TextAlign::End,
+            ..one
+        },
+    )?;
+    if focused && !recording {
+        p.draw_focus_ring(visual, radius, pal.accent)?;
+    }
+    Ok(())
+}
+
+/// One row of the city dropdown (`index` of `count`), drawn into `row`.
+pub fn paint_city_row(
+    p: &Painter<'_>,
+    theme: &Theme,
+    row: Rect,
+    city: &str,
+    selected: bool,
+    index: usize,
+    count: usize,
+) -> Result<()> {
+    let pal = &theme.palette;
+    p.fill_rect(row, pal.solid_layer())?;
+    if selected {
+        p.fill_rect(row, with_alpha(pal.ink, 0.11))?;
+        p.fill_rounded_rect(Rect::new(row.x + 3.0, row.y + 7.0, 2.0, row.height - 14.0), 1.0, pal.accent)?;
+    }
+    p.draw_text(
+        city,
+        Rect::new(row.x + 12.0, row.y, row.width - 24.0, row.height),
+        body(),
+        pal.ink,
+        TextOptions {
+            valign: VertAlign::Center,
+            ..TextOptions::single_line()
+        },
+    )?;
+    let (l, r) = (row.x + 0.5, row.right() - 0.5);
+    p.draw_line(Point::new(l, row.y), Point::new(l, row.bottom()), 1.0, pal.line)?;
+    p.draw_line(Point::new(r, row.y), Point::new(r, row.bottom()), 1.0, pal.line)?;
+    if index == 0 {
+        p.draw_line(Point::new(row.x, row.y + 0.5), Point::new(row.right(), row.y + 0.5), 1.0, pal.line)?;
+    }
+    if index + 1 == count {
+        let b = row.bottom() - 0.5;
+        p.draw_line(Point::new(row.x, b), Point::new(row.right(), b), 1.0, pal.line)?;
     }
     Ok(())
 }
@@ -820,6 +1026,19 @@ const ODS_FOCUS: u32 = 0x0010;
 const DWMWA_USE_IMMERSIVE_DARK_MODE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(20);
 const STATUS_IDLE: &str = "";
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// Posted by the recording hook: `wparam` = virtual key (0 = cancel), `lparam` = modifier bits.
+const WM_SHORTCUT: u32 = WM_APP + 0x5E;
+const TEST_HOTKEY_ID: i32 = 0x5E70;
+const CITY_LIST_ID: u16 = 99;
+const EN_CHANGE: u32 = 0x0300;
+const ODT_LISTBOX: u32 = 2;
+const LB_ADDSTRING: u32 = 0x0180;
+const LB_RESETCONTENT: u32 = 0x0184;
+const LB_SETCURSEL: u32 = 0x0186;
+const LB_GETCURSEL: u32 = 0x0188;
+const LB_SETITEMHEIGHT: u32 = 0x01A0;
+const LB_ITEMFROMPOINT: u32 = 0x01A9;
+const LBS_LIST: u32 = 0x0001 | 0x0010 | 0x0040 | 0x0100; // NOTIFY, OWNERDRAWFIXED, HASSTRINGS, NOINTEGRALHEIGHT
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(
     WS_OVERLAPPED.0
         | WS_CAPTION.0
@@ -856,10 +1075,18 @@ struct Win {
     focused_field: Option<Ctl>,
     last_focus: HWND,
     hovered: HWND,
+    /// The shortcut pill waiting for a key combination.
+    recording: Option<Ctl>,
+    city_list: HWND,
+    city_matches: Vec<&'static str>,
 }
 
 thread_local! {
     static WIN: RefCell<Option<Win>> = const { RefCell::new(None) };
+    /// The keyboard hook while a shortcut is recorded, and the window it reports to.
+    static HOOK: Cell<Option<(HHOOK, HWND)>> = const { Cell::new(None) };
+    /// Modifier bits whose key-down the hook swallowed (so it swallows their key-up too).
+    static HELD: Cell<u32> = const { Cell::new(0) };
 }
 
 pub fn init(app: AppHandle) {
@@ -994,6 +1221,9 @@ fn create(visible: bool) -> Result<()> {
                 focused_field: None,
                 last_focus: HWND::default(),
                 hovered: HWND::default(),
+                recording: None,
+                city_list: HWND::default(),
+                city_matches: Vec::new(),
             })
         });
         let mut children = Vec::new();
@@ -1004,7 +1234,7 @@ fn create(visible: bool) -> Result<()> {
                     WINDOW_EX_STYLE(0),
                     w!("EDIT"),
                     &HSTRING::from(text_value(*ctl, &cfg)),
-                    WS_CHILD | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                    WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
                     0, 0, 1, 1, hwnd, id, hinst, None,
                 )
             } else {
@@ -1012,7 +1242,7 @@ fn create(visible: bool) -> Result<()> {
                     WINDOW_EX_STYLE(0),
                     w!("BUTTON"),
                     &HSTRING::from(label(*ctl)),
-                    WS_CHILD | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                    WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS | WINDOW_STYLE(BS_OWNERDRAW as u32),
                     0, 0, 1, 1, hwnd, id, hinst, None,
                 )
             };
@@ -1028,6 +1258,17 @@ fn create(visible: bool) -> Result<()> {
             }
         }
         with_win(|w| w.children = children);
+        // The city dropdown: hidden until the city field has focus; siblings clip around it.
+        if let Ok(list) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("LISTBOX"),
+            w!("Cities"),
+            WS_CHILD | WS_CLIPSIBLINGS | WINDOW_STYLE(LBS_LIST),
+            0, 0, 1, 1, hwnd, HMENU(CITY_LIST_ID as usize as *mut c_void), hinst, None,
+        ) {
+            let _ = SetWindowSubclass(list, Some(city_list_proc), SUBCLASS_ID, 0);
+            with_win(|w| w.city_list = list);
+        }
         // The real DPI may differ from the monitor's guess (per-monitor awareness).
         let real = GetDpiForWindow(hwnd);
         if real != 0 && real != dpi {
@@ -1051,6 +1292,7 @@ fn create(visible: bool) -> Result<()> {
 /// Closes the window (main thread; also used at exit). An unsaved field is saved first.
 pub fn close() {
     if let Some(hwnd) = with_win(|w| w.hwnd) {
+        stop_recording();
         commit_focused_field();
         unsafe {
             let _ = DestroyWindow(hwnd);
@@ -1067,7 +1309,7 @@ fn commit_focused_field() {
     })
     .flatten();
     if let Some((ctl, hwnd)) = field {
-        commit_text(ctl, hwnd);
+        commit_text(ctl, hwnd, false);
     }
 }
 
@@ -1155,13 +1397,14 @@ fn resize_layout(hwnd: HWND) {
 
 /// Re-reads state into every control: enabled, accessible name, field text, repaint.
 fn refresh_controls(reload_fields: bool) {
-    let Some((hwnd, cfg, children, focused, page)) = with_win(|w| {
+    let Some((hwnd, cfg, children, focused, page, recording)) = with_win(|w| {
         (
             w.hwnd,
             w.cfg.clone(),
             w.children.clone(),
             w.focused_field,
             w.layout.page,
+            w.recording,
         )
     }) else {
         return;
@@ -1170,7 +1413,11 @@ fn refresh_controls(reload_fields: bool) {
     for (ctl, c) in children {
         let st = page_control_state(ctl, &cfg, editing, page);
         unsafe {
-            if kind(ctl) == Kind::Text {
+            if kind(ctl) == Kind::Shortcut {
+                let name = shortcut_name(ctl, &text_value(ctl, &cfg), recording == Some(ctl));
+                let _ = SetWindowTextW(c, &HSTRING::from(name));
+                let _ = InvalidateRect(c, None, BOOL(0));
+            } else if kind(ctl) == Kind::Text {
                 if reload_fields && focused != Some(ctl) {
                     let _ = SetWindowTextW(c, &HSTRING::from(text_value(ctl, &cfg)));
                 }
@@ -1200,6 +1447,231 @@ pub fn apply_config(payload: &ConfigPayload) {
         apply_theme(&theme);
     }
     refresh_controls(true);
+    weather_changed();
+}
+
+const FALLBACK_NOTE: &str = "Location unavailable:";
+
+/// Weather changed (main thread): note on the status line when Auto fell back to the region's
+/// main city.
+pub fn weather_changed() {
+    let Some((auto, status)) = with_win(|w| (w.cfg.weather.auto_location, w.status.clone())) else {
+        return;
+    };
+    if !status.is_empty() && !status.starts_with(FALLBACK_NOTE) {
+        return;
+    }
+    let note = crate::weather::fallback_city().filter(|_| auto).map(|city| {
+        format!("{FALLBACK_NOTE} Weather uses {city}, the main city of your Windows region.")
+    });
+    let note = note.unwrap_or_default();
+    if note != status {
+        set_status(note);
+    }
+}
+
+fn suspend_hotkeys(suspended: bool) {
+    crate::edit_mode::suspend_hotkey(suspended);
+    crate::launcher::suspend_hotkey(suspended);
+    crate::dock::suspend_hotkey(suspended);
+}
+
+/// Starts recording a shortcut: Margin's three hotkeys are released and a keyboard hook (only
+/// while recording) reports the next key combination.
+fn start_recording(ctl: Ctl) {
+    stop_recording();
+    let Some(hwnd) = with_win(|w| {
+        w.recording = Some(ctl);
+        w.hwnd
+    }) else {
+        return;
+    };
+    suspend_hotkeys(true);
+    HELD.set(0);
+    let hinst = unsafe { GetModuleHandleW(None) }.map(|h| HINSTANCE(h.0)).unwrap_or_default();
+    match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(record_hook), hinst, 0) } {
+        Ok(hook) => HOOK.set(Some((hook, hwnd))),
+        Err(e) => {
+            logger::warn(format!("settings: shortcut recording unavailable: {e}"));
+            with_win(|w| w.recording = None);
+            suspend_hotkeys(false);
+            set_status("Could not record a shortcut.".to_string());
+            return;
+        }
+    }
+    set_status(STATUS_IDLE.to_string());
+    refresh_controls(false);
+}
+
+/// Ends recording (every exit path) and takes the hotkeys back.
+fn stop_recording() {
+    if let Some((hook, _)) = HOOK.take() {
+        unsafe {
+            let _ = UnhookWindowsHookEx(hook);
+        }
+    }
+    if with_win(|w| w.recording.take()).flatten().is_some() {
+        suspend_hotkeys(false);
+        refresh_controls(false);
+    }
+}
+
+fn modifier_bit(vk: u32) -> u32 {
+    match vk {
+        0x12 | 0xA4 | 0xA5 => 0x1, // Alt
+        0x11 | 0xA2 | 0xA3 => 0x2, // Ctrl
+        0x10 | 0xA0 | 0xA1 => 0x4, // Shift
+        0x5B | 0x5C => 0x8,        // Win
+        _ => 0,
+    }
+}
+
+/// Swallows every key while recording so the combination reaches no other app.
+unsafe extern "system" fn record_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let (Some((_, hwnd)), Some(info), true) = (
+        HOOK.get(),
+        (lparam.0 as *const KBDLLHOOKSTRUCT).as_ref(),
+        code >= 0,
+    ) else {
+        return CallNextHookEx(None, code, wparam, lparam);
+    };
+    if GetForegroundWindow() != hwnd {
+        let _ = PostMessageW(hwnd, WM_SHORTCUT, WPARAM(0), LPARAM(0));
+        return CallNextHookEx(None, code, wparam, lparam);
+    }
+    let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+    let bit = modifier_bit(info.vkCode);
+    let held = HELD.get();
+    if bit != 0 {
+        if down {
+            HELD.set(held | bit);
+        } else if held & bit != 0 {
+            HELD.set(held & !bit);
+        } else {
+            return CallNextHookEx(None, code, wparam, lparam);
+        }
+    } else if down {
+        let _ = PostMessageW(hwnd, WM_SHORTCUT, WPARAM(info.vkCode as usize), LPARAM(held as isize));
+    }
+    LRESULT(1)
+}
+
+/// A key combination arrived while recording.
+fn on_shortcut_key(vk: u32, mods: u32) {
+    let Some((ctl, cfg, hwnd)) = with_win(|w| Some((w.recording?, w.cfg.clone(), w.hwnd))).flatten()
+    else {
+        return;
+    };
+    if vk == 0 || (vk == VK_ESCAPE.0 as u32 && mods == 0) {
+        stop_recording();
+        return;
+    }
+    let Some(spec) = format_hotkey(mods, vk) else {
+        set_status(SHORTCUT_HINT.to_string());
+        return;
+    };
+    match shortcut_edit(ctl, mods, vk, &cfg) {
+        Ok(None) => {
+            stop_recording();
+            set_status(STATUS_IDLE.to_string());
+        }
+        Ok(Some(edit)) => {
+            // Margin's own hotkeys are released now, so a failure means another app owns it.
+            let free = unsafe {
+                RegisterHotKey(hwnd, TEST_HOTKEY_ID, HOT_KEY_MODIFIERS(mods) | MOD_NOREPEAT, vk)
+            }
+            .is_ok();
+            if free {
+                unsafe {
+                    let _ = UnregisterHotKey(hwnd, TEST_HOTKEY_ID);
+                }
+            }
+            stop_recording();
+            if free {
+                write(edit);
+            } else {
+                set_status(format!(
+                    "{spec} is used by another app. Kept {}.",
+                    text_value(ctl, &cfg)
+                ));
+            }
+        }
+        Err(msg) => {
+            stop_recording();
+            set_status(msg);
+        }
+    }
+}
+
+fn city_field() -> Option<(HWND, HWND, u32, Rect)> {
+    with_win(|w| {
+        let edit = w.children.iter().find(|(c, _)| *c == Ctl::City)?.1;
+        Some((edit, w.city_list, w.dpi, w.layout.rect_of(Ctl::City)?))
+    })
+    .flatten()
+}
+
+/// Shows the dropdown with the cities matching `query` (hidden when none match).
+fn show_city_list(query: &str) {
+    let matches = city_matches(query);
+    let Some((_, list, dpi, field)) = city_field() else {
+        return;
+    };
+    if list.is_invalid() {
+        return;
+    }
+    with_win(|w| w.city_matches = matches.clone());
+    unsafe {
+        SendMessageW(list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
+        if matches.is_empty() {
+            let _ = ShowWindow(list, SW_HIDE);
+            return;
+        }
+        for city in &matches {
+            let text = HSTRING::from(*city);
+            SendMessageW(list, LB_ADDSTRING, WPARAM(0), LPARAM(text.as_ptr() as isize));
+        }
+        let row_px = (CITY_ROW_H * DpiScale::from_dpi(dpi).factor()).round() as isize;
+        SendMessageW(list, LB_SETITEMHEIGHT, WPARAM(0), LPARAM(row_px));
+        let rc = px(dpi, city_list_rect(field, matches.len()));
+        let _ = SetWindowPos(
+            list,
+            HWND_TOP,
+            rc.left,
+            rc.top,
+            rc.right - rc.left,
+            rc.bottom - rc.top,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}
+
+fn hide_city_list() {
+    if let Some((_, list, _, _)) = city_field() {
+        unsafe {
+            let _ = ShowWindow(list, SW_HIDE);
+        }
+    }
+}
+
+fn city_list_open() -> bool {
+    city_field().is_some_and(|(_, list, _, _)| unsafe { IsWindowVisible(list).as_bool() })
+}
+
+/// A city was chosen from the list: shown, saved at once, and Auto turned off.
+fn pick_city(index: usize) {
+    let Some(city) = with_win(|w| w.city_matches.get(index).copied()).flatten() else {
+        return;
+    };
+    let Some((edit_hwnd, _, _, _)) = city_field() else {
+        return;
+    };
+    unsafe {
+        let _ = SetWindowTextW(edit_hwnd, &HSTRING::from(city));
+        SendMessageW(edit_hwnd, EM_SETSEL, WPARAM(usize::MAX), LPARAM(-1));
+    }
+    hide_city_list();
+    commit_text(Ctl::City, edit_hwnd, true);
 }
 
 /// Edit Widgets mode turned on or off: the button shows it.
@@ -1218,17 +1690,21 @@ fn set_status(text: String) {
     }
 }
 
-fn write(edit: ConfigEdit) {
+fn write(edit: ConfigEdit) -> bool {
     let value: toml_edit::Value = match edit.value {
         EditValue::Str(s) => s.into(),
         EditValue::Bool(b) => b.into(),
     };
     match config::update_config_key(&edit.section, edit.key, value) {
-        Ok(()) => set_status(STATUS_IDLE.to_string()),
+        Ok(()) => {
+            set_status(STATUS_IDLE.to_string());
+            true
+        }
         Err(e) => {
             // Never log or show the city itself: update errors carry key names only.
             logger::warn(format!("settings: could not save {}.{}: {e}", edit.section, edit.key));
             set_status("Not saved: config.toml has an error or could not be written.".to_string());
+            false
         }
     }
 }
@@ -1259,11 +1735,70 @@ fn on_click(ctl: Ctl) {
         crate::edit_mode::request_set(!crate::edit_mode::is_active());
         return;
     }
+    if ctl == Ctl::WallpaperVideo {
+        pick_wallpaper_video();
+        return;
+    }
+    if kind(ctl) == Kind::Shortcut {
+        if with_win(|w| w.recording == Some(ctl)).unwrap_or(false) {
+            stop_recording();
+        } else {
+            start_recording(ctl);
+        }
+        return;
+    }
     let Some(cfg) = with_win(|w| w.cfg.clone()) else {
         return;
     };
     if let Some(edit) = click_edit(ctl, &cfg) {
         write(edit);
+    }
+}
+
+fn pick_wallpaper_video() {
+    use windows::Win32::UI::Controls::Dialogs::{
+        CommDlgExtendedError, GetOpenFileNameW, OPENFILENAMEW, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+        OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+    };
+    let Some((hwnd, saved)) = with_win(|w| (w.hwnd, w.cfg.wallpaper.video_path.clone())) else {
+        return;
+    };
+    let mut file = vec![0u16; 32_768];
+    for (slot, ch) in file.iter_mut().take(32_767).zip(saved.encode_utf16()) {
+        *slot = ch;
+    }
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: w!("Video files\0*.mp4;*.webm\0MP4\0*.mp4\0WebM\0*.webm\0"),
+        lpstrFile: windows::core::PWSTR(file.as_mut_ptr()),
+        nMaxFile: file.len() as u32,
+        lpstrTitle: w!("Choose a wallpaper video"),
+        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    if !unsafe { GetOpenFileNameW(&mut dialog).as_bool() } {
+        if unsafe { CommDlgExtendedError().0 } != 0 {
+            set_status("Could not open the video picker.".into());
+        }
+        return;
+    }
+    let len = file.iter().position(|&ch| ch == 0).unwrap_or(file.len());
+    let Ok(path) = String::from_utf16(&file[..len]) else {
+        set_status("The selected video path contains unsupported text.".into());
+        return;
+    };
+    if !config::wallpaper_video_extension(std::path::Path::new(&path)) {
+        set_status("Choose an MP4 or WebM file.".into());
+        return;
+    }
+    let name = std::path::Path::new(&path).file_name().and_then(|name| name.to_str()).unwrap_or("").to_string();
+    if write(ConfigEdit {
+        section: "wallpaper".into(),
+        key: "video_path",
+        value: EditValue::Str(path),
+    }) {
+        set_status(format!("Selected {name}"));
     }
 }
 
@@ -1276,13 +1811,25 @@ fn read_text(hwnd: HWND) -> String {
     }
 }
 
-fn commit_text(ctl: Ctl, hwnd: HWND) {
+/// Saves a text field. A changed city, or a city `picked` from the list, turns Auto off.
+fn commit_text(ctl: Ctl, hwnd: HWND, picked: bool) {
     let Some(cfg) = with_win(|w| w.cfg.clone()) else {
         return;
     };
     match text_edit(ctl, &read_text(hwnd), &cfg) {
-        Ok(Some(edit)) => write(edit),
-        Ok(None) => {}
+        Ok(edit) => {
+            let changed = edit.is_some();
+            if let Some(edit) = edit {
+                write(edit);
+            }
+            if ctl == Ctl::City && cfg.weather.auto_location && (changed || picked) {
+                write(ConfigEdit {
+                    section: "weather".into(),
+                    key: "auto_location",
+                    value: EditValue::Bool(false),
+                });
+            }
+        }
         Err(msg) => {
             if ctl == Ctl::DockHotkey {
                 logger::warn(format!("settings: invalid Dock shortcut: {msg}"));
@@ -1349,12 +1896,40 @@ fn paint_window(hwnd: HWND) {
     }
 }
 
+fn draw_city_item(di: &DrawItem) {
+    let Some((dpi, cfg, matches)) = with_win(|w| (w.dpi, w.cfg.clone(), w.city_matches.clone()))
+    else {
+        return;
+    };
+    let index = di.item_id as usize;
+    let (Some(city), Some(gfx)) = (matches.get(index), shared_graphics()) else {
+        return;
+    };
+    let theme = settings_theme(&cfg);
+    let (w, h) = (di.rc_item.right - di.rc_item.left, di.rc_item.bottom - di.rc_item.top);
+    let scale = DpiScale::from_dpi(dpi);
+    let row = Rect::from_size(scale.px_to_dip(w), scale.px_to_dip(h));
+    if let Ok(mut surf) = DibSurface::new_px(gfx, w.max(1), h.max(1), dpi) {
+        let selected = di.item_state & ODS_SELECTED != 0;
+        let ok = surf.render(theme.palette.solid_layer(), |p| {
+            paint_city_row(p, &theme, row, city, selected, index, matches.len())
+        });
+        if ok.is_ok() {
+            let _ = surf.blit_to(di.hdc, di.rc_item.left, di.rc_item.top);
+        }
+    }
+}
+
 fn draw_item(di: &DrawItem) {
+    if di.ctl_type == ODT_LISTBOX {
+        draw_city_item(di);
+        return;
+    }
     let Some(ctl) = ctl_from_id(di.ctl_id as u16) else {
         return;
     };
-    let Some((dpi, cfg, page, hovered)) =
-        with_win(|w| (w.dpi, w.cfg.clone(), w.layout.page, w.hovered))
+    let Some((dpi, cfg, page, hovered, recording)) =
+        with_win(|w| (w.dpi, w.cfg.clone(), w.layout.page, w.hovered, w.recording))
     else {
         return;
     };
@@ -1373,6 +1948,17 @@ fn draw_item(di: &DrawItem) {
     let visual = Rect::new(RING, RING, scale.px_to_dip(w) - RING * 2.0, scale.px_to_dip(h) - RING * 2.0);
     if let Ok(mut surf) = DibSurface::new_px(gfx, w.max(1), h.max(1), dpi) {
         let ok = surf.render(control_background(&theme, ctl), |p| {
+            if kind(ctl) == Kind::Shortcut {
+                return paint_shortcut_pill(
+                    p,
+                    &theme,
+                    visual,
+                    &text_value(ctl, &cfg),
+                    recording == Some(ctl),
+                    focused,
+                    pressed || hovered == di.hwnd_item,
+                );
+            }
             paint_control(
                 p,
                 &theme,
@@ -1424,10 +2010,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         with_win(|w| w.focused_field = Some(ctl));
                         SendMessageW(child, EM_SETSEL, WPARAM(0), LPARAM(-1));
                         let _ = InvalidateRect(hwnd, None, BOOL(0));
+                        if ctl == Ctl::City {
+                            show_city_list("");
+                        }
+                    }
+                    EN_CHANGE if ctl == Ctl::City && GetFocus() == child => {
+                        show_city_list(&read_text(child));
                     }
                     EN_KILLFOCUS => {
+                        hide_city_list();
                         with_win(|w| w.focused_field = None);
-                        commit_text(ctl, child);
+                        commit_text(ctl, child, false);
                         let _ = InvalidateRect(hwnd, None, BOOL(0));
                     }
                     _ => {}
@@ -1435,8 +2028,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             return LRESULT(0);
         }
+        WM_SHORTCUT => {
+            on_shortcut_key(wparam.0 as u32, lparam.0 as u32);
+            return LRESULT(0);
+        }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                stop_recording();
                 let focus = GetFocus();
                 with_win(|w| w.last_focus = focus);
             } else {
@@ -1502,6 +2100,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return LRESULT(0);
         }
         WM_DESTROY => {
+            stop_recording();
             let old = WIN.with(|w| w.borrow_mut().take());
             if let Some(win) = old {
                 if !win.font.0.is_null() {
@@ -1556,9 +2155,19 @@ unsafe extern "system" fn child_proc(
         WM_NCDESTROY => {
             let _ = RemoveWindowSubclass(hwnd, Some(child_proc), id);
         }
+        WM_KILLFOCUS => {
+            if child_ctl(hwnd).is_some_and(|c| with_win(|w| w.recording == Some(c)).unwrap_or(false)) {
+                stop_recording();
+            }
+        }
         WM_KEYDOWN => {
             let ctl = child_ctl(hwnd);
             let is_text = ctl.is_some_and(|c| kind(c) == Kind::Text);
+            if ctl == Some(Ctl::City) {
+                if let Some(handled) = city_key(hwnd, wparam.0 as u16) {
+                    return handled;
+                }
+            }
             match wparam.0 as u16 {
                 k if k == VK_TAB.0 => {
                     move_focus(hwnd, GetKeyState(VK_SHIFT.0 as i32) < 0);
@@ -1567,7 +2176,7 @@ unsafe extern "system" fn child_proc(
                 k if k == VK_RETURN.0 => {
                     if is_text {
                         if let Some(c) = ctl {
-                            commit_text(c, hwnd);
+                            commit_text(c, hwnd, false);
                         }
                     } else {
                         SendMessageW(hwnd, BM_CLICK, WPARAM(0), LPARAM(0));
@@ -1596,13 +2205,79 @@ unsafe extern "system" fn child_proc(
     DefSubclassProc(hwnd, msg, wparam, lparam)
 }
 
+/// Up, Down, Enter and Esc in the city field drive the dropdown; `None` lets the field have it.
+unsafe fn city_key(edit: HWND, key: u16) -> Option<LRESULT> {
+    let list = city_field()?.1;
+    let open = city_list_open();
+    let count = with_win(|w| w.city_matches.len()).unwrap_or(0) as isize;
+    let current = SendMessageW(list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+    match key {
+        k if k == VK_DOWN.0 || k == VK_UP.0 => {
+            if !open {
+                show_city_list(&read_text(edit));
+            } else if count > 0 {
+                let next = match (k == VK_DOWN.0, current) {
+                    (true, c) if c < 0 => 0,
+                    (true, c) => (c + 1).min(count - 1),
+                    (false, c) => (c - 1).max(0),
+                };
+                SendMessageW(list, LB_SETCURSEL, WPARAM(next as usize), LPARAM(0));
+            }
+            Some(LRESULT(0))
+        }
+        k if k == VK_RETURN.0 && open && current >= 0 => {
+            pick_city(current as usize);
+            Some(LRESULT(0))
+        }
+        k if k == VK_RETURN.0 && open => {
+            hide_city_list();
+            None
+        }
+        k if k == VK_ESCAPE.0 && open => {
+            hide_city_list();
+            Some(LRESULT(0))
+        }
+        _ => None,
+    }
+}
+
+/// The dropdown never takes focus: a click picks the row, hovering highlights it.
+unsafe extern "system" fn city_list_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _data: usize,
+) -> LRESULT {
+    match msg {
+        WM_LBUTTONDOWN | WM_MOUSEMOVE => {
+            let hit = SendMessageW(hwnd, LB_ITEMFROMPOINT, WPARAM(0), lparam).0 as u32;
+            let (index, outside) = (hit & 0xFFFF, hit >> 16 != 0);
+            if !outside {
+                if msg == WM_LBUTTONDOWN {
+                    pick_city(index as usize);
+                } else if SendMessageW(hwnd, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0 != index as isize {
+                    SendMessageW(hwnd, LB_SETCURSEL, WPARAM(index as usize), LPARAM(0));
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_NCDESTROY => {
+            let _ = RemoveWindowSubclass(hwnd, Some(city_list_proc), id);
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn all_settings_have_unique_ids_and_a_page() {
-        assert_eq!(controls().len(), 37);
+        assert_eq!(controls().len(), 47);
         for (ctl, label) in controls() {
             assert!(!label.is_empty());
             assert_eq!(ctl_from_id(ctl_id(*ctl)), Some(*ctl));
@@ -1617,7 +2292,7 @@ mod tests {
             );
         }
         assert_eq!(ctl_from_id(99), None);
-        assert_eq!(ctl_from_id(137), None);
+        assert_eq!(ctl_from_id(100 + controls().len() as u16), None);
     }
 
     #[test]
@@ -1806,5 +2481,46 @@ mod tests {
         let long = "x".repeat(MAX_WEATHER_CITY_CHARS + 1);
         let err = text_edit(Ctl::City, &long, &cfg).unwrap_err();
         assert!(!err.contains("xxx"), "errors never echo the city");
+        assert_eq!(
+            click_edit(Ctl::AutoLocation, &cfg),
+            edit("weather", "auto_location", EditValue::Bool(true))
+        );
+    }
+
+    #[test]
+    fn recorded_shortcuts_format_validate_and_refuse_margins_own_keys() {
+        let cfg = MarginConfig::default();
+        let (alt, ctrl) = (0x1, 0x2);
+        assert_eq!(
+            shortcut_edit(Ctl::EditHotkey, ctrl | alt, 0x57, &cfg),
+            Ok(edit("widgets", "edit_hotkey", EditValue::Str("Ctrl+Alt+W".into())))
+        );
+        assert_eq!(shortcut_edit(Ctl::EditHotkey, alt, 0x45, &cfg), Ok(None), "Alt+E is current");
+        assert_eq!(
+            shortcut_edit(Ctl::EditHotkey, alt, 0x20, &cfg),
+            Err("Alt+Space is already the App launcher shortcut.".into())
+        );
+        assert_eq!(shortcut_edit(Ctl::DockHotkey, 0, 0x57, &cfg), Err(SHORTCUT_HINT.into()));
+        assert_eq!(shortcut_edit(Ctl::DockHotkey, alt, 0x09, &cfg), Err(SHORTCUT_HINT.into()));
+        assert_eq!(kind(Ctl::DockHotkey), Kind::Shortcut);
+        assert_eq!(
+            shortcut_name(Ctl::EditHotkey, "Alt+E", false),
+            "Edit widgets shortcut, Alt+E. Press Space to change"
+        );
+        assert!(shortcut_name(Ctl::EditHotkey, "Alt+E", true).contains("recording"));
+    }
+
+    #[test]
+    fn city_dropdown_filters_ignoring_accents_and_shares_the_row_with_auto() {
+        assert_eq!(city_matches("").len(), CITY_ROWS);
+        assert_eq!(city_matches("sao paulo"), vec!["São Paulo"]);
+        assert_eq!(city_matches("ho chi")[0], "Ho Chi Minh City");
+        assert_eq!(city_matches("lon")[0], "London", "starts-with first");
+        assert!(city_matches("zzzz").is_empty());
+        let layout = layout_settings(Page::Shortcuts, WIDTH, HEIGHT);
+        let (city, auto) = (layout.rect_of(Ctl::City).unwrap(), layout.rect_of(Ctl::AutoLocation).unwrap());
+        assert_eq!(city.y, auto.y);
+        assert!(city.right() < auto.x);
+        assert!(city_list_rect(city, CITY_ROWS).y > city.bottom());
     }
 }

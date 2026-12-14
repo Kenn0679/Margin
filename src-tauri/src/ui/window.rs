@@ -378,15 +378,33 @@ pub fn compute_layered_ex_style(mode: WindowMode) -> WINDOW_EX_STYLE {
     WINDOW_EX_STYLE(base as u32)
 }
 
+/// Z-order band of a desktop-pinned card: the bottom, or topmost while Edit Widgets is on so the
+/// cards can be arranged over fullscreen and maximised windows.
+pub fn pinned_insert_after(editing: bool) -> HWND {
+    if editing {
+        HWND_TOPMOST
+    } else {
+        HWND_BOTTOM
+    }
+}
+
 /// Applies `WM_WINDOWPOSCHANGING` invariants for `mode`, reusing `widgets::clamp_widget_windowpos_for`
-/// for desktop-pinned windows.
+/// for desktop-pinned windows (whose band follows [`pinned_insert_after`]).
 pub fn clamp_windowpos_for_mode(
     mode: WindowMode,
+    editing: bool,
     flags: SET_WINDOW_POS_FLAGS,
     insert_after: HWND,
 ) -> (SET_WINDOW_POS_FLAGS, HWND) {
     match mode {
-        WindowMode::DesktopPinned => widgets::clamp_widget_windowpos_for(flags, insert_after, false),
+        WindowMode::DesktopPinned => {
+            let (flags, after) = widgets::clamp_widget_windowpos_for(flags, insert_after, false);
+            if after == HWND_BOTTOM {
+                (flags, pinned_insert_after(editing))
+            } else {
+                (flags, after)
+            }
+        }
         WindowMode::Topmost => (flags | SWP_NOACTIVATE, insert_after),
     }
 }
@@ -428,6 +446,9 @@ pub trait WindowHandler {
     ) -> Result<()>;
 
     fn on_pointer(&mut self, _event: PointerEvent, _ctx: &mut WindowCtx<'_>) {}
+
+    /// Client coordinates are delivered even outside the painted shapes during capture.
+    fn on_mouse_move(&mut self, _pos: Point) {}
 
     fn on_dpi_changed(&mut self, _dpi: DpiScale, _ctx: &mut WindowCtx<'_>) {}
 
@@ -903,7 +924,12 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(inner) = inner_mut(hwnd) {
                     let wp = &mut *(lparam.0 as *mut WINDOWPOS);
                     let (flags, after) =
-                        clamp_windowpos_for_mode(inner.mode, wp.flags, wp.hwndInsertAfter);
+                        clamp_windowpos_for_mode(
+                            inner.mode,
+                            crate::edit_mode::is_active(),
+                            wp.flags,
+                            wp.hwndInsertAfter,
+                        );
                     wp.flags = flags;
                     wp.hwndInsertAfter = after;
                 }
@@ -969,6 +995,7 @@ unsafe extern "system" fn wnd_proc(
                 let pos = Point::new(inner.dpi.px_to_dip(pt_px.x), inner.dpi.px_to_dip(pt_px.y));
                 let mut events = Vec::with_capacity(2);
                 inner.pointer.on_move(hit, pos, &mut events);
+                inner.handler.on_mouse_move(pos);
                 inner.dispatch_pointer_events(hwnd, &events);
             }
             return LRESULT(0);
@@ -1274,14 +1301,33 @@ mod tests {
     #[test]
     fn windowpos_clamp_reuses_desktop_pinning_and_always_forces_noactivate() {
         let (flags_d, after_d) =
-            clamp_windowpos_for_mode(WindowMode::DesktopPinned, SET_WINDOW_POS_FLAGS(0), HWND_TOPMOST);
+            clamp_windowpos_for_mode(WindowMode::DesktopPinned, false, SET_WINDOW_POS_FLAGS(0), HWND_TOPMOST);
         assert_ne!(flags_d.0 & SWP_NOACTIVATE.0, 0);
         assert_eq!(after_d, HWND_BOTTOM);
 
         let (flags_t, after_t) =
-            clamp_windowpos_for_mode(WindowMode::Topmost, SWP_NOZORDER, HWND_TOPMOST);
+            clamp_windowpos_for_mode(WindowMode::Topmost, false, SWP_NOZORDER, HWND_TOPMOST);
         assert_ne!(flags_t.0 & SWP_NOACTIVATE.0, 0);
         assert_eq!(after_t, HWND_TOPMOST);
+    }
+
+    #[test]
+    fn edit_mode_promotes_pinned_cards_to_topmost_and_restores_bottom_on_exit() {
+        // Entering edit mode: any Z-order move of a card lands in the topmost band, no activation.
+        let (flags, after) =
+            clamp_windowpos_for_mode(WindowMode::DesktopPinned, true, SET_WINDOW_POS_FLAGS(0), HWND_BOTTOM);
+        assert_ne!(flags.0 & SWP_NOACTIVATE.0, 0);
+        assert_eq!(after, HWND_TOPMOST);
+        assert_eq!(pinned_insert_after(true), HWND_TOPMOST);
+        // Leaving it: back to the bottom, even when something asks for topmost.
+        let (_, after) =
+            clamp_windowpos_for_mode(WindowMode::DesktopPinned, false, SET_WINDOW_POS_FLAGS(0), HWND_TOPMOST);
+        assert_eq!(after, HWND_BOTTOM);
+        assert_eq!(pinned_insert_after(false), HWND_BOTTOM);
+        // SWP_NOZORDER keeps the caller's (ignored) value in both modes.
+        let fake = HWND(0x1234 as *mut core::ffi::c_void);
+        let (_, after) = clamp_windowpos_for_mode(WindowMode::DesktopPinned, true, SWP_NOZORDER, fake);
+        assert_eq!(after, fake);
     }
 
     #[test]

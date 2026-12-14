@@ -1,11 +1,8 @@
 //! App Launcher (N9): app index, fuzzy search, launch history, launching and the global hotkey.
 //!
-//! - **Index:** `.lnk` shortcuts under both Start Menu `Programs` folders plus packaged (Store)
-//!   apps from `shell:AppsFolder`, deduplicated by clean name (the shortcut wins). Built on a
-//!   background thread (COM STA) at startup, again when the Start Menu folders change (`notify`
-//!   watcher, debounced) and when the launcher opens with an index older than [`STALE_AFTER`].
-//!   No polling. Names are untrusted text. Icons are extracted once per app at [`ICON_PX`] and
-//!   reused across rebuilds; the cache only ever holds icons of indexed apps.
+//! - **Index:** Start Menu and Desktop shortcuts plus AppsFolder. Built on a COM STA worker
+//!   at startup and after watched folders change. Opening a stale index schedules a refresh.
+//!   Icons are cached for indexed targets only.
 //! - **Search:** subsequence fuzzy match on accent-folded text (Vietnamese and other Latin
 //!   diacritics match without accents) with bonuses for the name start, word starts and runs.
 //! - **History:** `%USERPROFILE%\.margin\launcher.json`, atomic writes, bounded; a corrupt file is
@@ -18,34 +15,49 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::io::Read;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use windows::core::{w, Interface, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RPC_E_CHANGED_MODE, WPARAM};
-use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
-    COINIT_APARTMENTTHREADED,
+use windows::core::{w, Interface, GUID, PCWSTR};
+use windows::Win32::Foundation::{
+    ERROR_SUCCESS, HWND, LPARAM, LRESULT, RPC_E_CHANGED_MODE, WPARAM,
 };
+use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
+};
+use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{
+    RegGetValueW, HKEY_CLASSES_ROOT, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+};
 use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
-use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT, VK_ESCAPE,
 };
+use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{
-    FOLDERID_AppsFolder, IEnumShellItems, IShellItem, SHGetKnownFolderItem, SHQueryUserNotificationState,
-    ShellExecuteW, BHID_EnumItems, KF_FLAG_DEFAULT, QUNS_RUNNING_D3D_FULL_SCREEN, SIGDN_NORMALDISPLAY,
-    SIGDN_PARENTRELATIVEPARSING, IShellLinkW, ShellLink, SHGetNameFromIDList, SIGDN_DESKTOPABSOLUTEPARSING,
+    BHID_EnumItems, ExtractIconExW, FOLDERID_AppsFolder, FOLDERID_CommonStartMenu,
+    FOLDERID_Desktop, FOLDERID_PublicDesktop, FOLDERID_StartMenu, IEnumShellItems, IShellItem,
+    IShellLinkW, SHGetFileInfoW, SHGetKnownFolderItem, SHGetKnownFolderPath, SHGetNameFromIDList,
+    SHParseDisplayName, SHQueryUserNotificationState, ShellExecuteExW, ShellExecuteW, ShellLink,
+    KF_FLAG_DEFAULT, QUNS_RUNNING_D3D_FULL_SCREEN, SEE_MASK_IDLIST, SEE_MASK_NOASYNC,
+    SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_ICON, SHGFI_USEFILEATTRIBUTES, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY,
+    SIGDN_PARENTRELATIVEPARSING,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, RegisterClassExW, ASFW_ANY,
-    HWND_MESSAGE, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_HOTKEY, WNDCLASSEXW,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyIcon, RegisterClassExW,
+    ASFW_ANY, HICON, HWND_MESSAGE, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_HOTKEY,
+    WNDCLASSEXW,
 };
 
 use crate::active_window::sanitize_untrusted_text;
@@ -58,6 +70,8 @@ use crate::ui::surface::ImageData;
 pub const ICON_PX: u32 = 32;
 const MAX_ENTRIES: usize = 2000;
 const MAX_SHORTCUT_FILES: usize = 5000;
+const MAX_URL_BYTES: usize = 64 * 1024;
+const MAX_URI_BYTES: usize = 8 * 1024;
 const MAX_WALK_DEPTH: usize = 8;
 pub const MAX_RESULTS: usize = 200;
 const MAX_NAME_CHARS: usize = 120;
@@ -75,37 +89,86 @@ const MAX_FREQUENCY_BOOST: i32 = 10;
 // Entries
 // ---------------------------------------------------------------------------
 
-/// What launching an entry opens. Built only by the indexer.
+/// What launching a Launcher entry or Dock pin opens.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Target {
-    /// A `.lnk` file under a Start Menu `Programs` folder.
+    /// A local Windows Shell Link from a watched folder.
     Shortcut(PathBuf),
-    /// A packaged app's AppUserModelID (`shell:AppsFolder\<aumid>`).
+    /// An explicit local executable from the Dock configuration.
+    Executable(PathBuf),
+    /// A validated game or app protocol from an Internet Shortcut or AppsFolder.
+    Protocol {
+        path: Option<PathBuf>,
+        url: String,
+        icon: Option<IconLocation>,
+    },
+    /// A packaged app's AppUserModelID.
     Store(String),
+    /// A desktop application identified by the AppsFolder namespace.
+    FolderApp(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IconLocation {
+    file: String,
+    index: i32,
 }
 
 impl Target {
     /// Source tag shown at the right of the row.
     pub fn tag(&self) -> &'static str {
         match self {
-            Self::Shortcut(_) => "App",
             Self::Store(_) => "Store",
+            _ => "App",
         }
     }
 
-    /// Stable key for launch history.
+    /// Stable key for launch history. Existing Shell Link and Store keys retain their format.
     pub fn history_id(&self) -> String {
         match self {
             Self::Shortcut(p) => format!("lnk:{}", p.to_string_lossy().to_lowercase()),
-            Self::Store(aumid) => format!("app:{aumid}"),
+            Self::Executable(p) => format!("exe:{}", p.to_string_lossy().to_lowercase()),
+            Self::Protocol {
+                path: Some(path), ..
+            } => format!("url:{}", path.to_string_lossy().to_lowercase()),
+            Self::Protocol {
+                path: None, url, ..
+            } => format!("url:{url}"),
+            Self::Store(id) | Self::FolderApp(id) => format!("app:{id}"),
         }
     }
 
-    /// Shell parsing name (icon extraction and launching).
-    pub(crate) fn parsing_name(&self) -> String {
+    fn parsing_name(&self) -> String {
         match self {
-            Self::Shortcut(p) => p.to_string_lossy().into_owned(),
-            Self::Store(aumid) => format!("shell:AppsFolder\\{aumid}"),
+            Self::Shortcut(p) | Self::Executable(p) => p.to_string_lossy().into_owned(),
+            Self::Protocol { url, .. } => url.clone(),
+            Self::Store(id) | Self::FolderApp(id) => format!("shell:AppsFolder\\{id}"),
+        }
+    }
+
+    pub(crate) fn extract_icon(&self, px: u32, wic: &IWICImagingFactory) -> Option<ImageData> {
+        if let Self::Protocol { path, url, icon } = self {
+            let scheme = launch_protocol(url)?;
+            let from_shortcut = icon.as_ref().and_then(|icon| {
+                icon.resolve(path.as_deref())
+                    .and_then(|file| extract_icon_resource(&file, icon.index, px, wic))
+            });
+            from_shortcut
+                .or_else(|| {
+                    let icon = protocol_icon(scheme)?;
+                    extract_icon_resource(&icon.resolve(None)?, icon.index, px, wic)
+                })
+                .or_else(|| {
+                    // AppsFolder can provide an icon for a registered game even if its protocol
+                    // does not have a DefaultIcon value.
+                    path.is_none()
+                        .then(|| format!("shell:AppsFolder\\{url}"))
+                        .and_then(|name| {
+                            crate::active_window::extract_shell_item_icon(&name, px, wic)
+                        })
+                })
+        } else {
+            crate::active_window::extract_shell_item_icon(&self.parsing_name(), px, wic)
         }
     }
 }
@@ -414,23 +477,19 @@ pub fn is_non_app(name: &str) -> bool {
         .any(|w| WORDS.contains(&w) || (w.starts_with("unins") && w.len() <= 9))
 }
 
-/// Builds the index: shortcuts first (they win a name clash), then Store apps, sorted by name.
-pub fn merge_entries(shortcuts: Vec<(String, PathBuf)>, store: Vec<(String, String)>) -> Vec<Entry> {
+/// Shortcut candidates already arrive in precedence order. Shell items are the final fallback.
+fn merge_entries(shortcuts: Vec<(String, Target)>, shell: Vec<(String, String)>) -> Vec<Entry> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    let candidates = shortcuts
-        .into_iter()
-        .filter(|(name, _)| !is_non_app(name))
-        .map(|(name, path)| Entry::new(&name, Target::Shortcut(path)))
-        .chain(
-            store
-                .into_iter()
-                .filter(|(_, aumid)| is_store_aumid(aumid))
-                .map(|(name, aumid)| Entry::new(&name, Target::Store(aumid))),
-        );
-    for e in candidates {
+    let candidates = shortcuts.into_iter().chain(
+        shell
+            .into_iter()
+            .filter_map(|(name, id)| apps_folder_target(id).map(|target| (name, target))),
+    );
+    for (name, target) in candidates {
+        let e = Entry::new(&name, target);
         let key = fold_key(&e.name);
-        if key.is_empty() || !seen.insert(key) {
+        if key.is_empty() || is_non_app(&e.name) || !seen.insert(key) {
             continue;
         }
         out.push(e);
@@ -440,13 +499,327 @@ pub fn merge_entries(shortcuts: Vec<(String, PathBuf)>, store: Vec<(String, Stri
     out
 }
 
-/// A packaged app's AUMID (`Family_publisher!App`). Desktop entries of `AppsFolder` (paths,
-/// GUID paths, plain ids) are covered by Start Menu shortcuts instead.
-pub fn is_store_aumid(s: &str) -> bool {
-    s.len() < 512
-        && s.contains('!')
-        && !s.starts_with('!')
-        && !s.chars().any(|c| matches!(c, '\\' | '/' | '"' | ':' | '<' | '>' | '|' | '?' | '*') || c.is_control())
+/// AppsFolder enumerates app IDs, executable paths, and Internet Shortcuts. Accept only supported
+/// app shapes, keeping documents and web bookmarks out even if their display name looks like an app.
+fn apps_folder_target(id: String) -> Option<Target> {
+    if launch_protocol(&id).is_some() {
+        return Some(Target::Protocol {
+            path: None,
+            url: id,
+            icon: None,
+        });
+    }
+    if is_store_aumid(&id) {
+        return Some(Target::Store(id));
+    }
+    if is_desktop_app_id(&id) {
+        return Some(Target::FolderApp(id));
+    }
+    None
+}
+
+/// Resolve a configured AppUserModelID through the Shell, including entries omitted from
+/// Launcher search by name deduplication.
+pub(crate) fn resolve_app_id(id: &str) -> Option<Entry> {
+    use windows::Win32::UI::Shell::SHCreateItemFromParsingName;
+    let target = if is_store_aumid(id) {
+        Target::Store(id.to_owned())
+    } else if is_desktop_app_id(id) {
+        Target::FolderApp(id.to_owned())
+    } else {
+        return None;
+    };
+    let path: Vec<u16> = target.parsing_name().encode_utf16().chain([0]).collect();
+    let name = unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None).ok()?;
+        let raw = item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?;
+        let name = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0.cast()));
+        name?
+    };
+    Some(Entry::new(&name, target))
+}
+
+fn id_character(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '+' | ' ')
+}
+
+fn is_store_aumid(id: &str) -> bool {
+    id.len() < 512
+        && id.split_once('!').is_some_and(|(family, app)| {
+            !family.is_empty()
+                && !app.is_empty()
+                && family.chars().chain(app.chars()).all(id_character)
+        })
+}
+
+fn is_desktop_app_id(id: &str) -> bool {
+    if id.is_empty() || id.len() >= 512 || id.trim() != id || id.chars().any(char::is_control) {
+        return false;
+    }
+    if id.chars().any(char::is_alphanumeric) && id.chars().all(id_character) {
+        return !Path::new(id)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "txt" | "pdf" | "url" | "html" | "htm" | "lnk"
+                )
+            });
+    }
+    let path = Path::new(id);
+    let executable = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "exe" | "com" | "msc"));
+    executable && (is_local_absolute(path) || known_folder_executable(id))
+}
+
+pub(crate) fn is_local_absolute(path: &Path) -> bool {
+    path.is_absolute()
+        && matches!(path.components().next(), Some(Component::Prefix(prefix))
+        if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+}
+
+fn known_folder_executable(id: &str) -> bool {
+    let Some((folder, tail)) = id.split_once('\\') else {
+        return false;
+    };
+    let Some(guid) = folder.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return false;
+    };
+    guid.len() == 36
+        && guid.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+        && !tail.is_empty()
+        && tail.split('\\').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && !part.contains(['/', ':', '"', '<', '>', '|', '?', '*'])
+        })
+}
+
+fn launch_protocol(url: &str) -> Option<&str> {
+    const PROTOCOLS: &[&str] = &[
+        "uplay",
+        "upc",
+        "steam",
+        "com.epicgames.launcher",
+        "battlenet",
+        "origin",
+        "origin2",
+        "eadm",
+        "xbox",
+        "ms-xbox-gamebar",
+        "riotclient",
+        "gog",
+        "itch",
+    ];
+    let (scheme, payload) = url.split_once(':')?;
+    (url.len() <= MAX_URI_BYTES
+        && !payload.is_empty()
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+        && PROTOCOLS.iter().any(|p| scheme.eq_ignore_ascii_case(p)))
+    .then_some(scheme)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct InternetShortcut {
+    url: String,
+    icon: Option<IconLocation>,
+}
+
+fn decode_shortcut(bytes: &[u8]) -> Option<String> {
+    if let Some(utf16) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        let (pairs, remainder) = utf16.as_chunks::<2>();
+        if !remainder.is_empty() {
+            return None;
+        }
+        return String::from_utf16(
+            &pairs
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+        .ok();
+    }
+    if let Some(utf8) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+        return std::str::from_utf8(utf8).ok().map(str::to_owned);
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Some(text.to_owned());
+    }
+    // Windows-1252 differs from ISO-8859-1 only in this range.
+    const CP1252: [char; 32] = [
+        '\u{20ac}', '\u{0081}', '\u{201a}', '\u{0192}', '\u{201e}', '\u{2026}', '\u{2020}',
+        '\u{2021}', '\u{02c6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008d}',
+        '\u{017d}', '\u{008f}', '\u{0090}', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}',
+        '\u{2022}', '\u{2013}', '\u{2014}', '\u{02dc}', '\u{2122}', '\u{0161}', '\u{203a}',
+        '\u{0153}', '\u{009d}', '\u{017e}', '\u{0178}',
+    ];
+    Some(
+        bytes
+            .iter()
+            .map(|&b| match b {
+                0x80..=0x9f => CP1252[usize::from(b - 0x80)],
+                _ => char::from(b),
+            })
+            .collect(),
+    )
+}
+
+fn parse_internet_shortcut(bytes: &[u8]) -> Option<InternetShortcut> {
+    if bytes.len() > MAX_URL_BYTES {
+        return None;
+    }
+    let text = decode_shortcut(bytes)?;
+    let (mut section, mut url, mut file, mut index) = (false, None, None, 0);
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            section = line.eq_ignore_ascii_case("[InternetShortcut]");
+        } else if section && !line.starts_with([';', '#']) {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let (key, value) = (key.trim(), value.trim());
+            if key.eq_ignore_ascii_case("URL") {
+                if url.is_some() {
+                    return None;
+                }
+                launch_protocol(value)?;
+                url = Some(value.to_owned());
+            } else if key.eq_ignore_ascii_case("IconFile") {
+                file = (!value.is_empty() && !value.chars().any(char::is_control))
+                    .then(|| value.to_owned());
+            } else if key.eq_ignore_ascii_case("IconIndex") {
+                index = value.parse().unwrap_or(0);
+            }
+        }
+    }
+    Some(InternetShortcut {
+        url: url?,
+        icon: file.map(|file| IconLocation { file, index }),
+    })
+}
+
+fn read_internet_shortcut(path: &Path) -> Option<InternetShortcut> {
+    let mut data = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_URL_BYTES as u64 + 1)
+        .read_to_end(&mut data)
+        .ok()?;
+    parse_internet_shortcut(&data)
+}
+
+impl IconLocation {
+    fn resolve(&self, shortcut: Option<&Path>) -> Option<PathBuf> {
+        let path = self.file.trim().trim_matches('"');
+        if path.is_empty() || path.chars().any(char::is_control) {
+            return None;
+        }
+        let mut wide = [0u16; 2048];
+        let input: Vec<_> = path.encode_utf16().chain([0]).collect();
+        let len =
+            unsafe { ExpandEnvironmentStringsW(PCWSTR(input.as_ptr()), Some(&mut wide)) } as usize;
+        if !(2..=wide.len()).contains(&len) {
+            return None;
+        }
+        let path = PathBuf::from(OsString::from_wide(&wide[..len - 1]));
+        let path = if path.is_relative() && !path.has_root() {
+            shortcut?.parent()?.join(path)
+        } else {
+            path
+        };
+        // A shortcut can name a remote resource. Avoid opening it just to paint an icon.
+        if !is_local_absolute(&path) {
+            return None;
+        }
+        let file = path.canonicalize().ok()?;
+        (is_local_absolute(&file) && file.is_file()).then_some(file)
+    }
+}
+
+fn parse_default_icon(value: &str) -> Option<IconLocation> {
+    let (file, index) = value
+        .rsplit_once(',')
+        .and_then(|(name, index)| index.trim().parse().ok().map(|index| (name, index)))
+        .unwrap_or((value, 0));
+    let file = file.trim().trim_matches('"');
+    (!file.is_empty()).then(|| IconLocation {
+        file: file.to_owned(),
+        index,
+    })
+}
+
+fn protocol_icon(scheme: &str) -> Option<IconLocation> {
+    let key: Vec<_> = format!(r"{scheme}\DefaultIcon")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut data = [0u16; 2048];
+    let mut size = std::mem::size_of_val(&data) as u32;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CLASSES_ROOT,
+            PCWSTR(key.as_ptr()),
+            None,
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+            None,
+            Some(data.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    if result != ERROR_SUCCESS {
+        return None;
+    }
+    let len = data.iter().position(|&unit| unit == 0)?;
+    parse_default_icon(&String::from_utf16(&data[..len]).ok()?)
+}
+
+fn extract_icon_resource(
+    file: &Path,
+    index: i32,
+    px: u32,
+    wic: &IWICImagingFactory,
+) -> Option<ImageData> {
+    let file: Vec<_> = file.as_os_str().encode_wide().chain([0]).collect();
+    let mut icon = HICON::default();
+    unsafe {
+        let count = ExtractIconExW(PCWSTR(file.as_ptr()), index, Some(&mut icon), None, 1);
+        if !icon.is_invalid() && (count == 0 || count == u32::MAX) {
+            let _ = DestroyIcon(icon);
+            icon = HICON::default();
+        }
+        if icon.is_invalid() {
+            let mut info = SHFILEINFOW::default();
+            let result = SHGetFileInfoW(
+                PCWSTR(file.as_ptr()),
+                FILE_ATTRIBUTE_NORMAL,
+                Some(&mut info),
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_USEFILEATTRIBUTES,
+            );
+            if result == 0 {
+                return None;
+            }
+            icon = info.hIcon;
+        }
+        if icon.is_invalid() {
+            return None;
+        }
+        let image = crate::active_window::hicon_to_image_data(icon, px, wic);
+        let _ = DestroyIcon(icon);
+        image
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -609,60 +982,104 @@ fn publish(entries: Vec<Arc<Entry>>, app: AppHandle) {
     });
 }
 
-fn start_menu_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    for var in ["ProgramData", "APPDATA"] {
-        if let Some(base) = std::env::var_os(var) {
-            let p = PathBuf::from(base).join(r"Microsoft\Windows\Start Menu\Programs");
-            if p.is_dir() {
-                roots.push(p);
-            }
-        }
-    }
-    roots
+fn known_roots(folders: &[GUID]) -> Vec<PathBuf> {
+    folders
+        .iter()
+        .filter_map(|folder| unsafe {
+            let raw = SHGetKnownFolderPath(folder, KF_FLAG_DEFAULT, None).ok()?;
+            let path = PathBuf::from(OsString::from_wide(raw.as_wide()));
+            CoTaskMemFree(Some(raw.0.cast()));
+            path.is_dir().then_some(path)
+        })
+        .collect()
 }
 
-/// Every `.lnk` under `roots` as `(file stem, path)`, depth- and count-bounded.
-pub fn collect_shortcuts(roots: &[PathBuf]) -> Vec<(String, PathBuf)> {
-    fn walk(dir: &Path, depth: usize, out: &mut Vec<(String, PathBuf)>) {
-        if depth > MAX_WALK_DEPTH || out.len() >= MAX_SHORTCUT_FILES {
+fn start_menu_roots() -> Vec<PathBuf> {
+    known_roots(&[FOLDERID_StartMenu, FOLDERID_CommonStartMenu])
+}
+
+fn desktop_roots() -> Vec<PathBuf> {
+    known_roots(&[FOLDERID_Desktop, FOLDERID_PublicDesktop])
+}
+
+/// Returns links before protocol shortcuts across a group of roots. The caller scans Start Menu
+/// roots before Desktop roots so the four source priorities are independent of traversal order.
+fn collect_shortcuts(roots: &[PathBuf]) -> Vec<(String, Target)> {
+    fn walk(
+        dir: &Path,
+        depth: usize,
+        visited: &mut usize,
+        links: &mut Vec<(String, Target)>,
+        urls: &mut Vec<(String, Target)>,
+    ) {
+        if depth > MAX_WALK_DEPTH || *visited >= MAX_SHORTCUT_FILES {
             return;
         }
         let Ok(rd) = std::fs::read_dir(dir) else {
             return;
         };
         for item in rd.flatten() {
-            if out.len() >= MAX_SHORTCUT_FILES {
-                return;
+            if *visited >= MAX_SHORTCUT_FILES {
+                break;
             }
-            let Ok(ft) = item.file_type() else {
-                continue;
-            };
+            let Ok(ft) = item.file_type() else { continue };
             let path = item.path();
             if ft.is_dir() {
-                walk(&path, depth + 1, out);
-            } else if ft.is_file()
-                && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
-            {
-                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    out.push((stem.to_string(), path.clone()));
+                if item
+                    .metadata()
+                    .is_ok_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0)
+                {
+                    walk(&path, depth + 1, visited, links, urls);
+                }
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let (Some(ext), Some(stem)) = (
+                path.extension(),
+                path.file_stem().and_then(|name| name.to_str()),
+            ) else {
+                continue;
+            };
+            if ext.eq_ignore_ascii_case("lnk") {
+                *visited += 1;
+                links.push((stem.to_owned(), Target::Shortcut(path)));
+            } else if ext.eq_ignore_ascii_case("url") {
+                *visited += 1;
+                if !is_non_app(stem) {
+                    if let Some(shortcut) = read_internet_shortcut(&path) {
+                        urls.push((
+                            stem.to_owned(),
+                            Target::Protocol {
+                                path: Some(path),
+                                url: shortcut.url,
+                                icon: shortcut.icon,
+                            },
+                        ));
+                    }
                 }
             }
         }
     }
-    let mut out = Vec::new();
+    let mut links = Vec::new();
+    let mut urls = Vec::new();
+    let mut visited = 0;
     for root in roots {
-        walk(root, 0, &mut out);
+        walk(root, 0, &mut visited, &mut links, &mut urls);
     }
-    out
+    links.extend(urls);
+    links
 }
 
-/// `(display name, AUMID)` of every packaged app in `shell:AppsFolder` (COM STA thread).
-fn enumerate_store_apps() -> Vec<(String, String)> {
+/// Display names and parent-relative parsing IDs from the Windows AppsFolder namespace.
+fn enumerate_apps_folder() -> Vec<(String, String)> {
     let mut out = Vec::new();
     unsafe {
-        let Ok(folder) = SHGetKnownFolderItem::<_, IShellItem>(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None) else {
-            logger::warn("launcher: AppsFolder unavailable; Store apps not indexed");
+        let Ok(folder) =
+            SHGetKnownFolderItem::<_, IShellItem>(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)
+        else {
+            logger::warn("launcher: AppsFolder unavailable");
             return out;
         };
         let Ok(items) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else {
@@ -683,8 +1100,10 @@ fn enumerate_store_apps() -> Vec<(String, String)> {
                 CoTaskMemFree(Some(p.0.cast()));
                 s
             };
-            if let (Some(parsing), Some(name)) = (read(SIGDN_PARENTRELATIVEPARSING), read(SIGDN_NORMALDISPLAY)) {
-                if is_store_aumid(&parsing) {
+            if let (Some(parsing), Some(name)) =
+                (read(SIGDN_PARENTRELATIVEPARSING), read(SIGDN_NORMALDISPLAY))
+            {
+                if !is_non_app(&name) && apps_folder_target(parsing.clone()).is_some() {
                     out.push((name, parsing));
                 }
             }
@@ -711,12 +1130,23 @@ fn com_init_sta() -> ComGuard {
     ComGuard(hr.is_ok() && hr != RPC_E_CHANGED_MODE)
 }
 
-fn build_index(wic: Option<&IWICImagingFactory>, icons: &mut HashMap<String, Arc<ImageData>>, app: AppHandle) {
+fn discover_entries() -> Vec<Entry> {
+    let mut shortcuts = collect_shortcuts(&start_menu_roots());
+    shortcuts.extend(collect_shortcuts(&desktop_roots()));
+    merge_entries(shortcuts, enumerate_apps_folder())
+}
+
+fn build_index(
+    wic: Option<&IWICImagingFactory>,
+    icons: &mut HashMap<Target, Arc<ImageData>>,
+    app: AppHandle,
+) {
     let started = Instant::now();
-    let mut entries = merge_entries(collect_shortcuts(&start_menu_roots()), enumerate_store_apps());
-    icons.retain(|id, _| entries.iter().any(|e| &e.id == id));
+    let mut entries = discover_entries();
+    let targets: HashSet<_> = entries.iter().map(|e| e.target.clone()).collect();
+    icons.retain(|target, _| targets.contains(target));
     for e in &mut entries {
-        e.icon = icons.get(&e.id).cloned();
+        e.icon = icons.get(&e.target).cloned();
     }
     let missing = entries.iter().any(|e| e.icon.is_none());
     publish(entries.iter().cloned().map(Arc::new).collect(), app);
@@ -729,11 +1159,9 @@ fn build_index(wic: Option<&IWICImagingFactory>, icons: &mut HashMap<String, Arc
         return;
     };
     for e in entries.iter_mut().filter(|e| e.icon.is_none()) {
-        if let Some(img) =
-            crate::active_window::extract_shell_item_icon(&e.target.parsing_name(), ICON_PX, wic)
-        {
+        if let Some(img) = e.target.extract_icon(ICON_PX, wic) {
             let img = Arc::new(img);
-            icons.insert(e.id.clone(), img.clone());
+            icons.insert(e.target.clone(), img.clone());
             e.icon = Some(img);
         }
     }
@@ -766,11 +1194,17 @@ fn start_watcher(tx: Sender<()>) -> Option<notify::RecommendedWatcher> {
             let _ = tx.lock().unwrap_or_else(|p| p.into_inner()).send(());
         }
     })
-    .map_err(|e| logger::warn(format!("launcher: Start Menu watcher failed: {e}")))
+    .map_err(|e| logger::warn(format!("launcher: shortcut watcher failed: {e}")))
     .ok()?;
-    for root in start_menu_roots() {
+    let mut watched = HashSet::new();
+    for root in start_menu_roots().into_iter().chain(desktop_roots()) {
+        if watched.contains(&root) {
+            continue;
+        }
         if let Err(e) = watcher.watch(&root, RecursiveMode::Recursive) {
-            logger::warn(format!("launcher: cannot watch a Start Menu folder: {e}"));
+            logger::warn(format!("launcher: cannot watch a shortcut folder: {e}"));
+        } else {
+            watched.insert(root);
         }
     }
     Some(watcher)
@@ -784,39 +1218,115 @@ fn start_watcher(tx: Sender<()>) -> Option<notify::RecommendedWatcher> {
 /// that worker. Only indexed entries can be launched: the target comes from the index, never
 /// from typed text.
 pub fn launch(entry: Arc<Entry>, done: impl FnOnce(bool) + Send + 'static) {
+    spawn_open(entry, false, move |opened| done(opened == Opened::Launched(true)));
+}
+
+/// What [`open`] did: found a running window of the app (the caller focuses it on the main
+/// thread), or launched it (`true` on success).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opened {
+    Running(isize),
+    Launched(bool),
+}
+
+/// Like [`launch`], but raises the app instead when it already has a taskbar window (the Dock's
+/// identity rules). Either way the open counts in history. `done` runs on the worker thread.
+pub fn open(entry: Arc<Entry>, done: impl FnOnce(Opened) + Send + 'static) {
+    spawn_open(entry, true, done);
+}
+
+fn spawn_open(entry: Arc<Entry>, raise: bool, done: impl FnOnce(Opened) + Send + 'static) {
     let spawned = std::thread::Builder::new()
         .name("margin-launch".into())
         .spawn(move || {
+            let _com = com_init_sta();
+            if let Some(hwnd) = raise.then(|| crate::dock::running_window_for(&entry)).flatten() {
+                record_launch(&entry);
+                done(Opened::Running(hwnd));
+                return;
+            }
             let ok = shell_open(&entry.target);
             if ok {
-                let mut h = history_lock().lock().unwrap_or_else(|p| p.into_inner());
-                if let Err(e) = h.record(&entry.id, unix_now()) {
-                    logger::warn(format!("launcher: could not save history: {e}"));
-                }
+                record_launch(&entry);
             } else {
                 logger::warn("launcher: launch failed");
                 // The shortcut may have been removed since indexing.
                 request_reindex();
             }
-            done(ok);
+            done(Opened::Launched(ok));
         });
     if spawned.is_err() {
         logger::error("launcher: could not start the launch thread");
     }
 }
 
+fn record_launch(entry: &Entry) {
+    let mut h = history_lock().lock().unwrap_or_else(|p| p.into_inner());
+    if let Err(e) = h.record(&entry.id, unix_now()) {
+        logger::warn(format!("launcher: could not save history: {e}"));
+    }
+}
+
 fn shell_open(target: &Target) -> bool {
     match target {
         Target::Shortcut(p) if !p.is_file() => return false,
+        Target::Executable(path)
+            if !is_local_absolute(path)
+                || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                || !path.is_file() =>
+        {
+            return false;
+        }
         Target::Store(aumid) if !is_store_aumid(aumid) => return false,
+        Target::FolderApp(id) if !is_desktop_app_id(id) => return false,
+        Target::Protocol { path, url, .. }
+            if launch_protocol(url).is_none()
+                || path.as_ref().is_some_and(|path| {
+                    read_internet_shortcut(path).is_none_or(|shortcut| shortcut.url != *url)
+                }) =>
+        {
+            return false;
+        }
         _ => {}
     }
     let _com = com_init_sta();
-    let file: Vec<u16> = target.parsing_name().encode_utf16().chain(std::iter::once(0)).collect();
+    let file: Vec<u16> = match target {
+        Target::Shortcut(path) | Target::Executable(path) => {
+            path.as_os_str().encode_wide().chain([0]).collect()
+        }
+        _ => target.parsing_name().encode_utf16().chain([0]).collect(),
+    };
     unsafe {
         // Let the launched app take the foreground from Margin.
         let _ = AllowSetForegroundWindow(ASFW_ANY);
-        let r = ShellExecuteW(None, PCWSTR::null(), PCWSTR(file.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        if matches!(target, Target::FolderApp(_)) {
+            // Open the namespace item itself so Explorer retains the application's registered
+            // command, including arguments attached to a desktop AppUserModelID.
+            let mut pidl = std::ptr::null_mut();
+            if SHParseDisplayName(PCWSTR(file.as_ptr()), None, &mut pidl, 0, None).is_err()
+                || pidl.is_null()
+            {
+                return false;
+            }
+            let mut info = SHELLEXECUTEINFOW {
+                cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                fMask: SEE_MASK_IDLIST | SEE_MASK_NOASYNC,
+                lpIDList: pidl.cast(),
+                nShow: SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+            let result = ShellExecuteExW(&mut info);
+            CoTaskMemFree(Some(pidl.cast()));
+            return result.is_ok();
+        }
+        let r = ShellExecuteW(
+            None,
+            PCWSTR::null(),
+            PCWSTR(file.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
         r.0 as isize > 32
     }
 }
@@ -874,6 +1384,21 @@ pub fn apply_config(cfg: &LauncherConfig) {
             let _ = unsafe { UnregisterHotKey(st.hwnd, HOTKEY_ID) };
         }
         st.current = register(st.hwnd, &cfg.hotkey);
+    });
+}
+
+/// Releases the hotkey while Settings records a shortcut, and takes it back after (main thread).
+pub fn suspend_hotkey(suspended: bool) {
+    if !suspended {
+        apply_config(&config::current_payload().config.launcher);
+        return;
+    }
+    HOTKEY.with(|h| {
+        if let Some(st) = h.borrow_mut().as_mut() {
+            if st.current.take().is_some() {
+                let _ = unsafe { UnregisterHotKey(st.hwnd, HOTKEY_ID) };
+            }
+        }
     });
 }
 
@@ -1112,48 +1637,315 @@ mod tests {
 
     #[test]
     fn non_apps_are_dropped_and_duplicates_prefer_the_shortcut() {
-        for name in ["Uninstall Foo", "Foo Uninstaller", "unins000", "Foo Help", "README", "Read Me First", "Foo Website", "License", "Release Notes", "Foo Documentation"] {
+        for name in [
+            "Uninstall Foo",
+            "Foo Uninstaller",
+            "unins000",
+            "Foo Help",
+            "README",
+            "Read Me First",
+            "Foo Website",
+            "License",
+            "Release Notes",
+            "Foo Documentation",
+        ] {
             assert!(is_non_app(name), "{name}");
         }
-        for name in ["Helper Tool Pro", "Notepad++", "Uninstallable Game Deluxe Edition", "Docker Desktop", "Manuscript"] {
+        for name in [
+            "Helper Tool Pro",
+            "Notepad++",
+            "Uninstallable Game Deluxe Edition",
+            "Docker Desktop",
+            "Manuscript",
+        ] {
             assert!(!is_non_app(name), "{name}");
         }
-        assert!(is_store_aumid("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
-        for bad in ["C:\\x.exe", "{6D809377-6AF0-444B-8957-A3773F02200E}\\a.exe", "Chrome", "a!b\\c", "cmd /c x!y", "!x", "x!y\"&calc"] {
-            assert!(!is_store_aumid(bad), "{bad}");
-        }
+        let link = |path: &str| Target::Shortcut(PathBuf::from(path));
         let merged = merge_entries(
             vec![
-                ("Calculator".into(), PathBuf::from(r"C:\a\Calculator.lnk")),
-                ("Uninstall Calculator".into(), PathBuf::from(r"C:\a\u.lnk")),
-                ("calculator".into(), PathBuf::from(r"C:\b\calculator.lnk")),
-                ("Zalo".into(), PathBuf::from(r"C:\a\Zalo.lnk")),
+                ("Calculator".into(), link(r"C:\a\Calculator.lnk")),
+                ("Uninstall Calculator".into(), link(r"C:\a\u.lnk")),
+                ("calculator".into(), link(r"C:\b\calculator.lnk")),
+                ("Zalo".into(), link(r"C:\a\Zalo.lnk")),
             ],
             vec![
-                ("Calculator".into(), "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into()),
-                ("Ảnh".into(), "Microsoft.Windows.Photos_8wekyb3d8bbwe!App".into()),
-                ("Not packaged".into(), "C:\\x.exe".into()),
+                (
+                    "Calculator".into(),
+                    "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into(),
+                ),
+                (
+                    "Photos".into(),
+                    "Microsoft.Windows.Photos_8wekyb3d8bbwe!App".into(),
+                ),
+                (
+                    "Desktop Utility".into(),
+                    r"C:\Program Files\Utility\utility.exe".into(),
+                ),
+                ("Utility Help".into(), "Utility.Help".into()),
+                (
+                    "Manual".into(),
+                    r"C:\Program Files\Utility\guide.pdf".into(),
+                ),
                 ("Name\u{0007}With\ncontrols".into(), "Pub.App_1!App".into()),
             ],
         );
-        let names: Vec<(&str, &str)> = merged.iter().map(|e| (e.name.as_str(), e.target.tag())).collect();
+        let names: Vec<_> = merged
+            .iter()
+            .map(|e| (e.name.as_str(), e.target.tag()))
+            .collect();
         assert_eq!(
             names,
-            [("Ảnh", "Store"), ("Calculator", "App"), ("Name With controls", "Store"), ("Zalo", "App")]
+            [
+                ("Calculator", "App"),
+                ("Desktop Utility", "App"),
+                ("Name With controls", "Store"),
+                ("Photos", "Store"),
+                ("Zalo", "App")
+            ]
         );
-        assert_eq!(merged[1].target, Target::Shortcut(PathBuf::from(r"C:\a\Calculator.lnk")));
+        assert_eq!(merged[0].target, link(r"C:\a\Calculator.lnk"));
     }
 
     #[test]
-    fn shortcut_walk_finds_only_lnk_files() {
-        let dir = TempDir::new("walk");
-        std::fs::create_dir_all(dir.0.join("Sub")).unwrap();
-        std::fs::write(dir.0.join("App.lnk"), b"").unwrap();
-        std::fs::write(dir.0.join("Sub").join("Tool.LNK"), b"").unwrap();
-        std::fs::write(dir.0.join("Site.url"), b"").unwrap();
-        std::fs::write(dir.0.join("desktop.ini"), b"").unwrap();
-        let mut found: Vec<String> = collect_shortcuts(std::slice::from_ref(&dir.0)).into_iter().map(|(n, _)| n).collect();
-        found.sort();
-        assert_eq!(found, ["App", "Tool"]);
+    fn internet_shortcuts_decode_utf8_utf16le_and_windows_1252() {
+        let text = "[InternetShortcut]\r\nURL=steam://rungameid/2208920\r\nIconFile=C:\\Jeux\\Caf\u{e9}.exe\r\nIconIndex=-123\r\n";
+        let utf8_bom = [b"\xef\xbb\xbf".as_slice(), text.as_bytes()].concat();
+        let utf16: Vec<u8> = [0xff, 0xfe]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        let ansi: Vec<u8> = text.chars().map(|c| c as u8).collect();
+        for bytes in [text.as_bytes(), &utf8_bom, &utf16, &ansi] {
+            let shortcut = parse_internet_shortcut(bytes).unwrap();
+            assert_eq!(shortcut.url, "steam://rungameid/2208920");
+            assert_eq!(
+                shortcut.icon.unwrap(),
+                IconLocation {
+                    file: "C:\\Jeux\\Caf\u{e9}.exe".into(),
+                    index: -123
+                }
+            );
+        }
+        assert_eq!(
+            parse_default_icon(r#""C:\a,b\game.exe",-5"#).unwrap().index,
+            -5
+        );
+    }
+
+    #[test]
+    fn internet_shortcuts_require_one_allowlisted_url_in_the_right_section() {
+        for protocol in [
+            "uplay",
+            "upc",
+            "steam",
+            "com.epicgames.launcher",
+            "battlenet",
+            "origin",
+            "origin2",
+            "eadm",
+            "xbox",
+            "ms-xbox-gamebar",
+            "riotclient",
+            "gog",
+            "itch",
+        ] {
+            let url = format!("{protocol}:launch");
+            assert_eq!(launch_protocol(&url), Some(protocol));
+            let ini = format!("[InternetShortcut]\n URL = {url}\n");
+            assert_eq!(parse_internet_shortcut(ini.as_bytes()).unwrap().url, url);
+        }
+        assert!(parse_internet_shortcut(b"[internetshortcut]\nurl=STEAM://rungameid/1").is_some());
+        for url in [
+            "http://example.com",
+            "hTtPs://example.com",
+            "file:///C:/game.exe",
+            "ms-settings:privacy",
+            "javascript:alert(0)",
+            "steam:",
+            "steamx:launch",
+            "steam://rungameid/1\0foo",
+            "steam://run bad",
+        ] {
+            assert!(launch_protocol(url).is_none(), "{url:?}");
+        }
+        assert!(parse_internet_shortcut(b"[Other]\nURL=steam://rungameid/1").is_none());
+        assert!(parse_internet_shortcut(
+            b"[InternetShortcut]\nURL=steam:run\nURL=https://example.com"
+        )
+        .is_none());
+        assert!(parse_internet_shortcut(&[0xff, 0xfe, 0x00]).is_none());
+        assert!(parse_internet_shortcut(&vec![b'a'; MAX_URL_BYTES + 1]).is_none());
+    }
+
+    #[test]
+    fn start_menu_and_desktop_dedupe_obeys_link_and_source_precedence() {
+        let dir = TempDir::new("shortcut-priority");
+        let start = dir.0.join("Start");
+        let desktop = dir.0.join("Desktop");
+        std::fs::create_dir_all(start.join("Sub")).unwrap();
+        std::fs::create_dir_all(&desktop).unwrap();
+        let ini = b"[InternetShortcut]\nURL=steam://rungameid/42";
+        for (path, bytes) in [
+            (start.join("Sub").join("Game A.lnk"), b"".as_slice()),
+            (start.join("game a.url"), ini),
+            (start.join("Game B.url"), ini),
+            (desktop.join("game a.lnk"), b""),
+            (desktop.join("game b.LNK"), b""),
+            (desktop.join("Game C.lnk"), b""),
+            (desktop.join("game c.url"), ini),
+            (desktop.join("Game D.URL"), ini),
+            (
+                desktop.join("Bookmark.url"),
+                b"[InternetShortcut]\nURL=https://example.com",
+            ),
+        ] {
+            std::fs::write(path, bytes).unwrap();
+        }
+        let start_candidates = collect_shortcuts(std::slice::from_ref(&start));
+        assert_eq!(start_candidates.len(), 3);
+        let mut shortcuts = start_candidates;
+        shortcuts.extend(collect_shortcuts(std::slice::from_ref(&desktop)));
+        let entries = merge_entries(
+            shortcuts,
+            vec![
+                ("GAME D".into(), "steam://rungameid/42".into()),
+                ("Game E".into(), "Ubisoft.UPC.MainProcess".into()),
+            ],
+        );
+        assert_eq!(
+            entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            ["Game A", "Game B", "Game C", "Game D", "Game E"]
+        );
+        assert_eq!(
+            entries[0].target,
+            Target::Shortcut(start.join("Sub").join("Game A.lnk"))
+        );
+        assert!(
+            matches!(&entries[1].target, Target::Protocol { path: Some(path), .. } if *path == start.join("Game B.url"))
+        );
+        assert_eq!(
+            entries[2].target,
+            Target::Shortcut(desktop.join("Game C.lnk"))
+        );
+        assert!(
+            matches!(&entries[3].target, Target::Protocol { path: Some(path), .. } if *path == desktop.join("Game D.URL"))
+        );
+        assert!(matches!(&entries[4].target, Target::FolderApp(_)));
+    }
+
+    #[test]
+    fn apps_folder_accepts_desktop_and_game_ids_but_rejects_web_and_documents() {
+        assert!(matches!(
+            apps_folder_target("Xbox.Game_abc!Game".into()),
+            Some(Target::Store(_))
+        ));
+        for id in [
+            "Valve.Steam.Client",
+            "com.squirrel.bg launcher.bglauncher",
+            r"C:\Dev-Cpp\devcpp.exe",
+            r"{6D809377-6AF0-444B-8957-A3773F02200E}\Epic Games\Launcher\EpicGamesLauncher.exe",
+        ] {
+            assert_eq!(
+                apps_folder_target(id.into()),
+                Some(Target::FolderApp(id.into()))
+            );
+        }
+        assert!(matches!(
+            apps_folder_target("steam://rungameid/2208920".into()),
+            Some(Target::Protocol { path: None, .. })
+        ));
+        for bad in [
+            "https://example.com",
+            "file:///C:/Test.exe",
+            "notes.txt",
+            r"C:\Dev-Cpp\copying.txt",
+            r"C:\Dev-Cpp\docs\index.html",
+            "a!b\\c",
+            "cmd /c x!y",
+            "!x",
+            "x!y\"&calc",
+        ] {
+            assert!(apps_folder_target(bad.into()).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn changed_url_shortcut_is_not_executed_from_a_stale_entry() {
+        let dir = TempDir::new("stale-url");
+        let path = dir.0.join("Test Game.url");
+        std::fs::write(&path, b"[InternetShortcut]\nURL=https://example.com").unwrap();
+        assert!(!shell_open(&Target::Protocol {
+            path: Some(path),
+            url: "steam://rungameid/1".into(),
+            icon: None,
+        }));
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows AppsFolder"]
+    fn live_apps_folder_and_game_discovery() {
+        let _com = com_init_sta();
+        let entries = discover_entries();
+        let desktop: Vec<_> = entries
+            .iter()
+            .filter(|e| matches!(e.target, Target::FolderApp(_)))
+            .collect();
+        assert!(
+            !desktop.is_empty(),
+            "no standalone AppsFolder desktop entry was discovered"
+        );
+        let resolvable = desktop
+            .iter()
+            .filter(|entry| {
+                let wide: Vec<_> = entry
+                    .target
+                    .parsing_name()
+                    .encode_utf16()
+                    .chain([0])
+                    .collect();
+                let mut pidl = std::ptr::null_mut();
+                let parsed = unsafe {
+                    SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None).is_ok()
+                };
+                if !pidl.is_null() {
+                    unsafe { CoTaskMemFree(Some(pidl.cast())) };
+                }
+                parsed
+            })
+            .count();
+        println!(
+            "{resolvable}/{} desktop AppsFolder targets resolve through the Windows shell",
+            desktop.len()
+        );
+        assert!(resolvable > 0);
+
+        if let Ok(expected) = std::env::var("MARGIN_VERIFY_LAUNCHER_ENTRY") {
+            let matches: Vec<_> = entries
+                .iter()
+                .filter(|e| fold_key(&e.name) == fold_key(&expected))
+                .collect();
+            assert_eq!(
+                matches.len(),
+                1,
+                "expected exactly one entry named {expected}"
+            );
+            let entry = matches[0];
+            let kind = match &entry.target {
+                Target::Protocol { path: Some(_), .. } => "Internet Shortcut",
+                Target::Protocol { path: None, .. } => "AppsFolder game protocol",
+                Target::Shortcut(_) => "Shell Link",
+                Target::Store(_) => "Store app",
+                Target::FolderApp(_) => "AppsFolder desktop app",
+                Target::Executable(_) => "Dock executable",
+            };
+            println!("Found exactly one {expected} entry via {kind}");
+            let wic: IWICImagingFactory =
+                unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+                    .unwrap();
+            println!(
+                "Icon available: {}",
+                entry.target.extract_icon(ICON_PX, &wic).is_some()
+            );
+        }
     }
 }

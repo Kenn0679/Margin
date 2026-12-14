@@ -1416,8 +1416,20 @@ fn decide_sampler_activity(
     }
 }
 
+/// Fullscreen on a card's monitor pauses it, except while Edit Widgets shows every card on top.
+fn card_monitor_paused(
+    monitor_name: &str,
+    editing: bool,
+    is_fullscreen: impl FnOnce(&str) -> bool,
+) -> bool {
+    !editing && !monitor_name.is_empty() && is_fullscreen(monitor_name)
+}
+
 fn sync_sampler_activity() {
     let shutting_down = SHUTTING_DOWN.load(Ordering::SeqCst);
+    let editing = crate::edit_mode::is_active();
+    let fullscreen =
+        move |m: &str| card_monitor_paused(m, editing, crate::appbar::is_monitor_fullscreen);
     let (
         sys_enabled,
         sys_hwnd,
@@ -1480,14 +1492,14 @@ fn sync_sampler_activity() {
         sys_enabled,
         sys_hwnd,
         &sys_monitor,
-        crate::appbar::is_monitor_fullscreen,
+        fullscreen,
     );
     let mut bat = decide_sampler_activity(
         shutting_down,
         bat_enabled,
         bat_hwnd,
         &bat_monitor,
-        crate::appbar::is_monitor_fullscreen,
+        fullscreen,
     );
     // Zen Rail chips live in the primary bar: sample for them, paused while it is fullscreen.
     let rail_monitor = if rail_needs(WidgetId::System) || rail_needs(WidgetId::Batteries) {
@@ -1517,8 +1529,7 @@ fn sync_sampler_activity() {
         let paused_states: Vec<(WidgetId, bool)> = native_monitors
             .into_iter()
             .map(|(id, mon)| {
-                let paused = !mon.is_empty() && crate::appbar::is_monitor_fullscreen(&mon);
-                (id, paused)
+                (id, fullscreen(&mon))
             })
             .collect();
         if let Some(app) = APP_HANDLE.get() {
@@ -2006,6 +2017,82 @@ fn finish_widget_placement(
         }
     }
     placed
+}
+
+/// Edit Widgets: moves every enabled card that sits on another monitor onto `target`, keeping its
+/// work-area offset, on the 8px grid with the 12px margin (clear of the Dock band) and clear of
+/// cards already there. Cards already on `target` stay put. Positions persist (main thread).
+pub(crate) fn gather_cards_on_main_thread(target: &monitor::MonitorInfo) {
+    let monitors = monitor::enumerate_monitors();
+    let moves: Vec<(WidgetId, f64, f64, f64, f64)> = {
+        let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+        if guard.active_drag.is_some() {
+            return;
+        }
+        guard
+            .instances
+            .iter()
+            .filter(|(&id, inst)| {
+                is_widget_active(id)
+                    && inst.hwnd != 0
+                    && !inst.monitor_name.is_empty()
+                    && inst.monitor_name != target.name
+            })
+            .filter_map(|(&id, inst)| {
+                let src = monitors.iter().find(|m| m.name == inst.monitor_name)?;
+                let area = effective_work_area(src);
+                let s = src.dpi.max(1) as f64 / 96.0;
+                Some((
+                    id,
+                    (inst.window_rect.left - area.left) as f64 / s,
+                    (inst.window_rect.top - area.top) as f64 / s,
+                    inst.logical_w,
+                    inst.logical_h,
+                ))
+            })
+            .collect()
+    };
+    if moves.is_empty() {
+        return;
+    }
+    let area = effective_work_area(target);
+    for (id, x, y, w, h) in moves {
+        // Same placement as a drop at that offset on `target`.
+        let pt = POINT {
+            x: area.left + scale_offset(x, target.dpi),
+            y: area.top + scale_offset(y, target.dpi),
+        };
+        let Some(frame) =
+            compute_drag_frame(pt, 0.0, 0.0, w, h, std::slice::from_ref(target), false, true)
+        else {
+            continue;
+        };
+        let mut pos = WidgetPosition {
+            monitor: target.name.clone(),
+            x: frame.logical_x,
+            y: frame.logical_y,
+        };
+        let rect = finish_widget_placement(id, frame.rect, target, &mut pos);
+        {
+            let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(inst) = guard.instances.get_mut(&id) {
+                inst.window_rect = rect;
+                inst.monitor_name = target.name.clone();
+                inst.dpi = target.dpi;
+                inst.saved_pos = Some(pos.clone());
+            }
+        }
+        crate::ui::widgets::sync_native_widget_bounds_on_main_thread(id, rect, w, h, target.dpi, false, true);
+        logger::info(format!(
+            "Widget '{}' moved for editing: monitor={} logical=({}, {})",
+            id.key(),
+            pos.monitor,
+            pos.x,
+            pos.y
+        ));
+        send_cmd(WidgetCmd::SavePosition { id, pos, size: None });
+    }
+    sync_sampler_activity();
 }
 
 /// Handles `WM_DPICHANGED` for a native widget window on the main UI thread.
@@ -2593,8 +2680,11 @@ fn ensure_widget_pinned(app: &AppHandle, id: WidgetId, host: DesktopShellHost) -
             )
         };
 
-        let paused = !resolved.monitor_name.is_empty()
-            && crate::appbar::is_monitor_fullscreen(&resolved.monitor_name);
+        let paused = card_monitor_paused(
+            &resolved.monitor_name,
+            crate::edit_mode::is_active(),
+            crate::appbar::is_monitor_fullscreen,
+        );
         let cfg = config::current_payload().config;
         let (hwnd, effective_owner, actual_w, actual_h, actual_visible) =
             crate::ui::widgets::create_native_widget_on_main_thread(
@@ -3552,6 +3642,16 @@ mod tests {
         cfg.rail.batteries = false;
         cfg.weather.enabled = false;
         assert_eq!(rail_mask_for_config(&cfg), WidgetId::System.bit());
+    }
+
+    #[test]
+    fn edit_mode_bypasses_fullscreen_suppression_of_cards() {
+        // A fullscreen game on the card's monitor pauses it in View mode...
+        assert!(card_monitor_paused("DISPLAY2", false, |_| true));
+        // ...but never while editing, so the cards paint and stay usable over it.
+        assert!(!card_monitor_paused("DISPLAY2", true, |_| true));
+        assert!(!card_monitor_paused("", false, |_| true));
+        assert!(!card_monitor_paused("DISPLAY2", false, |_| false));
     }
 
     #[test]

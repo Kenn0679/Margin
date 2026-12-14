@@ -19,6 +19,7 @@ pub mod launcher_panel;
 pub mod notes_card;
 pub mod surface;
 pub mod tokens;
+pub mod visualizer;
 pub mod widgets;
 pub mod window;
 
