@@ -14,6 +14,7 @@
 //!   on-demand redraw, animation clock respecting Windows animation settings, zero idle CPU)
 
 pub(crate) mod comp_window;
+pub(crate) mod dashboard;
 pub mod draw;
 pub mod fonts;
 pub mod edit_host;

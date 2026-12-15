@@ -12,7 +12,8 @@ Nhánh `dashboard-canvas` trong `D:/Margin-glass`, từ `glass-blur-all@b495647`
 ## Bước 1 — Chốt bố cục và hình học
 
 - [x] **D1.1** — Chốt một mặt Ink cho Canvas. Weather là điểm nhìn chính, Notes nằm ở cột phải, System và Power nằm ở dải dưới. Dùng chung viền ngoài, đường chia 1 px, typography Ink và đồ họa chấm cho dữ liệu. Đã ghi kích thước, tỉ lệ và quy tắc kẹp trong frozen spec và mirror.
-- [ ] **D1.2** — Tạo hàm layout thuần cho bounds, đường chia, vùng bấm và ô Notes. Dùng cùng phép tính cho các lần di chuyển, đổi cỡ và đổi DPI. Viết test cho kích thước tối thiểu, vùng làm việc nhỏ, phần bị tắt và bố cục mở rộng/thu gọn.
+  - `.claude/DESIGN_FROZEN.md`, `DESIGN.md`. Commit `20145e2`.
+- [x] **D1.2** — Bổ sung hình học thuần cho frame, vùng bấm, đường chia và vùng Notes, dùng chung cho Canvas và popup. Viết test cỡ tối thiểu, vùng làm việc nhỏ, phần bị tắt và mở rộng/thu gọn.
 
 ## Bước 2 — Tách nội dung khỏi khung và chọn surface
 
