@@ -1911,6 +1911,7 @@ fn patch_desktop_theme(
         let expected_layout = Layout::capture(&expected.widgets);
         if layout.mode != expected_layout.mode || preset.layout.widgets.keys()
             .any(|key| layout.widgets.get(key) != expected_layout.widgets.get(key))
+            || (preset.layout.dashboard.is_some() && layout.dashboard != expected_layout.dashboard)
         {
             return Err("Widget layout changed. Try applying the theme again.".into());
         }
@@ -1957,6 +1958,19 @@ fn patch_desktop_theme(
                     set_table_value_preserving_decor(table, field, value.into());
                 } else {
                     table.remove(field);
+                }
+            }
+        }
+        if let Some(next) = &preset.layout.dashboard {
+            let old = &current.widgets.dashboard;
+            if old != next {
+                let dashboard = dashboard_table(&mut doc);
+                if old.enabled != next.enabled {
+                    let table = dashboard.as_table_like_mut().ok_or("widgets.dashboard must be a table")?;
+                    set_table_value_preserving_decor(table, "enabled", next.enabled.into());
+                }
+                if old.placement != next.placement {
+                    set_dashboard_placement(dashboard, next.placement.as_ref())?;
                 }
             }
         }
@@ -2040,6 +2054,14 @@ edge = "top"
     };
     preset.layout.mode = LayoutMode::Canvas;
     preset.layout.widgets.get_mut("weather").unwrap().enabled = false;
+    let dashboard = DashboardConfig {
+        enabled: true,
+        placement: Some(DashboardPlacement {
+            position: WidgetPosition { monitor: "DISCONNECTED_DISPLAY".into(), x: 48, y: 64 },
+            width: 848, height: 400,
+        }),
+    };
+    preset.layout.dashboard = Some(dashboard.clone());
     let displays = ["DISPLAY1".to_owned()];
     for scope in [Scope::All, Scope::Wallpaper, Scope::Layout] {
         let patched = patch_desktop_theme(original, &preset, scope, &displays, &base).unwrap();
@@ -2048,6 +2070,8 @@ edge = "top"
         assert_eq!(config.wallpaper_for("DISPLAY2"), base.wallpaper_for("DISPLAY2"));
         assert_eq!(config.widgets.layout_mode == LayoutMode::Canvas, scope.layout());
         assert_eq!(config.widgets.weather.enabled, !scope.layout());
+        let expected_dashboard = if scope.layout() { &dashboard } else { &base.widgets.dashboard };
+        assert_eq!(&config.widgets.dashboard, expected_dashboard);
         assert!(!config.widgets.enabled);
         assert_eq!(config.bar, base.bar);
         assert!(patched.contains("city = \"Hanoi\" # preserve"));
@@ -2055,6 +2079,24 @@ edge = "top"
         assert!(patch_desktop_theme(&patched, &preset, scope, &displays, &base).is_err());
         assert_eq!(patch_desktop_theme(&patched, &preset, scope, &displays, &config).unwrap(), patched);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_theme_preserves_dashboard_and_dashboard_stale_check_is_scoped() {
+    use crate::desktop_themes::{Layout, Preset, Scope};
+    let original = "[widgets.dashboard]\nenabled = true # current choice\n";
+    let base = parse_and_validate(original).unwrap();
+    let layout = serde_json::from_str(r#"{"mode":"canvas","widgets":{}}"#).unwrap();
+    let mut preset = Preset { wallpaper: base.wallpaper.clone(), layout };
+    assert_eq!(preset.layout.dashboard, None);
+    let old_draft = MarginConfig::default();
+    let monitors = ["DISPLAY1".into()];
+    assert_eq!(patch_desktop_theme(original, &preset, Scope::Layout, &monitors, &old_draft).unwrap(), original);
+    preset.layout = Layout::capture(&old_draft.widgets);
+    let error = patch_desktop_theme(original, &preset, Scope::Layout, &monitors, &old_draft).unwrap_err();
+    assert!(error.contains("Widget layout changed"));
+    assert_eq!(patch_desktop_theme(original, &preset, Scope::Wallpaper, &monitors, &old_draft).unwrap(), original);
 }
 
 #[cfg(test)]
@@ -2087,24 +2129,27 @@ fn same_wallpaper_for_all_displays_is_one_valid_config_update() {
     assert!(patch_wallpapers(&updated, &targets, &next).is_err());
 }
 
-fn patch_dashboard_placement(
-    raw: &str,
-    placement: Option<&DashboardPlacement>,
-) -> Result<String, String> {
-    let mut doc = raw.parse::<toml_edit::DocumentMut>().map_err(|e| e.to_string())?;
-    fn child<'a>(parent: &'a mut toml_edit::Item, key: &str) -> &'a mut toml_edit::Item {
-        let empty = if parent.is_inline_table() {
-            toml_edit::value(toml_edit::InlineTable::new())
-        } else {
-            toml_edit::table()
-        };
-        parent[key].or_insert(empty)
-    }
+fn child_config_table<'a>(parent: &'a mut toml_edit::Item, key: &str) -> &'a mut toml_edit::Item {
+    let empty = if parent.is_inline_table() {
+        toml_edit::value(toml_edit::InlineTable::new())
+    } else {
+        toml_edit::table()
+    };
+    parent[key].or_insert(empty)
+}
+
+fn dashboard_table(doc: &mut toml_edit::DocumentMut) -> &mut toml_edit::Item {
     let widgets = doc["widgets"].or_insert(toml_edit::table());
-    let dashboard = child(widgets, "dashboard");
+    child_config_table(widgets, "dashboard")
+}
+
+fn set_dashboard_placement(
+    dashboard: &mut toml_edit::Item,
+    placement: Option<&DashboardPlacement>,
+) -> Result<(), String> {
     if let Some(placement) = placement {
-        let saved = child(dashboard, "placement");
-        let position = child(saved, "position");
+        let saved = child_config_table(dashboard, "placement");
+        let position = child_config_table(saved, "position");
         let position = position.as_table_like_mut().ok_or("dashboard position must be a table")?;
         set_table_value_preserving_decor(position, "monitor", placement.position.monitor.clone().into());
         set_table_value_preserving_decor(position, "x", i64::from(placement.position.x).into());
@@ -2115,14 +2160,18 @@ fn patch_dashboard_placement(
     } else {
         dashboard.as_table_like_mut().ok_or("widgets.dashboard must be a table")?.remove("placement");
     }
-    let updated = doc.to_string();
-    parse_and_validate(&updated)?;
-    Ok(updated)
+    Ok(())
 }
 
 pub(crate) fn save_dashboard_placement(placement: &DashboardPlacement) -> Result<(), String> {
     edit_config_file_then(
-        |raw| patch_dashboard_placement(raw, Some(placement)),
+        |raw| {
+            let mut doc = raw.parse::<toml_edit::DocumentMut>().map_err(|e| e.to_string())?;
+            set_dashboard_placement(dashboard_table(&mut doc), Some(placement))?;
+            let updated = doc.to_string();
+            parse_and_validate(&updated)?;
+            Ok(updated)
+        },
         true,
         |_, updated| {
             let mut state = state_lock().lock().unwrap_or_else(|p| p.into_inner());

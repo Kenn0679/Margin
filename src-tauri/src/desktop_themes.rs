@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{self, CardSize, LayoutMode, MarginConfig, WallpaperConfig, WallpaperMode,
+use crate::config::{self, CardSize, DashboardConfig, LayoutMode, MarginConfig, WallpaperConfig, WallpaperMode,
     WallpaperPreset, WidgetPosition, WidgetSlotConfig, WidgetsConfig};
 use crate::monitor::MonitorInfo;
 use crate::widgets::WidgetId;
@@ -32,6 +32,8 @@ impl Scope {
 pub(crate) struct Layout {
     pub(crate) mode: LayoutMode,
     pub(crate) widgets: BTreeMap<String, WidgetSlotConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dashboard: Option<DashboardConfig>,
 }
 
 impl Layout {
@@ -57,7 +59,7 @@ impl Layout {
             }
             (key.to_owned(), slot)
         }).collect();
-        Self { mode: config.layout_mode, widgets }
+        Self { mode: config.layout_mode, widgets, dashboard: Some(config.dashboard.clone()) }
     }
 }
 
@@ -70,7 +72,7 @@ pub(crate) struct Preset {
 
 impl Preset {
     pub(crate) fn topographic(monitors: &[MonitorInfo], config: &WidgetsConfig) -> Self {
-        let mut layout = Layout { mode: LayoutMode::Canvas, widgets: BTreeMap::new() };
+        let mut layout = Layout { mode: LayoutMode::Canvas, widgets: BTreeMap::new(), dashboard: None };
         if let Some(primary) = monitors.iter().find(|monitor| monitor.is_primary) {
             let work = crate::widgets::effective_work_area(primary);
             let primary_clock = config.position("clock").is_none_or(|pos| pos.monitor == primary.name);
@@ -201,6 +203,27 @@ pub(crate) fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_dashboard_round_trips_and_is_optional_in_version_one() {
+        let old: Layout = serde_json::from_str(r#"{"mode":"canvas","widgets":{}}"#).unwrap();
+        assert_eq!(old.dashboard, None);
+        assert!(!serde_json::to_value(&old).unwrap().as_object().unwrap().contains_key("dashboard"));
+        let config = WidgetsConfig {
+            dashboard: DashboardConfig {
+                enabled: true,
+                placement: Some(config::DashboardPlacement {
+                    position: WidgetPosition { monitor: "DISPLAY2".into(), x: 8, y: 16 },
+                    width: 848, height: 400,
+                }),
+            },
+            ..WidgetsConfig::default()
+        };
+        let captured = Layout::capture(&config);
+        assert_eq!(captured.dashboard, Some(config.dashboard));
+        let raw = serde_json::to_string(&captured).unwrap();
+        assert_eq!(serde_json::from_str::<Layout>(&raw).unwrap(), captured);
+    }
 
     #[test]
     fn named_theme_round_trips_and_invalid_store_is_preserved() {
