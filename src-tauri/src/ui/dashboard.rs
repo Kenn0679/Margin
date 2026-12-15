@@ -3,12 +3,18 @@
 use std::{cell::RefCell, rc::Rc};
 
 use windows::core::Result;
+use windows::Win32::Foundation::{HWND, POINT};
 
 use super::draw::{Icon, Painter};
 use super::fonts::TextOptions;
-use super::notes_card::{paint_notes_content, NotesCardState};
+use super::notes_card::{
+    decode_notes_hit, layout_notes_card_in, paint_notes_content, populate_notes_hits,
+    scroll_after_wheel_in, NotesCardState, NotesFieldHost, NotesHit, NOTES_FIELD_TIMER_ID,
+};
 use super::tokens::{FontWeight, Theme, TypeStyle};
-use super::window::{CursorKind, HitMap, SurfaceWindow, WindowConfig, WindowCtx, WindowHandler};
+use super::window::{
+    CursorKind, HitMap, PointerEvent, SurfaceWindow, WindowConfig, WindowCtx, WindowHandler,
+};
 use super::{widgets, Point, Rect, Size};
 
 pub(crate) const PREFERRED_SIZE: Size = Size::new(848.0, 400.0);
@@ -267,6 +273,39 @@ struct State {
     view: View,
     sections: Sections,
     notes: NotesCardState,
+    hovered: Option<u32>,
+    editing: bool,
+    size: Size,
+}
+
+impl State {
+    fn layout(&self) -> Layout {
+        layout(self.size, self.view, self.sections)
+    }
+
+    fn notes_rect(&self) -> Option<Rect> {
+        self.layout().section(Section::Notes)
+            .filter(|r| !self.editing && r.width >= 120.0 && r.height >= 124.0)
+    }
+
+    fn sync_notes(&mut self) {
+        let rect = self.notes_rect();
+        let size = rect.map(|r| Size::new(r.width, r.height));
+        if size != self.notes.size {
+            self.notes.set_size(size);
+        }
+        if let Some(rect) = rect {
+            if let Some(field) = &self.notes.field {
+                let (input, show) = self.notes.field_placement();
+                field.shared.place_over_card(
+                    Rect::new(rect.x + input.x, rect.y + input.y, input.width, input.height),
+                    show && input.bottom() <= rect.height,
+                );
+            }
+        } else {
+            self.notes.field = None;
+        }
+    }
 }
 
 pub(crate) struct Surface {
@@ -279,13 +318,41 @@ impl Surface {
         theme: Theme, config: WindowConfig, view: View, sections: Sections,
     ) -> Result<Option<Self>> {
         let Some(gfx) = super::surface::shared_graphics() else { return Ok(None); };
+        let size = config.logical_size;
         let state = Rc::new(RefCell::new(State {
             theme, view, sections, notes: NotesCardState::new(crate::notes::current_payload()),
+            hovered: None, editing: false, size,
         }));
         let window = SurfaceWindow::create_for_material(theme.palette.material, gfx, config, || {
             Handler { state: state.clone() }
         })?;
         Ok(Some(Self { window, state }))
+    }
+
+    pub(crate) fn update_notes(&self, payload: crate::notes::NotesPayload) {
+        let mut state = self.state.borrow_mut();
+        state.notes.set_payload(payload);
+        state.sync_notes();
+        self.window.request_redraw();
+    }
+
+    pub(crate) fn set_bounds(&self, pos: POINT, size: Size, dpi: u32) {
+        self.state.borrow_mut().size = size;
+        self.window.sync_bounds_dip(pos, size, dpi, true);
+        self.state.borrow_mut().sync_notes();
+    }
+
+    pub(crate) fn set_editing(&self, editing: bool) {
+        let mut state = self.state.borrow_mut();
+        state.editing = editing;
+        state.sync_notes();
+        self.window.request_redraw();
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        self.state.borrow_mut().notes.field = None;
     }
 }
 
@@ -296,7 +363,8 @@ struct Handler {
 impl WindowHandler for Handler {
     fn paint(&mut self, painter: &Painter<'_>, hits: &mut HitMap, ctx: &mut WindowCtx<'_>) -> Result<()> {
         let mut state = self.state.borrow_mut();
-        let geometry = layout(ctx.logical_size, state.view, state.sections);
+        state.size = ctx.logical_size;
+        let geometry = state.layout();
         if let Some(notes) = geometry.section(Section::Notes) {
             let size = Some(Size::new(notes.width, notes.height));
             if state.notes.size != size {
@@ -306,11 +374,84 @@ impl WindowHandler for Handler {
         if state.view != View::Canvas {
             hits.push_rounded(HIT_FRAME, geometry.frame, 16.0, CursorKind::Arrow);
         }
+        if let Some(rect) = state.notes_rect() {
+            let notes = &state.notes;
+            populate_notes_hits(hits, Point::new(rect.x, rect.y), &notes.payload,
+                notes.scroll, notes.hint().is_some(), notes.size, true, HIT_FRAME);
+        }
         if ctx.has_composition_backdrop() {
             ctx.set_backdrop_shape(geometry.frame, 16.0);
             ctx.set_region_spec(geometry.frame, 16.0, None);
         }
-        paint(painter, &state.theme, &geometry, state.view, &state.notes, None)
+        paint(painter, &state.theme, &geometry, state.view, &state.notes, state.hovered)
+    }
+
+    fn on_pointer(&mut self, event: PointerEvent, ctx: &mut WindowCtx<'_>) {
+        match event {
+            PointerEvent::HoverEnter { id, .. } if decode_notes_hit(id).is_some() => {
+                self.state.borrow_mut().hovered = Some(id);
+                ctx.request_redraw();
+            }
+            PointerEvent::HoverLeave { .. } => {
+                if self.state.borrow_mut().hovered.take().is_some() { ctx.request_redraw(); }
+            }
+            PointerEvent::Click { id, .. } => {
+                let Some(hit) = decode_notes_hit(id) else { return; };
+                let mut state = self.state.borrow_mut();
+                if state.notes_rect().is_none() { return; }
+                match hit {
+                    NotesHit::Field => {
+                        if state.notes.field.is_none() {
+                            state.notes.field = NotesFieldHost::create(
+                                ctx.hwnd, &state.theme, ctx.dpi.dpi(),
+                                Box::new(|text| crate::notes::add_item(text).map(|_| ())),
+                            );
+                        }
+                        let field = state.notes.field.as_ref().map(|field| field.shared.clone());
+                        if let Some(field) = field {
+                            state.sync_notes();
+                            drop(state);
+                            field.begin_input();
+                        }
+                    }
+                    NotesHit::Toggle(index) | NotesHit::Remove(index) => {
+                        let item = state.notes.payload.items.get(index).map(|item| item.id.clone());
+                        drop(state);
+                        if let Some(item) = item {
+                            let result = match hit {
+                                NotesHit::Toggle(_) => crate::notes::toggle_item(item),
+                                _ => crate::notes::remove_item(item),
+                            };
+                            if let Ok(payload) = result { self.state.borrow_mut().notes.set_payload(payload); }
+                        }
+                    }
+                }
+                ctx.request_redraw();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_wheel(&mut self, delta: i32, hit: u32, ctx: &mut WindowCtx<'_>) {
+        if decode_notes_hit(hit).is_none() { return; }
+        let mut state = self.state.borrow_mut();
+        let notes = &mut state.notes;
+        notes.scroll = scroll_after_wheel_in(notes.scroll, delta, notes.payload.items.len(), notes.list_view_h());
+        ctx.request_redraw();
+    }
+
+    fn on_dpi_changed(&mut self, _: super::DpiScale, ctx: &mut WindowCtx<'_>) {
+        let mut state = self.state.borrow_mut();
+        state.size = ctx.logical_size;
+        state.sync_notes();
+    }
+
+    fn on_timer(&mut self, timer: usize, ctx: &mut WindowCtx<'_>) {
+        if timer == NOTES_FIELD_TIMER_ID {
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::KillTimer(ctx.hwnd, timer) };
+            self.state.borrow_mut().sync_notes();
+            ctx.request_redraw();
+        }
     }
 }
 
@@ -350,5 +491,23 @@ mod tests {
         let expanded = layout(PREFERRED_SIZE, View::Expanded, enabled);
         assert!(expanded.section(Section::Notes).is_some());
         assert!(expanded.section(Section::Power).is_none());
+    }
+
+    #[test]
+    fn notes_anchor_tracks_expansion_and_available_bounds() {
+        let parts = sections(&Section::ALL);
+        let state = |view, size| State {
+            theme: Theme::from_config(&crate::config::MarginConfig::default()),
+            view, sections: parts, notes: NotesCardState::new(crate::notes::NotesPayload {
+                available: true, items: Vec::new(), open_count: 0, max_items: 200,
+                max_text_chars: 240,
+            }),
+            hovered: None, editing: false, size,
+        };
+        assert!(state(View::Compact(Section::System), SHORT_SIZE).notes_rect().is_none());
+        for size in [MIN_SIZE, PREFERRED_SIZE] {
+            let anchor = state(View::Expanded, size).notes_rect().unwrap();
+            assert!(anchor.right() <= size.width && anchor.bottom() <= size.height);
+        }
     }
 }

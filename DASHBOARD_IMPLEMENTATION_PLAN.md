@@ -21,7 +21,8 @@ Nhánh `dashboard-canvas` trong `D:/Margin-glass`, từ `glass-blur-all@b495647`
 - [x] **D2.1** — Tách phần vẽ nội dung Weather, System, Power và Notes khỏi viền thẻ. Thêm painter của Dashboard dùng chung payload và số liệu hiện có. Đường routing Notes được nối trong D2.3.
   - `ui/dashboard.rs` (`paint`), `ui/widgets.rs` và `ui/notes_card.rs` (painter nội dung), spec và mirror. Commit `5f2394d`.
 - [x] **D2.2** — Tạo surface dùng chung qua `SurfaceWindow::create_for_material` cho Glass/Solid và fallback. Dùng clip/bounds của Dashboard, với window mode do Canvas hoặc Zen Rail cung cấp.
-- [ ] **D2.3** — Dùng lại popup Win32 EDIT của Notes. Neo ô nhập vào vùng Notes trong tọa độ của cùng layout và cập nhật vị trí khi Dashboard/popup di chuyển, resize, đổi DPI hoặc chuyển màn hình. Đóng hoặc ẩn ô nhập khi Notes rời vùng hiển thị, mặt chứa đóng hoặc bước vào Edit Mode. Viết test routing và tính bounds cho cả Canvas và popup.
+  - `ui/dashboard.rs` (`Surface::create`, `Handler::paint`), spec và mirror. Commit `4968435`.
+- [x] **D2.3** — Dùng lại popup Win32 EDIT và các action Notes. Đồng bộ vị trí theo hình học, bounds và DPI; thu hồi khi rời vùng Notes, đóng surface hoặc vào Edit Mode. Viết test vùng Notes theo chế độ và bounds.
 
 ## Bước 3 — Preset Canvas, Edit Mode và Desktop Themes
 
