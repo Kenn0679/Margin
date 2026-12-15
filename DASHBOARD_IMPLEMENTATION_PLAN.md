@@ -28,7 +28,8 @@ Nhánh `dashboard-canvas` trong `D:/Margin-glass`, từ `glass-blur-all@b495647`
 ## Bước 3 — Preset Canvas, Edit Mode và Desktop Themes
 
 - [x] **D3.1** — Thêm lựa chọn Dashboard native để bật thử. Canvas ghim Dashboard khi bật, giữ mặc định và bố trí widget rời. Có trường riêng cho màn hình, vị trí và kích thước. Edit Mode ghi trường này ở D3.2.
-- [ ] **D3.2** — Trong Edit Mode, di chuyển và resize Dashboard như một khối. Tái sử dụng snap 8 DIP, vùng làm việc và quy tắc tránh Dock/Topbar. Lưu ID hoặc tên màn hình theo quy ước đang dùng, cùng offset và kích thước theo DIP. Viết test DPI hỗn hợp, vùng làm việc thay đổi, màn hình tách/rút và khôi phục đặt chỗ đã lưu.
+  - `config.rs::DashboardConfig`, `ui/settings.rs`, `ui/dashboard.rs::refresh_canvas`, `widgets.rs::active_mask_for_config`. Commit `bd84f3f`.
+- [x] **D3.2** — Trong Edit Mode, di chuyển và resize Dashboard như một khối. Tái sử dụng snap 8 DIP, vùng làm việc và quy tắc tránh Dock/Topbar. Lưu ID hoặc tên màn hình theo quy ước đang dùng, cùng offset và kích thước theo DIP. Viết test DPI hỗn hợp, vùng làm việc thay đổi, màn hình tách/rút và khôi phục đặt chỗ đã lưu.
 - [ ] **D3.3** — Định nghĩa phần Dashboard trong biểu diễn layout của `desktop-themes.json`. Preset cũ thiếu trường mới đọc được qua Serde default. Áp dụng qua transaction hiện có cho **Apply all** và **Widget layout only**. **Wallpaper only** giữ nguyên Dashboard, còn layout Apply giữ Pure/master switch. Ghi rõ quy tắc preset thiếu trường, monitor mất và stale draft. Viết test đọc preset cũ, round trip, cả ba phạm vi và thao tác lặp.
 
 ## Bước 4 — Nối dashboard với Zen Rail

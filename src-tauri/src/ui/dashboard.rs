@@ -4,7 +4,11 @@ use std::{cell::RefCell, rc::Rc};
 
 use windows::core::Result;
 use windows::Win32::Foundation::{POINT, RECT};
-use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_MENU};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect, IsWindow};
+
+use crate::config::{DashboardPlacement, WidgetPosition};
+use crate::monitor::MonitorInfo;
 
 use super::draw::{Icon, Painter};
 use super::fonts::TextOptions;
@@ -25,6 +29,8 @@ const PADDING: f32 = 16.0;
 const TELEMETRY_HEIGHT: f32 = 80.0;
 const POPUP_ACTION_HEIGHT: f32 = 28.0;
 const HIT_FRAME: u32 = 1;
+const HIT_RESIZE: u32 = 2;
+const RESIZE_HANDLE: f32 = 21.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Section {
@@ -288,6 +294,18 @@ fn paint_power_strip(
         TypeStyle::inter(FontWeight::Regular, 11.5, 1.15), pal.muted, one)
 }
 
+struct Drag {
+    start: POINT,
+    origin: POINT,
+    monitor: String,
+    anchor: Point,
+    size: Size,
+    preferred: Size,
+    dpi: u32,
+    resize: bool,
+    moved: bool,
+}
+
 struct State {
     theme: Theme,
     view: View,
@@ -296,6 +314,7 @@ struct State {
     hovered: Option<u32>,
     editing: bool,
     size: Size,
+    drag: Option<Drag>,
 }
 
 impl State {
@@ -341,7 +360,7 @@ impl Surface {
         let size = config.logical_size;
         let state = Rc::new(RefCell::new(State {
             theme, view, sections, notes: NotesCardState::new(crate::notes::current_payload()),
-            hovered: None, editing: false, size,
+            hovered: None, editing: false, size, drag: None,
         }));
         let window = SurfaceWindow::create_for_material(theme.palette.material, gfx, config, || {
             Handler { state: state.clone() }
@@ -365,6 +384,9 @@ impl Surface {
     pub(crate) fn set_editing(&self, editing: bool) {
         let mut state = self.state.borrow_mut();
         state.editing = editing;
+        if !editing {
+            state.drag = None;
+        }
         state.sync_notes();
         self.window.request_redraw();
     }
@@ -405,8 +427,16 @@ impl WindowHandler for Handler {
                 state.notes.set_size(size);
             }
         }
-        if state.view != View::Canvas {
-            hits.push_rounded(HIT_FRAME, geometry.frame, 16.0, CursorKind::Arrow);
+        if state.view != View::Canvas || state.editing {
+            let cursor = if state.editing { CursorKind::Move } else { CursorKind::Arrow };
+            hits.push_rounded(HIT_FRAME, geometry.frame, 16.0, cursor);
+        }
+        if state.editing {
+            let rect = Rect::new(
+                state.size.width - RESIZE_HANDLE, state.size.height - RESIZE_HANDLE,
+                RESIZE_HANDLE, RESIZE_HANDLE,
+            );
+            hits.push_rect(HIT_RESIZE, rect, CursorKind::ResizeNwse);
         }
         if let Some(rect) = state.notes_rect() {
             let notes = &state.notes;
@@ -417,11 +447,32 @@ impl WindowHandler for Handler {
             ctx.set_backdrop_shape(geometry.frame, 16.0);
             ctx.set_region_spec(geometry.frame, 16.0, None);
         }
-        paint(painter, &state.theme, &geometry, state.view, &state.notes, state.hovered)
+        paint(painter, &state.theme, &geometry, state.view, &state.notes, state.hovered)?;
+        if state.editing {
+            widgets::paint_edit_overlay(painter, &state.theme, state.size)?;
+        }
+        Ok(())
     }
 
     fn on_pointer(&mut self, event: PointerEvent, ctx: &mut WindowCtx<'_>) {
         match event {
+            PointerEvent::MouseDown { id: id @ (HIT_FRAME | HIT_RESIZE), pos }
+                if self.state.borrow().editing =>
+            {
+                let mut cursor = POINT::default();
+                let mut rect = RECT::default();
+                if unsafe { GetCursorPos(&mut cursor).and_then(|()| GetWindowRect(ctx.hwnd, &mut rect)) }.is_err() {
+                    return;
+                }
+                let Some(monitor) = crate::monitor::monitor_for_window(ctx.hwnd) else { return; };
+                let mut state = self.state.borrow_mut();
+                let preferred = saved_size(crate::config::current_payload().config.widgets.dashboard.placement.as_ref());
+                state.drag = Some(Drag {
+                    start: cursor, origin: POINT { x: rect.left, y: rect.top }, monitor: monitor.name,
+                    anchor: pos, size: state.size, preferred, dpi: ctx.dpi.dpi(), resize: id == HIT_RESIZE, moved: false,
+                });
+            }
+            PointerEvent::MouseUp { .. } if self.state.borrow().drag.is_some() => queue_drag(true),
             PointerEvent::HoverEnter { id, .. } if decode_notes_hit(id).is_some() => {
                 self.state.borrow_mut().hovered = Some(id);
                 ctx.request_redraw();
@@ -466,6 +517,18 @@ impl WindowHandler for Handler {
         }
     }
 
+    fn on_mouse_move(&mut self, _: Point) {
+        if self.state.borrow().drag.is_some() {
+            queue_drag(false);
+        }
+    }
+
+    fn on_capture_changed(&mut self, _: &mut WindowCtx<'_>) {
+        if self.state.borrow().drag.is_some() {
+            queue_drag(true);
+        }
+    }
+
     fn on_wheel(&mut self, delta: i32, hit: u32, ctx: &mut WindowCtx<'_>) {
         if decode_notes_hit(hit).is_none() { return; }
         let mut state = self.state.borrow_mut();
@@ -503,6 +566,113 @@ pub(crate) fn close_canvas() {
     drop(previous);
 }
 
+fn queue_drag(finish: bool) {
+    let mut cursor = POINT::default();
+    if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+        let (x, y) = (cursor.x, cursor.y);
+        let _ = crate::app::AppHandle.run_on_main_thread(move || step_drag(POINT { x, y }, finish));
+    }
+}
+
+fn usable_area(monitor: &MonitorInfo) -> RECT {
+    let work = crate::widgets::effective_work_area(monitor);
+    crate::dock::clear_of_dock(work, &monitor.name)
+}
+
+fn available_size(rect: RECT, dpi: DpiScale) -> Size {
+    Size::new(dpi.px_to_dip(rect.right - rect.left), dpi.px_to_dip(rect.bottom - rect.top))
+}
+
+fn step_drag(cursor: POINT, finish: bool) {
+    let monitors = crate::monitor::enumerate_monitors();
+    let mut placement = None;
+    CANVAS.with(|slot| {
+        let canvas = slot.borrow();
+        let Some(canvas) = canvas.as_ref() else { return; };
+        let mut state = canvas.surface.state.borrow_mut();
+        let Some(drag) = state.drag.as_mut() else { return; };
+        drag.moved |= crate::widgets::exceeds_drag_threshold(drag.start, cursor, drag.dpi);
+        if drag.moved {
+            let alt = unsafe { GetKeyState(i32::from(VK_MENU.0)) } < 0;
+            if let Some((saved, rect, size, dpi)) = drag_frame(drag, cursor, &monitors, alt, finish) {
+                drop(state);
+                canvas.surface.set_bounds(POINT { x: rect.left, y: rect.top }, size, dpi);
+                state = canvas.surface.state.borrow_mut();
+                placement = Some(saved);
+            }
+        }
+        if finish {
+            state.drag = None;
+        }
+    });
+    if finish {
+        if let Some(placement) = placement {
+            if let Err(error) = crate::config::save_dashboard_placement(&placement) {
+                crate::logger::warn(format!("dashboard: save Canvas placement: {error}"));
+            }
+            refresh_canvas();
+        }
+    }
+}
+
+fn drag_frame(
+    drag: &Drag, cursor: POINT, monitors: &[MonitorInfo], alt: bool, finish: bool,
+) -> Option<(DashboardPlacement, RECT, Size, u32)> {
+    let monitor = if drag.resize {
+        monitors.iter().find(|monitor| monitor.name == drag.monitor)?
+    } else {
+        crate::widgets::monitor_at_point(monitors, cursor)?
+    };
+    let dpi = DpiScale::from_dpi(monitor.dpi);
+    let area = crate::widgets::effective_work_area(monitor);
+    let clear = usable_area(monitor);
+    let mut requested = drag.preferred;
+    let point = if drag.resize {
+        let snap = |value: f32| if alt { value } else { crate::widgets::snap_to_grid(value.into()) as f32 };
+        requested = Size::new(
+            snap(drag.size.width + dpi.px_to_dip(cursor.x - drag.start.x)),
+            snap(drag.size.height + dpi.px_to_dip(cursor.y - drag.start.y)),
+        );
+        drag.origin
+    } else {
+        cursor
+    };
+    let mut available = available_size(clear, dpi);
+    if drag.resize {
+        available.width = available.width.min(dpi.px_to_dip(clear.right - drag.origin.x).max(MIN_SIZE.width));
+        available.height = available.height.min(dpi.px_to_dip(clear.bottom - drag.origin.y).max(MIN_SIZE.height));
+    }
+    let size = View::Canvas.fit(requested, available);
+    let (left, top) = if drag.resize {
+        (
+            point.x.clamp(clear.left, (clear.right - dpi.dip_to_px(size.width)).max(clear.left)),
+            point.y.clamp(clear.top, (clear.bottom - dpi.dip_to_px(size.height)).max(clear.top)),
+        )
+    } else {
+        let frame = crate::widgets::compute_drag_frame(
+            point, drag.anchor.x.into(), drag.anchor.y.into(),
+            size.width.into(), size.height.into(), monitors, alt, finish,
+        )?;
+        (frame.rect.left, frame.rect.top)
+    };
+    let rect = RECT { left, top, right: left + dpi.dip_to_px(size.width), bottom: top + dpi.dip_to_px(size.height) };
+    let saved_size = if drag.resize { size } else { requested };
+    let saved = DashboardPlacement {
+        position: WidgetPosition {
+            monitor: monitor.name.clone(),
+            x: dpi.px_to_dip(left - area.left).round() as i32,
+            y: dpi.px_to_dip(top - area.top).round() as i32,
+        },
+        width: saved_size.width.round().clamp(MIN_SIZE.width, 32768.0) as u32,
+        height: saved_size.height.round().clamp(MIN_SIZE.height, 32768.0) as u32,
+    };
+    Some((saved, rect, size, monitor.dpi))
+}
+
+fn saved_size(placement: Option<&DashboardPlacement>) -> Size {
+    placement.map_or(PREFERRED_SIZE, |p| Size::new(p.width as f32, p.height as f32))
+}
+
 fn canvas_placement(
     saved: Option<&crate::config::DashboardPlacement>,
     monitors: &[crate::monitor::MonitorInfo],
@@ -510,16 +680,18 @@ fn canvas_placement(
     let monitor = saved.and_then(|saved| monitors.iter().find(|m| m.name == saved.position.monitor))
         .or_else(|| monitors.iter().find(|m| m.is_primary))
         .or_else(|| monitors.first())?;
-    let work = crate::widgets::effective_work_area(monitor);
+    let area = crate::widgets::effective_work_area(monitor);
+    let work = usable_area(monitor);
     let dpi = DpiScale::from_dpi(monitor.dpi);
-    let available = Size::new(dpi.px_to_dip(work.right - work.left), dpi.px_to_dip(work.bottom - work.top));
-    let requested = saved.map_or(PREFERRED_SIZE, |p| Size::new(p.width as f32, p.height as f32));
+    let available = available_size(work, dpi);
+    let requested = saved_size(saved);
     let size = View::Canvas.fit(requested, available);
     let (x, y) = saved.filter(|p| p.position.monitor == monitor.name)
         .map_or((16.0, 16.0), |p| (f64::from(p.position.x), f64::from(p.position.y)));
-    let (x, y) = crate::widgets::clamp_logical_to_work_area(x, y, size.width.into(), size.height.into(), monitor);
-    let left = work.left + (x as f32 * dpi.factor()).round() as i32;
-    let top = work.top + (y as f32 * dpi.factor()).round() as i32;
+    let left = (area.left + dpi.dip_to_px(x as f32))
+        .clamp(work.left, (work.right - dpi.dip_to_px(size.width)).max(work.left));
+    let top = (area.top + dpi.dip_to_px(y as f32))
+        .clamp(work.top, (work.bottom - dpi.dip_to_px(size.height)).max(work.top));
     let rect = RECT {
         left, top,
         right: left + dpi.dip_to_px(size.width),
@@ -630,6 +802,50 @@ mod tests {
         assert!(expanded.section(Section::Power).is_none());
     }
 
+    fn display(name: &str, left: i32, width: i32, dpi: u32, primary: bool) -> MonitorInfo {
+        let bounds = RECT { left, top: 0, right: left + width, bottom: 1000 };
+        MonitorInfo { name: name.into(), bounds, work: RECT { top: 40, ..bounds }, dpi, is_primary: primary }
+    }
+
+    #[test]
+    fn canvas_falls_back_without_losing_saved_monitor_dips() {
+        let primary = display("DASHBOARD_TEST_A", 0, 1920, 96, true);
+        let mut secondary = display("DASHBOARD_TEST_B", 1920, 1600, 120, false);
+        let saved = DashboardPlacement {
+            position: WidgetPosition { monitor: secondary.name.clone(), x: 80, y: 48 },
+            width: 800, height: 360,
+        };
+        let (name, initial, _, dpi) = canvas_placement(Some(&saved), &[primary.clone(), secondary.clone()]).unwrap();
+        assert_eq!((name, initial.left, initial.top, initial.right - initial.left, dpi),
+            (secondary.name.clone(), 2020, 100, 1000, 120));
+        let (name, _, size, dpi) = canvas_placement(Some(&saved), std::slice::from_ref(&primary)).unwrap();
+        assert_eq!((name, size, dpi), (primary.name.clone(), Size::new(800.0, 360.0), 96));
+        assert_eq!(canvas_placement(Some(&saved), &[primary.clone(), secondary.clone()]).unwrap().1, initial);
+
+        secondary.work.right = 2500;
+        let (_, changed, _, _) = canvas_placement(Some(&saved), &[primary, secondary.clone()]).unwrap();
+        assert_eq!(changed.left, secondary.work.left);
+        assert_eq!(changed.right, secondary.work.right);
+    }
+
+    #[test]
+    fn dragging_across_dpi_keeps_the_anchor_and_snaps_in_target_dips() {
+        let primary = display("DASHBOARD_TEST_A", 0, 1920, 96, true);
+        let secondary = display("DASHBOARD_TEST_B", 1920, 1600, 120, false);
+        let drag = Drag {
+            start: POINT { x: 150, y: 120 }, origin: POINT { x: 110, y: 104 },
+            monitor: primary.name.clone(), anchor: Point::new(40.0, 16.0),
+            size: PREFERRED_SIZE, preferred: PREFERRED_SIZE, dpi: 96, resize: false, moved: true,
+        };
+        let (saved, rect, _, dpi) = drag_frame(
+            &drag, POINT { x: 2090, y: 140 }, &[primary, secondary.clone()], false, true,
+        ).unwrap();
+        assert_eq!(saved.position.monitor, secondary.name);
+        assert_eq!(saved.position.x, 96);
+        assert_eq!(saved.position.y, 64);
+        assert_eq!((rect.left, rect.top, dpi), (2040, 120, 120));
+    }
+
     #[test]
     fn notes_anchor_tracks_expansion_and_available_bounds() {
         let parts = sections(&Section::ALL);
@@ -639,7 +855,7 @@ mod tests {
                 available: true, items: Vec::new(), open_count: 0, max_items: 200,
                 max_text_chars: 240,
             }),
-            hovered: None, editing: false, size,
+            hovered: None, editing: false, size, drag: None,
         };
         assert!(state(View::Compact(Section::System), SHORT_SIZE).notes_rect().is_none());
         for size in [MIN_SIZE, PREFERRED_SIZE] {

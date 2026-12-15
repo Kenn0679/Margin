@@ -278,6 +278,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let _ = AppHandle.run_on_main_thread(|| {
                 crate::overlay::dismiss();
                 crate::wallpaper::display_changed();
+                crate::ui::dashboard::refresh_canvas();
             });
         }
         windows::Win32::UI::WindowsAndMessaging::WM_CLOSE => {

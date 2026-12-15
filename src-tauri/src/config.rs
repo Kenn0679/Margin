@@ -2087,6 +2087,51 @@ fn same_wallpaper_for_all_displays_is_one_valid_config_update() {
     assert!(patch_wallpapers(&updated, &targets, &next).is_err());
 }
 
+fn patch_dashboard_placement(
+    raw: &str,
+    placement: Option<&DashboardPlacement>,
+) -> Result<String, String> {
+    let mut doc = raw.parse::<toml_edit::DocumentMut>().map_err(|e| e.to_string())?;
+    fn child<'a>(parent: &'a mut toml_edit::Item, key: &str) -> &'a mut toml_edit::Item {
+        let empty = if parent.is_inline_table() {
+            toml_edit::value(toml_edit::InlineTable::new())
+        } else {
+            toml_edit::table()
+        };
+        parent[key].or_insert(empty)
+    }
+    let widgets = doc["widgets"].or_insert(toml_edit::table());
+    let dashboard = child(widgets, "dashboard");
+    if let Some(placement) = placement {
+        let saved = child(dashboard, "placement");
+        let position = child(saved, "position");
+        let position = position.as_table_like_mut().ok_or("dashboard position must be a table")?;
+        set_table_value_preserving_decor(position, "monitor", placement.position.monitor.clone().into());
+        set_table_value_preserving_decor(position, "x", i64::from(placement.position.x).into());
+        set_table_value_preserving_decor(position, "y", i64::from(placement.position.y).into());
+        let saved = saved.as_table_like_mut().ok_or("dashboard placement must be a table")?;
+        set_table_value_preserving_decor(saved, "width", i64::from(placement.width).into());
+        set_table_value_preserving_decor(saved, "height", i64::from(placement.height).into());
+    } else {
+        dashboard.as_table_like_mut().ok_or("widgets.dashboard must be a table")?.remove("placement");
+    }
+    let updated = doc.to_string();
+    parse_and_validate(&updated)?;
+    Ok(updated)
+}
+
+pub(crate) fn save_dashboard_placement(placement: &DashboardPlacement) -> Result<(), String> {
+    edit_config_file_then(
+        |raw| patch_dashboard_placement(raw, Some(placement)),
+        true,
+        |_, updated| {
+            let mut state = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+            state.record_self_write(updated, Instant::now());
+            state.current.widgets.dashboard.placement = Some(placement.clone());
+        },
+    )
+}
+
 fn edit_config_file(
     patch: impl FnOnce(&str) -> Result<String, String>,
     atomic: bool,

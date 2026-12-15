@@ -153,6 +153,7 @@ pub fn set(on: bool) {
         let _ = crate::widgets::cancel_active_drag("edit mode off");
     }
     crate::ui::widgets::set_edit_mode_on_main_thread(on);
+    crate::ui::dashboard::refresh_canvas();
     // Fullscreen no longer holds back card redraws while editing; restored on exit.
     crate::widgets::on_fullscreen_changed();
 
