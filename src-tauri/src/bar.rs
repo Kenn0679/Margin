@@ -1363,7 +1363,7 @@ impl WindowHandler for BarWindowHandler {
         st.last_error_pill_rect = layout.find(ModuleKind::ConfigError).map(|m| m.rect);
         st.last_audio_rect = layout.find(ModuleKind::Audio).map(|m| m.rect);
         st.last_tray_rect = layout.find(ModuleKind::Tray).map(|m| m.rect);
-        st.last_chip_rects = layout
+        let chip_rects: Vec<_> = layout
             .items
             .iter()
             .filter_map(|m| match m.kind {
@@ -1371,6 +1371,10 @@ impl WindowHandler for BarWindowHandler {
                 _ => None,
             })
             .collect();
+        if st.last_chip_rects != chip_rects {
+            st.last_chip_rects = chip_rects;
+            rail::request_dashboard_anchor_refresh();
+        }
         Ok(())
     }
 
@@ -1427,14 +1431,9 @@ impl WindowHandler for BarWindowHandler {
                         monitor_bounds: st.monitor_bounds,
                         dpi: st.dpi.dpi(),
                     };
-                    let triggers = st.last_chip_rects.iter().map(|&(_, r)| st.pill_screen_rect(r))
-                        .fold(anchor.chip_rect, |area, rect| RECT {
-                            left: area.left.min(rect.left), top: area.top.min(rect.top),
-                            right: area.right.max(rect.right), bottom: area.bottom.max(rect.bottom),
-                        });
                     let theme = st.theme;
                     drop(st);
-                    rail::request_toggle(chip, anchor, triggers, theme);
+                    rail::request_toggle(chip, ctx.hwnd.0 as isize, anchor, theme);
                     return;
                 }
                 _ => return,
@@ -1766,6 +1765,7 @@ pub fn sync_bar_rect(
             handle.window.set_bounds_px(rect, dpi);
         }
     });
+    rail::request_dashboard_anchor_refresh();
 }
 
 /// Hides a native bar window (e.g. when a fullscreen app covers its monitor), pausing its clock
@@ -1813,6 +1813,7 @@ pub fn destroy_bar_window(hwnd: HWND) {
             drop(handle);
         }
     });
+    rail::refresh_dashboard_anchor();
 }
 
 /// Destroys all native bar windows and the tooltip window on the main UI thread (shutdown).
@@ -1908,6 +1909,33 @@ pub fn redraw_all_bars() {
             }
         }
     });
+}
+
+/// Anchor of an open Dashboard's chip and the screen rectangles of all available rail triggers.
+pub(crate) fn dashboard_anchors(owner: isize, chip: RailChip) -> (Option<ChipAnchor>, Vec<RECT>) {
+    NATIVE_BARS.with(|bars| {
+        let mut anchor = None;
+        let mut triggers = Vec::new();
+        for (&key, bar) in bars.borrow().iter() {
+            let state = bar.state.borrow();
+            if state.hidden {
+                continue;
+            }
+            for &(candidate, logical) in &state.last_chip_rects {
+                if !state.config.widgets.rail_chip_active(candidate.key()) {
+                    continue;
+                }
+                let chip_rect = state.pill_screen_rect(logical);
+                triggers.push(chip_rect);
+                if key == owner && candidate == chip {
+                    anchor = Some(ChipAnchor {
+                        chip_rect, edge: state.edge, monitor_bounds: state.monitor_bounds, dpi: state.dpi.dpi(),
+                    });
+                }
+            }
+        }
+        (anchor, triggers)
+    })
 }
 
 /// Repaints every visible bar that shows Zen Rail chips (main thread).

@@ -1,6 +1,6 @@
 //! Geometry shared by the Canvas dashboard and the Zen Rail dashboard popover.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, sync::{Arc, atomic::AtomicBool}};
 
 use windows::core::Result;
 use windows::Win32::Foundation::{POINT, RECT};
@@ -221,7 +221,11 @@ pub(crate) fn paint(
                 Section::System => {
                     let data = crate::system_stats::current_payload();
                     if matches!(view, View::Compact(_)) {
-                        widgets::paint_system_content(p, theme, Point::new(rect.x, rect.y), &data, None, false)?;
+                        let scale = compact_scale(rect, crate::widgets::SYSTEM_LOGICAL_WIDTH, widgets::system_card_height());
+                        p.with_offset_scale(Point::new(rect.x, rect.y), scale, |p| {
+                            widgets::paint_system_content(p, theme, Point::default(), &data, None, false)?;
+                            Ok(())
+                        })?;
                     } else {
                         paint_system_strip(p, theme, rect, &data)?;
                     }
@@ -230,7 +234,11 @@ pub(crate) fn paint(
                 Section::Power => {
                     let data = crate::batteries::current_payload();
                     if matches!(view, View::Compact(_)) {
-                        widgets::paint_power_content(p, theme, Point::new(rect.x, rect.y), &data, None, false)?;
+                        let scale = compact_scale(rect, crate::widgets::BATTERIES_LOGICAL_WIDTH, widgets::batteries_card_height(data.devices.len()));
+                        p.with_offset_scale(Point::new(rect.x, rect.y), scale, |p| {
+                            widgets::paint_power_content(p, theme, Point::default(), &data, None, false)?;
+                            Ok(())
+                        })?;
                     } else {
                         paint_power_strip(p, theme, rect, &data)?;
                     }
@@ -249,6 +257,10 @@ pub(crate) fn paint(
         painter.draw_text(label, action.inset(8.0, 0.0), theme.text.widget_body, pal.ink, TextOptions::single_line())?;
     }
     Ok(())
+}
+
+fn compact_scale(rect: Rect, width: f64, height: f32) -> f32 {
+    (rect.width / width as f32).min(rect.height / height).min(1.0)
 }
 
 fn paint_system_strip(
@@ -316,6 +328,7 @@ struct State {
     editing: bool,
     size: Size,
     drag: Option<Drag>,
+    notes_composing: Arc<AtomicBool>,
 }
 
 impl State {
@@ -362,11 +375,16 @@ impl Surface {
         let state = Rc::new(RefCell::new(State {
             theme, view, sections, notes: NotesCardState::new(crate::notes::current_payload()),
             hovered: None, editing: false, size, drag: None,
+            notes_composing: Arc::new(AtomicBool::new(false)),
         }));
         let window = SurfaceWindow::create_for_material(theme.palette.material, gfx, config, || {
             Handler { state: state.clone() }
         })?;
         Ok(Some(Self { window, state }))
+    }
+
+    pub(crate) fn notes_composition(&self) -> Arc<AtomicBool> {
+        self.state.borrow().notes_composing.clone()
     }
 
     pub(crate) fn update_notes(&self, payload: crate::notes::NotesPayload) {
@@ -495,9 +513,10 @@ impl WindowHandler for Handler {
                 match hit {
                     NotesHit::Field => {
                         if state.notes.field.is_none() {
-                            state.notes.field = NotesFieldHost::create(
+                            state.notes.field = NotesFieldHost::create_with_composition(
                                 ctx.hwnd, &state.theme, ctx.dpi.dpi(),
                                 Box::new(|text| crate::notes::add_item(text).map(|_| ())),
+                                Some(state.notes_composing.clone()),
                             );
                         }
                         let field = state.notes.field.as_ref().map(|field| field.shared.clone());
@@ -864,6 +883,7 @@ mod tests {
                 max_text_chars: 240,
             }),
             hovered: None, editing: false, size, drag: None,
+            notes_composing: Arc::new(AtomicBool::new(false)),
         };
         assert!(state(View::Compact(Section::System), SHORT_SIZE).notes_rect().is_none());
         for size in [MIN_SIZE, PREFERRED_SIZE] {

@@ -13,7 +13,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 use crate::app::AppHandle;
 use windows::core::Result;
@@ -313,9 +313,14 @@ pub fn paint_card(
 
 /// True when a press at `pt` should close the open card: outside both the card and its chip
 /// (a press on the chip itself is left to the chip's click, which toggles the card).
-pub fn press_dismisses(pt: POINT, card: RECT, chip: RECT) -> bool {
+#[cfg(test)]
+fn press_dismisses(pt: POINT, card: RECT, chip: RECT) -> bool {
+    outside_popover(pt, card, std::slice::from_ref(&chip))
+}
+
+fn outside_popover(pt: POINT, card: RECT, triggers: &[RECT]) -> bool {
     let inside = |r: RECT| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
-    !inside(card) && !inside(chip)
+    !inside(card) && !triggers.iter().copied().any(inside)
 }
 
 // ---------------------------------------------------------------------------
@@ -419,7 +424,7 @@ impl WindowHandler for PopupHandler {
 }
 
 /// Where a chip sits on screen, so the card can be placed and re-placed beside it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChipAnchor {
     pub chip_rect: RECT,
     pub edge: BarEdge,
@@ -438,7 +443,7 @@ struct Open {
 struct DashboardPopup {
     chip: RailChip,
     anchor: ChipAnchor,
-    triggers: RECT,
+    owner: isize,
     view: View,
     theme: Theme,
     surface: dashboard::Surface,
@@ -451,7 +456,7 @@ thread_local! {
     static DISMISS_WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
 }
 
-type PopupRects = std::sync::Arc<Mutex<(RECT, RECT)>>;
+type PopupRects = Arc<Mutex<(RECT, Vec<RECT>)>>;
 
 struct Watch {
     rects: PopupRects,
@@ -459,6 +464,7 @@ struct Watch {
     close: fn(),
     escape_only: bool,
     pointer_only: bool,
+    notes_composing: Option<Arc<AtomicBool>>,
 }
 
 /// Outside-click and Escape handling shared by the bar's non-activating popovers.
@@ -470,29 +476,34 @@ pub(crate) struct DismissHooks {
 
 impl DismissHooks {
     pub(crate) fn new(card: RECT, anchor: RECT, close: fn()) -> Self {
-        Self::install(card, anchor, close, false, false)
+        Self::install(card, vec![anchor], close, false, false, None)
     }
 
     pub(crate) fn escape_only(close: fn()) -> Self {
-        Self::install(RECT::default(), RECT::default(), close, true, false)
+        Self::install(RECT::default(), Vec::new(), close, true, false, None)
     }
 
     pub(crate) fn pointer_only(card: RECT, close: fn()) -> Self {
-        Self::install(card, card, close, false, true)
+        Self::install(card, vec![card], close, false, true, None)
     }
 
-    fn install(card: RECT, anchor: RECT, close: fn(), escape_only: bool, pointer_only: bool) -> Self {
-        let rects = std::sync::Arc::new(Mutex::new((card, anchor)));
-        let active = std::sync::Arc::new(AtomicBool::new(true));
-        let thread = spawn_hook_thread(Watch { rects: rects.clone(), active: active.clone(), close, escape_only, pointer_only });
+    fn install(
+        card: RECT, triggers: Vec<RECT>, close: fn(), escape_only: bool, pointer_only: bool,
+        notes_composing: Option<Arc<AtomicBool>>,
+    ) -> Self {
+        let rects = Arc::new(Mutex::new((card, triggers)));
+        let active = Arc::new(AtomicBool::new(true));
+        let thread = spawn_hook_thread(Watch {
+            rects: rects.clone(), active: active.clone(), close, escape_only, pointer_only, notes_composing,
+        });
         if thread == 0 {
             logger::warn("bar: popover input hooks unavailable");
         }
         Self { thread, rects, active }
     }
 
-    fn set_rects(&self, card: RECT, triggers: RECT) {
-        *self.rects.lock().unwrap_or_else(|p| p.into_inner()) = (card, triggers);
+    fn set_triggers(&self, triggers: Vec<RECT>) {
+        self.rects.lock().unwrap_or_else(|p| p.into_inner()).1 = triggers;
     }
 
     pub(crate) fn set_card_rect(&self, card: RECT) {
@@ -527,7 +538,7 @@ pub(crate) fn test_popover(
     let dismiss = DismissHooks {
         thread: 0,
         active: std::sync::Arc::new(AtomicBool::new(true)),
-        rects: std::sync::Arc::new(Mutex::new((card, anchor))),
+        rects: Arc::new(Mutex::new((card, vec![anchor]))),
     };
     (window, dismiss)
 }
@@ -571,33 +582,58 @@ fn place(chip: RailChip, anchor: &ChipAnchor) -> (POINT, Size, RECT) {
 
 /// Posts [`toggle`] to the main thread, so the card window is never created inside the bar's
 /// own pointer callback.
-pub fn request_toggle(chip: RailChip, anchor: ChipAnchor, triggers: RECT, theme: Theme) {
+pub fn request_toggle(chip: RailChip, owner: isize, anchor: ChipAnchor, theme: Theme) {
     if let Some(app) = APP.get() {
-        let _ = app.run_on_main_thread(move || toggle(chip, anchor, triggers, theme));
+        let _ = app.run_on_main_thread(move || toggle(chip, owner, anchor, theme));
     }
 }
 
 fn dashboard_place(view: View, anchor: ChipAnchor) -> (POINT, Size, RECT) {
+    let monitors = crate::monitor::enumerate_monitors();
+    let work = monitors.iter().find(|m| m.bounds == anchor.monitor_bounds)
+        .map_or(anchor.monitor_bounds, crate::widgets::effective_work_area);
+    place_dashboard_in(view, anchor, work)
+}
+
+fn place_dashboard_in(view: View, anchor: ChipAnchor, work: RECT) -> (POINT, Size, RECT) {
     let scale = DpiScale::from_dpi(anchor.dpi);
-    let work = anchor.monitor_bounds;
+    let gap = scale.dip_to_px(crate::ui::tokens::spacing::TOOLTIP_GAP);
+    let margin = scale.dip_to_px(5.0);
+    let mut inner = work;
+    // Leave enough room for the existing popover positioning helper's margins.
+    match anchor.edge {
+        BarEdge::Top => inner.top = inner.top.max(anchor.chip_rect.bottom + gap - margin),
+        BarEdge::Bottom => inner.bottom = inner.bottom.min(anchor.chip_rect.top - gap + margin),
+        BarEdge::Left => inner.left = inner.left.max(anchor.chip_rect.right + gap - margin),
+        BarEdge::Right => inner.right = inner.right.min(anchor.chip_rect.left - gap + margin),
+    }
+    if inner.right - inner.left <= margin * 2 || inner.bottom - inner.top <= margin * 2 {
+        inner = work;
+    }
     let size = view.fit(dashboard::PREFERRED_SIZE, Size::new(
-        scale.px_to_dip(work.right - work.left - scale.dip_to_px(10.0)),
-        scale.px_to_dip(work.bottom - work.top - scale.dip_to_px(10.0)),
+        scale.px_to_dip(inner.right - inner.left - margin * 2),
+        scale.px_to_dip(inner.bottom - inner.top - margin * 2),
     ));
     let rect = crate::bar::compute_tooltip_rect(anchor.chip_rect, anchor.edge,
-        (scale.dip_to_px(size.width), scale.dip_to_px(size.height)), work, scale);
+        (scale.dip_to_px(size.width), scale.dip_to_px(size.height)), inner, scale);
     (POINT { x: rect.left, y: rect.top }, size, rect)
 }
 
 fn update_dashboard_popup(popup: &DashboardPopup, sections: Sections) {
     let (pos, size, rect) = dashboard_place(popup.view, popup.anchor);
-    popup.dismiss.set_rects(rect, popup.triggers);
+    popup.dismiss.set_card_rect(rect);
     popup.surface.update(popup.theme, popup.view, sections);
     popup.surface.set_bounds(pos, size, popup.anchor.dpi);
 }
 
-fn toggle_dashboard(chip: RailChip, anchor: ChipAnchor, triggers: RECT, theme: Theme, sections: Sections) {
-    if open_chip() == Some(chip) {
+fn same_trigger(open: (isize, RailChip), selected: (isize, RailChip)) -> bool {
+    open == selected
+}
+
+fn toggle_dashboard(chip: RailChip, owner: isize, theme: Theme, sections: Sections) {
+    let (anchor, triggers) = crate::bar::dashboard_anchors(owner, chip);
+    let Some(anchor) = anchor else { return; };
+    if DASHBOARD_OPEN.with(|slot| slot.borrow().as_ref().is_some_and(|p| same_trigger((p.owner, p.chip), (owner, chip)))) {
         close();
         return;
     }
@@ -609,7 +645,8 @@ fn toggle_dashboard(chip: RailChip, anchor: ChipAnchor, triggers: RECT, theme: T
         };
         popup.chip = chip;
         popup.anchor = anchor;
-        popup.triggers = triggers;
+        popup.owner = owner;
+        popup.dismiss.set_triggers(triggers.clone());
         popup.view = view;
         popup.theme = theme;
         update_dashboard_popup(popup, sections);
@@ -628,14 +665,39 @@ fn toggle_dashboard(chip: RailChip, anchor: ChipAnchor, triggers: RECT, theme: T
     match dashboard::Surface::create(theme, cfg, view, sections) {
         Ok(Some(surface)) => {
             crate::overlay::refresh_z_order(surface.window.hwnd());
-            let dismiss = DismissHooks::new(rect, triggers, close);
+            let dismiss = DismissHooks::install(rect, triggers, close, false, false, Some(surface.notes_composition()));
             DASHBOARD_OPEN.with(|slot| *slot.borrow_mut() = Some(DashboardPopup {
-                chip, anchor, triggers, view, theme, surface, dismiss,
+                chip, anchor, owner, view, theme, surface, dismiss,
             }));
         }
         Ok(None) => {}
         Err(error) => logger::warn(format!("rail: Dashboard popup failed: {error}")),
     }
+}
+
+pub(crate) fn request_dashboard_anchor_refresh() {
+    if DASHBOARD_OPEN.with(|slot| slot.try_borrow().is_ok_and(|slot| slot.is_some())) {
+        let _ = AppHandle.run_on_main_thread(refresh_dashboard_anchor);
+    }
+}
+
+pub(crate) fn refresh_dashboard_anchor() {
+    let target = DASHBOARD_OPEN.with(|slot| slot.borrow().as_ref().map(|p| (p.owner, p.chip)));
+    let Some((owner, chip)) = target else { return; };
+    let (anchor, triggers) = crate::bar::dashboard_anchors(owner, chip);
+    let Some(anchor) = anchor else {
+        close();
+        return;
+    };
+    DASHBOARD_OPEN.with(|slot| {
+        if let Some(popup) = slot.borrow_mut().as_mut() {
+            popup.dismiss.set_triggers(triggers);
+            if popup.anchor != anchor {
+                popup.anchor = anchor;
+                update_dashboard_popup(popup, Sections::from_config(&crate::config::current_payload().config.widgets));
+            }
+        }
+    });
 }
 
 pub(crate) fn toggle_dashboard_expanded(window: usize) {
@@ -651,13 +713,13 @@ pub(crate) fn toggle_dashboard_expanded(window: usize) {
 }
 
 /// Opens `chip`'s card beside the chip, or closes it when it is already open.
-fn toggle(chip: RailChip, anchor: ChipAnchor, triggers: RECT, theme: Theme) {
+fn toggle(chip: RailChip, owner: isize, anchor: ChipAnchor, theme: Theme) {
     let config = crate::config::current_payload().config;
     if !config.widgets.rail_chip_active(chip.key()) {
         return;
     }
     if config.widgets.dashboard.enabled {
-        toggle_dashboard(chip, anchor, triggers, theme, Sections::from_config(&config.widgets));
+        toggle_dashboard(chip, owner, theme, Sections::from_config(&config.widgets));
         return;
     }
     let was_open = OPEN.with(|o| o.borrow().as_ref().map(|op| op.chip));
@@ -812,8 +874,8 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
         if let Some(info) = (lparam.0 as *const MSLLHOOKSTRUCT).as_ref() {
             DISMISS_WATCH.with(|slot| {
                 if let Some(watch) = slot.borrow().as_ref() {
-                    let (card, anchor) = *watch.rects.lock().unwrap_or_else(|p| p.into_inner());
-                    if !watch.escape_only && press_dismisses(info.pt, card, anchor) {
+                    let rects = watch.rects.lock().unwrap_or_else(|p| p.into_inner());
+                    if !watch.escape_only && outside_popover(info.pt, rects.0, &rects.1) {
                         post_close(watch);
                     }
                 }
@@ -829,7 +891,9 @@ unsafe extern "system" fn key_hook_proc(code: i32, wparam: WPARAM, lparam: LPARA
             if info.vkCode == VK_ESCAPE.0 as u32 {
                 let handled = DISMISS_WATCH.with(|slot| {
                     slot.borrow().as_ref().is_some_and(|watch| {
-                        if watch.pointer_only || !watch.active.load(Ordering::SeqCst) {
+                        if watch.pointer_only || !watch.active.load(Ordering::SeqCst)
+                            || watch.notes_composing.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+                        {
                             return false;
                         }
                         post_close(watch);
@@ -952,6 +1016,47 @@ mod tests {
         let plug = ChipContent { icon: Some(Icon::Plug), text: String::new(), stacked: vec![] };
         assert_eq!(chip_main_len(false, &m, &plug, 0.0), 36.0);
         assert_eq!(chip_main_len(true, &m, &plug, 0.0), m.module_thickness.max((14.0 + m.module_pad_y * 2.0).ceil()));
+    }
+
+    #[test]
+    fn dashboard_stays_inside_the_chips_work_area_on_each_edge() {
+        let monitor = RECT { left: -1600, top: 80, right: -400, bottom: 980 };
+        let work = RECT { left: -1580, top: 112, right: -430, bottom: 940 };
+        let anchors = [
+            (BarEdge::Top, RECT { left: -560, top: 85, right: -470, bottom: 110 }),
+            (BarEdge::Bottom, RECT { left: -560, top: 944, right: -470, bottom: 972 }),
+            (BarEdge::Left, RECT { left: -1590, top: 600, right: -1540, bottom: 680 }),
+            (BarEdge::Right, RECT { left: -455, top: 600, right: -405, bottom: 680 }),
+        ];
+        for (edge, chip_rect) in anchors {
+            for view in [View::Compact(Section::System), View::Expanded] {
+                let (_, size, rect) = place_dashboard_in(view, ChipAnchor {
+                    chip_rect, edge, monitor_bounds: monitor, dpi: 120,
+                }, work);
+                assert!(rect.left >= work.left && rect.right <= work.right);
+                assert!(rect.top >= work.top && rect.bottom <= work.bottom);
+                assert!(match edge {
+                    BarEdge::Top => rect.top >= chip_rect.bottom,
+                    BarEdge::Bottom => rect.bottom <= chip_rect.top,
+                    BarEdge::Left => rect.left >= chip_rect.right,
+                    BarEdge::Right => rect.right <= chip_rect.left,
+                });
+                assert_eq!(DpiScale::from_dpi(120).dip_to_px(size.width), rect.right - rect.left);
+            }
+        }
+    }
+
+    #[test]
+    fn switch_between_chips_keeps_press_inside_without_treating_it_as_the_same_trigger() {
+        let card = RECT { left: 100, top: 40, right: 450, bottom: 300 };
+        let weather = RECT { left: 300, top: 0, right: 340, bottom: 30 };
+        let system = RECT { left: -160, top: 0, right: -90, bottom: 30 };
+        assert!(!outside_popover(POINT { x: -130, y: 10 }, card, &[weather, system]));
+        assert!(!outside_popover(POINT { x: 380, y: 140 }, card, &[weather, system]));
+        assert!(outside_popover(POINT { x: 50, y: 10 }, card, &[weather, system]));
+        assert!(same_trigger((10, RailChip::Weather), (10, RailChip::Weather)));
+        assert!(!same_trigger((10, RailChip::Weather), (10, RailChip::System)));
+        assert!(!same_trigger((10, RailChip::Weather), (20, RailChip::Weather)));
     }
 
     #[test]

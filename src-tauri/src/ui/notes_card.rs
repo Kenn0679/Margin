@@ -11,6 +11,7 @@
 //! held across a Win32 call that could re-enter the card.
 
 use std::cell::Cell;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::rc::Rc;
@@ -724,6 +725,7 @@ pub struct FieldShared {
     pub focused: Cell<bool>,
     pub empty: Cell<bool>,
     composing: Cell<bool>,
+    composition_flag: Option<Arc<AtomicBool>>,
     prev_foreground: Cell<isize>,
     pub hint: Cell<Option<NotesHint>>,
     pub scroll_to_end: Cell<bool>,
@@ -737,6 +739,14 @@ pub struct FieldShared {
 }
 
 impl FieldShared {
+    fn set_composing(&self, composing: bool) {
+        if self.composing.replace(composing) != composing {
+            if let Some(flag) = &self.composition_flag {
+                flag.store(composing, Ordering::Relaxed);
+            }
+        }
+    }
+
     fn signal_card(&self) {
         unsafe {
             let _ = SetTimer(self.card, NOTES_FIELD_TIMER_ID, USER_TIMER_MINIMUM, None);
@@ -1029,6 +1039,12 @@ pub struct NotesFieldHost {
 
 impl NotesFieldHost {
     pub fn create(card: HWND, theme: &Theme, dpi: u32, on_submit: SubmitFn) -> Option<Self> {
+        Self::create_with_composition(card, theme, dpi, on_submit, None)
+    }
+
+    pub(crate) fn create_with_composition(
+        card: HWND, theme: &Theme, dpi: u32, on_submit: SubmitFn, composition_flag: Option<Arc<AtomicBool>>,
+    ) -> Option<Self> {
         unsafe {
             let hinst = GetModuleHandleW(None).ok()?;
             REGISTER_FIELD_CLASS.call_once(|| {
@@ -1050,6 +1066,7 @@ impl NotesFieldHost {
                 focused: Cell::new(false),
                 empty: Cell::new(true),
                 composing: Cell::new(false),
+                composition_flag,
                 prev_foreground: Cell::new(0),
                 hint: Cell::new(None),
                 scroll_to_end: Cell::new(false),
@@ -1117,6 +1134,7 @@ impl NotesFieldHost {
 
 impl Drop for NotesFieldHost {
     fn drop(&mut self) {
+        self.shared.set_composing(false);
         if self.shared.alive.get() {
             let host = self.shared.host.get();
             unsafe {
@@ -1155,7 +1173,7 @@ unsafe extern "system" fn field_host_proc(
             if active {
                 let _ = SetFocus(sh.edit.get());
             } else {
-                sh.composing.set(false);
+                sh.set_composing(false);
                 sh.prev_foreground.set(0);
             }
             if sh.focused.replace(active) != active {
@@ -1222,7 +1240,7 @@ unsafe extern "system" fn field_edit_proc(
     let Some(sh) = (dwrefdata as *const FieldShared).as_ref() else {
         return DefSubclassProc(hwnd, msg, wparam, lparam);
     };
-    sh.composing.set(next_composing(msg, sh.composing.get()));
+    sh.set_composing(next_composing(msg, sh.composing.get()));
     let mods = matches!(msg, WM_KEYDOWN) && modifier_down();
     match decide_field_key(msg, wparam.0, sh.composing.get(), mods) {
         FieldKeyAction::Pass => DefSubclassProc(hwnd, msg, wparam, lparam),
