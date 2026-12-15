@@ -17,11 +17,12 @@ Giữ wallpaper làm chủ thể. Dùng lại Settings native, Ink, config, prov
 **Giá trị mới:** Người dùng có một mục được đặt tên để chọn desktop chỉ tập trung vào wallpaper. Đây là preset đầu tiên có thể demo. Trạng thái hiển thị lấy từ cùng master switch, kể cả khi người dùng đổi qua đường Settings đã có.
 
 - [x] **M1.1** — Thay công tắc cũ bằng Pure trong Settings native, đọc và ghi trạng thái đảo qua master switch hiện có. Không thêm key, snapshot, migration hay cơ chế khôi phục riêng.
-  - `settings.rs` (`ctl_state`, `pure_edit`, `click_edit`, `layout_with_sections` và phần vẽ toggle), `.claude/DESIGN_FROZEN.md`, `DESIGN.md`.
+  - `settings.rs` (`ctl_state`, `pure_edit`, `click_edit`, `layout_with_sections` và phần vẽ toggle), `.claude/DESIGN_FROZEN.md`, `DESIGN.md`. Commit `8a724f7`.
 - [x] **M1.2** — Viết unit test cho ánh xạ Pure ⇄ `widgets.enabled` (bật, tắt, lặp cùng trạng thái), và dùng action Settings trong test patch hiện có để kiểm tra comment cùng các section khác. Chờ cổng xác minh chung để chạy.
-  - `settings.rs` (`pure_state_and_edits_invert_widgets_enabled`), `config.rs` (`widgets_enabled_patch_preserves_comments_and_creates_missing_section`).
-- [ ] Live check bổ sung: Alt+E khi đang Pure (xác minh Edit Mode xử lý thế nào khi master switch tắt, hiện chưa kiểm); popup Zen Rail đang mở lúc bật Pure phải đóng; timer/provider của System, Batteries, Weather và visualizer dừng thật (`sync_sampler_activity`); Now Playing và Island vẫn hoạt động.
-- [ ] Demo trên wallpaper hiện tại hoặc Neon Harbor local. Bật Pure, xác nhận cả ba bề mặt bị ẩn theo chế độ tương ứng. Tắt Pure, xác nhận các widget đã bật quay lại đúng vị trí, kích thước và layout trước đó. Kiểm tra trạng thái Pure sau khi đổi `[widgets].enabled` qua config và khi mở lại Settings sau restart.
+  - `settings.rs` (`pure_state_and_edits_invert_widgets_enabled`), `config.rs` (`widgets_enabled_patch_preserves_comments_and_creates_missing_section`). Commit `8a724f7`.
+- [ ] **M1.3** — Live check bổ sung: Alt+E khi đang Pure (xác minh Edit Mode xử lý thế nào khi master switch tắt, hiện chưa kiểm); popup Zen Rail đang mở lúc bật Pure phải đóng; timer/provider của System, Batteries, Weather và visualizer dừng thật (`sync_sampler_activity`); Now Playing và Island vẫn hoạt động.
+  - IN PROGRESS: Đã đọc `edit_mode::set`, `rail::apply_config`, `widgets::sync_sampler_activity` và `visualizer::refresh`. Theo mã, Pure chặn vào Edit Mode, đóng popup khi chip ẩn, bỏ nhu cầu lấy mẫu từ Canvas/Zen Rail và dừng capture của Visualizer. Còn lại: xác nhận các hành vi trên cùng luồng Now Playing của Island khi bật Pure trên app. Binary sẵn có chưa chứa Pure. Chờ chốt cách thực hiện live check trong điều kiện chưa được build.
+- [ ] **M1.4** — Demo trên wallpaper hiện tại hoặc Neon Harbor local. Bật Pure, xác nhận cả ba bề mặt bị ẩn theo chế độ tương ứng. Tắt Pure, xác nhận các widget đã bật quay lại đúng vị trí, kích thước và layout trước đó. Kiểm tra trạng thái Pure sau khi đổi `[widgets].enabled` qua config và khi mở lại Settings sau restart.
 
 ## Mốc 2 — Apply theo phạm vi
 
@@ -76,8 +77,9 @@ Giữ wallpaper làm chủ thể. Dùng lại Settings native, Ink, config, prov
 - **Đã xong:** Rà kho mã, tìm thấy Neon Harbor trong config local, rút lộ trình về ba mốc có demo riêng. Pure dùng master switch hiện tại và có thể thoát bằng thao tác bật lại widget.
 - **Đã xác minh:** Tại `main@d3f1690`, release build và Clippy đạt. Suite core có 351 đạt, 5 bỏ qua và 1 lỗi GDI Static. Guard đạt 7/7. Đã tái hiện lỗi GDI khi chạy riêng trên máy Windows, cùng session 1 với Explorer và UserInteractive=True. Kết quả pixel là (235, 16085011), mong đợi (255, 16711680). Chưa xác định nguyên nhân.
 - **Đánh giá lần 2 (14/12/2026):** đã đưa các phát hiện vào Mốc 1–3, mục Quyết định còn mở và Vệ sinh repo. Chưa build hay test, chỉ sửa tài liệu. `src-tauri/src/dock.rs` đang có thay đổi chưa commit ngoài phạm vi Desktop Themes, giữ nguyên.
-- **Việc kế tiếp:** Sau khi được duyệt, triển khai **Mốc 1 — Pure**. Demo Pure trước khi đưa Mốc 2 ra duyệt. Chưa sửa mã sản phẩm.
+- **Việc kế tiếp:** Kiểm tra live **M1.3**, sau đó demo **M1.4** trước khi đưa Mốc 2 ra duyệt. Xem Handoff log.
 
 ## Handoff log
 
 - **15/12/2026** — Đã xong: đọc tài liệu và xác định mục đầu tiên của Mốc 1. Mục tiếp theo: nối Pure vào master switch trong Settings native. Còn treo: chờ Ken chọn giữ hay thay công tắc cũ và chốt câu chữ UI. Chưa bắt đầu sửa mã hoặc chạy xác minh.
+- **15/12/2026** — Đã xong: M1.1 và M1.2 (`8a724f7`), chốt phương án B và đồng bộ frozen spec. Mục tiếp theo: kiểm tra live M1.3 rồi demo M1.4. Còn treo: cần binary có Pure cho hai mục này, trong khi lệnh build bị hoãn đến khi cả ba mốc được tick. Unit test đã viết và đang chờ chạy cùng cổng xác minh chung.
