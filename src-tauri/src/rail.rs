@@ -315,7 +315,7 @@ pub fn paint_card(
 /// True when a press at `pt` should close the open card: outside both the card and its chip
 /// (a press on the chip itself is left to the chip's click, which toggles the card).
 #[cfg(test)]
-fn press_dismisses(pt: POINT, card: RECT, chip: RECT) -> bool {
+pub(crate) fn press_dismisses(pt: POINT, card: RECT, chip: RECT) -> bool {
     outside_popover(pt, card, std::slice::from_ref(&chip))
 }
 
