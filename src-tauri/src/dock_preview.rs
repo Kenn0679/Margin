@@ -11,9 +11,12 @@ use std::sync::Once;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
-    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_VISIBLE,
+    DwmExtendFrameIntoClientArea, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail,
+    DwmSetWindowAttribute, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
+    DWMWINDOWATTRIBUTE, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION,
+    DWM_TNP_VISIBLE,
 };
+use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::Graphics::Gdi::{BeginPaint, CreateRoundRectRgn, EndPaint, InvalidateRect, SetWindowRgn, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -138,6 +141,7 @@ struct State {
     size: Size,
     hover: Option<Hit>,
     theme: Theme,
+    acrylic: bool,
     dpi: u32,
     pill: RECT,
     /// The dock's edge (the popup opens away from it).
@@ -180,8 +184,9 @@ pub fn show(
     let (cells, size) = grid(windows.len());
     let (wpx, hpx) = (scale.dip_to_px(size.width), scale.dip_to_px(size.height));
     let (x, y) = place(anchor, (wpx, hpx), work, scale.dip_to_px(ANCHOR_GAP), edge);
-    let Some(hwnd) = create(x, y, wpx, hpx, scale.dip_to_px(RADIUS) * 2) else {
-        return;
+    let (hwnd, acrylic) = match create(x, y, wpx, hpx, scale.dip_to_px(RADIUS) * 2, &theme) {
+        Some(v) => v,
+        None => return,
     };
     let mut thumbs = Vec::new();
     for (cell, &src) in cells.iter().zip(&windows) {
@@ -192,7 +197,7 @@ pub fn show(
         }
     }
     PREVIEW.with(|p| {
-        *p.borrow_mut() = Some(State { hwnd, windows, titles, thumbs, cells, size, hover: None, theme, dpi, pill, edge, pick, close });
+        *p.borrow_mut() = Some(State { hwnd, windows, titles, thumbs, cells, size, hover: None, theme, acrylic, dpi, pill, edge, pick, close });
     });
     unsafe {
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, wpx, hpx, SWP_NOACTIVATE);
@@ -215,7 +220,7 @@ pub fn dismiss() {
     }
 }
 
-fn create(x: i32, y: i32, w: i32, h: i32, round: i32) -> Option<HWND> {
+fn create(x: i32, y: i32, w: i32, h: i32, round: i32, theme: &Theme) -> Option<(HWND, bool)> {
     unsafe {
         let hinst = GetModuleHandleW(None).ok()?;
         REGISTER.call_once(|| {
@@ -243,9 +248,48 @@ fn create(x: i32, y: i32, w: i32, h: i32, round: i32) -> Option<HWND> {
             None,
         )
         .ok()?;
-        let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, round, round);
-        SetWindowRgn(hwnd, region, true);
-        Some(hwnd)
+        let mut acrylic = false;
+        if theme.palette.material == crate::config::Material::Glass
+            && crate::ui::tokens::transparency_enabled()
+        {
+            let dark: i32 = i32::from(theme.palette.mode == crate::config::ColorMode::Dark);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWINDOWATTRIBUTE(20),
+                &dark as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+            let corner: i32 = 2; // DWMWCP_ROUND
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWINDOWATTRIBUTE(33),
+                &corner as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+            let backdrop: i32 = 3; // DWMSBT_TRANSIENTWINDOW (Acrylic)
+            if DwmSetWindowAttribute(
+                hwnd,
+                DWMWINDOWATTRIBUTE(38),
+                &backdrop as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            )
+            .is_ok()
+            {
+                let margins = MARGINS {
+                    cxLeftWidth: -1,
+                    cxRightWidth: -1,
+                    cyTopHeight: -1,
+                    cyBottomHeight: -1,
+                };
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+                acrylic = true;
+            }
+        }
+        if !acrylic {
+            let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, round, round);
+            SetWindowRgn(hwnd, region, true);
+        }
+        Some((hwnd, acrylic))
     }
 }
 
@@ -323,7 +367,12 @@ fn paint(hwnd: HWND) {
             let _ = GetClientRect(hwnd, &mut rc);
             if let Ok(mut surf) = DibSurface::new_px(gfx, rc.right.max(1), rc.bottom.max(1), st.dpi) {
                 let pal = &st.theme.palette;
-                let ok = surf.render(pal.solid, |p| paint_cards(p, &st.theme, &st.cells, &st.titles, st.hover, st.size));
+                let bg = if st.acrylic {
+                    pal.glass_panel_surface(true)
+                } else {
+                    pal.solid
+                };
+                let ok = surf.render(bg, |p| paint_cards(p, &st.theme, &st.cells, &st.titles, st.hover, st.size));
                 if ok.is_ok() {
                     let _ = surf.blit_to(hdc, 0, 0);
                 }

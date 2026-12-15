@@ -935,6 +935,14 @@ impl CompositionWindow {
         }
     }
 
+    pub fn eased_progress(&self, id: u32, now: Instant) -> f32 {
+        unsafe {
+            comp_inner_mut(self.hwnd)
+                .map(|inner| inner.animations.eased_progress(id, now))
+                .unwrap_or(1.0)
+        }
+    }
+
     pub fn progress(&self, id: u32, now: Instant) -> f32 {
         unsafe {
             comp_inner_mut(self.hwnd)

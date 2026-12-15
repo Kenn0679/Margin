@@ -1018,6 +1018,13 @@ impl SurfaceWindow {
         }
     }
 
+    pub fn eased_progress(&self, id: u32, now: Instant) -> f32 {
+        match self {
+            Self::Layered(w) => w.eased_progress(id, now),
+            Self::Composition(w) => w.eased_progress(id, now),
+        }
+    }
+
     pub fn progress(&self, id: u32, now: Instant) -> f32 {
         match self {
             Self::Layered(w) => w.progress(id, now),

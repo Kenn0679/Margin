@@ -80,7 +80,7 @@ use crate::monitor;
 use crate::ui::draw::Painter;
 use crate::ui::surface::{shared_graphics, ImageData};
 use crate::ui::tokens::{spacing, Theme};
-use crate::ui::window::{CursorKind, HitMap, LayeredWindow, PointerEvent, WindowConfig, WindowCtx, WindowHandler, WindowMode};
+use crate::ui::window::{CursorKind, HitMap, PointerEvent, SurfaceWindow, WindowConfig, WindowCtx, WindowHandler, WindowMode};
 use crate::ui::{DpiScale, Point, Rect, Size};
 
 // ---------------------------------------------------------------------------
@@ -2231,6 +2231,18 @@ impl WindowHandler for DockHandler {
                 p.stroke_rounded_rect(m.hit_rect(*slot), 10.0, 1.5, pal.accent)?;
             }
         }
+        if ctx.has_composition_backdrop() {
+            let slid_pill = Rect::new(
+                origin.x + slide.x,
+                origin.y + slide.y,
+                pill.width,
+                pill.height,
+            );
+            if m.theme.palette.material == crate::config::Material::Glass {
+                ctx.set_backdrop_shape(slid_pill, m.metrics.radius());
+            }
+            ctx.set_region_spec(pill, m.metrics.radius(), None);
+        }
         if m.shown && progress >= 1.0 {
             let layout = m.layout();
             hits.push_rounded(HIT_PILL, pill, m.metrics.radius(), CursorKind::Arrow);
@@ -2407,7 +2419,7 @@ fn post(f: impl FnOnce() + Send + 'static) {
 /// also owns the shell hook, the taskbar hooks and the cursor check timer.
 struct Dock {
     id: u32,
-    window: LayeredWindow,
+    window: SurfaceWindow,
     model: Rc<RefCell<Model>>,
     /// Hidden tool window: menu owner, preview timer and AppBar (and, on the lead, the shell
     /// hook and the cursor check timer).
@@ -2566,7 +2578,12 @@ fn new_dock(cfg: &DockConfig, lead: bool) -> Option<Dock> {
         visible: false,
     };
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let window = match LayeredWindow::create(gfx, wcfg, DockHandler { id, model: model.clone(), drag: None }) {
+    let material = model.borrow().theme.palette.material;
+    let window = match SurfaceWindow::create_for_material(material, gfx, wcfg, || DockHandler {
+        id,
+        model: model.clone(),
+        drag: None,
+    }) {
         Ok(w) => w,
         Err(e) => {
             logger::error(format!("dock: window failed: {e}"));
@@ -5135,7 +5152,7 @@ mod tests {
             logical_size: model.borrow().size(), dpi: 96, visible: false,
         };
         let gfx = crate::ui::surface::Graphics::new().expect("graphics");
-        let win = LayeredWindow::create(gfx, wcfg, DockHandler { id: 0, model: model.clone(), drag: None }).expect("window");
+        let win = crate::ui::window::LayeredWindow::create(gfx, wcfg, DockHandler { id: 0, model: model.clone(), drag: None }).expect("window");
         unsafe {
             SendMessageW(win.hwnd(), WM_LBUTTONDOWN, WPARAM(1), at(0));
             SendMessageW(win.hwnd(), WM_MOUSEMOVE, WPARAM(1), at(1));

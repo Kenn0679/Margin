@@ -21,7 +21,7 @@ use crate::ui::fonts::{TextOptions, VertAlign};
 use crate::ui::surface::shared_graphics;
 use crate::ui::tokens::{with_alpha, Theme};
 use crate::ui::window::{
-    CursorKind, HitMap, LayeredWindow, PointerEvent, WindowConfig, WindowCtx, WindowHandler,
+    CursorKind, HitMap, PointerEvent, SurfaceWindow, WindowConfig, WindowCtx, WindowHandler,
     WindowMode,
 };
 use crate::ui::{DpiScale, Point, Rect, Size};
@@ -222,7 +222,14 @@ impl WindowHandler for FlyoutHandler {
         let pal = &st.theme.palette;
         let bounds = Rect::new(0.0, 0.0, ctx.logical_size.width, ctx.logical_size.height);
 
-        p.fill_rounded_rect(bounds, RADIUS, pal.solid)?;
+        let comp = ctx.has_composition_backdrop();
+        if comp {
+            if pal.material == crate::config::Material::Glass {
+                ctx.set_backdrop_shape(bounds, RADIUS);
+            }
+            ctx.set_region_spec(bounds, RADIUS, None);
+        }
+        p.fill_rounded_rect(bounds, RADIUS, pal.glass_panel_surface(comp))?;
         p.stroke_rounded_rect(bounds, RADIUS, 1.0, pal.line)?;
 
         let text_opts = TextOptions {
@@ -306,7 +313,7 @@ impl WindowHandler for FlyoutHandler {
 struct OpenMenu {
     tag: String,
     anchor: MenuAnchor,
-    window: LayeredWindow,
+    window: SurfaceWindow,
     dismiss: DismissHooks,
     state: Rc<RefCell<FlyoutState>>,
     on_pick: Box<dyn FnMut(usize) -> PickOutcome>,
@@ -436,7 +443,14 @@ pub fn open(
         dpi: anchor.dpi,
         visible: true,
     };
-    match LayeredWindow::create(gfx, cfg, FlyoutHandler { state: state.clone() }) {
+    match SurfaceWindow::create_for_material(
+        anchor.theme.palette.material,
+        gfx,
+        cfg,
+        || FlyoutHandler {
+            state: state.clone(),
+        },
+    ) {
         Ok(window) => {
             crate::overlay::refresh_z_order(window.hwnd());
             let dismiss_hooks = DismissHooks::new(rect, anchor.anchor_px, dismiss);
