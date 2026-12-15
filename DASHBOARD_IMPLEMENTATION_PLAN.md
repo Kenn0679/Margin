@@ -11,8 +11,7 @@ Nhánh `dashboard-canvas` trong `D:/Margin-glass`, từ `glass-blur-all@b495647`
 
 ## Bước 1 — Chốt bố cục và hình học
 
-- [ ] **D1.1** — Chốt một mặt Ink cho Canvas. Weather là điểm nhìn chính, Notes nằm ở cột phải, System và Power nằm ở dải dưới. Dùng chung viền ngoài, đường chia 1 px, typography Ink và đồ họa chấm cho dữ liệu. Chốt kích thước mặc định, kích thước tối thiểu, tỉ lệ cột và quy tắc kẹp theo vùng làm việc trước khi vẽ.
-  - IN PROGRESS: Đã chốt bố cục 848 × 400 DIP, tối thiểu 640 × 320 DIP, cột 62/38 và dải telemetry khoảng 80 DIP; vùng làm việc nhỏ thì kẹp kích thước. Còn lại: ghi hình học vào frozen spec và mirror. Chưa sửa mã.
+- [x] **D1.1** — Chốt một mặt Ink cho Canvas. Weather là điểm nhìn chính, Notes nằm ở cột phải, System và Power nằm ở dải dưới. Dùng chung viền ngoài, đường chia 1 px, typography Ink và đồ họa chấm cho dữ liệu. Đã ghi kích thước, tỉ lệ và quy tắc kẹp trong frozen spec và mirror.
 - [ ] **D1.2** — Tạo hàm layout thuần cho bounds, đường chia, vùng bấm và ô Notes. Dùng cùng phép tính cho các lần di chuyển, đổi cỡ và đổi DPI. Viết test cho kích thước tối thiểu, vùng làm việc nhỏ, phần bị tắt và bố cục mở rộng/thu gọn.
 
 ## Bước 2 — Tách nội dung khỏi khung và chọn surface
