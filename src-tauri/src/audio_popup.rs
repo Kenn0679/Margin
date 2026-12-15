@@ -10,7 +10,7 @@ use crate::ui::draw::Painter;
 use crate::ui::fonts::{TextAlign, TextOptions};
 use crate::ui::tokens::{FontWeight, Theme, TypeStyle};
 use crate::ui::window::{
-    CursorKind, HitMap, LayeredWindow, PointerEvent, WindowConfig, WindowCtx, WindowHandler,
+    CursorKind, HitMap, PointerEvent, SurfaceWindow, WindowConfig, WindowCtx, WindowHandler,
     WindowMode,
 };
 use crate::ui::{DpiScale, Point, Rect, Size};
@@ -323,6 +323,13 @@ impl WindowHandler for Popup {
         ctx: &mut WindowCtx<'_>,
     ) -> Result<()> {
         let state = audio::snapshot();
+        if ctx.has_composition_backdrop() {
+            let panel = Rect::from_size(ctx.logical_size.width, ctx.logical_size.height);
+            if self.theme.palette.material == crate::config::Material::Glass {
+                ctx.set_backdrop_shape(panel, 14.0);
+            }
+            ctx.set_region_spec(panel, 14.0, None);
+        }
         self.paint_panel(p, hits, ctx.logical_size, &state)
     }
 
@@ -380,7 +387,7 @@ impl WindowHandler for Popup {
 struct Open {
     source: Source,
     anchor: ChipAnchor,
-    window: LayeredWindow,
+    window: SurfaceWindow,
     dismiss: DismissHooks,
     bounds: RECT,
 }
@@ -431,17 +438,13 @@ pub fn toggle(source: Source, anchor: ChipAnchor, theme: Theme) {
         dpi: anchor.dpi,
         visible: true,
     };
-    match LayeredWindow::create(
-        gfx,
-        cfg,
-        Popup {
-            theme,
-            scroll: 0.0,
-            drag: false,
-            hover: None,
-            devices: Vec::new(),
-        },
-    ) {
+    match SurfaceWindow::create_for_material(theme.palette.material, gfx, cfg, || Popup {
+        theme,
+        scroll: 0.0,
+        drag: false,
+        hover: None,
+        devices: Vec::new(),
+    }) {
         Ok(window) => {
             crate::overlay::refresh_z_order(window.hwnd());
     let dismiss = DismissHooks::new(rect, anchor.chip_rect, close);

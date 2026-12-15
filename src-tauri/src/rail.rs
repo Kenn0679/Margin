@@ -41,7 +41,7 @@ use crate::ui::widgets::{
     weather_icon_glyph, CARD_RADIUS,
 };
 use crate::ui::window::{
-    CursorKind, HitMap, LayeredWindow, WindowConfig, WindowCtx, WindowHandler, WindowMode,
+    CursorKind, HitMap, SurfaceWindow, WindowConfig, WindowCtx, WindowHandler, WindowMode,
 };
 use crate::ui::{DpiScale, Point, Rect, Size};
 use crate::weather::WeatherPayload;
@@ -379,6 +379,12 @@ impl WindowHandler for PopupHandler {
             ),
         }?;
         let rect = Rect::from_size(size.width, size.height);
+        if ctx.has_composition_backdrop() {
+            if self.theme.palette.material == crate::config::Material::Glass {
+                ctx.set_backdrop_shape(rect, CARD_RADIUS);
+            }
+            ctx.set_region_spec(rect, CARD_RADIUS, None);
+        }
         if let Some(cursor) = self.cursor {
             painter.stroke_proximity_border(rect, CARD_RADIUS, cursor, self.theme.palette.ink)?;
         }
@@ -415,7 +421,7 @@ pub struct ChipAnchor {
 struct Open {
     chip: RailChip,
     anchor: ChipAnchor,
-    window: LayeredWindow,
+    window: SurfaceWindow,
     dismiss: DismissHooks,
     motion: std::rc::Rc<RefCell<PopupMotion>>,
 }
@@ -483,7 +489,7 @@ pub(crate) fn test_popover(
     card: RECT,
     anchor: RECT,
     handler: impl WindowHandler + 'static,
-) -> (LayeredWindow, DismissHooks) {
+) -> (SurfaceWindow, DismissHooks) {
     let cfg = WindowConfig {
         title: "Margin popover test".into(),
         mode: WindowMode::Topmost,
@@ -492,7 +498,7 @@ pub(crate) fn test_popover(
         dpi: 96,
         visible: false,
     };
-    let window = LayeredWindow::create(crate::ui::surface::shared_graphics().unwrap(), cfg, handler)
+    let window = SurfaceWindow::create_layered(crate::ui::surface::shared_graphics().unwrap(), cfg, handler)
         .expect("create test popover");
     let dismiss = DismissHooks {
         thread: 0,
@@ -572,7 +578,12 @@ pub fn toggle(chip: RailChip, anchor: ChipAnchor, theme: Theme) {
     motion.prior_cpu = None;
     motion.prior_charge = None;
     let motion = std::rc::Rc::new(RefCell::new(motion));
-    let window = match LayeredWindow::create(gfx, cfg, PopupHandler { chip, theme, motion: motion.clone(), cursor: None }) {
+    let window = match SurfaceWindow::create_for_material(theme.palette.material, gfx, cfg, || PopupHandler {
+        chip,
+        theme,
+        motion: motion.clone(),
+        cursor: None,
+    }) {
         Ok(w) => w,
         Err(e) => {
             logger::warn(format!("rail: card popup failed: {e}"));

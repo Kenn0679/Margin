@@ -15,7 +15,7 @@ pub const TIMER: usize = 0x4e1b;
 thread_local! {
     static HOOK: Cell<HHOOK> = const { Cell::new(HHOOK(std::ptr::null_mut())) };
     static SELECTED: RefCell<Option<(isize, isize, PathBuf)>> = const { RefCell::new(None) };
-    static PREVIEW: RefCell<Option<(LayeredWindow, PathBuf)>> = const { RefCell::new(None) };
+    static PREVIEW: RefCell<Option<(SurfaceWindow, PathBuf)>> = const { RefCell::new(None) };
     static SWALLOWED: Cell<Option<u32>> = const { Cell::new(None) };
 }
 
@@ -155,6 +155,12 @@ struct View { theme: Theme, title: String, text: Vec<String>, image: Option<Imag
 impl WindowHandler for View {
     fn paint(&mut self, p: &mut Painter<'_>, hits: &mut HitMap, ctx: &mut WindowCtx<'_>) -> Result<()> {
         let full = Rect::from_size(ctx.logical_size.width, ctx.logical_size.height);
+        if ctx.has_composition_backdrop() {
+            if self.theme.palette.material == crate::config::Material::Glass {
+                ctx.set_backdrop_shape(full, 14.0);
+            }
+            ctx.set_region_spec(full, 14.0, None);
+        }
         p.fill_and_stroke_rounded_rect(full, 14.0, crate::ui::panels::search::launcher_fill(&self.theme.palette), self.theme.palette.line)?;
         crate::ui::panels::line(p, &self.theme, Rect::new(16.0, 12.0, full.width-32.0, 30.0), &self.title, false)?;
         if let Some(image) = &self.image {
@@ -195,7 +201,12 @@ fn show(path: PathBuf) {
         logical_size: size, dpi: mon.dpi, visible: true };
     let theme = Theme::from_config(&crate::config::current_payload().config);
     close();
-    if let Ok(window) = LayeredWindow::create(graphics, config, View { theme, title, text, image }) {
+    if let Ok(window) = SurfaceWindow::create_for_material(theme.palette.material, graphics, config, || View {
+        theme,
+        title: title.clone(),
+        text: text.clone(),
+        image: image.clone(),
+    }) {
         PREVIEW.with(|s| *s.borrow_mut() = Some((window, path)));
     }
 }

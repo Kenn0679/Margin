@@ -26,8 +26,8 @@ use crate::ui::fonts::{TextAlign, TextOptions, VertAlign};
 use crate::ui::surface::{Graphics, ImageData};
 use crate::ui::tokens::{radii, spacing, with_alpha, BarMetrics, Theme};
 use crate::ui::window::{
-    AnimationClock, CursorKind, HitMap, LayeredWindow, PointerEvent, SurfaceWindow, WindowConfig,
-    WindowCtx, WindowHandler, WindowMode,
+    AnimationClock, CursorKind, HitMap, PointerEvent, SurfaceWindow, WindowConfig, WindowCtx,
+    WindowHandler, WindowMode,
 };
 use crate::ui::{DpiScale, Point, Rect, Size};
 
@@ -1016,15 +1016,22 @@ impl WindowHandler for TooltipHandler {
         _hits: &mut HitMap,
         ctx: &mut WindowCtx<'_>,
     ) -> Result<()> {
-        // Leave `hits` empty so WM_NCHITTEST returns HTTRANSPARENT (always click-through).
+        // Leave `hits` empty so WM_NCHITTEST returns HTTRANSPARENT (and CompositionWindow sets
+        // WS_EX_TRANSPARENT) for always click-through behavior.
         let st = self.state.borrow();
         let rect = Rect::from_size(ctx.logical_size.width, ctx.logical_size.height);
+        if ctx.has_composition_backdrop() {
+            if st.theme.palette.material == crate::config::Material::Glass {
+                ctx.set_backdrop_shape(rect, radii::TOOLTIP);
+            }
+            ctx.set_region_spec(rect, radii::TOOLTIP, None);
+        }
         paint_tooltip(painter, &st.theme, rect, &st.text)
     }
 }
 
 struct TooltipHost {
-    window: LayeredWindow,
+    window: SurfaceWindow,
     state: Rc<RefCell<TooltipState>>,
     owner_bar_hwnd: isize,
     visible: bool,
@@ -1561,13 +1568,9 @@ pub(crate) fn show_tooltip_on_main_thread(
             dpi: dpi.dpi(),
             visible: true,
         };
-        match LayeredWindow::create(
-            gfx,
-            cfg,
-            TooltipHandler {
-                state: state.clone(),
-            },
-        ) {
+        match SurfaceWindow::create_for_material(theme.palette.material, gfx, cfg, || TooltipHandler {
+            state: state.clone(),
+        }) {
             Ok(window) => {
                 TOOLTIP_HWND.store(window.hwnd().0 as isize, Ordering::SeqCst);
                 *guard = Some(TooltipHost {

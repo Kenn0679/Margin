@@ -41,7 +41,7 @@ use crate::ui::fonts::{TextAlign, TextOptions, VertAlign};
 use crate::ui::surface::ImageData;
 use crate::ui::tokens::{FontWeight, Theme, TypeStyle};
 use crate::ui::window::{
-    CursorKind, HitMap, LayeredWindow, PointerEvent, WindowConfig, WindowCtx, WindowHandler,
+    CursorKind, HitMap, PointerEvent, SurfaceWindow, WindowConfig, WindowCtx, WindowHandler,
     WindowMode,
 };
 use crate::ui::{DpiScale, Point, Rect, Size};
@@ -363,9 +363,18 @@ impl WindowHandler for Popup {
         &mut self,
         p: &mut Painter<'_>,
         hits: &mut HitMap,
-        _: &mut WindowCtx<'_>,
+        ctx: &mut WindowCtx<'_>,
     ) -> Result<()> {
-        paint(p, &self.theme, &self.view.borrow(), Some(hits))
+        let view = self.view.borrow();
+        if ctx.has_composition_backdrop() {
+            let size = view.size();
+            let panel = Rect::from_size(size.width, size.height);
+            if self.theme.palette.material == crate::config::Material::Glass {
+                ctx.set_backdrop_shape(panel, RADIUS);
+            }
+            ctx.set_region_spec(panel, RADIUS, None);
+        }
+        paint(p, &self.theme, &view, Some(hits))
     }
 
     fn on_pointer(&mut self, event: PointerEvent, ctx: &mut WindowCtx<'_>) {
@@ -423,7 +432,7 @@ impl WindowHandler for Popup {
 
 struct Open {
     generation: u64,
-    window: LayeredWindow,
+    window: SurfaceWindow,
     view: Rc<RefCell<View>>,
     dismiss: DismissHooks,
     /// The bar monitor whose chevron shows the open state.
@@ -502,15 +511,11 @@ pub(crate) fn toggle(anchor: ChipAnchor, theme: Theme) {
         dpi: anchor.dpi,
         visible: true,
     };
-    let window = match LayeredWindow::create(
-        gfx,
-        cfg,
-        Popup {
-            view: view.clone(),
-            theme,
-            inputs: tx,
-        },
-    ) {
+    let window = match SurfaceWindow::create_for_material(theme.palette.material, gfx, cfg, || Popup {
+        view: view.clone(),
+        theme,
+        inputs: tx.clone(),
+    }) {
         Ok(window) => window,
         Err(error) => {
             logger::warn(format!("system tray: cannot open popover: {error}"));
