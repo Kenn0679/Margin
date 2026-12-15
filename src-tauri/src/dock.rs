@@ -2297,10 +2297,13 @@ impl WindowHandler for DockHandler {
                     });
                 }
             }
+            // Also fires on every icon-to-icon crossing, so it keeps the press; a lost capture
+            // is what cancels a drag.
             PointerEvent::HoverLeave { .. } => {
-                self.drag = None;
-                self.model.borrow_mut().hover = None;
-                self.model.borrow_mut().drag = None;
+                let mut model = self.model.borrow_mut();
+                model.hover = None;
+                model.drag = model.drag.map(|(from, _)| (from, None));
+                drop(model);
                 ctx.request_redraw();
                 post(move || show_tooltip(id, None));
             }
@@ -2338,6 +2341,13 @@ impl WindowHandler for DockHandler {
                     post(move || activate(id, &key));
                 }
             }
+        }
+    }
+
+    fn on_capture_changed(&mut self, ctx: &mut WindowCtx<'_>) {
+        self.drag = None;
+        if self.model.borrow_mut().drag.take().is_some() {
+            ctx.request_redraw();
         }
     }
 
@@ -5099,6 +5109,43 @@ mod tests {
             assert_eq!(drop_plan(&l, &m, 2, 0, at(1), at(1)), None);
             // Released off every icon: nothing moves.
             assert_eq!(drop_plan(&l, &m, 2, 0, at(0), Point::new(-50.0, -50.0)), None);
+        }
+    }
+
+    #[test]
+    fn a_press_dragged_across_icons_stays_a_drag_through_the_window_procedure() {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE};
+
+        let metrics = Metrics::default();
+        let layout = layout_dock(false, 4, 0);
+        let origin = metrics.pill_origin();
+        let at = |i: usize| {
+            let c = metrics.tr_pt(Point::new(layout.slots[i].x + layout.slots[i].width / 2.0, DOCK_H / 2.0));
+            LPARAM((((c.y + origin.y) as i32 as isize) << 16) | (c.x + origin.x) as i32 as isize)
+        };
+        let model = Rc::new(RefCell::new(Model {
+            theme: Theme::from_config(&crate::config::current_payload().config),
+            items: Vec::new(), pinned: 4, raw: Vec::new(), raw_pinned: 0,
+            layout: layout.clone(), metrics, active: None, hover: None, launcher: false,
+            power: false, wheel: false, shown: true, from: 1.0, border_cursor: None, drag: None,
+        }));
+        let wcfg = WindowConfig {
+            title: "dock drag probe".into(), mode: WindowMode::Topmost, position_px: POINT::default(),
+            logical_size: model.borrow().size(), dpi: 96, visible: false,
+        };
+        let gfx = crate::ui::surface::Graphics::new().expect("graphics");
+        let win = LayeredWindow::create(gfx, wcfg, DockHandler { id: 0, model: model.clone(), drag: None }).expect("window");
+        unsafe {
+            SendMessageW(win.hwnd(), WM_LBUTTONDOWN, WPARAM(1), at(0));
+            SendMessageW(win.hwnd(), WM_MOUSEMOVE, WPARAM(1), at(1));
+            assert_eq!(model.borrow().drag, Some((0, Some(1))), "crossing onto the next icon");
+            SendMessageW(win.hwnd(), WM_MOUSEMOVE, WPARAM(1), at(2));
+            assert_eq!(model.borrow().drag, Some((0, Some(2))));
+            SendMessageW(win.hwnd(), WM_MOUSEMOVE, WPARAM(1), LPARAM(0));
+            assert_eq!(model.borrow().drag, Some((0, None)), "off the icons: nothing to drop on");
+            SendMessageW(win.hwnd(), WM_LBUTTONUP, WPARAM(0), LPARAM(0));
+            assert_eq!(model.borrow().drag, None);
         }
     }
 

@@ -1,8 +1,6 @@
 # Margin: PixelPerch feature migration plan (N12-N17)
 
-Persistent master roadmap. Execute one milestone at a time, across as many sessions as needed.
-Tick the `[x]` boxes in this file as work lands, so a fresh session can resume from the first
-unchecked box without re-deriving context.
+Historical migration record for N12–N17. The [Desktop Themes checklist](DESKTOP_THEME_IMPLEMENTATION_PLAN.md) tracks current product work. The open N17 checkpoint records unfinished migration verification.
 
 Source of ideas: [PixelPerch](https://github.com/Rover1218/PixelPerch) by Rover1218, MIT licence.
 We port **behaviour and structure**, written natively in Margin's own stack and Ink design.
@@ -131,7 +129,7 @@ For N13-N17, add the milestone's tests, pass `cargo check --workspace --all-targ
 Goal: the Island's hover state becomes a tabbed panel that later milestones fill.
 
 - [x] Read spec, handover report, `island.rs`, `ui/window.rs`, `ui/launcher_panel.rs`, `notes_card.rs`.
-- [x] `Panel` trait, `PanelId`, and a tab strip (11px tracked uppercase labels, Ink Red active underline, 28px targets).
+- [x] `Panel` trait, `PanelId`, and a tab strip (initial N12 treatment: 11px tracked uppercase labels, Ink Red active underline, 28px targets). The current design uses icon tabs with tooltips and an Ink Red active dot. See DESIGN.md.
 - [x] Island hover grows into the panel downward from the same 5px line; the current media
       controls become the first tab (Music), unchanged in look until N13.
 - [x] `HitRegion` registry shared by all panels.
@@ -302,11 +300,11 @@ Locked defaults and guards:
 
 ---
 
-## Resume protocol (read this first in a new session)
+## Resume protocol for migration maintenance
 
 1. Read `AGENTS.md`, `CLAUDE.md`, `.claude/DESIGN_FROZEN.md`, `DESIGN.md`, this file, and the
    newest sections of `NATIVE_UI_HANDOVER_REPORT.md`.
-2. Find the first milestone with an unchecked box; do not start a later milestone.
+2. Use the unchecked boxes to track verification when revisiting this migration.
 3. Keep unrelated working-tree changes untouched; commit only the milestone's files.
 4. Finish with the rule 5 checkpoint. Update the boxes before committing.
 

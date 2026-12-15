@@ -380,6 +380,8 @@ Tray **Quit Margin**, then start the previous exe (for example `target/release/m
 
 ## Part 8: N13 to N17 (Island Panel tabs, system tools, online wallpaper, Dock parity)
 
+Current Desktop Themes work is tracked in [the Desktop Themes checklist](DESKTOP_THEME_IMPLEMENTATION_PLAN.md).
+
 Source of truth for scope and rules: `MIGRATION_PLAN.md`. Behaviours adapted from PixelPerch
 (MIT, (c) Rover1218) are written natively and carry an attribution line in their module header:
 `dock_actions.rs`, `dock_preview.rs`, `dock_drop.rs`.
@@ -407,9 +409,8 @@ Source of truth for scope and rules: `MIGRATION_PLAN.md`. Behaviours adapted fro
   Windows' auto-hide setting. The guard already restores the hidden taskbar.
 - **Taskbar pin import** pins Chromium web apps by shortcut name (when the App Launcher knows them) and skips a bare `chrome_proxy.exe`; it orders pins by shortcut name; Windows keeps the real order in a registry
   blob that is not read.
-- **Not built (N17 stays open):** Dock on any edge, Dock on all monitors, hide while a window is
-  snapped under the Dock, and the `HSHELL_GETMINRECT` minimise target (needs a live Windows 11
-  test).
+- **D4 placement implemented:** the Dock supports all four edges, one Dock per monitor with `[dock] monitor = "all"`, and smart-hide when a window is snapped against the Dock's edge and overlaps it. Live checks remain open.
+- **N17 verification remains open.** The `HSHELL_GETMINRECT` minimise target was skipped and needs a separate Windows 11 investigation if revisited.
 
 ### Guards kept
 - Alt+1..9 are off by default and use `RegisterHotKey` only while the Dock is on and the option is
@@ -422,7 +423,7 @@ Source of truth for scope and rules: `MIGRATION_PLAN.md`. Behaviours adapted fro
   a dead run (taskbar shown, stale AppBars removed).
 
 ### Live checks not run (please do these)
-1. Left click an app with two windows: picker; Ctrl+Click cycles; middle click opens a new window.
+1. Left-click an app with two windows to bring the most recent window forward, then click again to cycle. Ctrl+Click opens the picker. Middle-click opens a new window.
 2. Right-click an app: End task asks first and ends only that app. Power button: Lock, Sleep, and
    Restart / Shut down only on the second pick (do not confirm unless you mean it).
 3. Rest on a running app 0.3 s: live previews; move into them and click one; leave: closes.
