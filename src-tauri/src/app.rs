@@ -284,6 +284,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             PostQuitMessage(0);
             return LRESULT(0);
         }
+        windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE => {
+            crate::ui::widgets::regional_time_changed();
+        }
         WM_HOTKEY if crate::dock_actions::number_hotkey(wparam.0 as i32).is_some() => {
             if let Some((digit, shift)) = crate::dock_actions::number_hotkey(wparam.0 as i32) {
                 crate::dock::open_number(digit, shift);

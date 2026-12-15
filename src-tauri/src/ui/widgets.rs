@@ -11,8 +11,11 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::app::AppHandle;
-use windows::core::Result;
+use windows::core::{PCWSTR, Result};
 use windows::Win32::Foundation::{HWND, POINT, RECT, SYSTEMTIME};
+use windows::Win32::Globalization::{
+    GetLocaleInfoEx, GetTimeFormatEx, LOCALE_SSHORTTIME, TIME_FORMAT_FLAGS,
+};
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -123,9 +126,24 @@ const FULL_MONTHS: [&str; 12] = [
 // Pure formatting helpers (ported from src/modules/*.ts and unit-tested)
 // ---------------------------------------------------------------------------
 
-/// Formats local time as `HH:MM` for the Clock desktop widget.
-pub fn format_widget_clock_time(st: &SYSTEMTIME) -> String {
+/// Formats local time with the current Windows user's Short time pattern.
+fn format_widget_clock_time(st: &SYSTEMTIME) -> String {
+    let locale = PCWSTR::null();
+    let mut pattern = [0; 128];
+    if unsafe { GetLocaleInfoEx(locale, LOCALE_SSHORTTIME, Some(&mut pattern)) } > 1 {
+        if let Some(time) = format_clock_pattern(st, locale, PCWSTR(pattern.as_ptr())) {
+            return time;
+        }
+    }
     format!("{:02}:{:02}", st.wHour, st.wMinute)
+}
+
+fn format_clock_pattern(st: &SYSTEMTIME, locale: PCWSTR, pattern: PCWSTR) -> Option<String> {
+    let mut text = [0; 128];
+    let length = unsafe {
+        GetTimeFormatEx(locale, TIME_FORMAT_FLAGS(0), Some(st), pattern, Some(&mut text))
+    };
+    (length > 1).then(|| String::from_utf16_lossy(&text[..length as usize - 1]))
 }
 
 /// Formats the long English date for the desktop Clock widget (e.g. `"Friday, 11 December"`).
@@ -653,15 +671,18 @@ pub fn paint_clock_card(
 
     painter.fill_and_stroke_rounded_rect(layout.card, CARD_RADIUS, pal.surface(), pal.line)?;
     paint_widget_header(painter, theme, card_header(layout.card), "CLOCK", "LOCAL")?;
+    let options = TextOptions { exact_line_height: true, ..TextOptions::default() };
+    let mut style = theme.text.widget_clock_time;
+    let (width, _) = painter.measure_text(time, style, options, 4096.0, layout.time_rect.height)?;
+    if width > layout.time_rect.width {
+        style.size *= layout.time_rect.width / width;
+    }
     painter.draw_text(
         time,
         layout.time_rect,
-        theme.text.widget_clock_time,
+        style,
         pal.ink,
-        TextOptions {
-            exact_line_height: true,
-            ..TextOptions::default()
-        },
+        options,
     )?;
     painter.fill_circle(layout.dot_center, layout.dot_radius, pal.accent)?;
     painter.draw_text(
@@ -2209,6 +2230,17 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
+pub(crate) fn regional_time_changed() {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_TIMECHANGE};
+    NATIVE_WIDGETS.with(|slot| {
+        let Ok(widgets) = slot.try_borrow() else { return; };
+        if let Some(clock) = widgets.get(&WidgetId::Clock) {
+            let _ = unsafe { PostMessageW(clock.window.hwnd(), WM_TIMECHANGE, WPARAM(0), LPARAM(0)) };
+        }
+    });
+}
+
 fn initial_content_for(id: WidgetId) -> NativeWidgetContent {
     match id {
         WidgetId::Clock => {
@@ -3028,7 +3060,6 @@ mod tests {
     fn clock_widget_formatting_minute_timer_and_layout_match_spec() {
         // Friday 11 December 2026 09:05:12.250
         let sample = sys_time((2026, 12, 5, 11), (9, 5, 12, 250));
-        assert_eq!(format_widget_clock_time(&sample), "09:05");
         assert_eq!(format_widget_date(&sample), "Friday, 11 December");
         assert_eq!(
             ms_until_next_widget_minute(&sample),
@@ -3036,7 +3067,6 @@ mod tests {
         );
 
         let sunday = sys_time((2026, 1, 0, 4), (0, 0, 59, 999));
-        assert_eq!(format_widget_clock_time(&sunday), "00:00");
         assert_eq!(format_widget_date(&sunday), "Sunday, 4 January");
         assert_eq!(ms_until_next_widget_minute(&sunday), 51);
 
@@ -3047,6 +3077,26 @@ mod tests {
         assert_eq!(layout.date_rect.y - layout.time_rect.bottom(), 3.0);
         assert!(layout.date_rect.x > layout.dot_center.x + layout.dot_radius);
         assert!(layout.date_rect.right() <= layout.card.right() - CONTENT_LEFT + 0.01);
+    }
+
+    #[test]
+    fn clock_honors_twelve_and_twenty_four_hour_patterns() {
+        use windows::core::w;
+        let locale = w!("");
+        let afternoon = sys_time((2026, 12, 5, 11), (14, 5, 0, 0));
+        let midnight = sys_time((2026, 12, 5, 11), (0, 0, 0, 0));
+        assert_eq!(
+            format_clock_pattern(&afternoon, locale, w!("h:mm tt")).as_deref(),
+            Some("2:05 PM")
+        );
+        assert_eq!(
+            format_clock_pattern(&afternoon, locale, w!("HH:mm")).as_deref(),
+            Some("14:05")
+        );
+        assert_eq!(
+            format_clock_pattern(&midnight, locale, w!("h:mm tt")).as_deref(),
+            Some("12:00 AM")
+        );
     }
 
     #[test]

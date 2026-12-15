@@ -1524,7 +1524,7 @@ fn draw_widgets_states_gallery(
             p.fill_rounded_rect(Rect::new(16.0, 38.0, 336.0, 1246.0), 12.0, dark_bg)?;
             p.draw_text("DARK · GLASS", Rect::new(24.0, 46.0, 320.0, 16.0), label_style, dark_label, TextOptions::default())?;
             let mut y = 68.0;
-            y += paint_clock_card(p, &dark_glass, Point::new(24.0, y), "14:28", "Friday, 11 December")?.height + 14.0;
+            y += paint_clock_card(p, &dark_glass, Point::new(24.0, y), "12:59 PM", "Friday, 11 December")?.height + 14.0;
             y += paint_system_card(p, &dark_glass, Point::new(24.0, y), &sys_active)?.height + 14.0;
             y += paint_batteries_card(p, &dark_glass, Point::new(24.0, y), &bat_four)?.height + 14.0;
             y += paint_weather_card(p, &dark_glass, Point::new(24.0, y), &wx_ready)?.height + 14.0;
