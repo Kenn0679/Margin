@@ -1,6 +1,6 @@
 # Margin — Checklist Canvas Dashboard
 
-Nhánh `dashboard-canvas` trong `D:/Margin-glass`, từ `main@b495647`. Phần UI dựa trên kế hoạch 5 bước và mockup Dashboard trong cuộc trao đổi. Dashboard là preset để thử. Canvas hiện tại tiếp tục là mặc định.
+Nhánh `dashboard-canvas` trong `D:/Margin-glass`, từ `glass-blur-all@b495647`. Phần UI dựa trên kế hoạch 5 bước và mockup Dashboard trong cuộc trao đổi. Dashboard là preset để thử. Canvas hiện tại tiếp tục là mặc định.
 
 ## Cách tiếp tục
 
@@ -11,8 +11,8 @@ Nhánh `dashboard-canvas` trong `D:/Margin-glass`, từ `main@b495647`. Phần U
 
 ## Bước 1 — Chốt bố cục và hình học
 
-- [ ] **D1.1** — Chốt một mặt Ink cho Canvas. Weather là điểm nhìn chính, Notes nằm ở cột phải, System và Power nằm ở dải dưới. Dùng chung viền ngoài, đường chia 1 px, typography Ink và đồ họa chấm cho dữ liệu. Chốt kích thước mặc định, kích thước tối thiểu, tỉ lệ cột và quy tắc reflow trước khi vẽ.
-  - IN PROGRESS: Đã ghi bố cục đã bàn và đề xuất số liệu trong mục Quyết định còn mở. Còn lại: chốt kích thước, tỉ lệ và hành vi khi vùng làm việc dưới mức tối thiểu. Chưa sửa mã.
+- [ ] **D1.1** — Chốt một mặt Ink cho Canvas. Weather là điểm nhìn chính, Notes nằm ở cột phải, System và Power nằm ở dải dưới. Dùng chung viền ngoài, đường chia 1 px, typography Ink và đồ họa chấm cho dữ liệu. Chốt kích thước mặc định, kích thước tối thiểu, tỉ lệ cột và quy tắc kẹp theo vùng làm việc trước khi vẽ.
+  - IN PROGRESS: Đã chốt bố cục 848 × 400 DIP, tối thiểu 640 × 320 DIP, cột 62/38 và dải telemetry khoảng 80 DIP; vùng làm việc nhỏ thì kẹp kích thước. Còn lại: ghi hình học vào frozen spec và mirror. Chưa sửa mã.
 - [ ] **D1.2** — Tạo hàm layout thuần cho bounds, đường chia, vùng bấm và ô Notes. Dùng cùng phép tính cho các lần di chuyển, đổi cỡ và đổi DPI. Viết test cho kích thước tối thiểu, vùng làm việc nhỏ, phần bị tắt và bố cục mở rộng/thu gọn.
 
 ## Bước 2 — Tách nội dung khỏi khung và chọn surface
@@ -40,11 +40,11 @@ Nhánh `dashboard-canvas` trong `D:/Margin-glass`, từ `main@b495647`. Phần U
 
 ## Quyết định còn mở
 
-Các lựa chọn sau là đề xuất để duyệt trước khi viết mã.
+Các quyết định của Ken ngày 15/12/2026.
 
-1. **Hình học (D1.1).** Mặc định 848 × 400 DIP, tối thiểu 640 × 320 DIP khi đủ chỗ. Cột Weather và dải telemetry chiếm 62%, Notes 38%. Dải System/Power lấy khoảng 80 DIP ở đáy cột trái. Khi vùng làm việc nhỏ hơn cỡ tối thiểu, dùng bố cục một cột có cuộn nội bộ, với ô nhập Notes luôn ở trong vùng nhìn thấy.
-2. **Phạm vi bật thử (D3.1, D4.1).** Đề xuất một lựa chọn Dashboard dùng chung cho cả hai chế độ. Canvas dùng layout ghim khi bật. Zen Rail dùng popup Dashboard khi bật và popup từng thẻ hiện có khi tính năng tắt. Dashboard chứa bốn widget đã chốt; Clock, Now Playing và Focus Timer tiếp tục là thẻ Canvas độc lập nếu đang bật.
-3. **Màn hình và preset (D3.2, D3.3).** Đề xuất một Dashboard ghim, lần đầu nằm trên primary. Lưu màn hình đích, offset và kích thước theo DIP sau khi kéo hoặc resize. Khi màn hình mất, hiển thị tạm trên primary và giữ vị trí đã lưu để khôi phục khi màn hình trở lại. Popup luôn theo chip. Preset mới ghi rõ lựa chọn Dashboard và hình học; preset cũ thiếu trường giữ lựa chọn và hình học hiện tại khi Apply.
+1. **ĐÃ CHỐT — Hình học (D1.1).** Mặc định 848 × 400 DIP, tối thiểu 640 × 320 DIP khi đủ chỗ. Cột Weather và dải System/Power khoảng 80 DIP ở đáy chiếm 62%, Notes 38%. Nếu vùng làm việc nhỏ hơn cỡ tối thiểu, kẹp kích thước theo vùng làm việc và giữ bố cục hai cột.
+2. **ĐÃ CHỐT — Phạm vi bật thử (D3.1, D4.1).** Một lựa chọn Dashboard dùng chung. Khi bật, Canvas ghim Dashboard và Zen Rail mở popup Dashboard từ chip. Khi tắt, cả hai dùng giao diện hiện tại. Clock, Now Playing và Focus Timer tiếp tục là thẻ Canvas độc lập nếu đang bật. Canvas hiện tại vẫn là mặc định.
+3. **ĐÃ CHỐT — Màn hình và preset (D3.2, D3.3).** Dashboard ghim lần đầu nằm trên màn hình chính. Lưu màn hình đích, offset và kích thước theo DIP. Khi mất màn hình đích, Dashboard tạm hiển thị trên màn hình chính. Vị trí đã lưu vẫn được dùng để quay về khi màn hình kết nối lại. Popup luôn theo chip. Preset cũ thiếu trường Dashboard giữ lựa chọn và vị trí Dashboard hiện tại khi Apply.
 
 ## Cổng xác minh và việc thử tay
 
@@ -54,4 +54,5 @@ Dùng chính instance Margin của người dùng để thử tay. Pure ẩn Das
 
 ## Handoff log
 
-- **15/12/2026** — Đã tạo nhánh từ `main@b495647` trong worktree `D:/Margin-glass`, đọc tài liệu bắt buộc và ghi checklist từ kế hoạch 5 bước trong cuộc trao đổi cùng các bổ sung mới. Mục tiếp theo là D1.1. Còn treo hình học, phạm vi bật thử, màn hình đích và quy tắc Apply preset cũ. Chưa sửa mã và chưa chạy cổng xác minh.
+- **15/12/2026** — Đã tạo nhánh từ `glass-blur-all@b495647` trong worktree `D:/Margin-glass`, đọc tài liệu bắt buộc và ghi checklist từ kế hoạch 5 bước trong cuộc trao đổi cùng các bổ sung mới. Mục tiếp theo là D1.1. Còn treo hình học, phạm vi bật thử, màn hình đích và quy tắc Apply preset cũ. Chưa sửa mã và chưa chạy cổng xác minh.
+- **15/12/2026** — Đã sửa nguồn nhánh và ghi ba quyết định của Ken. Tiếp theo D1.1, đồng bộ hình học vào spec. Hiện chưa có mục triển khai hoàn tất và chưa chạy xác minh.
