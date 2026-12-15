@@ -162,6 +162,7 @@ pub enum Ctl {
     WallpaperApply,
     WallpaperDiscard,
     WallpaperWindowsSettings,
+    ThemeDisplay,
     ThemeChoose,
     ThemeSave,
     ThemeApply(crate::desktop_themes::Scope),
@@ -210,6 +211,7 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::Page(Page::Widgets), Page::Widgets.name()),
     (Ctl::Page(Page::Shortcuts), Page::Shortcuts.name()),
     (Ctl::Page(Page::About), Page::About.name()),
+    (Ctl::ThemeDisplay, "Wallpaper display"),
     (Ctl::ThemeChoose, "Preset"),
     (Ctl::ThemeSave, "Save current desktop…"),
     (Ctl::ThemeApply(crate::desktop_themes::Scope::All), "Apply all"),
@@ -340,7 +342,7 @@ pub const fn kind(ctl: Ctl) -> Kind {
         Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
             Kind::Segment
         }
-        Ctl::Page(_) | Ctl::EditWidgets | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins | Ctl::ThemeChoose | Ctl::ThemeSave | Ctl::ThemeApply(_) => Kind::Button,
+        Ctl::Page(_) | Ctl::EditWidgets | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins | Ctl::ThemeDisplay | Ctl::ThemeChoose | Ctl::ThemeSave | Ctl::ThemeApply(_) => Kind::Button,
         Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey => Kind::Shortcut,
         Ctl::City => Kind::Text,
         Ctl::Rail(_)
@@ -436,7 +438,7 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::WallpaperDaily => (cfg.wallpaper.daily, online_wallpaper(&cfg.wallpaper)),
         Ctl::WallpaperRefresh => (false, online_wallpaper(&cfg.wallpaper)),
         Ctl::WallpaperApply | Ctl::WallpaperDiscard => (false, false),
-        Ctl::WallpaperDisplay | Ctl::WallpaperWindowsSettings | Ctl::ThemeChoose | Ctl::ThemeSave | Ctl::ThemeApply(_) => (false, true),
+        Ctl::WallpaperDisplay | Ctl::WallpaperWindowsSettings | Ctl::ThemeDisplay | Ctl::ThemeChoose | Ctl::ThemeSave | Ctl::ThemeApply(_) => (false, true),
         Ctl::Autostart => (cfg.general.autostart, true),
         Ctl::AutoLocation => (cfg.weather.auto_location, true),
         Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey | Ctl::City => (false, true),
@@ -582,7 +584,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::ClockDigits(ClockDigits::Inter) => edit("modules.clock", "digits", s("inter")),
         Ctl::ClockDigits(ClockDigits::Dot) => edit("modules.clock", "digits", s("dot")),
         Ctl::Section(_) | Ctl::OpenConfig | Ctl::OpenLogs | Ctl::OpenUserCss | Ctl::ReloadConfig => None,
-        Ctl::Page(_) | Ctl::EditWidgets | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey | Ctl::City | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins | Ctl::ThemeChoose | Ctl::ThemeSave | Ctl::ThemeApply(_) => None,
+        Ctl::Page(_) | Ctl::EditWidgets | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey | Ctl::City | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins | Ctl::ThemeDisplay | Ctl::ThemeChoose | Ctl::ThemeSave | Ctl::ThemeApply(_) => None,
     }
 }
 
@@ -750,7 +752,7 @@ pub fn row_label(ctl: Ctl) -> &'static str {
         Ctl::DockGap(_) => "Edge gap",
         Ctl::DockSpeed(_) => "Dock speed",
         Ctl::WallpaperMode(_) => "Mode",
-        Ctl::WallpaperDisplay => "Apply to display",
+        Ctl::WallpaperDisplay | Ctl::ThemeDisplay => "Apply to display",
         Ctl::ThemeChoose => "Preset",
         Ctl::WallpaperPreset(_) => "Shader preset",
         Ctl::WallpaperVideo => "Video file",
@@ -935,7 +937,7 @@ fn layout_with_sections(page: Page, width: f32, height: f32, wallpaper: &Wallpap
             let preview_height = (height - 370.0).clamp(75.0, 164.0);
             out.preview = Some(Rect::new(left, y, content_w.min(preview_height * 16.0 / 9.0), preview_height));
             y += preview_height + 8.0;
-            row(&mut out, &mut y, &[Ctl::WallpaperDisplay]);
+            row(&mut out, &mut y, &[Ctl::ThemeDisplay]);
             tiles(&mut out, &mut y, &[
                 Ctl::ThemeApply(Scope::All),
                 Ctl::ThemeApply(Scope::Wallpaper),
@@ -1372,7 +1374,7 @@ pub(crate) fn paint_theme_sample(p: &Painter<'_>, cfg: &MarginConfig) -> Result<
         let state = page_control_state(ctl, cfg, false, Page::Themes);
         match ctl {
             Ctl::ThemeChoose => paint_picker_button(p, &theme, rect, "Topographic", state, false)?,
-            Ctl::WallpaperDisplay => paint_display_button(p, &theme, rect, "DISPLAY1", state, false)?,
+            Ctl::ThemeDisplay => paint_display_button(p, &theme, rect, "DISPLAY1", state, false)?,
             _ => paint_control(p, &theme, ctl, rect, state, false, false)?,
         }
     }
@@ -1787,7 +1789,7 @@ impl Win {
             return CtlState { enabled: true, on: section.is_open(self.sections) };
         }
         if (self.theme_applying && matches!(ctl, Ctl::ThemeApply(_) | Ctl::WallpaperApply
-            | Ctl::WallpaperDisplay | Ctl::WallpaperRefresh | Ctl::ThemeChoose | Ctl::ThemeSave))
+            | Ctl::WallpaperDisplay | Ctl::WallpaperRefresh | Ctl::ThemeDisplay | Ctl::ThemeChoose | Ctl::ThemeSave))
             || (self.wallpaper.saving && matches!(ctl, Ctl::ThemeApply(_)))
         {
             return CtlState { enabled: false, on: false };
@@ -2270,7 +2272,7 @@ fn refresh_controls(reload_fields: bool) {
                     let _ = SetWindowTextW(c, &HSTRING::from(text_value(ctl, &cfg)));
                 }
             } else {
-                let name = if ctl == Ctl::WallpaperDisplay {
+                let name = if matches!(ctl, Ctl::WallpaperDisplay | Ctl::ThemeDisplay) {
                     format!("Wallpaper display, {}", display_label(&display))
                 } else if ctl == Ctl::ThemeChoose {
                     format!("Desktop theme, {preset}")
@@ -2696,8 +2698,8 @@ fn on_click(ctl: Ctl) {
         pick_wallpaper_video();
         return;
     }
-    if ctl == Ctl::WallpaperDisplay {
-        choose_wallpaper_display();
+    if matches!(ctl, Ctl::WallpaperDisplay | Ctl::ThemeDisplay) {
+        choose_wallpaper_display(ctl);
         return;
     }
     if ctl == Ctl::WallpaperWindowsSettings {
@@ -2763,11 +2765,11 @@ fn on_click(ctl: Ctl) {
     }
 }
 
-fn choose_wallpaper_display() {
+fn choose_wallpaper_display(ctl: Ctl) {
     use windows::Win32::UI::WindowsAndMessaging::{AppendMenuW, CreatePopupMenu, DestroyMenu, GetWindowRect,
         TrackPopupMenuEx, MF_CHECKED, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD};
     let Some(Some((owner, button, selected, all))) = with_win(|w| {
-        let button = w.children.iter().find(|(ctl, _)| *ctl == Ctl::WallpaperDisplay)?.1;
+        let button = w.children.iter().find(|(child, _)| *child == ctl)?.1;
         Some((w.hwnd, button, w.wallpaper_display.clone(), w.all_wallpaper_displays.is_some()))
     }) else { return; };
     let monitors = crate::monitor::enumerate_monitors();
@@ -3297,7 +3299,7 @@ fn draw_item(di: &DrawItem) {
     let visual = Rect::new(RING, RING, scale.px_to_dip(w) - RING * 2.0, scale.px_to_dip(h) - RING * 2.0);
     if let Ok(mut surf) = DibSurface::new_px(gfx, w.max(1), h.max(1), dpi) {
         let ok = surf.render(control_background(&theme, ctl), |p| {
-            if ctl == Ctl::WallpaperDisplay {
+            if matches!(ctl, Ctl::WallpaperDisplay | Ctl::ThemeDisplay) {
                 return paint_display_button(p, &theme, visual, &display, st, focused);
             }
             if ctl == Ctl::ThemeChoose {
