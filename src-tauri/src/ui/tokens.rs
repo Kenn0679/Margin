@@ -54,11 +54,13 @@ pub(crate) fn transparency_enabled() -> bool {
     enabled
 }
 
-/// Named Island frosted-glass tint alphas (for visual review; RGB stays locked to Ink Glass).
-pub(crate) const ISLAND_BLUR_DARK_ALPHA: f32 = 0.56;
-pub(crate) const ISLAND_BLUR_LIGHT_ALPHA: f32 = 0.64;
-pub(crate) const ISLAND_PANEL_BLUR_DARK_ALPHA: f32 = 0.68;
-pub(crate) const ISLAND_PANEL_BLUR_LIGHT_ALPHA: f32 = 0.74;
+/// Named frosted-glass tint alphas (for visual review; RGB stays locked to Ink Glass).
+/// Dark defaults are lowered moderately (0.45 / 0.58) so DWM's fixed-radius blur remains clearly
+/// legible over dark wallpapers while keeping #F4F4F6 text well above WCAG AAA contrast.
+pub(crate) const BLUR_SURFACE_DARK_ALPHA: f32 = 0.45;
+pub(crate) const BLUR_SURFACE_LIGHT_ALPHA: f32 = 0.62;
+pub(crate) const BLUR_PANEL_DARK_ALPHA: f32 = 0.58;
+pub(crate) const BLUR_PANEL_LIGHT_ALPHA: f32 = 0.72;
 pub(crate) const TRANSPARENCY_OFF_DARK_ALPHA: f32 = 0.92;
 pub(crate) const TRANSPARENCY_OFF_LIGHT_ALPHA: f32 = 0.94;
 
@@ -171,31 +173,49 @@ impl Palette {
         }
     }
 
-    /// Island collapsed/hover fill when backed by `CompositionWindow` backdrop blur.
-    /// Falls back to the 0.92/0.94 Ink Glass floor when Windows Transparency effects are off.
-    pub(crate) fn island_blurred_surface(&self) -> D2D1_COLOR_F {
-        self.island_blurred_fill(false)
-    }
-
-    /// Island Panel fill when backed by `CompositionWindow` backdrop blur.
-    /// Falls back to the 0.92/0.94 Ink Glass floor when Windows Transparency effects are off.
-    pub(crate) fn island_panel_blurred_surface(&self) -> D2D1_COLOR_F {
-        self.island_blurred_fill(true)
-    }
-
-    fn island_blurred_fill(&self, panel: bool) -> D2D1_COLOR_F {
+    /// Standard surface fill (bars, dock, widgets, collapsed Island): uses frosted tint when
+    /// `blurred` is true and Windows Transparency effects are on; falls back to 0.92/0.94 when
+    /// Transparency is off, or standard layered Glass (0.84/0.88) when unblurred.
+    pub(crate) fn glass_surface(&self, blurred: bool) -> D2D1_COLOR_F {
         if self.material != Material::Glass {
             return self.solid;
         }
-        let alpha = match (self.mode, transparency_enabled(), panel) {
-            (ColorMode::Dark, true, false) => ISLAND_BLUR_DARK_ALPHA,
-            (ColorMode::Light, true, false) => ISLAND_BLUR_LIGHT_ALPHA,
-            (ColorMode::Dark, true, true) => ISLAND_PANEL_BLUR_DARK_ALPHA,
-            (ColorMode::Light, true, true) => ISLAND_PANEL_BLUR_LIGHT_ALPHA,
-            (ColorMode::Dark, false, _) => TRANSPARENCY_OFF_DARK_ALPHA,
-            (ColorMode::Light, false, _) => TRANSPARENCY_OFF_LIGHT_ALPHA,
+        if !blurred {
+            return self.surface();
+        }
+        let alpha = match (self.mode, transparency_enabled()) {
+            (ColorMode::Dark, true) => BLUR_SURFACE_DARK_ALPHA,
+            (ColorMode::Light, true) => BLUR_SURFACE_LIGHT_ALPHA,
+            (ColorMode::Dark, false) => TRANSPARENCY_OFF_DARK_ALPHA,
+            (ColorMode::Light, false) => TRANSPARENCY_OFF_LIGHT_ALPHA,
         };
         with_alpha(self.glass, alpha)
+    }
+
+    /// Dense panel / popover fill (Island Panel, Audio popover, Systray drawer, Dock menu, Rail):
+    /// uses panel frosted tint when `blurred` is true and Windows Transparency effects are on;
+    /// falls back to 0.92/0.94 otherwise.
+    pub(crate) fn glass_panel_surface(&self, blurred: bool) -> D2D1_COLOR_F {
+        if self.material != Material::Glass {
+            return self.solid;
+        }
+        let alpha = match (self.mode, blurred && transparency_enabled()) {
+            (ColorMode::Dark, true) => BLUR_PANEL_DARK_ALPHA,
+            (ColorMode::Light, true) => BLUR_PANEL_LIGHT_ALPHA,
+            (ColorMode::Dark, false) => TRANSPARENCY_OFF_DARK_ALPHA,
+            (ColorMode::Light, false) => TRANSPARENCY_OFF_LIGHT_ALPHA,
+        };
+        with_alpha(self.glass, alpha)
+    }
+
+    /// Island collapsed/hover fill when backed by `CompositionWindow` backdrop blur.
+    pub(crate) fn island_blurred_surface(&self) -> D2D1_COLOR_F {
+        self.glass_surface(true)
+    }
+
+    /// Island Panel fill when backed by `CompositionWindow` backdrop blur.
+    pub(crate) fn island_panel_blurred_surface(&self) -> D2D1_COLOR_F {
+        self.glass_panel_surface(true)
     }
 
     /// Opaque version of a subtle Ink overlay on the solid surface, for native edit controls.
@@ -508,29 +528,33 @@ mod tests {
     fn island_blurred_tint_constants_and_transparency_off_fallback() {
         with_test_transparency(true, || {
             let dark = Palette::new(ColorMode::Dark, Material::Glass);
-            assert_eq!(dark.island_blurred_surface(), rgba(17, 17, 20, ISLAND_BLUR_DARK_ALPHA));
-            assert_eq!(dark.island_panel_blurred_surface(), rgba(17, 17, 20, ISLAND_PANEL_BLUR_DARK_ALPHA));
-            // Non-Island surface tokens remain unchanged.
-            assert_eq!(dark.surface(), rgba(17, 17, 20, 0.84));
+            assert_eq!(dark.glass_surface(true), rgba(17, 17, 20, BLUR_SURFACE_DARK_ALPHA));
+            assert_eq!(dark.glass_panel_surface(true), rgba(17, 17, 20, BLUR_PANEL_DARK_ALPHA));
+            assert_eq!(dark.island_blurred_surface(), rgba(17, 17, 20, BLUR_SURFACE_DARK_ALPHA));
+            assert_eq!(dark.island_panel_blurred_surface(), rgba(17, 17, 20, BLUR_PANEL_DARK_ALPHA));
+            // Unblurred layered tokens remain unchanged.
+            assert_eq!(dark.glass_surface(false), rgba(17, 17, 20, 0.84));
+            assert_eq!(dark.glass_panel_surface(false), rgba(17, 17, 20, 0.92));
 
             let light = Palette::new(ColorMode::Light, Material::Glass);
-            assert_eq!(light.island_blurred_surface(), rgba(248, 248, 250, ISLAND_BLUR_LIGHT_ALPHA));
-            assert_eq!(light.island_panel_blurred_surface(), rgba(248, 248, 250, ISLAND_PANEL_BLUR_LIGHT_ALPHA));
-            assert_eq!(light.surface(), rgba(248, 248, 250, 0.88));
+            assert_eq!(light.glass_surface(true), rgba(248, 248, 250, BLUR_SURFACE_LIGHT_ALPHA));
+            assert_eq!(light.glass_panel_surface(true), rgba(248, 248, 250, BLUR_PANEL_LIGHT_ALPHA));
+            assert_eq!(light.glass_surface(false), rgba(248, 248, 250, 0.88));
+            assert_eq!(light.glass_panel_surface(false), rgba(248, 248, 250, 0.94));
 
             let solid = Palette::new(ColorMode::Dark, Material::Solid);
-            assert_eq!(solid.island_blurred_surface(), solid.solid);
-            assert_eq!(solid.island_panel_blurred_surface(), solid.solid);
+            assert_eq!(solid.glass_surface(true), solid.solid);
+            assert_eq!(solid.glass_panel_surface(true), solid.solid);
         });
 
         with_test_transparency(false, || {
             let dark = Palette::new(ColorMode::Dark, Material::Glass);
-            assert_eq!(dark.island_blurred_surface(), rgba(17, 17, 20, 0.92));
-            assert_eq!(dark.island_panel_blurred_surface(), rgba(17, 17, 20, 0.92));
+            assert_eq!(dark.glass_surface(true), rgba(17, 17, 20, 0.92));
+            assert_eq!(dark.glass_panel_surface(true), rgba(17, 17, 20, 0.92));
 
             let light = Palette::new(ColorMode::Light, Material::Glass);
-            assert_eq!(light.island_blurred_surface(), rgba(248, 248, 250, 0.94));
-            assert_eq!(light.island_panel_blurred_surface(), rgba(248, 248, 250, 0.94));
+            assert_eq!(light.glass_surface(true), rgba(248, 248, 250, 0.94));
+            assert_eq!(light.glass_panel_surface(true), rgba(248, 248, 250, 0.94));
         });
     }
 

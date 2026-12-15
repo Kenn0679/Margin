@@ -18,8 +18,9 @@ use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
 use windows::System::DispatcherQueueController;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
-    CompositionDrawingSurface, CompositionGeometricClip, CompositionGraphicsDevice,
-    CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, SpriteVisual,
+    CompositionBackdropBrush, CompositionDrawingSurface, CompositionGeometricClip,
+    CompositionGraphicsDevice, CompositionRoundedRectangleGeometry, Compositor, ContainerVisual,
+    SpriteVisual,
 };
 use windows::Win32::Foundation::{
     D2DERR_RECREATE_TARGET, E_FAIL, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
@@ -56,14 +57,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindow, KillTimer,
     LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetWindowLongPtrW, SetWindowPos,
-    GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW,
-    IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENWSE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WINDOWPOS,
-    WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCHITTEST, WM_POWERBROADCAST,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER, WM_WINDOWPOSCHANGING,
-    WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    ShowWindow, GWL_EXSTYLE, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_BOTTOM, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENWSE, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, WINDOWPOS, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_DPICHANGED, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
+    WM_NCHITTEST, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMECHANGE,
+    WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::logger;
@@ -169,48 +170,79 @@ pub(crate) fn compute_region_px(spec: RegionSpec, scale: DpiScale) -> RegionPx {
     }
 }
 
-/// Applies `region` to `hwnd` via `SetWindowRgn(hwnd, rgn, false)`. Ownership of the created HRGN
-/// transfers to Windows on success; on failure it is deleted.
-unsafe fn apply_window_region(hwnd: HWND, region: RegionPx) {
-    let pill_rgn = CreateRoundRectRgn(
-        region.pill.left,
-        region.pill.top,
-        region.pill.right + 1,
-        region.pill.bottom + 1,
-        region.ellipse_diam,
-        region.ellipse_diam,
-    );
-    if pill_rgn.0.is_null() {
+/// Converts a list of logical [`RegionSpec`] entries to physical pixels.
+pub(crate) fn compute_regions_px(specs: &[RegionSpec], scale: DpiScale) -> Vec<RegionPx> {
+    specs
+        .iter()
+        .filter(|s| s.pill.width > 0.0 && s.pill.height > 0.0)
+        .map(|&s| compute_region_px(s, scale))
+        .collect()
+}
+
+/// Applies one or more regions to `hwnd` via `CombineRgn(RGN_OR)` + `SetWindowRgn(hwnd, rgn, false)`.
+/// Ownership of the final HRGN transfers to Windows on success; on failure it is deleted.
+unsafe fn apply_window_regions(hwnd: HWND, regions: &[RegionPx]) {
+    if regions.is_empty() {
+        clear_window_region(hwnd);
         return;
     }
 
-    let final_rgn = if let Some(b) = region.bridge {
-        let bridge_rgn = CreateRectRgn(b.left, b.top, b.right, b.bottom);
-        if !bridge_rgn.0.is_null() {
-            let combined = CreateRectRgn(0, 0, 0, 0);
-            if !combined.0.is_null() {
-                let _ = CombineRgn(combined, pill_rgn, bridge_rgn, RGN_OR);
-                let _ = DeleteObject(pill_rgn);
-                let _ = DeleteObject(bridge_rgn);
-                combined
-            } else {
-                let _ = DeleteObject(bridge_rgn);
-                pill_rgn
-            }
-        } else {
-            pill_rgn
+    let mut acc: Option<HRGN> = None;
+    let mut merge = |rgn: HRGN| {
+        if rgn.0.is_null() {
+            return;
         }
-    } else {
-        pill_rgn
+        match acc {
+            None => acc = Some(rgn),
+            Some(prev) => {
+                let combined = CreateRectRgn(0, 0, 0, 0);
+                if !combined.0.is_null() {
+                    let _ = CombineRgn(combined, prev, rgn, RGN_OR);
+                    let _ = DeleteObject(prev);
+                    let _ = DeleteObject(rgn);
+                    acc = Some(combined);
+                } else {
+                    let _ = DeleteObject(rgn);
+                }
+            }
+        }
     };
 
-    if SetWindowRgn(hwnd, final_rgn, false) == 0 {
-        let _ = DeleteObject(final_rgn);
+    for region in regions {
+        let pill_rgn = CreateRoundRectRgn(
+            region.pill.left,
+            region.pill.top,
+            region.pill.right + 1,
+            region.pill.bottom + 1,
+            region.ellipse_diam,
+            region.ellipse_diam,
+        );
+        merge(pill_rgn);
+
+        if let Some(b) = region.bridge {
+            let bridge_rgn = CreateRectRgn(b.left, b.top, b.right, b.bottom);
+            merge(bridge_rgn);
+        }
+    }
+
+    if let Some(final_rgn) = acc {
+        if SetWindowRgn(hwnd, final_rgn, false) == 0 {
+            let _ = DeleteObject(final_rgn);
+        }
     }
 }
 
 unsafe fn clear_window_region(hwnd: HWND) {
     let _ = SetWindowRgn(hwnd, HRGN::default(), false);
+}
+
+unsafe fn sync_click_through_style(hwnd: HWND, click_through: bool) {
+    let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    let bit = WS_EX_TRANSPARENT.0 as isize;
+    let next = if click_through { cur | bit } else { cur & !bit };
+    if next != cur {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+    }
 }
 
 struct CompDevices {
@@ -337,15 +369,37 @@ fn compute_comp_ex_style(mode: WindowMode) -> WINDOW_EX_STYLE {
     WINDOW_EX_STYLE(base)
 }
 
+struct BackdropSlot {
+    visual: SpriteVisual,
+    geom: CompositionRoundedRectangleGeometry,
+    _clip: CompositionGeometricClip,
+}
+
+impl BackdropSlot {
+    fn new(compositor: &Compositor, brush: &CompositionBackdropBrush) -> Result<Self> {
+        let visual = compositor.CreateSpriteVisual()?;
+        visual.SetBrush(brush)?;
+        visual.SetIsVisible(false)?;
+        let geom = compositor.CreateRoundedRectangleGeometry()?;
+        let clip = compositor.CreateGeometricClipWithGeometry(&geom)?;
+        visual.SetClip(&clip)?;
+        Ok(Self {
+            visual,
+            geom,
+            _clip: clip,
+        })
+    }
+}
+
 struct CompWindowInner {
     mode: WindowMode,
     gfx: Rc<Graphics>,
     comp: Rc<CompGraphics>,
     _target: DesktopWindowTarget,
     _root: ContainerVisual,
-    backdrop: SpriteVisual,
-    backdrop_geom: CompositionRoundedRectangleGeometry,
-    _backdrop_clip: CompositionGeometricClip,
+    backdrop_layer: ContainerVisual,
+    backdrop_brush: CompositionBackdropBrush,
+    backdrop_slots: Vec<BackdropSlot>,
     content: SpriteVisual,
     surface: CompositionDrawingSurface,
     width_px: i32,
@@ -358,7 +412,7 @@ struct CompWindowInner {
     tracking_mouse: bool,
     animations: AnimationClock,
     redraw_pending: bool,
-    last_region: Option<RegionPx>,
+    last_regions: Option<Vec<RegionPx>>,
     handler: Box<dyn WindowHandler>,
 }
 
@@ -394,8 +448,8 @@ impl CompWindowInner {
     fn render_surface_once(
         &mut self,
         hwnd: HWND,
-        backdrop_shape: &mut Option<BackdropShape>,
-        region_spec: &mut Option<RegionSpec>,
+        backdrop_shapes: &mut Vec<BackdropShape>,
+        region_specs: &mut Vec<RegionSpec>,
         dirty_during_paint: &mut bool,
     ) -> Result<()> {
         let interop: ICompositionDrawingSurfaceInterop = self.surface.cast()?;
@@ -424,8 +478,8 @@ impl CompWindowInner {
             let base_rt: ID2D1RenderTarget = dc.cast()?;
             let mut painter = Painter::new(&base_rt, &self.gfx, scale);
             self.hits.clear();
-            *backdrop_shape = None;
-            *region_spec = None;
+            backdrop_shapes.clear();
+            region_specs.clear();
             let mut ctx = WindowCtx {
                 hwnd,
                 dpi: scale,
@@ -433,8 +487,8 @@ impl CompWindowInner {
                 animations: &mut self.animations,
                 dirty: dirty_during_paint,
                 composition_backdrop: true,
-                backdrop_shape: Some(backdrop_shape),
-                region_spec: Some(region_spec),
+                backdrop_shapes: Some(backdrop_shapes),
+                region_specs: Some(region_specs),
             };
             let r = self.handler.paint(&mut painter, &mut self.hits, &mut ctx);
             dc.PopAxisAlignedClip();
@@ -447,37 +501,60 @@ impl CompWindowInner {
         draw_res
     }
 
-    fn update_backdrop_visual(&self, shape: Option<BackdropShape>) -> Result<()> {
-        if let (Some(s), true) = (shape, transparency_enabled()) {
-            let f = self.dpi.factor();
-            let x = (s.pill.x * f).round();
-            let y = (s.pill.y * f).round();
-            let w = (s.pill.width * f).round().max(1.0);
-            let h = (s.pill.height * f).round().max(1.0);
-            let r = (s.radius * f).min(w * 0.5).min(h * 0.5).max(0.0);
-            self.backdrop.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
-            self.backdrop.SetSize(Vector2 { X: w, Y: h })?;
-            self.backdrop_geom.SetSize(Vector2 { X: w, Y: h })?;
-            self.backdrop_geom.SetCornerRadius(Vector2 { X: r, Y: r })?;
-            self.backdrop.SetIsVisible(true)?;
-        } else {
-            self.backdrop.SetIsVisible(false)?;
+    fn update_backdrop_visuals(&mut self, shapes: &[BackdropShape]) -> Result<()> {
+        if shapes.is_empty() || !transparency_enabled() {
+            self.backdrop_layer.SetIsVisible(false)?;
+            return Ok(());
         }
+
+        while self.backdrop_slots.len() < shapes.len() {
+            let slot = BackdropSlot::new(&self.comp.compositor, &self.backdrop_brush)?;
+            self.backdrop_layer.Children()?.InsertAtTop(&slot.visual)?;
+            self.backdrop_slots.push(slot);
+        }
+
+        let f = self.dpi.factor();
+        for (i, slot) in self.backdrop_slots.iter().enumerate() {
+            if let Some(s) = shapes.get(i) {
+                let x = (s.pill.x * f).round();
+                let y = (s.pill.y * f).round();
+                let w = (s.pill.width * f).round().max(1.0);
+                let h = (s.pill.height * f).round().max(1.0);
+                let r = (s.radius * f).min(w * 0.5).min(h * 0.5).max(0.0);
+                slot.visual.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
+                slot.visual.SetSize(Vector2 { X: w, Y: h })?;
+                slot.geom.SetSize(Vector2 { X: w, Y: h })?;
+                slot.geom.SetCornerRadius(Vector2 { X: r, Y: r })?;
+                slot.visual.SetIsVisible(true)?;
+            } else {
+                slot.visual.SetIsVisible(false)?;
+            }
+        }
+        self.backdrop_layer.SetIsVisible(true)?;
         Ok(())
     }
 
-    fn sync_region(&mut self, hwnd: HWND, spec: Option<RegionSpec>) {
-        let next = spec.map(|s| compute_region_px(s, self.dpi));
-        if next == self.last_region {
+    fn sync_regions(&mut self, hwnd: HWND, specs: &[RegionSpec]) {
+        let click_through = self.hits.is_empty();
+        unsafe {
+            sync_click_through_style(hwnd, click_through);
+        }
+        let next = if specs.is_empty() {
+            None
+        } else {
+            let list = compute_regions_px(specs, self.dpi);
+            if list.is_empty() { None } else { Some(list) }
+        };
+        if next == self.last_regions {
             return;
         }
         unsafe {
-            match next {
-                Some(r) => apply_window_region(hwnd, r),
+            match next.as_deref() {
+                Some(r) => apply_window_regions(hwnd, r),
                 None => clear_window_region(hwnd),
             }
         }
-        self.last_region = next;
+        self.last_regions = next;
     }
 
     fn redraw(&mut self, hwnd: HWND, new_pos: Option<POINT>) -> Result<()> {
@@ -493,15 +570,15 @@ impl CompWindowInner {
         };
         let resized = self.resize_surface_if_needed(target_w, target_h)?;
 
-        let mut backdrop_shape = None;
-        let mut region_spec = None;
+        let mut backdrop_shapes = Vec::new();
+        let mut region_specs = Vec::new();
         let mut dirty_during_paint = false;
 
         for attempt in 0..2 {
             let res = self.render_surface_once(
                 hwnd,
-                &mut backdrop_shape,
-                &mut region_spec,
+                &mut backdrop_shapes,
+                &mut region_specs,
                 &mut dirty_during_paint,
             );
             match res {
@@ -513,8 +590,8 @@ impl CompWindowInner {
             }
         }
 
-        self.update_backdrop_visual(backdrop_shape)?;
-        self.sync_region(hwnd, region_spec);
+        self.update_backdrop_visuals(&backdrop_shapes)?;
+        self.sync_regions(hwnd, &region_specs);
 
         if new_pos.is_some() || resized {
             let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
@@ -561,8 +638,8 @@ impl CompWindowInner {
             animations: &mut self.animations,
             dirty: &mut dirty,
             composition_backdrop: true,
-            backdrop_shape: None,
-            region_spec: None,
+            backdrop_shapes: None,
+            region_specs: None,
         };
         for &ev in events {
             self.handler.on_pointer(ev, &mut ctx);
@@ -637,6 +714,12 @@ impl CompositionWindow {
                 None,
             )?;
 
+            if cfg.mode == WindowMode::DesktopPinned {
+                if let Some(host) = widgets::find_desktop_shell_host() {
+                    widgets::bind_owner_on_main_thread(hwnd, host.hwnd);
+                }
+            }
+
             let enable_backdrop: i32 = 1;
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -651,15 +734,9 @@ impl CompositionWindow {
                 let root = comp.compositor.CreateContainerVisual()?;
                 target.SetRoot(&root)?;
 
-                let backdrop = comp.compositor.CreateSpriteVisual()?;
+                let backdrop_layer = comp.compositor.CreateContainerVisual()?;
+                backdrop_layer.SetIsVisible(false)?;
                 let backdrop_brush = comp.compositor.CreateHostBackdropBrush()?;
-                backdrop.SetBrush(&backdrop_brush)?;
-                backdrop.SetIsVisible(false)?;
-                let backdrop_geom = comp.compositor.CreateRoundedRectangleGeometry()?;
-                let backdrop_clip = comp
-                    .compositor
-                    .CreateGeometricClipWithGeometry(&backdrop_geom)?;
-                backdrop.SetClip(&backdrop_clip)?;
 
                 let surface = comp.create_drawing_surface(w_px, h_px)?;
                 let content = comp.compositor.CreateSpriteVisual()?;
@@ -671,7 +748,7 @@ impl CompositionWindow {
                 })?;
 
                 let kids = root.Children()?;
-                kids.InsertAtTop(&backdrop)?;
+                kids.InsertAtTop(&backdrop_layer)?;
                 kids.InsertAtTop(&content)?;
 
                 Ok(Box::new(CompWindowInner {
@@ -680,9 +757,9 @@ impl CompositionWindow {
                     comp,
                     _target: target,
                     _root: root,
-                    backdrop,
-                    backdrop_geom,
-                    _backdrop_clip: backdrop_clip,
+                    backdrop_layer,
+                    backdrop_brush,
+                    backdrop_slots: Vec::new(),
                     content,
                     surface,
                     width_px: w_px,
@@ -695,7 +772,7 @@ impl CompositionWindow {
                     tracking_mouse: false,
                     animations: AnimationClock::new(system_animations_enabled()),
                     redraw_pending: false,
-                    last_region: None,
+                    last_regions: None,
                     handler: Box::new(handler),
                 }))
             })();
@@ -773,6 +850,53 @@ impl CompositionWindow {
         }
     }
 
+    #[allow(dead_code)]
+    pub fn set_bounds_dip(&self, pos_px: POINT, size_dip: Size, dpi: u32) {
+        let scale = DpiScale::from_dpi(dpi);
+        unsafe {
+            if let Some(inner) = comp_inner_mut(self.hwnd) {
+                inner.dpi = scale;
+                inner.physical_size = None;
+                inner.logical_size = size_dip;
+                let _ = inner.redraw(self.hwnd, Some(pos_px));
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn sync_bounds_dip(&self, pos_px: POINT, size_dip: Size, dpi: u32, force_redraw: bool) {
+        let scale = DpiScale::from_dpi(dpi);
+        unsafe {
+            if let Some(inner) = comp_inner_mut(self.hwnd) {
+                let needs_render = force_redraw
+                    || inner.dpi.dpi() != scale.dpi()
+                    || inner.physical_size.is_some()
+                    || (inner.logical_size.width - size_dip.width).abs() > 0.01
+                    || (inner.logical_size.height - size_dip.height).abs() > 0.01;
+                if needs_render {
+                    inner.dpi = scale;
+                    inner.physical_size = None;
+                    inner.logical_size = size_dip;
+                    let _ = inner.redraw(self.hwnd, Some(pos_px));
+                } else {
+                    let z = match inner.mode {
+                        WindowMode::Topmost => HWND_TOPMOST,
+                        WindowMode::DesktopPinned => HWND_BOTTOM,
+                    };
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        z,
+                        pos_px.x,
+                        pos_px.y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+
     pub fn start_transition(&self, id: u32, duration: Duration, now: Instant) {
         unsafe {
             if let Some(inner) = comp_inner_mut(self.hwnd) {
@@ -825,6 +949,31 @@ impl CompositionWindow {
                 inner.pointer.on_leave(&mut events);
                 inner.pointer.on_cancel();
                 inner.dispatch_pointer_events(self.hwnd, &events);
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_visible(&self, visible: bool) {
+        unsafe {
+            if visible {
+                if let Some(inner) = comp_inner_mut(self.hwnd) {
+                    let z = match inner.mode {
+                        WindowMode::Topmost => HWND_TOPMOST,
+                        WindowMode::DesktopPinned => HWND_BOTTOM,
+                    };
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        z,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
         }
     }
@@ -990,8 +1139,8 @@ unsafe extern "system" fn comp_wnd_proc(
                         animations: &mut inner.animations,
                         dirty: &mut dirty,
                         composition_backdrop: true,
-                        backdrop_shape: None,
-                        region_spec: None,
+                        backdrop_shapes: None,
+                        region_specs: None,
                     };
                     inner.handler.on_context_menu(screen, &mut ctx);
                     if dirty {
@@ -1016,8 +1165,8 @@ unsafe extern "system" fn comp_wnd_proc(
                         animations: &mut inner.animations,
                         dirty: &mut dirty,
                         composition_backdrop: true,
-                        backdrop_shape: None,
-                        region_spec: None,
+                        backdrop_shapes: None,
+                        region_specs: None,
                     };
                     inner.handler.on_middle_click(hit, &mut ctx);
                     if dirty {
@@ -1045,8 +1194,8 @@ unsafe extern "system" fn comp_wnd_proc(
                         animations: &mut inner.animations,
                         dirty: &mut dirty,
                         composition_backdrop: true,
-                        backdrop_shape: None,
-                        region_spec: None,
+                        backdrop_shapes: None,
+                        region_specs: None,
                     };
                     inner.handler.on_wheel(delta, id, &mut ctx);
                     if dirty {
@@ -1067,8 +1216,8 @@ unsafe extern "system" fn comp_wnd_proc(
                     animations: &mut inner.animations,
                     dirty: &mut dirty,
                     composition_backdrop: true,
-                    backdrop_shape: None,
-                    region_spec: None,
+                    backdrop_shapes: None,
+                    region_specs: None,
                 };
                 inner.handler.on_capture_changed(&mut ctx);
                 inner.animations.sync_timer(hwnd);
@@ -1100,8 +1249,8 @@ unsafe extern "system" fn comp_wnd_proc(
                         animations: &mut inner.animations,
                         dirty: &mut dirty,
                         composition_backdrop: true,
-                        backdrop_shape: None,
-                        region_spec: None,
+                        backdrop_shapes: None,
+                        region_specs: None,
                     };
                     inner.handler.on_dpi_changed(inner.dpi, &mut ctx);
                     let _ = inner.redraw(hwnd, suggested);
@@ -1124,8 +1273,8 @@ unsafe extern "system" fn comp_wnd_proc(
                         animations: &mut inner.animations,
                         dirty: &mut dirty,
                         composition_backdrop: true,
-                        backdrop_shape: None,
-                        region_spec: None,
+                        backdrop_shapes: None,
+                        region_specs: None,
                     };
                     inner.handler.on_animations_changed(enabled, &mut ctx);
                     inner.animations.sync_timer(hwnd);
@@ -1146,8 +1295,8 @@ unsafe extern "system" fn comp_wnd_proc(
                     animations: &mut inner.animations,
                     dirty: &mut dirty,
                     composition_backdrop: true,
-                    backdrop_shape: None,
-                    region_spec: None,
+                    backdrop_shapes: None,
+                    region_specs: None,
                 };
                 inner.handler.on_time_change(&mut ctx);
                 inner.animations.sync_timer(hwnd);
@@ -1169,8 +1318,8 @@ unsafe extern "system" fn comp_wnd_proc(
                         animations: &mut inner.animations,
                         dirty: &mut dirty,
                         composition_backdrop: true,
-                        backdrop_shape: None,
-                        region_spec: None,
+                        backdrop_shapes: None,
+                        region_specs: None,
                     };
                     inner.handler.on_power_resume(&mut ctx);
                     inner.animations.sync_timer(hwnd);
@@ -1192,8 +1341,8 @@ unsafe extern "system" fn comp_wnd_proc(
                     animations: &mut inner.animations,
                     dirty: &mut dirty,
                     composition_backdrop: true,
-                    backdrop_shape: None,
-                    region_spec: None,
+                    backdrop_shapes: None,
+                    region_specs: None,
                 };
                 inner.handler.on_animation_tick(now, &mut ctx);
                 if !still_running {
@@ -1215,8 +1364,8 @@ unsafe extern "system" fn comp_wnd_proc(
                     animations: &mut inner.animations,
                     dirty: &mut dirty,
                     composition_backdrop: true,
-                    backdrop_shape: None,
-                    region_spec: None,
+                    backdrop_shapes: None,
+                    region_specs: None,
                 };
                 inner.handler.on_timer(wparam.0, &mut ctx);
                 inner.animations.sync_timer(hwnd);
@@ -1302,6 +1451,26 @@ mod tests {
             assert_eq!(p.pill.bottom, (260.0 * scale_f).ceil() as i32 + 1);
             assert_eq!(p.ellipse_diam, (14.0 * scale_f).round() as i32 * 2);
             assert!(p.bridge.is_none());
+        }
+    }
+
+    #[test]
+    fn multi_rect_topbar_region_geometry_across_dpis() {
+        let pills = [
+            RegionSpec { pill: Rect::new(5.0, 5.0, 28.0, 28.0), radius: 10.0, bridge: None },
+            RegionSpec { pill: Rect::new(39.0, 5.0, 46.0, 28.0), radius: 10.0, bridge: None },
+            RegionSpec { pill: Rect::new(1820.0, 5.0, 95.0, 28.0), radius: 10.0, bridge: None },
+        ];
+        for (dpi, scale_f) in [(96u32, 1.0f32), (120, 1.25), (144, 1.5)] {
+            let s = DpiScale::from_dpi(dpi);
+            let regs = compute_regions_px(&pills, s);
+            assert_eq!(regs.len(), 3);
+            assert!(regs[0].pill.right < regs[1].pill.left, "gap between pill 0 and pill 1 stays click-through at dpi={dpi}");
+            assert!(regs[1].pill.right < regs[2].pill.left, "center gap stays click-through at dpi={dpi}");
+            for r in &regs {
+                assert_eq!(r.ellipse_diam, (10.0 * scale_f).round() as i32 * 2);
+                assert!(r.bridge.is_none());
+            }
         }
     }
 

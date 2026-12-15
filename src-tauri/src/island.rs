@@ -2891,19 +2891,14 @@ pub fn init(app: AppHandle, initial_payload: &ConfigPayload) -> HWND {
         visible: false,
     };
 
-    let window = match if initial_payload.config.appearance.material == Material::Glass {
-        SurfaceWindow::create_composition_or_layered(gfx, cfg, || IslandWindowHandler {
+    let window = match SurfaceWindow::create_for_material(
+        initial_payload.config.appearance.material,
+        gfx,
+        cfg,
+        || IslandWindowHandler {
             state: state.clone(),
-        })
-    } else {
-        SurfaceWindow::create_layered(
-            gfx,
-            cfg,
-            IslandWindowHandler {
-                state: state.clone(),
-            },
-        )
-    } {
+        },
+    ) {
         Ok(w) => w,
         Err(e) => {
             logger::error(format!("island::init: window create failed: {e}"));

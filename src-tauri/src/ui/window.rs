@@ -38,6 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::config::Material;
 use crate::island::{point_in_rounded_rect, PillRect};
 use crate::ui::draw::Painter;
 use crate::ui::surface::{DibSurface, Graphics};
@@ -147,7 +148,6 @@ impl HitMap {
         self.hit_test_px(pt_px, scale)
     }
 
-    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.regions.is_empty()
     }
@@ -435,8 +435,8 @@ pub struct WindowCtx<'a> {
     pub animations: &'a mut AnimationClock,
     pub(crate) dirty: &'a mut bool,
     pub(crate) composition_backdrop: bool,
-    pub(crate) backdrop_shape: Option<&'a mut Option<BackdropShape>>,
-    pub(crate) region_spec: Option<&'a mut Option<RegionSpec>>,
+    pub(crate) backdrop_shapes: Option<&'a mut Vec<BackdropShape>>,
+    pub(crate) region_specs: Option<&'a mut Vec<RegionSpec>>,
 }
 
 impl<'a> WindowCtx<'a> {
@@ -448,15 +448,35 @@ impl<'a> WindowCtx<'a> {
         self.composition_backdrop
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn push_backdrop_shape(&mut self, pill: Rect, radius: f32) {
+        if let Some(list) = self.backdrop_shapes.as_deref_mut() {
+            list.push(BackdropShape { pill, radius });
+        }
+    }
+
     pub(crate) fn set_backdrop_shape(&mut self, pill: Rect, radius: f32) {
-        if let Some(slot) = self.backdrop_shape.as_deref_mut() {
-            *slot = Some(BackdropShape { pill, radius });
+        if let Some(list) = self.backdrop_shapes.as_deref_mut() {
+            list.clear();
+            list.push(BackdropShape { pill, radius });
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn push_region_spec(&mut self, pill: Rect, radius: f32, bridge: Option<Rect>) {
+        if let Some(list) = self.region_specs.as_deref_mut() {
+            list.push(RegionSpec {
+                pill,
+                radius,
+                bridge,
+            });
         }
     }
 
     pub(crate) fn set_region_spec(&mut self, pill: Rect, radius: f32, bridge: Option<Rect>) {
-        if let Some(slot) = self.region_spec.as_deref_mut() {
-            *slot = Some(RegionSpec {
+        if let Some(list) = self.region_specs.as_deref_mut() {
+            list.clear();
+            list.push(RegionSpec {
                 pill,
                 radius,
                 bridge,
@@ -550,8 +570,8 @@ impl WindowInner {
                 animations,
                 dirty: &mut dirty_during_paint,
                 composition_backdrop: false,
-                backdrop_shape: None,
-                region_spec: None,
+                backdrop_shapes: None,
+                region_specs: None,
             };
             handler.paint(painter, hits, &mut ctx)
         })?;
@@ -585,8 +605,8 @@ impl WindowInner {
             animations: &mut self.animations,
             dirty: &mut dirty,
             composition_backdrop: false,
-            backdrop_shape: None,
-            region_spec: None,
+            backdrop_shapes: None,
+            region_specs: None,
         };
         for &ev in events {
             self.handler.on_pointer(ev, &mut ctx);
@@ -901,6 +921,19 @@ pub enum SurfaceWindow {
 }
 
 impl SurfaceWindow {
+    pub(crate) fn create_for_material<H: WindowHandler + 'static>(
+        material: Material,
+        gfx: Rc<Graphics>,
+        cfg: WindowConfig,
+        make_handler: impl Fn() -> H,
+    ) -> Result<Self> {
+        if material == Material::Glass {
+            Self::create_composition_or_layered(gfx, cfg, make_handler)
+        } else {
+            Self::create_layered(gfx, cfg, make_handler())
+        }
+    }
+
     pub(crate) fn create_layered<H: WindowHandler + 'static>(
         gfx: Rc<Graphics>,
         cfg: WindowConfig,
@@ -938,6 +971,22 @@ impl SurfaceWindow {
         match self {
             Self::Layered(w) => w.set_bounds_px(rect, dpi),
             Self::Composition(w) => w.set_bounds_px(rect, dpi),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_bounds_dip(&self, pos_px: POINT, size_dip: Size, dpi: u32) {
+        match self {
+            Self::Layered(w) => w.set_bounds_dip(pos_px, size_dip, dpi),
+            Self::Composition(w) => w.set_bounds_dip(pos_px, size_dip, dpi),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn sync_bounds_dip(&self, pos_px: POINT, size_dip: Size, dpi: u32, force_redraw: bool) {
+        match self {
+            Self::Layered(w) => w.sync_bounds_dip(pos_px, size_dip, dpi, force_redraw),
+            Self::Composition(w) => w.sync_bounds_dip(pos_px, size_dip, dpi, force_redraw),
         }
     }
 
@@ -980,6 +1029,14 @@ impl SurfaceWindow {
         match self {
             Self::Layered(w) => w.cancel_hover(),
             Self::Composition(w) => w.cancel_hover(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_visible(&self, visible: bool) {
+        match self {
+            Self::Layered(w) => w.set_visible(visible),
+            Self::Composition(w) => w.set_visible(visible),
         }
     }
 }
@@ -1145,8 +1202,8 @@ unsafe extern "system" fn wnd_proc(
                         animations: &mut inner.animations,
                         dirty: &mut dirty,
                         composition_backdrop: false,
-                        backdrop_shape: None,
-                        region_spec: None,
+                        backdrop_shapes: None,
+                        region_specs: None,
                     };
                     inner.handler.on_context_menu(screen, &mut ctx);
                     if dirty {
@@ -1167,8 +1224,8 @@ unsafe extern "system" fn wnd_proc(
                         animations: &mut inner.animations,
                         dirty: &mut dirty,
                         composition_backdrop: false,
-                        backdrop_shape: None,
-                        region_spec: None,
+                        backdrop_shapes: None,
+                        region_specs: None,
                     };
                     inner.handler.on_middle_click(hit, &mut ctx);
                     if dirty {
@@ -1196,8 +1253,8 @@ unsafe extern "system" fn wnd_proc(
                         animations: &mut inner.animations,
                         dirty: &mut dirty,
                         composition_backdrop: false,
-                        backdrop_shape: None,
-                        region_spec: None,
+                        backdrop_shapes: None,
+                        region_specs: None,
                     };
                     inner.handler.on_wheel(delta, id, &mut ctx);
                     if dirty {
@@ -1218,8 +1275,8 @@ unsafe extern "system" fn wnd_proc(
                     animations: &mut inner.animations,
                     dirty: &mut dirty,
                     composition_backdrop: false,
-                    backdrop_shape: None,
-                    region_spec: None,
+                    backdrop_shapes: None,
+                    region_specs: None,
                 };
                 inner.handler.on_capture_changed(&mut ctx);
                 inner.animations.sync_timer(hwnd);
@@ -1251,8 +1308,8 @@ unsafe extern "system" fn wnd_proc(
                         animations: &mut inner.animations,
                         dirty: &mut dirty,
                         composition_backdrop: false,
-                        backdrop_shape: None,
-                        region_spec: None,
+                        backdrop_shapes: None,
+                        region_specs: None,
                     };
                     inner.handler.on_dpi_changed(inner.dpi, &mut ctx);
                     let _ = inner.redraw(hwnd, suggested);
@@ -1275,8 +1332,8 @@ unsafe extern "system" fn wnd_proc(
                         animations: &mut inner.animations,
                         dirty: &mut dirty,
                         composition_backdrop: false,
-                        backdrop_shape: None,
-                        region_spec: None,
+                        backdrop_shapes: None,
+                        region_specs: None,
                     };
                     inner.handler.on_animations_changed(enabled, &mut ctx);
                     inner.animations.sync_timer(hwnd);
@@ -1297,8 +1354,8 @@ unsafe extern "system" fn wnd_proc(
                     animations: &mut inner.animations,
                     dirty: &mut dirty,
                     composition_backdrop: false,
-                    backdrop_shape: None,
-                    region_spec: None,
+                    backdrop_shapes: None,
+                    region_specs: None,
                 };
                 inner.handler.on_time_change(&mut ctx);
                 inner.animations.sync_timer(hwnd);
@@ -1320,8 +1377,8 @@ unsafe extern "system" fn wnd_proc(
                         animations: &mut inner.animations,
                         dirty: &mut dirty,
                         composition_backdrop: false,
-                        backdrop_shape: None,
-                        region_spec: None,
+                        backdrop_shapes: None,
+                        region_specs: None,
                     };
                     inner.handler.on_power_resume(&mut ctx);
                     inner.animations.sync_timer(hwnd);
@@ -1343,8 +1400,8 @@ unsafe extern "system" fn wnd_proc(
                     animations: &mut inner.animations,
                     dirty: &mut dirty,
                     composition_backdrop: false,
-                    backdrop_shape: None,
-                    region_spec: None,
+                    backdrop_shapes: None,
+                    region_specs: None,
                 };
                 inner.handler.on_animation_tick(now, &mut ctx);
                 if !still_running {
@@ -1366,8 +1423,8 @@ unsafe extern "system" fn wnd_proc(
                     animations: &mut inner.animations,
                     dirty: &mut dirty,
                     composition_backdrop: false,
-                    backdrop_shape: None,
-                    region_spec: None,
+                    backdrop_shapes: None,
+                    region_specs: None,
                 };
                 inner.handler.on_timer(wparam.0, &mut ctx);
                 inner.animations.sync_timer(hwnd);
