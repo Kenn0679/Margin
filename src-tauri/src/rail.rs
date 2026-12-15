@@ -832,6 +832,11 @@ pub fn on_data_changed(id: WidgetId) {
 /// Config reloaded: close the card when its chip is gone (Canvas, chip or widget off) (main thread).
 pub fn apply_config(config: &crate::config::MarginConfig) {
     let cfg = &config.widgets;
+    if cfg.mode == crate::config::DesktopMode::Off {
+        close();
+        crate::widgets::sync_dashboard_subscribers_on_main_thread();
+        return;
+    }
     crate::widgets::sync_dashboard_subscribers_on_main_thread();
     let Some(chip) = open_chip() else { return; };
     let target = DASHBOARD_OPEN.with(|slot| slot.borrow().as_ref().map(|p| (p.owner, p.view, p.theme)));

@@ -1062,12 +1062,17 @@ impl WidgetsConfig {
     }
 
     pub fn is_widget_active(&self, key: &str) -> bool {
-        self.enabled && self.is_widget_enabled(key)
+        self.mode != DesktopMode::Off && self.is_widget_enabled(key)
     }
 
-    /// True when desktop cards are shown at all (Canvas layout and the master switch on).
+    /// True when the Audio Visualizer is allowed to run (mode != Off and visualizer enabled).
+    pub fn audio_visualizer_active(&self) -> bool {
+        self.mode != DesktopMode::Off && self.audio_visualizer
+    }
+
+    /// True when the desktop Dashboard is active (Dashboard mode).
     pub fn cards_shown(&self) -> bool {
-        self.enabled && self.layout_mode == LayoutMode::Canvas
+        self.mode == DesktopMode::Dashboard
     }
 
     /// True when the Zen Rail chip for `key` ("weather", "system", "batteries") is in the bar.
@@ -4456,5 +4461,46 @@ mod tests {
         w.enabled = false;
         assert!(!w.rail_chip_active("batteries"));
         assert!(!w.cards_shown());
+        assert!(!w.audio_visualizer_active());
+    }
+
+    #[test]
+    fn off_mode_disables_desktop_surfaces_and_preserves_saved_settings_on_restore() {
+        let raw = r#"
+[widgets]
+mode = "dashboard"
+audio_visualizer = true
+[widgets.dashboard]
+default_tab = "focus"
+[widgets.dashboard.placement]
+width = 700
+height = 420
+[widgets.dashboard.placement.position]
+monitor = "DISPLAY2"
+x = 40
+y = 24
+[widgets.dashboard.sections]
+clock = false
+notes = true
+"#;
+        let off_toml = patch_toml_value(raw, "widgets", "mode", "off").unwrap();
+        let off = parse_and_validate(&off_toml).unwrap();
+        assert_eq!(off.widgets.mode, DesktopMode::Off);
+        assert!(!off.widgets.cards_shown());
+        assert!(!off.widgets.audio_visualizer_active());
+        assert!(!off.widgets.rail_chip_active("weather"));
+        assert!(!off.widgets.rail_chip_active("system"));
+        assert!(!off.widgets.rail_chip_active("batteries"));
+
+        let restored_toml = patch_toml_value(&off_toml, "widgets", "mode", "dashboard").unwrap();
+        let restored = parse_and_validate(&restored_toml).unwrap();
+        assert_eq!(restored.widgets.mode, DesktopMode::Dashboard);
+        assert!(restored.widgets.cards_shown());
+        assert!(restored.widgets.audio_visualizer_active());
+        assert_eq!(restored.widgets.dashboard.default_tab, DashboardTab::Focus);
+        assert!(!restored.widgets.dashboard.sections.clock);
+        assert!(restored.widgets.dashboard.sections.notes);
+        let p = restored.widgets.dashboard.placement.unwrap();
+        assert_eq!((p.position.monitor.as_str(), p.position.x, p.position.y, p.width, p.height), ("DISPLAY2", 40, 24, 700, 420));
     }
 }

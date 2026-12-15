@@ -126,19 +126,19 @@ thread_local! {
 pub fn apply_config(cfg: &crate::config::MarginConfig) {
     STATE.with(|slot| {
         let mut slot = slot.borrow_mut();
-        if !cfg.widgets.audio_visualizer {
+        if !cfg.widgets.audio_visualizer_active() {
             *slot = None;
             return;
         }
         let theme = Theme::from_config(cfg);
         let viz = slot.get_or_insert_with(|| Visualizer {
-            enabled: cfg.widgets.enabled,
+            enabled: true,
             theme,
             anchor: None,
             capture: None,
             visual: None,
         });
-        viz.enabled = cfg.widgets.enabled;
+        viz.enabled = true;
         viz.theme = theme;
         if let Some((window, strip)) = &viz.visual {
             strip.lock().unwrap_or_else(|p| p.into_inner()).theme = theme;
