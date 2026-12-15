@@ -226,6 +226,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let _ = AppHandle.run_on_main_thread(|| {
                 crate::overlay::dismiss();
                 crate::wallpaper::display_changed();
+                crate::bar::regional_time_changed();
                 crate::ui::dashboard::refresh_canvas();
             });
         }
@@ -234,6 +235,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return LRESULT(0);
         }
         windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE => {
+            crate::bar::regional_time_changed();
             crate::ui::dashboard::refresh_canvas();
         }
         WM_HOTKEY if crate::dock_actions::number_hotkey(wparam.0 as i32).is_some() => {

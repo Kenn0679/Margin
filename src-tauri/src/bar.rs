@@ -10,14 +10,21 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use windows::core::Result;
-use windows::Win32::Foundation::{HWND, POINT, RECT, SYSTEMTIME};
+use windows::core::{PCWSTR, Result};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, SYSTEMTIME, WPARAM};
+use windows::Win32::Globalization::{
+    GetLocaleInfoEx, GetTimeFormatEx, LOCALE_SSHORTTIME, TIME_FORMAT_FLAGS,
+};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer, ShowWindow, SW_HIDE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    KillTimer, PostMessageW, SetTimer, ShowWindow, SW_HIDE, WM_TIMECHANGE,
+};
 
 use crate::active_window::{self, format_app_tooltip, ActiveAppSnapshot};
-use crate::config::{BarEdge, ClockDigits, ColorMode, ConfigPayload, MarginConfig};
+use crate::config::{
+    BarEdge, ClockDigits, ColorMode, ConfigPayload, MarginConfig, WINDOWS_CLOCK_FORMAT,
+};
 use crate::logger;
 use crate::monitor::MonitorInfo;
 use crate::rail::{self, ChipAnchor, ChipContent, RailChip};
@@ -70,8 +77,31 @@ pub fn current_local_time() -> SYSTEMTIME {
     unsafe { GetLocalTime() }
 }
 
-/// Formats `st` using Margin's clock token set (`%H %M %S %d %m %Y %a %b %%`).
+/// Formats local time with the current Windows user's Short time pattern.
+pub(crate) fn format_windows_clock_time(st: &SYSTEMTIME) -> String {
+    let locale = PCWSTR::null();
+    let mut pattern = [0; 128];
+    if unsafe { GetLocaleInfoEx(locale, LOCALE_SSHORTTIME, Some(&mut pattern)) } > 1 {
+        if let Some(time) = format_clock_pattern(st, locale, PCWSTR(pattern.as_ptr())) {
+            return time;
+        }
+    }
+    format!("{:02}:{:02}", st.wHour, st.wMinute)
+}
+
+fn format_clock_pattern(st: &SYSTEMTIME, locale: PCWSTR, pattern: PCWSTR) -> Option<String> {
+    let mut text = [0; 128];
+    let length = unsafe {
+        GetTimeFormatEx(locale, TIME_FORMAT_FLAGS(0), Some(st), pattern, Some(&mut text))
+    };
+    (length > 1).then(|| String::from_utf16_lossy(&text[..length as usize - 1]))
+}
+
+/// Formats `st` using Windows Short time or Margin's explicit clock tokens.
 pub fn format_clock_time(st: &SYSTEMTIME, format: &str) -> String {
+    if format == WINDOWS_CLOCK_FORMAT {
+        return format_windows_clock_time(st);
+    }
     let mut out = String::with_capacity(format.len() + 8);
     let mut chars = format.chars();
     while let Some(ch) = chars.next() {
@@ -81,6 +111,8 @@ pub fn format_clock_time(st: &SYSTEMTIME, format: &str) -> String {
         }
         match chars.next() {
             Some('H') => out.push_str(&format!("{:02}", st.wHour)),
+            Some('I') => out.push_str(&format!("{:02}", (st.wHour + 11) % 12 + 1)),
+            Some('p') => out.push_str(if st.wHour < 12 { "AM" } else { "PM" }),
             Some('M') => out.push_str(&format!("{:02}", st.wMinute)),
             Some('S') => out.push_str(&format!("{:02}", st.wSecond)),
             Some('d') => out.push_str(&format!("{:02}", st.wDay)),
@@ -1556,6 +1588,15 @@ thread_local! {
     static TOOLTIP_HOST: RefCell<Option<TooltipHost>> = const { RefCell::new(None) };
 }
 
+pub(crate) fn regional_time_changed() {
+    NATIVE_BARS.with(|slot| {
+        let Ok(bars) = slot.try_borrow() else { return; };
+        for bar in bars.values() {
+            let _ = unsafe { PostMessageW(bar.window.hwnd(), WM_TIMECHANGE, WPARAM(0), LPARAM(0)) };
+        }
+    });
+}
+
 fn shared_graphics() -> Option<Rc<Graphics>> {
     crate::ui::surface::shared_graphics()
 }
@@ -2185,6 +2226,31 @@ mod tests {
 
         let end = sys_time((2026, 12, 5, 11), (9, 5, 59, 999));
         assert_eq!(ms_until_next_clock_tick(&end, false), 51);
+    }
+
+    #[test]
+    fn clock_honors_twelve_and_twenty_four_hour_patterns() {
+        use windows::core::w;
+        let locale = w!("");
+        let afternoon = sys_time((2026, 12, 5, 11), (14, 5, 0, 0));
+        let midnight = sys_time((2026, 12, 5, 11), (0, 0, 0, 0));
+        assert_eq!(
+            format_clock_pattern(&afternoon, locale, w!("h:mm tt")).as_deref(),
+            Some("2:05 PM")
+        );
+        assert_eq!(
+            format_clock_pattern(&afternoon, locale, w!("HH:mm")).as_deref(),
+            Some("14:05")
+        );
+        assert_eq!(
+            format_clock_pattern(&midnight, locale, w!("h:mm tt")).as_deref(),
+            Some("12:00 AM")
+        );
+        let default_format = crate::config::ClockConfig::default().format;
+        assert_eq!(format_clock_time(&afternoon, &default_format), format_windows_clock_time(&afternoon));
+        assert_eq!(format_clock_time(&afternoon, "%H:%M"), "14:05");
+        assert_eq!(format_clock_time(&afternoon, "%I:%M %p"), "02:05 PM");
+        assert_eq!(format_clock_time(&midnight, "%I:%M %p"), "12:00 AM");
     }
 
     #[test]

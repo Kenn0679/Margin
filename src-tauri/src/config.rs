@@ -36,7 +36,7 @@ modules_right = ["clock"]
 # edge = "left"
 
 [modules.clock]
-format = "%H:%M"          # tokens: %H %M %S %d %m %Y %a %b %%
+format = "system"         # "system" = Windows Short time; 12h example "%I:%M %p"; tokens: %H %I %p %M %S %d %m %Y %a %b %%
 digits = "inter"          # inter | dot
 
 [widgets]
@@ -1103,10 +1103,12 @@ pub struct ClockConfig {
     pub digits: ClockDigits,
 }
 
+pub(crate) const WINDOWS_CLOCK_FORMAT: &str = "system";
+
 impl Default for ClockConfig {
     fn default() -> Self {
         Self {
-            format: "%H:%M".to_string(),
+            format: WINDOWS_CLOCK_FORMAT.to_owned(),
             digits: ClockDigits::Inter,
         }
     }
@@ -1407,7 +1409,7 @@ fn parse_config_table(mut table: toml::Table) -> Result<(MarginConfig, Vec<&'sta
     while let Some(c) = chars.next() {
         if c == '%' {
             match chars.next() {
-                Some('H' | 'M' | 'S' | 'd' | 'm' | 'Y' | 'a' | 'b' | '%') => {}
+                Some('H' | 'I' | 'p' | 'M' | 'S' | 'd' | 'm' | 'Y' | 'a' | 'b' | '%') => {}
                 Some(other) => {
                     return Err(format!("unsupported clock token '%{other}'"));
                 }
@@ -2317,7 +2319,7 @@ mod tests {
         assert_eq!(cfg.bar.modules_left, vec!["launcher", "active_window"]);
         assert!(cfg.bar.modules_center.is_empty());
         assert_eq!(cfg.bar.modules_right, vec!["clock"]);
-        assert_eq!(cfg.modules.clock.format, "%H:%M");
+        assert_eq!(cfg.modules.clock.format, WINDOWS_CLOCK_FORMAT);
         assert_eq!(cfg.modules.clock.digits, ClockDigits::Inter);
         assert!(cfg.widgets.enabled);
     }
@@ -2578,7 +2580,7 @@ mod tests {
         assert_eq!(cfg.bar.modules_left, vec!["launcher", "active_window"]);
         assert!(cfg.bar.modules_center.is_empty());
         assert_eq!(cfg.bar.modules_right, vec!["clock"]);
-        assert_eq!(cfg.modules.clock.format, "%H:%M");
+        assert_eq!(cfg.modules.clock.format, WINDOWS_CLOCK_FORMAT);
         assert_eq!(cfg.modules.clock.digits, ClockDigits::Inter);
         assert_eq!(cfg.appearance.material, Material::Glass);
         assert_eq!(cfg.appearance.mode, ColorMode::Dark);
@@ -2614,7 +2616,7 @@ mod tests {
 
     #[test]
     fn clock_format_tokens() {
-        for valid in ["%H:%M", "%a %d %b %H:%M:%S", "100%%"] {
+        for valid in [WINDOWS_CLOCK_FORMAT, "%H:%M", "%a %d %b %H:%M:%S", "100%%"] {
             let toml = format!("[modules.clock]\nformat = \"{valid}\"\n");
             let cfg = parse_and_validate(&toml).unwrap_or_else(|e| panic!("{valid} failed: {e}"));
             assert_eq!(cfg.modules.clock.format, valid);
