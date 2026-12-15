@@ -3,7 +3,8 @@
 use std::{cell::RefCell, rc::Rc};
 
 use windows::core::Result;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{POINT, RECT};
+use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
 use super::draw::{Icon, Painter};
 use super::fonts::TextOptions;
@@ -15,7 +16,7 @@ use super::tokens::{FontWeight, Theme, TypeStyle};
 use super::window::{
     CursorKind, HitMap, PointerEvent, SurfaceWindow, WindowConfig, WindowCtx, WindowHandler,
 };
-use super::{widgets, Point, Rect, Size};
+use super::{widgets, DpiScale, Point, Rect, Size};
 
 pub(crate) const PREFERRED_SIZE: Size = Size::new(848.0, 400.0);
 pub(crate) const MIN_SIZE: Size = Size::new(640.0, 320.0);
@@ -42,6 +43,15 @@ impl Section {
             Self::System => 1,
             Self::Power => 2,
             Self::Notes => 3,
+        }
+    }
+
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Weather => "weather",
+            Self::System => "system",
+            Self::Power => "batteries",
+            Self::Notes => "notes",
         }
     }
 }
@@ -71,6 +81,16 @@ impl View {
 pub(crate) struct Sections(u8);
 
 impl Sections {
+    pub(crate) fn from_config(cfg: &crate::config::WidgetsConfig) -> Self {
+        let mut sections = Self::default();
+        for section in Section::ALL {
+            if cfg.is_widget_enabled(section.key()) {
+                sections.insert(section);
+            }
+        }
+        sections
+    }
+
     pub(crate) fn insert(&mut self, section: Section) {
         self.0 |= 1 << section.index();
     }
@@ -348,6 +368,20 @@ impl Surface {
         state.sync_notes();
         self.window.request_redraw();
     }
+
+    pub(crate) fn update(&self, theme: Theme, view: View, sections: Sections) {
+        let mut state = self.state.borrow_mut();
+        if state.theme != theme {
+            if let Some(field) = &state.notes.field {
+                field.shared.set_theme(&theme);
+            }
+        }
+        state.theme = theme;
+        state.view = view;
+        state.sections = sections;
+        state.sync_notes();
+        self.window.request_redraw();
+    }
 }
 
 impl Drop for Surface {
@@ -453,6 +487,109 @@ impl WindowHandler for Handler {
             ctx.request_redraw();
         }
     }
+}
+
+struct Canvas {
+    surface: Surface,
+    material: crate::config::Material,
+}
+
+thread_local! {
+    static CANVAS: RefCell<Option<Canvas>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn close_canvas() {
+    let previous = CANVAS.with(|slot| slot.borrow_mut().take());
+    drop(previous);
+}
+
+fn canvas_placement(
+    saved: Option<&crate::config::DashboardPlacement>,
+    monitors: &[crate::monitor::MonitorInfo],
+) -> Option<(String, RECT, Size, u32)> {
+    let monitor = saved.and_then(|saved| monitors.iter().find(|m| m.name == saved.position.monitor))
+        .or_else(|| monitors.iter().find(|m| m.is_primary))
+        .or_else(|| monitors.first())?;
+    let work = crate::widgets::effective_work_area(monitor);
+    let dpi = DpiScale::from_dpi(monitor.dpi);
+    let available = Size::new(dpi.px_to_dip(work.right - work.left), dpi.px_to_dip(work.bottom - work.top));
+    let requested = saved.map_or(PREFERRED_SIZE, |p| Size::new(p.width as f32, p.height as f32));
+    let size = View::Canvas.fit(requested, available);
+    let (x, y) = saved.filter(|p| p.position.monitor == monitor.name)
+        .map_or((16.0, 16.0), |p| (f64::from(p.position.x), f64::from(p.position.y)));
+    let (x, y) = crate::widgets::clamp_logical_to_work_area(x, y, size.width.into(), size.height.into(), monitor);
+    let left = work.left + (x as f32 * dpi.factor()).round() as i32;
+    let top = work.top + (y as f32 * dpi.factor()).round() as i32;
+    let rect = RECT {
+        left, top,
+        right: left + dpi.dip_to_px(size.width),
+        bottom: top + dpi.dip_to_px(size.height),
+    };
+    Some((monitor.name.clone(), rect, size, monitor.dpi))
+}
+
+pub(crate) fn refresh_canvas() {
+    use super::window::WindowMode;
+    let cfg = crate::config::current_payload().config;
+    let sections = Sections::from_config(&cfg.widgets);
+    if !cfg.widgets.cards_shown() || !cfg.widgets.dashboard.enabled || sections == Sections::default() {
+        close_canvas();
+        return;
+    }
+    let monitors = crate::monitor::enumerate_monitors();
+    let Some((monitor, rect, size, dpi)) = canvas_placement(cfg.widgets.dashboard.placement.as_ref(), &monitors) else {
+        close_canvas();
+        return;
+    };
+    let editing = crate::edit_mode::is_active();
+    let visible = editing || !crate::appbar::is_monitor_fullscreen(&monitor);
+    let theme = Theme::from_config(&cfg);
+    let pos = POINT { x: rect.left, y: rect.top };
+    let reusable = CANVAS.with(|slot| slot.borrow().as_ref().is_some_and(|canvas| {
+        canvas.material == theme.palette.material && unsafe { IsWindow(canvas.surface.window.hwnd()).as_bool() }
+    }));
+    if reusable {
+        CANVAS.with(|slot| {
+            if let Some(canvas) = slot.borrow().as_ref() {
+                canvas.surface.window.set_visible(visible);
+                canvas.surface.set_bounds(pos, size, dpi);
+                canvas.surface.set_editing(editing);
+                canvas.surface.update(theme, View::Canvas, sections);
+            }
+        });
+        return;
+    }
+    close_canvas();
+    let Some(host) = (unsafe { crate::widgets::find_desktop_shell_host() }) else { return; };
+    let config = WindowConfig {
+        title: "Margin Dashboard".into(), mode: WindowMode::DesktopPinned, position_px: pos,
+        logical_size: size, dpi, visible,
+    };
+    match Surface::create(theme, config, View::Canvas, sections) {
+        Ok(Some(surface)) => {
+            crate::widgets::bind_owner_on_main_thread(surface.window.hwnd(), host.hwnd);
+            surface.set_editing(editing);
+            CANVAS.with(|slot| *slot.borrow_mut() = Some(Canvas { surface, material: theme.palette.material }));
+        }
+        Ok(None) => {}
+        Err(error) => crate::logger::warn(format!("dashboard: create Canvas surface: {error}")),
+    }
+}
+
+pub(crate) fn on_data_changed() {
+    CANVAS.with(|slot| {
+        if let Some(canvas) = slot.borrow().as_ref() {
+            canvas.surface.window.request_redraw();
+        }
+    });
+}
+
+pub(crate) fn on_notes_changed(payload: crate::notes::NotesPayload) {
+    CANVAS.with(|slot| {
+        if let Some(canvas) = slot.borrow().as_ref() {
+            canvas.surface.update_notes(payload);
+        }
+    });
 }
 
 #[cfg(test)]

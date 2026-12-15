@@ -128,6 +128,7 @@ fn main() {
     // The loop is about to run: the reconcilers may now wait on the main thread.
     appbar::trigger_initial_reconcile();
     widgets::trigger_initial_create();
+    let _ = app.run_on_main_thread(ui::dashboard::refresh_canvas);
 
     let code = app::run_message_loop();
     on_exit();
@@ -146,6 +147,7 @@ fn on_exit() {
     // Cards go back to the bottom band before anything else is torn down.
     edit_mode::set(false);
     audio_popup::close();
+    ui::dashboard::close_canvas();
     wallpaper::shutdown();
     ui::visualizer::shutdown();
     audio_devices::shutdown();

@@ -619,6 +619,7 @@ fn post_close(watch: &Watch) {
 /// Sampler data changed: repaint the bars' chips and the open card, re-placing it when its
 /// height changed (main thread).
 pub fn on_data_changed() {
+    crate::ui::dashboard::on_data_changed();
     crate::bar::redraw_rail_chips();
     OPEN.with(|o| {
         let guard = o.borrow();

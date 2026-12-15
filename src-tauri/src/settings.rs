@@ -131,6 +131,7 @@ pub enum Ctl {
     EditWidgets,
     Rail(&'static str),
     Pure,
+    Dashboard,
     AudioVisualizer,
     Widget(&'static str),
     Material(Material),
@@ -239,6 +240,7 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::Rail("system"), "CPU / RAM"),
     (Ctl::Rail("batteries"), "Battery"),
     (Ctl::Pure, "Pure"),
+    (Ctl::Dashboard, "Dashboard"),
     (Ctl::AudioVisualizer, "Audio visualizer"),
     (Ctl::Widget("clock"), "Clock"),
     (Ctl::Widget("weather"), "Weather"),
@@ -353,6 +355,7 @@ pub const fn kind(ctl: Ctl) -> Kind {
         Ctl::City => Kind::Text,
         Ctl::Rail(_)
         | Ctl::Pure
+        | Ctl::Dashboard
         | Ctl::IslandTab(_)
         | Ctl::IslandLyrics
         | Ctl::CalendarAlerts
@@ -408,6 +411,7 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::EditWidgets => (editing, w.cards_shown()),
         Ctl::Rail(k) => (w.rail.chip_on(k), true),
         Ctl::Pure => (!w.enabled, true),
+        Ctl::Dashboard => (w.dashboard.enabled, true),
         Ctl::IslandTab(tab) => (cfg.island.tabs.contains(&tab), true),
         Ctl::IslandLyrics => (cfg.island.lyrics, true),
         Ctl::CalendarAlerts => (cfg.island.calendar_alerts, true),
@@ -479,6 +483,7 @@ pub fn accessible_name(ctl: Ctl, state: CtlState) -> String {
             let status = if state.on { "On" } else { "Off" };
             format!("{l}, {status}. {PURE_DESCRIPTION}")
         }
+        Ctl::Dashboard => format!("{l}, {}", if state.on { "on" } else { "off" }),
         Ctl::AudioVisualizer | Ctl::HideTaskbar | Ctl::DockPowerButton | Ctl::DockNumberKeys | Ctl::DockWheel | Ctl::DockReserve | Ctl::DockThisScreen | Ctl::WallpaperDaily | Ctl::Autostart => {
             format!("{l}, {}", if state.on { "on" } else { "off" })
         }
@@ -571,6 +576,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         | Ctl::WallpaperSection(_) | Ctl::WallpaperDaily => None,
         Ctl::Rail(k) => edit("widgets.rail", k, EditValue::Bool(!st.on)),
         Ctl::Pure => pure_edit(!st.on, cfg),
+        Ctl::Dashboard => edit("widgets.dashboard", "enabled", EditValue::Bool(!st.on)),
         Ctl::IslandTab(tab) => {
             let mut tabs = cfg.island.tabs.clone();
             if st.on { tabs.retain(|current| *current != tab); }
@@ -1033,6 +1039,7 @@ fn layout_with_sections(page: Page, width: f32, height: f32, wallpaper: &Wallpap
                 .collect();
             tiles(&mut out, &mut y, &widget_toggles, 2);
             tiles(&mut out, &mut y, &[Ctl::AudioVisualizer], 2);
+            tiles(&mut out, &mut y, &[Ctl::Dashboard], 2);
             section(&mut out, &mut y, Section::ZenRail);
             if Section::ZenRail.is_open(sections) { tiles(
                 &mut out,

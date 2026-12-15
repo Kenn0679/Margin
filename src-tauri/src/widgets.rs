@@ -199,7 +199,9 @@ pub fn active_mask_for_config(cfg: &WidgetsConfig) -> u8 {
     }
     let mut mask = 0u8;
     for id in WidgetId::ALL {
-        if cfg.is_widget_enabled(id.key()) {
+        let on_dashboard = cfg.dashboard.enabled
+            && matches!(id, WidgetId::Weather | WidgetId::System | WidgetId::Batteries | WidgetId::Notes);
+        if !on_dashboard && cfg.is_widget_enabled(id.key()) {
             mask |= id.bit();
         }
     }

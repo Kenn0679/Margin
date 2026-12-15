@@ -909,6 +909,7 @@ pub struct WidgetsConfig {
     pub edit_hotkey: String,
     pub layout_mode: LayoutMode,
     pub rail: RailConfig,
+    pub dashboard: DashboardConfig,
     pub clock: WidgetSlotConfig,
     pub now_playing: WidgetSlotConfig,
     pub system: WidgetSlotConfig,
@@ -927,6 +928,7 @@ impl Default for WidgetsConfig {
             edit_hotkey: DEFAULT_EDIT_HOTKEY.to_string(),
             layout_mode: LayoutMode::Canvas,
             rail: RailConfig::default(),
+            dashboard: DashboardConfig::default(),
             clock: WidgetSlotConfig {
                 enabled: false,
                 ..WidgetSlotConfig::default()
@@ -945,6 +947,22 @@ impl Default for WidgetsConfig {
             weather: WeatherWidgetConfig::default(),
         }
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DashboardConfig {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement: Option<DashboardPlacement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardPlacement {
+    pub position: WidgetPosition,
+    pub width: u32,
+    pub height: u32,
 }
 
 impl WidgetsConfig {
@@ -1434,6 +1452,12 @@ pub fn parse_and_validate_with_warnings(
     validate_weather_widget(&cfg.widgets.weather)?;
     validate_card_size("pomodoro", cfg.widgets.pomodoro.scale, None, None)?;
     validate_card_size("weather", cfg.widgets.weather.scale, None, None)?;
+    if let Some(placement) = &cfg.widgets.dashboard.placement {
+        validate_widget_position("dashboard.position", &placement.position)?;
+        if !(640..=32_768).contains(&placement.width) || !(320..=32_768).contains(&placement.height) {
+            return Err("widgets.dashboard.placement has an invalid DIP size".into());
+        }
+    }
     parse_hotkey(&cfg.widgets.edit_hotkey).map_err(|e| format!("widgets.edit_hotkey: {e}"))?;
     parse_hotkey(&cfg.launcher.hotkey).map_err(|e| format!("launcher.hotkey: {e}"))?;
     parse_hotkey(&cfg.dock.hotkey).map_err(|e| format!("dock.hotkey: {e}"))?;
@@ -2339,6 +2363,7 @@ fn reload_from_disk(dir: &Path, started_at: Instant, allow_suppress: bool) {
         crate::explorer_preview::configure();
         crate::island_osd::configure();
         crate::ui::widgets::apply_config(&payload_for_main);
+        crate::ui::dashboard::refresh_canvas();
         crate::edit_mode::apply_config(&payload_for_main.config.widgets);
         crate::rail::apply_config(&payload_for_main.config.widgets);
         crate::settings::apply_config(&payload_for_main);

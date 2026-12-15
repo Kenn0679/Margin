@@ -23,10 +23,11 @@ Nhánh `dashboard-canvas` trong `D:/Margin-glass`, từ `glass-blur-all@b495647`
 - [x] **D2.2** — Tạo surface dùng chung qua `SurfaceWindow::create_for_material` cho Glass/Solid và fallback. Dùng clip/bounds của Dashboard, với window mode do Canvas hoặc Zen Rail cung cấp.
   - `ui/dashboard.rs` (`Surface::create`, `Handler::paint`), spec và mirror. Commit `4968435`.
 - [x] **D2.3** — Dùng lại popup Win32 EDIT và các action Notes. Đồng bộ vị trí theo hình học, bounds và DPI; thu hồi khi rời vùng Notes, đóng surface hoặc vào Edit Mode. Viết test vùng Notes theo chế độ và bounds.
+  - `ui/dashboard.rs` (`State::sync_notes`, `Surface::set_bounds`, handler Notes). Commit `bb11bea`.
 
 ## Bước 3 — Preset Canvas, Edit Mode và Desktop Themes
 
-- [ ] **D3.1** — Thêm lựa chọn Dashboard native để bật thử. Giữ mặc định hiện có và lưu riêng lựa chọn thử, vị trí cùng kích thước Dashboard. Giữ nguyên dữ liệu bố trí của từng widget rời.
+- [x] **D3.1** — Thêm lựa chọn Dashboard native để bật thử. Canvas ghim Dashboard khi bật, giữ mặc định và bố trí widget rời. Có trường riêng cho màn hình, vị trí và kích thước. Edit Mode ghi trường này ở D3.2.
 - [ ] **D3.2** — Trong Edit Mode, di chuyển và resize Dashboard như một khối. Tái sử dụng snap 8 DIP, vùng làm việc và quy tắc tránh Dock/Topbar. Lưu ID hoặc tên màn hình theo quy ước đang dùng, cùng offset và kích thước theo DIP. Viết test DPI hỗn hợp, vùng làm việc thay đổi, màn hình tách/rút và khôi phục đặt chỗ đã lưu.
 - [ ] **D3.3** — Định nghĩa phần Dashboard trong biểu diễn layout của `desktop-themes.json`. Preset cũ thiếu trường mới đọc được qua Serde default. Áp dụng qua transaction hiện có cho **Apply all** và **Widget layout only**. **Wallpaper only** giữ nguyên Dashboard, còn layout Apply giữ Pure/master switch. Ghi rõ quy tắc preset thiếu trường, monitor mất và stale draft. Viết test đọc preset cũ, round trip, cả ba phạm vi và thao tác lặp.
 
