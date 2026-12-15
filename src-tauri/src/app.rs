@@ -179,39 +179,11 @@ fn ordinal(n: u16) -> PCSTR {
     PCSTR(n as usize as *const u8)
 }
 
-thread_local! {
-    static DESKTOP_CURSOR: std::cell::Cell<Option<windows::Win32::Foundation::POINT>> =
-        const { std::cell::Cell::new(None) };
-    static LAST_MOUSE_SAMPLE: std::cell::Cell<Option<std::time::Instant>> =
-        const { std::cell::Cell::new(None) };
-}
-
-const MOUSE_BORDER_THROTTLE: std::time::Duration = std::time::Duration::from_millis(16);
-
-/// Observe movement over desktop cards while their hit areas remain click-through. Registered
-/// only while a card is live, so no mouse packet wakes Margin otherwise. Main thread only.
-pub fn watch_desktop_mouse(on: bool) {
-    use windows::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE};
-    thread_local! { static WATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-    if WATCHING.replace(on) == on {
-        return;
-    }
-    let devices = [RAWINPUTDEVICE {
-        usUsagePage: 1,
-        usUsage: 2,
-        dwFlags: if on { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
-        hwndTarget: if on { dispatcher_window() } else { HWND::default() },
-    }];
-    let result = unsafe { RegisterRawInputDevices(&devices, std::mem::size_of::<RAWINPUTDEVICE>() as u32) };
-    if let Err(error) = result {
-        logger::warn(format!("desktop mouse input: {error}"));
-    }
-}
-
 fn resync_wall_clock() {
     let _ = AppHandle.run_on_main_thread(|| {
         crate::reminders::poll();
         crate::wallpaper::feeds::due();
+        crate::weather::on_system_resume();
     });
 }
 
@@ -220,7 +192,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         windows::Win32::UI::WindowsAndMessaging::WM_INPUT => {
             use windows::Win32::UI::Input::{
                 GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEKEYBOARD,
-                RIM_TYPEMOUSE,
             };
             let mut event = RAWINPUT::default();
             let mut length = std::mem::size_of::<RAWINPUT>() as u32;
@@ -231,32 +202,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 &mut length,
                 std::mem::size_of::<RAWINPUTHEADER>() as u32,
             );
-            if read != u32::MAX {
-                if event.header.dwType == RIM_TYPEKEYBOARD.0 {
-                    let kb = event.data.keyboard;
-                    crate::island_osd::handle_raw_keyboard(kb.VKey, kb.Flags);
-                } else if event.header.dwType == RIM_TYPEMOUSE.0
-                    && crate::ui::widgets::has_visible_cards()
-                {
-                    let now = std::time::Instant::now();
-                    let due = LAST_MOUSE_SAMPLE.with(|last| match last.get() {
-                        Some(prev) if now.saturating_duration_since(prev) < MOUSE_BORDER_THROTTLE => false,
-                        _ => {
-                            last.set(Some(now));
-                            true
-                        }
-                    });
-                    if due {
-                        let mut point = windows::Win32::Foundation::POINT::default();
-                        if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point).is_ok() {
-                            DESKTOP_CURSOR.with(|old| {
-                                if old.replace(Some(point)) != Some(point) {
-                                    crate::ui::widgets::update_border_cursor(point);
-                                }
-                            });
-                        }
-                    }
-                }
+            if read != u32::MAX && event.header.dwType == RIM_TYPEKEYBOARD.0 {
+                let kb = event.data.keyboard;
+                crate::island_osd::handle_raw_keyboard(kb.VKey, kb.Flags);
             }
         }
 
@@ -286,7 +234,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return LRESULT(0);
         }
         windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE => {
-            crate::ui::widgets::regional_time_changed();
+            crate::ui::dashboard::refresh_canvas();
         }
         WM_HOTKEY if crate::dock_actions::number_hotkey(wparam.0 as i32).is_some() => {
             if let Some((digit, shift)) = crate::dock_actions::number_hotkey(wparam.0 as i32) {

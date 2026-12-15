@@ -2491,10 +2491,7 @@ pub fn is_own_hwnd(raw: isize) -> bool {
         .lock()
         .map(|map| map.contains_key(&raw))
         .unwrap_or(false);
-    if is_bar {
-        return true;
-    }
-    crate::widgets::all_hwnds().contains(&raw)
+    is_bar
 }
 
 fn snapshot_monitors_for_fullscreen() -> (Vec<MonitorFullscreenSnapshot>, HashSet<isize>) {
@@ -2542,9 +2539,6 @@ fn snapshot_monitors_for_fullscreen() -> (Vec<MonitorFullscreenSnapshot>, HashSe
     let tip = crate::bar::tooltip_hwnd();
     if tip != 0 {
         own.insert(tip);
-    }
-    for widgets_hwnd in crate::widgets::all_hwnds() {
-        own.insert(widgets_hwnd);
     }
     (snaps, own)
 }

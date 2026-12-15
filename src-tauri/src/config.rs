@@ -164,15 +164,6 @@ pub enum LayoutMode {
     ZenRail,
 }
 
-impl LayoutMode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Canvas => "canvas",
-            Self::ZenRail => "zen_rail",
-        }
-    }
-}
-
 /// `[widgets.rail]`: which Zen Rail chips are shown in the bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -597,13 +588,6 @@ impl Default for WidgetSlotConfig {
     }
 }
 
-/// A card's saved size: a scale step for fixed-layout cards, or a free size for Notes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CardSize {
-    Scale(u32),
-    Free { width: u32, height: u32 },
-}
-
 pub const CARD_SCALE_STEPS: [u32; 3] = [100, 125, 150];
 pub const NOTES_MIN_SIZE: (u32, u32) = (240, 160);
 pub const NOTES_MAX_SIZE: (u32, u32) = (520, 440);
@@ -710,34 +694,6 @@ fn validate_card_size(
     }
 }
 
-impl WidgetSlotConfig {
-    pub fn position(&self) -> Option<WidgetPosition> {
-        match (&self.monitor, self.x, self.y) {
-            (Some(monitor), Some(x), Some(y)) => Some(WidgetPosition {
-                monitor: monitor.clone(),
-                x,
-                y,
-            }),
-            _ => None,
-        }
-    }
-
-    pub fn set_position(&mut self, pos: Option<WidgetPosition>) {
-        match pos {
-            Some(p) => {
-                self.monitor = Some(p.monitor);
-                self.x = Some(p.x);
-                self.y = Some(p.y);
-            }
-            None => {
-                self.monitor = None;
-                self.x = None;
-                self.y = None;
-            }
-        }
-    }
-}
-
 pub const DEFAULT_POMODORO_FOCUS_MINUTES: u32 = 25;
 pub const DEFAULT_POMODORO_BREAK_MINUTES: u32 = 5;
 pub const DEFAULT_POMODORO_LONG_BREAK_MINUTES: u32 = 15;
@@ -775,34 +731,6 @@ impl Default for PomodoroWidgetConfig {
             break_minutes: DEFAULT_POMODORO_BREAK_MINUTES,
             long_break_minutes: DEFAULT_POMODORO_LONG_BREAK_MINUTES,
             show_in_island: true,
-        }
-    }
-}
-
-impl PomodoroWidgetConfig {
-    pub fn position(&self) -> Option<WidgetPosition> {
-        match (&self.monitor, self.x, self.y) {
-            (Some(monitor), Some(x), Some(y)) => Some(WidgetPosition {
-                monitor: monitor.clone(),
-                x,
-                y,
-            }),
-            _ => None,
-        }
-    }
-
-    pub fn set_position(&mut self, pos: Option<WidgetPosition>) {
-        match pos {
-            Some(p) => {
-                self.monitor = Some(p.monitor);
-                self.x = Some(p.x);
-                self.y = Some(p.y);
-            }
-            None => {
-                self.monitor = None;
-                self.x = None;
-                self.y = None;
-            }
         }
     }
 }
@@ -859,32 +787,6 @@ impl Default for WeatherWidgetConfig {
 }
 
 impl WeatherWidgetConfig {
-    pub fn position(&self) -> Option<WidgetPosition> {
-        match (&self.monitor, self.x, self.y) {
-            (Some(monitor), Some(x), Some(y)) => Some(WidgetPosition {
-                monitor: monitor.clone(),
-                x,
-                y,
-            }),
-            _ => None,
-        }
-    }
-
-    pub fn set_position(&mut self, pos: Option<WidgetPosition>) {
-        match pos {
-            Some(p) => {
-                self.monitor = Some(p.monitor);
-                self.x = Some(p.x);
-                self.y = Some(p.y);
-            }
-            None => {
-                self.monitor = None;
-                self.x = None;
-                self.y = None;
-            }
-        }
-    }
-
     /// Returns the trimmed city name when configured, or `None` when unset or blank.
     pub fn configured_city(&self) -> Option<&str> {
         self.city
@@ -1042,17 +944,6 @@ impl WidgetsConfig {
         }
     }
 
-    pub fn slot_mut(&mut self, key: &str) -> Option<&mut WidgetSlotConfig> {
-        match key {
-            "clock" => Some(&mut self.clock),
-            "now_playing" => Some(&mut self.now_playing),
-            "system" => Some(&mut self.system),
-            "batteries" => Some(&mut self.batteries),
-            "notes" => Some(&mut self.notes),
-            _ => None,
-        }
-    }
-
     pub fn is_widget_enabled(&self, key: &str) -> bool {
         match key {
             "pomodoro" => self.pomodoro.enabled,
@@ -1078,66 +969,6 @@ impl WidgetsConfig {
     /// True when the Zen Rail chip for `key` ("weather", "system", "batteries") is in the bar.
     pub fn rail_chip_active(&self, key: &str) -> bool {
         self.mode == DesktopMode::ZenRail && self.rail.chip_on(key)
-    }
-
-    pub fn position(&self, key: &str) -> Option<WidgetPosition> {
-        match key {
-            "pomodoro" => self.pomodoro.position(),
-            "weather" => self.weather.position(),
-            _ => self.slot(key).and_then(WidgetSlotConfig::position),
-        }
-    }
-
-    /// The saved card size for `key`, if any (`scale` for fixed cards, `width`/`height` for Notes).
-    pub fn card_size(&self, key: &str) -> Option<CardSize> {
-        let (scale, free) = match key {
-            "pomodoro" => (self.pomodoro.scale, None),
-            "weather" => (self.weather.scale, None),
-            _ => {
-                let slot = self.slot(key)?;
-                (slot.scale, slot.width.zip(slot.height))
-            }
-        };
-        free.map(|(width, height)| CardSize::Free { width, height })
-            .or(scale.map(CardSize::Scale))
-    }
-
-    pub fn set_card_size(&mut self, key: &str, size: CardSize) {
-        let (scale, free) = match size {
-            CardSize::Scale(p) => (Some(p), None),
-            CardSize::Free { width, height } => (None, Some((width, height))),
-        };
-        match key {
-            "pomodoro" => self.pomodoro.scale = scale,
-            "weather" => self.weather.scale = scale,
-            _ => {
-                if let Some(slot) = self.slot_mut(key) {
-                    slot.scale = scale;
-                    slot.width = free.map(|f| f.0);
-                    slot.height = free.map(|f| f.1);
-                }
-            }
-        }
-    }
-
-    pub fn set_position(&mut self, key: &str, pos: Option<WidgetPosition>) -> bool {
-        match key {
-            "pomodoro" => {
-                self.pomodoro.set_position(pos);
-                true
-            }
-            "weather" => {
-                self.weather.set_position(pos);
-                true
-            }
-            _ => {
-                let Some(slot) = self.slot_mut(key) else {
-                    return false;
-                };
-                slot.set_position(pos);
-                true
-            }
-        }
     }
 }
 
@@ -1505,6 +1336,19 @@ fn parse_config_table(mut table: toml::Table) -> Result<(MarginConfig, Vec<&'sta
             if let Some(dashboard) = widgets.get_mut("dashboard").and_then(toml::Value::as_table_mut) {
                 if dashboard.remove("enabled").is_some() {
                     removed.push("widgets.dashboard.enabled");
+                }
+            }
+            for card in ["clock", "weather", "now_playing", "system", "batteries", "pomodoro", "notes"] {
+                if let Some(sub) = widgets.get_mut(card).and_then(toml::Value::as_table_mut) {
+                    let mut stripped = false;
+                    for field in ["monitor", "x", "y", "scale", "width", "height"] {
+                        if sub.remove(field).is_some() {
+                            stripped = true;
+                        }
+                    }
+                    if stripped {
+                        removed.push("widgets.<card>.layout");
+                    }
                 }
             }
         }
@@ -1908,59 +1752,6 @@ pub fn patch_toml_value(
     Err(format!("invalid section '{section}'"))
 }
 
-/// Patches `[widgets.<widget_key>]` (`monitor`, `x`, `y`, and `scale` or `width`/`height` when
-/// `size` is given) in one atomic TOML edit while preserving the user's comments and formatting.
-pub fn patch_widget_position_toml(
-    raw: &str,
-    widget_key: &str,
-    pos: &WidgetPosition,
-    size: Option<CardSize>,
-) -> Result<String, String> {
-    validate_widget_position(widget_key, pos)?;
-
-    let mut doc = raw
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|e| format!("TOML edit parse error: {e}"))?;
-
-    let root = doc.as_table_mut();
-    if !root.contains_key("widgets") {
-        let mut widgets_tbl = toml_edit::Table::new();
-        widgets_tbl.set_implicit(true);
-        root["widgets"] = toml_edit::Item::Table(widgets_tbl);
-    }
-
-    let widgets_tbl = root["widgets"]
-        .as_table_mut()
-        .ok_or_else(|| "section [widgets] is not a table".to_string())?;
-
-    if !widgets_tbl.contains_key(widget_key) {
-        widgets_tbl[widget_key] = toml_edit::Item::Table(toml_edit::Table::new());
-    }
-
-    let entry = widgets_tbl
-        .get_mut(widget_key)
-        .and_then(|item| item.as_table_like_mut())
-        .ok_or_else(|| format!("section [widgets.{widget_key}] is not a table"))?;
-
-    set_table_value_preserving_decor(entry, "monitor", pos.monitor.as_str().into());
-    set_table_value_preserving_decor(entry, "x", i64::from(pos.x).into());
-    set_table_value_preserving_decor(entry, "y", i64::from(pos.y).into());
-    match size {
-        Some(CardSize::Scale(p)) => {
-            set_table_value_preserving_decor(entry, "scale", i64::from(p).into());
-        }
-        Some(CardSize::Free { width, height }) => {
-            set_table_value_preserving_decor(entry, "width", i64::from(width).into());
-            set_table_value_preserving_decor(entry, "height", i64::from(height).into());
-        }
-        None => {}
-    }
-
-    let updated = doc.to_string();
-    parse_and_validate(&updated)?;
-    Ok(updated)
-}
-
 fn patch_setting(raw: &str, section: &str, key: &str, value: toml_edit::Value) -> Result<String, String> {
     if section == "widgets" && matches!(key, "enabled" | "layout_mode") {
         let desktop = parse_and_validate(raw)?.widgets.mode;
@@ -2002,172 +1793,6 @@ pub(crate) fn save_wallpaper(
     edit_config_file(|raw| patch_wallpapers(raw, displays, next), true)
 }
 
-struct ThemeRollback {
-    before: String,
-    applied: String,
-    wallpaper: WallpaperConfig,
-    waiting: Vec<String>,
-}
-
-static THEME_ROLLBACK: Mutex<Option<ThemeRollback>> = Mutex::new(None);
-
-pub(crate) fn apply_desktop_theme(
-    preset: &crate::desktop_themes::Preset,
-    scope: crate::desktop_themes::Scope,
-    displays: &[String],
-    expected: &MarginConfig,
-) -> Result<(), String> {
-    edit_config_file_then(|raw| patch_desktop_theme(raw, preset, scope, displays, expected), true,
-        |before, applied| {
-            let waiting = if scope.wallpaper() && (preset.wallpaper.mode != WallpaperMode::Static
-                || preset.wallpaper.source != WallpaperSource::Local)
-            {
-                displays.iter().filter(|display| expected.wallpaper_for(display) != &preset.wallpaper)
-                    .cloned().collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
-            *THEME_ROLLBACK.lock().unwrap_or_else(|p| p.into_inner()) =
-                (!waiting.is_empty()).then(|| ThemeRollback {
-                    before, applied, wallpaper: preset.wallpaper.clone(), waiting,
-                });
-        })
-}
-
-fn patch_desktop_theme(
-    raw: &str,
-    preset: &crate::desktop_themes::Preset,
-    scope: crate::desktop_themes::Scope,
-    displays: &[String],
-    expected: &MarginConfig,
-) -> Result<String, String> {
-    use crate::desktop_themes::Layout;
-    let current = parse_and_validate(raw)?;
-    let mut updated = raw.to_owned();
-    if scope.wallpaper() {
-        for display in displays {
-            let base = expected.wallpaper_for(display);
-            if current.wallpaper_for(display) != base {
-                return Err("Wallpaper settings changed. Try applying the theme again.".into());
-            }
-            if base != &preset.wallpaper {
-                updated = patch_wallpaper(&updated, display, base, &preset.wallpaper)?;
-            }
-        }
-    }
-    if scope.layout() {
-        let layout = Layout::capture(&current.widgets);
-        let expected_layout = Layout::capture(&expected.widgets);
-        if layout.mode != expected_layout.mode || preset.layout.widgets.keys()
-            .any(|key| layout.widgets.get(key) != expected_layout.widgets.get(key))
-            || (preset.layout.dashboard.is_some() && layout.dashboard != expected_layout.dashboard)
-        {
-            return Err("Widget layout changed. Try applying the theme again.".into());
-        }
-        if layout.mode != preset.layout.mode {
-            let has_mode = raw.parse::<toml_edit::DocumentMut>().map_err(|e| e.to_string())?
-                .get("widgets").and_then(|widgets| widgets.get("mode")).is_some();
-            if has_mode {
-                let mode = if current.widgets.mode == DesktopMode::Off {
-                    DesktopMode::Off
-                } else if preset.layout.mode == LayoutMode::ZenRail {
-                    DesktopMode::ZenRail
-                } else {
-                    DesktopMode::Dashboard
-                };
-                updated = patch_toml_value(&updated, "widgets", "mode", mode.as_str())?;
-            } else {
-                updated = patch_toml_value(&updated, "widgets", "layout_mode", preset.layout.mode.as_str())?;
-            }
-        }
-        let mut doc = updated.parse::<toml_edit::DocumentMut>().map_err(|err| err.to_string())?;
-        for (key, slot) in &preset.layout.widgets {
-            let old = layout.widgets.get(key).ok_or("The preset contains an unknown widget.")?;
-            if old == slot {
-                continue;
-            }
-            if !doc.contains_key("widgets") {
-                doc["widgets"] = toml_edit::Item::Table(toml_edit::Table::new());
-            }
-            let widgets = doc["widgets"].as_table_like_mut().ok_or("Invalid widget settings.")?;
-            if !widgets.contains_key(key) {
-                widgets.insert(key, toml_edit::Item::Table(toml_edit::Table::new()));
-            }
-            let table = widgets.get_mut(key).and_then(toml_edit::Item::as_table_like_mut)
-                .ok_or("Invalid widget settings.")?;
-            if old.enabled != slot.enabled {
-                set_table_value_preserving_decor(table, "enabled", slot.enabled.into());
-            }
-            if old.monitor != slot.monitor {
-                if let Some(monitor) = &slot.monitor {
-                    set_table_value_preserving_decor(table, "monitor", monitor.as_str().into());
-                } else {
-                    table.remove("monitor");
-                }
-            }
-            let fields = [
-                ("x", old.x.map(i64::from), slot.x.map(i64::from)),
-                ("y", old.y.map(i64::from), slot.y.map(i64::from)),
-                ("scale", old.scale.map(i64::from), slot.scale.map(i64::from)),
-                ("width", old.width.map(i64::from), slot.width.map(i64::from)),
-                ("height", old.height.map(i64::from), slot.height.map(i64::from)),
-            ];
-            for (field, before, after) in fields {
-                if before == after {
-                    continue;
-                }
-                if let Some(value) = after {
-                    set_table_value_preserving_decor(table, field, value.into());
-                } else {
-                    table.remove(field);
-                }
-            }
-        }
-        if let Some(next) = &preset.layout.dashboard {
-            let old = &current.widgets.dashboard;
-            if old != next {
-                let dashboard = dashboard_table(&mut doc);
-                if old.enabled != next.enabled {
-                    let table = dashboard.as_table_like_mut().ok_or("widgets.dashboard must be a table")?;
-                    set_table_value_preserving_decor(table, "enabled", next.enabled.into());
-                }
-                if old.placement != next.placement {
-                    set_dashboard_placement(dashboard, next.placement.as_ref())?;
-                }
-            }
-        }
-        updated = doc.to_string();
-    }
-    parse_and_validate(&updated)?;
-    Ok(updated)
-}
-
-/// A wallpaper startup failure may undo the transaction only while the exact file it wrote is current.
-pub(crate) fn desktop_theme_wallpaper_finished(display: &str, wallpaper: &WallpaperConfig, ready: bool) {
-    let _guard = config_io_lock().lock().unwrap_or_else(|p| p.into_inner());
-    let mut pending = THEME_ROLLBACK.lock().unwrap_or_else(|p| p.into_inner());
-    let Some(transaction) = pending.as_mut().filter(|transaction| {
-        &transaction.wallpaper == wallpaper && transaction.waiting.iter().any(|target| target == display)
-    }) else { return; };
-    if ready {
-        transaction.waiting.retain(|target| target != display);
-        if transaction.waiting.is_empty() {
-            *pending = None;
-        }
-        return;
-    }
-    let transaction = pending.take().expect("matching theme transaction");
-    let path = config_dir().join("config.toml");
-    if read_file_with_retry(&path).is_ok_and(|current| current == transaction.applied) {
-        match crate::kept::write_bytes_atomic(&path, transaction.before.as_bytes()) {
-            Ok(()) => {
-                let _ = crate::app::AppHandle.run_on_main_thread(crate::settings::theme_wallpaper_rolled_back);
-            }
-            Err(error) => logger::warn(format!("desktop theme rollback: {error}")),
-        }
-    }
-}
-
 fn patch_wallpapers(raw: &str, displays: &[(String, WallpaperConfig)], next: &WallpaperConfig) -> Result<String, String> {
     displays.iter().try_fold(raw.to_owned(), |text, (display, expected)| {
         patch_wallpaper(&text, display, expected, next)
@@ -2194,72 +1819,6 @@ fn patch_wallpaper(raw: &str, display: &str, expected: &WallpaperConfig, next: &
         .try_fold(raw.to_owned(), |text, (_, key, value)| patch_toml_value(&text, &section, key, value))?;
     parse_and_validate(&updated)?;
     Ok(updated)
-}
-
-#[cfg(test)]
-#[test]
-fn desktop_theme_scopes_keep_unrelated_config_and_reject_stale_inputs() {
-    use crate::desktop_themes::{Layout, Preset, Scope};
-    let original = r#"# config comment
-[widgets]
-enabled = false # Pure stays on
-layout_mode = "zen_rail"
-[widgets.weather]
-city = "Hanoi" # preserve
-[bar]
-edge = "top"
-"#;
-    let base = parse_and_validate(original).unwrap();
-    let mut preset = Preset {
-        wallpaper: WallpaperConfig { mode: WallpaperMode::InkShader, ..WallpaperConfig::default() },
-        layout: Layout::capture(&base.widgets),
-    };
-    preset.layout.mode = LayoutMode::Canvas;
-    preset.layout.widgets.get_mut("weather").unwrap().enabled = false;
-    let dashboard = DashboardConfig {
-        enabled: true,
-        placement: Some(DashboardPlacement {
-            position: WidgetPosition { monitor: "DISCONNECTED_DISPLAY".into(), x: 48, y: 64 },
-            width: 848, height: 400,
-        }),
-        ..DashboardConfig::default()
-    };
-    preset.layout.dashboard = Some(dashboard.clone());
-    let displays = ["DISPLAY1".to_owned()];
-    for scope in [Scope::All, Scope::Wallpaper, Scope::Layout] {
-        let patched = patch_desktop_theme(original, &preset, scope, &displays, &base).unwrap();
-        let config = parse_and_validate(&patched).unwrap();
-        assert_eq!(config.wallpaper_for("DISPLAY1") == &preset.wallpaper, scope.wallpaper());
-        assert_eq!(config.wallpaper_for("DISPLAY2"), base.wallpaper_for("DISPLAY2"));
-        assert_eq!(config.widgets.layout_mode == LayoutMode::Canvas, scope.layout());
-        assert_eq!(config.widgets.weather.enabled, !scope.layout());
-        let expected_dashboard = if scope.layout() { &dashboard } else { &base.widgets.dashboard };
-        assert_eq!(&config.widgets.dashboard, expected_dashboard);
-        assert!(!config.widgets.enabled);
-        assert_eq!(config.bar, base.bar);
-        assert!(patched.contains("city = \"Hanoi\" # preserve"));
-        assert!(patched.contains("enabled = false # Pure stays on"));
-        assert!(patch_desktop_theme(&patched, &preset, scope, &displays, &base).is_err());
-        assert_eq!(patch_desktop_theme(&patched, &preset, scope, &displays, &config).unwrap(), patched);
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn legacy_theme_preserves_dashboard_and_dashboard_stale_check_is_scoped() {
-    use crate::desktop_themes::{Layout, Preset, Scope};
-    let original = "[widgets.dashboard]\nenabled = true # current choice\n";
-    let base = parse_and_validate(original).unwrap();
-    let layout = serde_json::from_str(r#"{"mode":"canvas","widgets":{}}"#).unwrap();
-    let mut preset = Preset { wallpaper: base.wallpaper.clone(), layout };
-    assert_eq!(preset.layout.dashboard, None);
-    let old_draft = MarginConfig::default();
-    let monitors = ["DISPLAY1".into()];
-    assert_eq!(patch_desktop_theme(original, &preset, Scope::Layout, &monitors, &old_draft).unwrap(), original);
-    preset.layout = Layout::capture(&old_draft.widgets);
-    let error = patch_desktop_theme(original, &preset, Scope::Layout, &monitors, &old_draft).unwrap_err();
-    assert!(error.contains("Widget layout changed"));
-    assert_eq!(patch_desktop_theme(original, &preset, Scope::Wallpaper, &monitors, &old_draft).unwrap(), original);
 }
 
 #[cfg(test)]
@@ -2365,6 +1924,13 @@ fn canonicalize_desktop_config(raw: &str) -> Result<String, String> {
     if let Some(dashboard) = widgets.get_mut("dashboard").and_then(toml_edit::Item::as_table_like_mut) {
         dashboard.remove("enabled");
     }
+    for card in ["clock", "weather", "now_playing", "system", "batteries", "pomodoro", "notes"] {
+        if let Some(sub) = widgets.get_mut(card).and_then(toml_edit::Item::as_table_like_mut) {
+            for field in ["monitor", "x", "y", "scale", "width", "height"] {
+                sub.remove(field);
+            }
+        }
+    }
     let widgets = widgets.as_table_like_mut().ok_or("widgets must be a table")?;
     for key in ["enabled", "layout_mode", "locked"] {
         widgets.remove(key);
@@ -2420,57 +1986,6 @@ fn edit_config_file_then(
         fs::write(&path, &updated).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
         committed(raw, updated);
     }
-    Ok(())
-}
-
-/// Persists a single widget's position to `config.toml` while preserving user comments and
-/// formatting, refusing to overwrite a broken config, and suppressing the resulting file-watcher
-/// self-reload loop.
-pub fn save_widget_layout(
-    widget_key: &str,
-    pos: &WidgetPosition,
-    size: Option<CardSize>,
-) -> Result<(), String> {
-    let _io_guard = config_io_lock().lock().unwrap_or_else(|p| p.into_inner());
-
-    // Never overwrite config.toml while it currently has a validation error.
-    {
-        let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(ref err) = guard.error {
-            return Err(format!("refusing to save widget position into invalid config.toml: {err}"));
-        }
-    }
-
-    let path = config_dir().join("config.toml");
-    let raw = read_file_with_retry(&path)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    parse_and_validate(&raw)?;
-
-    let updated = patch_widget_position_toml(&raw, widget_key, pos, size)?;
-
-    // Record self-write BEFORE touching disk so the watcher recognizes it even if notified immediately.
-    {
-        let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(ref err) = guard.error {
-            return Err(format!("refusing to save widget position into invalid config.toml: {err}"));
-        }
-        guard.record_self_write(updated.clone(), Instant::now());
-    }
-
-    if let Err(e) = fs::write(&path, &updated) {
-        let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-        guard.clear_self_write();
-        return Err(format!("failed to write {}: {e}", path.display()));
-    }
-
-    {
-        let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-        guard.current.widgets.set_position(widget_key, Some(pos.clone()));
-        if let Some(size) = size {
-            guard.current.widgets.set_card_size(widget_key, size);
-        }
-    }
-
     Ok(())
 }
 
@@ -2646,7 +2161,7 @@ fn reload_from_disk(dir: &Path, started_at: Instant, allow_suppress: bool) {
         crate::autostart::apply(payload.config.general.autostart);
         crate::pomodoro::apply_config(&payload.config.widgets);
         crate::weather::apply_config(&payload.config);
-        crate::widgets::apply_config(&payload.config.widgets);
+        crate::widgets::apply_config();
     }
 
     let payload_for_main = payload.clone();
@@ -2660,7 +2175,6 @@ fn reload_from_disk(dir: &Path, started_at: Instant, allow_suppress: bool) {
         crate::screen_capture::configure();
         crate::explorer_preview::configure();
         crate::island_osd::configure();
-        crate::ui::widgets::apply_config(&payload_for_main);
         crate::ui::dashboard::refresh_canvas();
         crate::edit_mode::apply_config(&payload_for_main.config.widgets);
         crate::rail::apply_config(&payload_for_main.config);
@@ -3338,13 +2852,13 @@ mod tests {
     fn widgets_enabled_patch_preserves_comments_and_creates_missing_section() {
         use crate::settings::{click_edit, Ctl};
 
-        let toggle_pure = |raw: &str| {
-            let cfg = parse_and_validate(raw).expect("valid config before toggling Pure");
-            let edit = click_edit(Ctl::Pure, &cfg).expect("Pure toggle produces a config edit");
+        let set_mode = |raw: &str, mode: DesktopMode| {
+            let cfg = parse_and_validate(raw).expect("valid config before changing desktop mode");
+            let edit = click_edit(Ctl::DesktopMode(mode), &cfg).expect("mode button produces a config edit");
             patch_setting(raw, &edit.section, edit.key, edit.value.into())
-                .expect("Pure edit should patch the config")
+                .expect("mode edit should patch the config")
         };
-        let patched_off = toggle_pure(DEFAULT_CONFIG_TOML);
+        let patched_off = set_mode(DEFAULT_CONFIG_TOML, DesktopMode::Off);
         assert_eq!(
             patched_off,
             DEFAULT_CONFIG_TOML.replacen(
@@ -3353,15 +2867,15 @@ mod tests {
                 1,
             )
         );
-        assert!(!parse_and_validate(&patched_off).expect("valid").widgets.enabled);
+        assert_eq!(parse_and_validate(&patched_off).expect("valid").widgets.mode, DesktopMode::Off);
 
-        let patched_on = toggle_pure(&patched_off);
+        let patched_on = set_mode(&patched_off, DesktopMode::Dashboard);
         assert_eq!(patched_on, DEFAULT_CONFIG_TOML);
-        assert!(parse_and_validate(&patched_on).expect("valid").widgets.enabled);
+        assert_eq!(parse_and_validate(&patched_on).expect("valid").widgets.mode, DesktopMode::Dashboard);
 
         // Existing user config without [widgets] gets the section added while keeping comments.
         let without_widgets = "# My custom comment\n[appearance]\nmode = \"light\" # keep me\n";
-        let added = toggle_pure(without_widgets);
+        let added = set_mode(without_widgets, DesktopMode::Off);
         assert!(added.contains("# My custom comment"));
         assert!(added.contains("# keep me"));
         assert!(added.contains("[widgets]"));
@@ -3446,7 +2960,6 @@ mod tests {
             let enabled = matches!(key, "system" | "batteries" | "notes" | "weather");
             assert_eq!(empty.widgets.is_widget_enabled(key), enabled);
             assert_eq!(empty.widgets.is_widget_active(key), enabled);
-            assert!(empty.widgets.position(key).is_none());
         }
 
         let valid = parse_and_validate(
@@ -3476,38 +2989,13 @@ mod tests {
             y = 300
             "#,
         )
-        .expect("valid widget positions should parse");
+        .expect("legacy widget positions should still parse");
         assert!(valid.widgets.locked);
         assert!(valid.widgets.clock.enabled);
-        assert_eq!(
-            valid.widgets.clock.position(),
-            Some(WidgetPosition {
-                monitor: "DISPLAY1".to_string(),
-                x: 824,
-                y: 120,
-            })
-        );
         assert!(!valid.widgets.now_playing.enabled);
         assert!(!valid.widgets.is_widget_active("now_playing"));
-        assert_eq!(
-            valid.widgets.now_playing.position(),
-            Some(WidgetPosition {
-                monitor: "DISPLAY2".to_string(),
-                x: 0,
-                y: 272,
-            })
-        );
         assert!(!valid.widgets.system.enabled);
-        assert!(valid.widgets.system.position().is_none());
         assert!(valid.widgets.batteries.enabled);
-        assert_eq!(
-            valid.widgets.batteries.position(),
-            Some(WidgetPosition {
-                monitor: "DISPLAY1".to_string(),
-                x: 1136,
-                y: 300,
-            })
-        );
 
         // Invalid values and partial / unknown tables must be rejected.
         let parsed = parse_and_validate("[appearance]\nglass_clarity = 140\n")
@@ -3542,154 +3030,6 @@ mod tests {
                 "expected invalid widget config to be rejected: {bad}"
             );
         }
-    }
-
-    #[test]
-    fn broken_config_preserves_saved_widget_positions() {
-        let mut state = ConfigState::new();
-        assert!(state
-            .apply_toml(
-                r#"
-                [widgets]
-                locked = false
-                [widgets.clock]
-                monitor = "DISPLAY1"
-                x = 400
-                y = 120
-                "#,
-            )
-            .is_ok());
-
-        // Broken reload must keep saved position and record error.
-        assert!(state
-            .apply_toml(
-                r#"
-                [widgets.clock]
-                monitor = "DISPLAY2"
-                x = -50
-                y = 10
-                "#,
-            )
-            .is_err());
-        assert_eq!(
-            state.current.widgets.clock.position(),
-            Some(WidgetPosition {
-                monitor: "DISPLAY1".to_string(),
-                x: 400,
-                y: 120,
-            })
-        );
-        assert!(state.error.is_some());
-    }
-
-    #[test]
-    fn patch_widget_position_preserves_comments_and_formatting_and_handles_missing_sections() {
-        let pos1 = WidgetPosition {
-            monitor: "DISPLAY1".to_string(),
-            x: 824,
-            y: 120,
-        };
-        let patched = patch_widget_position_toml(DEFAULT_CONFIG_TOML, "clock", &pos1, None)
-            .expect("patching clock position into default config should succeed");
-        assert!(patched.contains("# Margin configuration"));
-        assert!(patched.contains("# dashboard | zen_rail | off"));
-        assert!(patched.contains("[widgets.clock]"));
-        let parsed = parse_and_validate(&patched).expect("patched default config valid");
-        assert_eq!(parsed.widgets.clock.position(), Some(pos1.clone()));
-        assert!(!parsed.widgets.clock.enabled);
-        assert!(parsed.widgets.now_playing.position().is_none());
-
-        // Updating an existing [widgets.clock] keeps inline comments on every key.
-        let with_comments = "# Header\n[widgets.clock]\nmonitor = \"DISPLAY1\" # main screen\nx = 10 # left\ny = 20 # top\n";
-        let pos2 = WidgetPosition {
-            monitor: "DISPLAY2".to_string(),
-            x: 500,
-            y: 300,
-        };
-        let updated = patch_widget_position_toml(with_comments, "clock", &pos2, None)
-            .expect("updating existing clock section should succeed");
-        assert!(updated.contains("# Header"));
-        assert!(updated.contains("# main screen"));
-        assert!(updated.contains("# left"));
-        assert!(updated.contains("# top"));
-        let parsed2 = parse_and_validate(&updated).expect("updated config valid");
-        assert_eq!(parsed2.widgets.clock.position(), Some(pos2));
-
-        // Patching widgets.locked into a file that only had [widgets.clock] must emit [widgets].
-        let locked_added = patch_toml_value(&updated, "widgets", "locked", true)
-            .expect("adding locked to implicit [widgets] should succeed");
-        let parsed3 = parse_and_validate(&locked_added).expect("locked config valid");
-        assert!(parsed3.widgets.locked);
-        assert_eq!(
-            parsed3.widgets.clock.position(),
-            Some(WidgetPosition {
-                monitor: "DISPLAY2".to_string(),
-                x: 500,
-                y: 300,
-            })
-        );
-
-        // Missing [widgets] section entirely creates [widgets.now_playing] cleanly.
-        let minimal = "# user file\n[appearance]\nmode = \"light\"\n";
-        let np_pos = WidgetPosition {
-            monitor: "DISPLAY1".to_string(),
-            x: 16,
-            y: 280,
-        };
-        let with_np = patch_widget_position_toml(minimal, "now_playing", &np_pos, None)
-            .expect("adding now_playing to minimal config should succeed");
-        assert!(with_np.contains("# user file"));
-        assert!(with_np.contains("[widgets.now_playing]"));
-        let parsed_np = parse_and_validate(&with_np).expect("valid");
-        assert_eq!(parsed_np.widgets.now_playing.position(), Some(np_pos));
-    }
-
-    #[test]
-    fn saving_widget_position_preserves_enabled_and_toggling_enabled_preserves_position() {
-        let initial = "# Header\n[widgets]\nenabled = true\n\n[widgets.system]\nenabled = false # hidden\n";
-        let pos = WidgetPosition {
-            monitor: "DISPLAY1".to_string(),
-            x: 1136,
-            y: 120,
-        };
-        let with_pos = patch_widget_position_toml(initial, "system", &pos, None)
-            .expect("saving position must preserve enabled");
-        assert!(with_pos.contains("# hidden"));
-        let parsed = parse_and_validate(&with_pos).expect("valid");
-        assert!(!parsed.widgets.system.enabled);
-        assert_eq!(parsed.widgets.system.position(), Some(pos.clone()));
-
-        // Now toggle enabled back to true -> must preserve saved position and comments.
-        let re_enabled = patch_toml_value(&with_pos, "widgets.system", "enabled", true)
-            .expect("toggling enabled must preserve position");
-        assert!(re_enabled.contains("# hidden"));
-        let parsed2 = parse_and_validate(&re_enabled).expect("valid");
-        assert!(parsed2.widgets.system.enabled);
-        assert_eq!(parsed2.widgets.system.position(), Some(pos.clone()));
-
-        // Works for inline table too.
-        let inline = "[widgets]\nbatteries = { monitor = \"DISPLAY1\", x = 1136, y = 264 }\n";
-        let toggled_inline = patch_toml_value(inline, "widgets.batteries", "enabled", false)
-            .expect("toggling enabled on inline table should succeed");
-        let parsed_inline = parse_and_validate(&toggled_inline).expect("valid");
-        assert!(!parsed_inline.widgets.batteries.enabled);
-        assert_eq!(
-            parsed_inline.widgets.batteries.position(),
-            Some(WidgetPosition {
-                monitor: "DISPLAY1".to_string(),
-                x: 1136,
-                y: 264,
-            })
-        );
-
-        // Master switch off disables is_widget_active while keeping per-widget enabled intact.
-        let master_off = patch_toml_value(&re_enabled, "widgets", "enabled", false)
-            .expect("disabling master switch should succeed");
-        let parsed_off = parse_and_validate(&master_off).expect("valid");
-        assert!(!parsed_off.widgets.enabled);
-        assert!(parsed_off.widgets.system.enabled);
-        assert!(!parsed_off.widgets.is_widget_active("system"));
-        assert_eq!(parsed_off.widgets.system.position(), Some(pos));
     }
 
     #[test]
@@ -3743,7 +3083,6 @@ mod tests {
         assert_eq!(empty.widgets.pomodoro.break_minutes, 5);
         assert_eq!(empty.widgets.pomodoro.long_break_minutes, 15);
         assert!(empty.widgets.pomodoro.show_in_island);
-        assert!(empty.widgets.pomodoro.position().is_none());
 
         // Boundary values 1 and 180 and show_in_island = false are accepted.
         let valid = parse_and_validate(
@@ -3754,9 +3093,6 @@ mod tests {
             break_minutes = 180
             long_break_minutes = 45
             show_in_island = false
-            monitor = "DISPLAY1"
-            x = 464
-            y = 120
             "#,
         )
         .expect("valid pomodoro config");
@@ -3764,14 +3100,6 @@ mod tests {
         assert_eq!(valid.widgets.pomodoro.break_minutes, 180);
         assert_eq!(valid.widgets.pomodoro.long_break_minutes, 45);
         assert!(!valid.widgets.pomodoro.show_in_island);
-        assert_eq!(
-            valid.widgets.pomodoro.position(),
-            Some(WidgetPosition {
-                monitor: "DISPLAY1".to_string(),
-                x: 464,
-                y: 120,
-            })
-        );
 
         // Out-of-range durations, invalid types, partial position, and unknown keys are rejected.
         let parsed = parse_and_validate("[appearance]\nglass_clarity = 140\n")
@@ -3803,22 +3131,9 @@ mod tests {
             );
         }
 
-        // Saving position and toggling enabled preserve pomodoro duration/island settings and comments.
+        // Toggling enabled preserves pomodoro duration/island settings and comments.
         let initial = "# Header\n[widgets.pomodoro]\nfocus_minutes = 50 # deep work\nshow_in_island = false\n";
-        let pos = WidgetPosition {
-            monitor: "DISPLAY1".to_string(),
-            x: 464,
-            y: 120,
-        };
-        let with_pos = patch_widget_position_toml(initial, "pomodoro", &pos, None)
-            .expect("saving pomodoro position should succeed");
-        assert!(with_pos.contains("# deep work"));
-        let parsed = parse_and_validate(&with_pos).expect("valid");
-        assert_eq!(parsed.widgets.pomodoro.focus_minutes, 50);
-        assert!(!parsed.widgets.pomodoro.show_in_island);
-        assert_eq!(parsed.widgets.pomodoro.position(), Some(pos.clone()));
-
-        let disabled = patch_toml_value(&with_pos, "widgets.pomodoro", "enabled", false)
+        let disabled = patch_toml_value(initial, "widgets.pomodoro", "enabled", false)
             .expect("toggling pomodoro enabled should succeed");
         assert!(disabled.contains("# deep work"));
         let parsed2 = parse_and_validate(&disabled).expect("valid");
@@ -3826,7 +3141,6 @@ mod tests {
         assert!(!parsed2.widgets.is_widget_active("pomodoro"));
         assert_eq!(parsed2.widgets.pomodoro.focus_minutes, 50);
         assert!(!parsed2.widgets.pomodoro.show_in_island);
-        assert_eq!(parsed2.widgets.pomodoro.position(), Some(pos));
     }
 
     #[test]
@@ -3835,30 +3149,11 @@ mod tests {
             r#"
             [widgets.notes]
             enabled = false
-            monitor = "DISPLAY1"
-            x = 464
-            y = 298
             "#,
         )
         .expect("valid notes widget config");
         assert!(!valid.widgets.notes.enabled);
         assert!(!valid.widgets.is_widget_active("notes"));
-        assert_eq!(
-            valid.widgets.position("notes"),
-            Some(WidgetPosition {
-                monitor: "DISPLAY1".to_string(),
-                x: 464,
-                y: 298,
-            })
-        );
-
-        let parsed = parse_and_validate("[appearance]\nglass_clarity = 140\n")
-            .expect("out-of-range glass_clarity should clamp");
-        assert_eq!(parsed.appearance.glass_clarity, 100);
-
-        let parsed_zero = parse_and_validate("[appearance]\nglass_clarity = 0\n")
-            .expect("zero glass_clarity should parse");
-        assert_eq!(parsed_zero.appearance.glass_clarity, 0);
 
         for bad in [
             "[widgets.notes]\nenabled = \"false\"\n",
@@ -3871,18 +3166,10 @@ mod tests {
             );
         }
 
-        let pos = WidgetPosition {
-            monitor: "DISPLAY1".to_string(),
-            x: 464,
-            y: 298,
-        };
-        let patched = patch_widget_position_toml(DEFAULT_CONFIG_TOML, "notes", &pos, None)
-            .expect("patch notes position");
         let toggled =
-            patch_toml_value(&patched, "widgets.notes", "enabled", false).expect("toggle notes");
+            patch_toml_value(DEFAULT_CONFIG_TOML, "widgets.notes", "enabled", false).expect("toggle notes");
         let parsed = parse_and_validate(&toggled).expect("valid patched config");
         assert!(!parsed.widgets.notes.enabled);
-        assert_eq!(parsed.widgets.notes.position(), Some(pos));
     }
 
     #[test]
@@ -3892,7 +3179,6 @@ mod tests {
         assert!(empty.widgets.weather.city.is_none());
         assert!(empty.widgets.weather.configured_city().is_none());
         assert_eq!(empty.widgets.weather.units, WeatherUnits::Celsius);
-        assert!(empty.widgets.weather.position().is_none());
         assert!(empty.widgets.is_widget_active("weather"));
 
         // Default config leaves city unset so no network request happens out of the box.
@@ -3906,16 +3192,13 @@ mod tests {
             .expect("whitespace city should parse");
         assert!(blank_city.widgets.weather.configured_city().is_none());
 
-        // Valid city, fahrenheit units, and position.
+        // Valid city and fahrenheit units.
         let valid = parse_and_validate(
             r#"
             [widgets.weather]
             enabled = true
             city = "  Ho Chi Minh City  "
             units = "fahrenheit"
-            monitor = "DISPLAY1"
-            x = 1136
-            y = 476
             "#,
         )
         .expect("valid weather config");
@@ -3925,14 +3208,6 @@ mod tests {
             Some("Ho Chi Minh City")
         );
         assert_eq!(valid.widgets.weather.units, WeatherUnits::Fahrenheit);
-        assert_eq!(
-            valid.widgets.position("weather"),
-            Some(WidgetPosition {
-                monitor: "DISPLAY1".to_string(),
-                x: 1136,
-                y: 476,
-            })
-        );
 
         // Invalid units, types, control chars, overly long city, partial position, unknown keys.
         let too_long_city = format!(
@@ -3969,26 +3244,10 @@ mod tests {
             );
         }
 
-        // Patching position and toggling enabled preserve city, units, and comments.
+        // Toggling enabled preserves city, units, and comments.
         let initial =
             "# Header\n[widgets.weather]\ncity = \"Ho Chi Minh City\" # home\nunits = \"celsius\"\n";
-        let pos = WidgetPosition {
-            monitor: "DISPLAY1".to_string(),
-            x: 1136,
-            y: 476,
-        };
-        let with_pos = patch_widget_position_toml(initial, "weather", &pos, None)
-            .expect("saving weather position should succeed");
-        assert!(with_pos.contains("# home"));
-        let parsed = parse_and_validate(&with_pos).expect("valid");
-        assert_eq!(
-            parsed.widgets.weather.configured_city(),
-            Some("Ho Chi Minh City")
-        );
-        assert_eq!(parsed.widgets.weather.units, WeatherUnits::Celsius);
-        assert_eq!(parsed.widgets.weather.position(), Some(pos.clone()));
-
-        let disabled = patch_toml_value(&with_pos, "widgets.weather", "enabled", false)
+        let disabled = patch_toml_value(initial, "widgets.weather", "enabled", false)
             .expect("toggling weather enabled should succeed");
         assert!(disabled.contains("# home"));
         let parsed2 = parse_and_validate(&disabled).expect("valid");
@@ -3998,7 +3257,6 @@ mod tests {
             parsed2.widgets.weather.configured_city(),
             Some("Ho Chi Minh City")
         );
-        assert_eq!(parsed2.widgets.weather.position(), Some(pos));
     }
 
     #[test]
@@ -4155,86 +3413,6 @@ mod tests {
     }
 
     #[test]
-    fn card_sizes_validate_scale_steps_and_notes_limits_and_persist_with_position() {
-        // Scale steps on fixed cards; free size on Notes only, within 240x160..520x440.
-        let ok = parse_and_validate(
-            "[widgets.clock]\nscale = 125\n[widgets.weather]\nscale = 150\n\
-             [widgets.pomodoro]\nscale = 100\n[widgets.notes]\nwidth = 520\nheight = 160\n",
-        )
-        .expect("valid sizes");
-        assert_eq!(ok.widgets.card_size("clock"), Some(CardSize::Scale(125)));
-        assert_eq!(ok.widgets.card_size("weather"), Some(CardSize::Scale(150)));
-        assert_eq!(ok.widgets.card_size("pomodoro"), Some(CardSize::Scale(100)));
-        assert_eq!(
-            ok.widgets.card_size("notes"),
-            Some(CardSize::Free { width: 520, height: 160 })
-        );
-        assert_eq!(ok.widgets.card_size("system"), None);
-        let parsed = parse_and_validate("[appearance]\nglass_clarity = 140\n")
-            .expect("out-of-range glass_clarity should clamp");
-        assert_eq!(parsed.appearance.glass_clarity, 100);
-
-        let parsed_zero = parse_and_validate("[appearance]\nglass_clarity = 0\n")
-            .expect("zero glass_clarity should parse");
-        assert_eq!(parsed_zero.appearance.glass_clarity, 0);
-
-        for bad in [
-            "[widgets.clock]\nscale = 110\n",
-            "[widgets.weather]\nscale = 200\n",
-            "[widgets.notes]\nscale = 125\n",
-            "[widgets.notes]\nwidth = 239\nheight = 200\n",
-            "[widgets.notes]\nwidth = 300\nheight = 441\n",
-            "[widgets.notes]\nwidth = 300\n",
-            "[widgets.system]\nwidth = 300\nheight = 200\n",
-        ] {
-            assert!(parse_and_validate(bad).is_err(), "{bad:?} should be rejected");
-        }
-
-        // Saving a resize writes position and size in one edit and keeps comments.
-        let initial = "# keep\n[widgets.notes]\nenabled = true # mine\n";
-        let pos = WidgetPosition {
-            monitor: "DISPLAY1".to_string(),
-            x: 16,
-            y: 24,
-        };
-        let notes = patch_widget_position_toml(
-            initial,
-            "notes",
-            &pos,
-            Some(CardSize::Free { width: 360, height: 280 }),
-        )
-        .expect("notes layout saves");
-        assert!(notes.contains("# keep") && notes.contains("# mine"));
-        let parsed = parse_and_validate(&notes).expect("valid");
-        assert_eq!(parsed.widgets.notes.position(), Some(pos.clone()));
-        assert_eq!(
-            parsed.widgets.card_size("notes"),
-            Some(CardSize::Free { width: 360, height: 280 })
-        );
-
-        let clock = patch_widget_position_toml(&notes, "clock", &pos, Some(CardSize::Scale(150)))
-            .expect("clock layout saves");
-        let parsed = parse_and_validate(&clock).expect("valid");
-        assert_eq!(parsed.widgets.card_size("clock"), Some(CardSize::Scale(150)));
-        // A move without size keeps the saved size.
-        let moved = WidgetPosition { x: 40, ..pos };
-        let clock2 = patch_widget_position_toml(&clock, "clock", &moved, None).expect("move saves");
-        let parsed = parse_and_validate(&clock2).expect("valid");
-        assert_eq!(parsed.widgets.card_size("clock"), Some(CardSize::Scale(150)));
-        assert_eq!(parsed.widgets.clock.position(), Some(moved));
-
-        // Out-of-range sizes are never written.
-        assert!(patch_widget_position_toml(initial, "notes", &parsed.widgets.clock.position().unwrap(), Some(CardSize::Free { width: 600, height: 280 })).is_err());
-
-        // set_card_size mirrors what was saved, switching kinds cleanly.
-        let mut w = WidgetsConfig::default();
-        w.set_card_size("notes", CardSize::Free { width: 300, height: 200 });
-        w.set_card_size("pomodoro", CardSize::Scale(125));
-        assert_eq!(w.card_size("notes"), Some(CardSize::Free { width: 300, height: 200 }));
-        assert_eq!(w.card_size("pomodoro"), Some(CardSize::Scale(125)));
-    }
-
-    #[test]
     fn desktop_mode_migration_preserves_precedence_and_rail_state() {
         for (raw, expected) in [
             ("", DesktopMode::Dashboard),
@@ -4336,7 +3514,7 @@ mod tests {
         .expect("patch");
         let parsed = parse_and_validate(&with_pos).expect("parse");
         assert_eq!(parsed.widgets.clock.x, Some(40));
-        assert_eq!(parsed.widgets.layout_mode.as_str(), "zen_rail");
+        assert_eq!(parsed.widgets.layout_mode, LayoutMode::ZenRail);
     }
 
     #[test]

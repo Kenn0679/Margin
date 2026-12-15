@@ -452,6 +452,7 @@ pub mod radii {
     pub const LAUNCHER: f32 = 14.0;
     pub const COVER_LG: f32 = 10.0;
     pub const CONTROL_BTN: f32 = 8.0;
+    #[cfg(test)]
     pub const WIDGET_BTN: f32 = 10.0;
     pub const INPUT: f32 = 10.0;
     pub const LAUNCHER_ROW: f32 = 8.0;
@@ -479,9 +480,11 @@ pub mod spacing {
     pub const ISLAND_DOT_SIZE: f32 = 7.0;
     pub const ISLAND_COVER_LG: f32 = 46.0;
 
+    #[cfg(test)]
     pub const WIDGET_W: f32 = 320.0;
     pub const WIDGET_PAD_X: f32 = 20.0;
     pub const WIDGET_PAD_Y: f32 = 18.0;
+    #[cfg(test)]
     pub const WIDGET_CLOCK_DOT: f32 = 8.0;
     pub const PROGRESS_HEIGHT: f32 = 3.0;
     #[cfg(test)]

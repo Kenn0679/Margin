@@ -2162,7 +2162,7 @@ fn draw_zen_rail_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
 fn draw_settings_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
     use crate::settings::{
         city_list_rect, city_matches, edit_rect, kind, layout_settings, page_control_state,
-        paint_backdrop, paint_city_row, paint_control, paint_shortcut_pill, paint_theme_sample, paint_wallpaper_sample, settings_theme,
+        paint_backdrop, paint_city_row, paint_control, paint_shortcut_pill, paint_wallpaper_sample, settings_theme,
         text_value, Ctl, Kind, Page, HEIGHT, MIN_WIDTH, WIDTH,
     };
     let out_path = gallery_dir().join(filename);
@@ -2208,9 +2208,6 @@ fn draw_settings_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
                 p.with_offset_scale(Point::new(x, y), 1.0, |wp| {
                     if page == Page::Wallpaper {
                         return paint_wallpaper_sample(wp, cfg, cfg.wallpaper.clone(), crate::wallpaper::VideoStatus::Unselected, HEIGHT);
-                    }
-                    if page == Page::Themes {
-                        return paint_theme_sample(wp, cfg);
                     }
                     wp.fill_rect(layout.size, theme.palette.solid)?;
                     paint_backdrop(wp, &theme, &layout, "", field)?;
@@ -2777,11 +2774,11 @@ fn draw_dashboard_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str)
         (ColorMode::Light, Material::Solid, "Light Solid"),
     ];
     with_test_transparency(true, || DibSurface::render_to_png(
-        gfx.clone(), 1984.0, 2880.0, dpi, rgb(32, 32, 36), &output, |p| {
+        gfx.clone(), 1984.0, 3616.0, dpi, rgb(32, 32, 36), &output, |p| {
             for (index, (mode, material, label)) in modes.into_iter().enumerate() {
-                let row = index as f32 * 720.0;
+                let row = index as f32 * 904.0;
                 let theme = Theme::new(mode, material, 38);
-                p.fill_rect(Rect::new(0.0, row, 1984.0, 720.0), theme.palette.solid_layer())?;
+                p.fill_rect(Rect::new(0.0, row, 1984.0, 904.0), theme.palette.solid_layer())?;
                 p.draw_text(label, Rect::new(16.0, row + 8.0, 500.0, 20.0),
                     theme.text.widget_body, theme.palette.ink, TextOptions::single_line())?;
                 let cases = [
@@ -2815,8 +2812,8 @@ fn draw_dashboard_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str)
 fn offscreen_gallery_writes_dashboard_at_100_and_125_dpi() {
     let gfx = Graphics::new().expect("create graphics for Dashboard gallery");
     for (dpi, width, height, filename) in [
-        (96, 1984, 2880, "dashboard-100.png"),
-        (120, 2480, 3600, "dashboard-125.png"),
+        (96, 1984, 3616, "dashboard-100.png"),
+        (120, 2480, 4520, "dashboard-125.png"),
     ] {
         let path = draw_dashboard_gallery(&gfx, dpi, filename).expect("render Dashboard gallery");
         let bytes = std::fs::read(path).expect("read Dashboard gallery");

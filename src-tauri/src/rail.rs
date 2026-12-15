@@ -37,14 +37,12 @@ use crate::ui::draw::{Icon, Painter};
 use crate::ui::fonts::{TextAlign, TextOptions, VertAlign};
 use crate::ui::tokens::{BarMetrics, Theme};
 use crate::ui::widgets::{
-    batteries_card_height, format_cpu_percent, format_temperature, paint_weather_card,
-    system_card_height, weather_card_height,
-    weather_icon_glyph, CARD_RADIUS,
+    format_cpu_percent, format_temperature, weather_icon_glyph,
 };
-use crate::ui::window::{
-    CursorKind, HitMap, SurfaceWindow, WindowConfig, WindowCtx, WindowHandler, WindowMode,
-};
-use crate::ui::{DpiScale, Point, Rect, Size};
+use crate::ui::window::{WindowConfig, WindowMode};
+#[cfg(test)]
+use crate::ui::window::{SurfaceWindow, WindowHandler};
+use crate::ui::{DpiScale, Rect, Size};
 use crate::weather::WeatherPayload;
 use crate::widgets::WidgetId;
 
@@ -53,8 +51,6 @@ pub const CHIP_ICON: f32 = 14.0;
 pub const CHIP_ICON_GAP: f32 = 6.0;
 /// Line height of one stacked value line on a left/right bar.
 pub const CHIP_SIDE_LINE: f32 = 14.0;
-#[allow(dead_code)]
-const HIT_POPUP_CARD: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RailChip {
@@ -300,7 +296,9 @@ pub fn paint_chip(
 }
 
 /// Logical size of the card a chip opens.
+#[cfg(test)]
 pub fn card_size(chip: RailChip, batteries: &BatteriesPayload) -> Size {
+    use crate::ui::widgets::{batteries_card_height, system_card_height, weather_card_height};
     let h = match chip {
         RailChip::Weather => weather_card_height(),
         RailChip::System => system_card_height(),
@@ -314,7 +312,7 @@ pub fn card_size(chip: RailChip, batteries: &BatteriesPayload) -> Size {
     Size::new(width, h)
 }
 
-/// Paints the card a chip opens (the same card Canvas shows on the desktop).
+/// Paints the card a chip opens (used by offscreen gallery tests).
 #[cfg(test)]
 pub fn paint_card(
     painter: &Painter<'_>,
@@ -325,9 +323,9 @@ pub fn paint_card(
     batteries: &BatteriesPayload,
 ) -> Result<Size> {
     match chip {
-        RailChip::Weather => paint_weather_card(painter, theme, Point::default(), weather),
-        RailChip::System => crate::ui::widgets::paint_system_card(painter, theme, Point::default(), stats),
-        RailChip::Batteries => crate::ui::widgets::paint_batteries_card(painter, theme, Point::default(), batteries),
+        RailChip::Weather => crate::ui::widgets::paint_weather_card(painter, theme, crate::ui::Point::default(), weather),
+        RailChip::System => crate::ui::widgets::paint_system_card(painter, theme, crate::ui::Point::default(), stats),
+        RailChip::Batteries => crate::ui::widgets::paint_batteries_card(painter, theme, crate::ui::Point::default(), batteries),
     }
 }
 
@@ -349,101 +347,6 @@ fn outside_popover(pt: POINT, card: RECT, triggers: &[RECT]) -> bool {
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
 
-#[derive(Default)]
-struct PopupMotion {
-    prior_cpu: Option<SystemStatsPayload>,
-    cpu: SystemStatsPayload,
-    prior_charge: Option<u8>,
-    charge: Option<u8>,
-}
-
-impl PopupMotion {
-    fn update(&mut self, chip: RailChip, batteries: &BatteriesPayload) -> bool {
-        match chip {
-            RailChip::System => {
-                let next = crate::system_stats::current_payload();
-                if self.cpu.cpu_percent == next.cpu_percent && self.cpu.cpu_history == next.cpu_history {
-                    return false;
-                }
-                self.prior_cpu = Some(std::mem::replace(&mut self.cpu, next));
-                true
-            }
-            RailChip::Batteries => {
-                let next = batteries.devices.first().and_then(|device| {
-                    crate::ui::widgets::clamp_battery_percent(device.percent)
-                });
-                if next == self.charge {
-                    return false;
-                }
-                self.prior_charge = Some(self.charge.unwrap_or(0));
-                self.charge = next;
-                true
-            }
-            RailChip::Weather => false,
-        }
-    }
-}
-
-#[allow(dead_code)]
-struct PopupHandler {
-    chip: RailChip,
-    theme: Theme,
-    motion: std::rc::Rc<RefCell<PopupMotion>>,
-    cursor: Option<Point>,
-}
-
-impl WindowHandler for PopupHandler {
-    fn paint(
-        &mut self,
-        painter: &mut Painter<'_>,
-        hits: &mut HitMap,
-        ctx: &mut WindowCtx<'_>,
-    ) -> Result<()> {
-        use crate::ui::widgets::{paint_power_meter, paint_system_meter, TELEMETRY_ANIMATION};
-        let motion = self.motion.borrow();
-        let progress = ctx.animations.eased_progress(TELEMETRY_ANIMATION, std::time::Instant::now());
-        let size = match self.chip {
-            RailChip::Weather => paint_weather_card(painter, &self.theme, Point::default(), &crate::weather::current_payload()),
-            RailChip::System => paint_system_meter(
-                painter, &self.theme, Point::default(), &crate::system_stats::current_payload(),
-                motion.prior_cpu.as_ref().map(|from| (from, progress)),
-            ),
-            RailChip::Batteries => paint_power_meter(
-                painter, &self.theme, Point::default(), &crate::batteries::current_payload(),
-                motion.prior_charge.map(|from| (from, progress)),
-            ),
-        }?;
-        let rect = Rect::from_size(size.width, size.height);
-        if ctx.has_composition_backdrop() {
-            if self.theme.palette.material == crate::config::Material::Glass {
-                ctx.set_backdrop_shape(rect, CARD_RADIUS);
-            }
-            ctx.set_region_spec(rect, CARD_RADIUS, None);
-        }
-        if let Some(cursor) = self.cursor {
-            painter.stroke_proximity_border(rect, CARD_RADIUS, cursor, self.theme.palette.ink)?;
-        }
-        hits.push_rounded(HIT_POPUP_CARD, rect, CARD_RADIUS, CursorKind::Arrow);
-        Ok(())
-    }
-
-    fn on_pointer(&mut self, event: crate::ui::window::PointerEvent, ctx: &mut WindowCtx<'_>) {
-        use crate::ui::window::PointerEvent;
-        let next = match event {
-            PointerEvent::HoverEnter { pos, .. } | PointerEvent::HoverMove { pos, .. } => {
-                let distance = pos.x.min(pos.y).min(ctx.logical_size.width - pos.x).min(ctx.logical_size.height - pos.y);
-                (distance < 42.0).then_some(pos)
-            }
-            PointerEvent::HoverLeave { .. } => None,
-            _ => return,
-        };
-        if next != self.cursor {
-            self.cursor = next;
-            ctx.request_redraw();
-        }
-    }
-}
-
 /// Where a chip sits on screen, so the card can be placed and re-placed beside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChipAnchor {
@@ -451,14 +354,6 @@ pub struct ChipAnchor {
     pub edge: BarEdge,
     pub monitor_bounds: RECT,
     pub dpi: u32,
-}
-
-struct Open {
-    chip: RailChip,
-    anchor: ChipAnchor,
-    window: SurfaceWindow,
-    dismiss: DismissHooks,
-    motion: std::rc::Rc<RefCell<PopupMotion>>,
 }
 
 struct DashboardPopup {
@@ -474,7 +369,6 @@ struct DashboardPopup {
 
 thread_local! {
     static DASHBOARD_OPEN: RefCell<Option<DashboardPopup>> = const { RefCell::new(None) };
-    static OPEN: RefCell<Option<Open>> = const { RefCell::new(None) };
     static DISMISS_WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
 }
 
@@ -586,20 +480,6 @@ impl Drop for DismissHooks {
 
 pub fn init(app: AppHandle) {
     let _ = APP.set(app);
-}
-
-fn place(chip: RailChip, anchor: &ChipAnchor) -> (POINT, Size, RECT) {
-    let scale = DpiScale::from_dpi(anchor.dpi);
-    let size = card_size(chip, &crate::batteries::current_payload());
-    let size_px = (scale.dip_to_px(size.width), scale.dip_to_px(size.height));
-    let rect = crate::bar::compute_tooltip_rect(
-        anchor.chip_rect,
-        anchor.edge,
-        size_px,
-        anchor.monitor_bounds,
-        scale,
-    );
-    (POINT { x: rect.left, y: rect.top }, size, rect)
 }
 
 /// Posts [`toggle`] to the main thread, so the card window is never created inside the bar's
@@ -773,9 +653,7 @@ fn toggle(chip: RailChip, owner: isize, _anchor: ChipAnchor, theme: Theme) {
 
 /// Closes the open card, if any (main thread).
 pub fn close() {
-    let old = OPEN.with(|o| o.borrow_mut().take());
     let dashboard = DASHBOARD_OPEN.with(|o| o.borrow_mut().take());
-    drop(old);
     if dashboard.is_some() {
         drop(dashboard);
         crate::widgets::sync_dashboard_subscribers_on_main_thread();
@@ -784,8 +662,7 @@ pub fn close() {
 
 /// The chip whose card is open, for the bar's pressed look and tests.
 pub fn open_chip() -> Option<RailChip> {
-    OPEN.with(|o| o.borrow().as_ref().map(|op| op.chip))
-        .or_else(|| DASHBOARD_OPEN.with(|o| o.borrow().as_ref().map(|op| op.chip)))
+    DASHBOARD_OPEN.with(|o| o.borrow().as_ref().map(|op| op.chip))
 }
 
 pub(crate) fn on_notes_changed(payload: crate::notes::NotesPayload) {
@@ -815,17 +692,6 @@ pub fn on_data_changed(id: WidgetId) {
         if let Some(popup) = slot.borrow().as_ref().filter(|popup| popup.surface.provider_mask() & id.bit() != 0) {
             popup.surface.window.request_redraw();
         }
-    });
-    OPEN.with(|o| {
-        let guard = o.borrow();
-        let Some(op) = guard.as_ref().filter(|op| op.chip.section().widget() == id) else { return };
-        if op.motion.borrow_mut().update(op.chip, &crate::batteries::current_payload()) {
-            use crate::ui::widgets::{TELEMETRY_ANIMATION, TELEMETRY_DURATION};
-            op.window.start_transition(TELEMETRY_ANIMATION, TELEMETRY_DURATION, std::time::Instant::now());
-        }
-        let (pos, size, rect) = place(op.chip, &op.anchor);
-        op.window.sync_bounds_dip(pos, size, op.anchor.dpi, true);
-        op.dismiss.set_card_rect(rect);
     });
 }
 
@@ -866,8 +732,7 @@ pub fn apply_config(config: &crate::config::MarginConfig) {
 }
 
 pub(crate) fn on_bar_hidden(owner: isize) {
-    let should_close = DASHBOARD_OPEN.with(|slot| slot.borrow().as_ref().is_some_and(|p| p.owner == owner))
-        || OPEN.with(|slot| slot.borrow().is_some());
+    let should_close = DASHBOARD_OPEN.with(|slot| slot.borrow().as_ref().is_some_and(|p| p.owner == owner));
     if should_close {
         close();
     } else {
@@ -1160,11 +1025,11 @@ mod tests {
         assert_eq!(card_size(RailChip::System, &batteries(None)).width, 272.0);
         assert_eq!(
             card_size(RailChip::Weather, &batteries(None)).height,
-            weather_card_height()
+            crate::ui::widgets::weather_card_height()
         );
         assert_eq!(
             card_size(RailChip::Batteries, &batteries(Some(50))).height,
-            batteries_card_height(1)
+            crate::ui::widgets::batteries_card_height(1)
         );
     }
 }

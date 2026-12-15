@@ -355,7 +355,6 @@ impl Controller {
                 Ok(worker) => { self.displays.insert(display, (request, worker)); }
                 Err(error) => {
                     logger::warn(format!("wallpaper startup on {display}: {error}"));
-                    crate::config::desktop_theme_wallpaper_finished(&display, &request.config, false);
                 }
             }
         }
@@ -394,9 +393,6 @@ impl Worker {
                 let started = Instant::now();
                 if let Err(error) = run(&display, &request, &run_signal) {
                     logger::warn(format!("wallpaper renderer on {display}: {error}"));
-                    if !run_signal.shown.load(Ordering::Acquire) && !run_signal.stop.load(Ordering::Acquire) {
-                        crate::config::desktop_theme_wallpaper_finished(&display, &request.config, false);
-                    }
                     retry_later(display, started.elapsed(), &run_signal);
                 }
             }).map_err(|error| Error::new(E_FAIL, error.to_string()))?;
@@ -487,7 +483,6 @@ fn run(display: &str, request: &Request, signal: &Signal) -> Result<()> {
         if signal.stop.load(Ordering::Acquire) { return Ok(()); }
         show_host(host.0, display, request.bounds)?;
         signal.shown.store(true, Ordering::Release);
-        crate::config::desktop_theme_wallpaper_finished(display, &request.config, true);
         while !signal.stop.load(Ordering::Acquire) && unsafe { IsWindow(host.0).as_bool() } {
             pump_messages();
             if !signal.stop.load(Ordering::Acquire) && unsafe { IsWindow(host.0).as_bool() } {
@@ -536,7 +531,6 @@ fn run(display: &str, request: &Request, signal: &Signal) -> Result<()> {
                         show_host(host.0, display, request.bounds)?;
                         shown = true;
                         signal.shown.store(true, Ordering::Release);
-                        crate::config::desktop_theme_wallpaper_finished(display, &request.config, true);
                     }
                 }
                 next_frame = now + interval;

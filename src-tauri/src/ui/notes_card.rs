@@ -434,6 +434,7 @@ fn disabled(c: D2D1_COLOR_F) -> D2D1_COLOR_F {
     with_alpha(c, c.a * 0.45)
 }
 
+#[cfg(test)]
 pub fn paint_notes_card(
     painter: &Painter<'_>,
     theme: &Theme,
@@ -649,11 +650,6 @@ impl NotesCardState {
 
     pub fn hint(&self) -> Option<NotesHint> {
         self.field.as_ref().and_then(|f| f.shared.hint.get())
-    }
-
-    pub fn logical_size(&self) -> Size {
-        let card = self.layout().card;
-        Size::new(card.width, card.height)
     }
 
     pub fn field_focused(&self) -> bool {
@@ -1038,10 +1034,6 @@ pub struct NotesFieldHost {
 }
 
 impl NotesFieldHost {
-    pub fn create(card: HWND, theme: &Theme, dpi: u32, on_submit: SubmitFn) -> Option<Self> {
-        Self::create_with_composition(card, theme, dpi, on_submit, None)
-    }
-
     pub(crate) fn create_with_composition(
         card: HWND, theme: &Theme, dpi: u32, on_submit: SubmitFn, composition_flag: Option<Arc<AtomicBool>>,
     ) -> Option<Self> {
@@ -1608,7 +1600,7 @@ mod tests {
         let reply: Rc<RefCell<std::result::Result<(), String>>> = Rc::new(RefCell::new(Ok(())));
         let (sink, answer) = (submitted.clone(), reply.clone());
         let theme = Theme::new(ColorMode::Dark, Material::Glass, 38);
-        let host = NotesFieldHost::create(
+        let host = NotesFieldHost::create_with_composition(
             card,
             &theme,
             120,
@@ -1616,6 +1608,7 @@ mod tests {
                 sink.borrow_mut().push(text);
                 answer.borrow().clone()
             }),
+            None,
         )
         .expect("create field host");
         let edit = host.edit_hwnd();

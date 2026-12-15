@@ -6,52 +6,44 @@
 //! Positioning, multi-monitor clamping, snapping, drag physics, desktop-shell ownership, and
 //! config persistence stay centralized in `crate::widgets`.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::rc::Rc;
-
 use crate::app::AppHandle;
 use windows::core::{PCWSTR, Result};
-use windows::Win32::Foundation::{HWND, POINT, RECT, SYSTEMTIME};
+use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::Globalization::{
     GetLocaleInfoEx, GetTimeFormatEx, LOCALE_SSHORTTIME, TIME_FORMAT_FLAGS,
 };
-use windows::Win32::System::SystemInformation::GetTickCount64;
-use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
-use windows::Win32::UI::WindowsAndMessaging::{
-    KillTimer, SetTimer, SetWindowPos, ShowWindow, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
-};
 
-use crate::bar::{current_local_time, ms_until_next_clock_tick};
+use crate::bar::ms_until_next_clock_tick;
 use crate::batteries::{BatteriesPayload, BatteryDeviceKind};
-use crate::config::{ConfigPayload, MarginConfig};
 #[cfg(test)]
 use crate::config::WeatherUnits;
+#[cfg(test)]
 use crate::island::{
     advance_island_timers, can_send_media_control, compute_progress_fraction,
     create_initial_island_state, format_media_subtitle, format_media_title,
     format_pomodoro_phase, format_pomodoro_time, interpolate_position_ms, next_island_deadline_ms,
     next_progress_tick_delay_ms, reduce_hover_control, reduce_media_payload, IslandControllerState,
 };
-use crate::logger;
 use crate::notes::NotesPayload;
-use crate::ui::notes_card::{
-    decode_notes_hit, paint_notes_card, populate_notes_hits, scroll_after_wheel_in, FieldShared,
-    NotesCardState, NotesFieldHost, NotesHit, NOTES_FIELD_TIMER_ID,
-};
-use crate::media::{MediaAction, MediaControls, MediaPayload, NativeMediaSnapshot, PlaybackState};
-use crate::pomodoro::{PomodoroAction, PomodoroPayload, PomodoroStatus};
+use crate::media::NativeMediaSnapshot;
+#[cfg(test)]
+use crate::media::{MediaAction, MediaControls, MediaPayload, PlaybackState};
+use crate::pomodoro::PomodoroPayload;
+#[cfg(test)]
+use crate::pomodoro::PomodoroStatus;
 use crate::system_stats::SystemStatsPayload;
 use crate::ui::draw::{Icon, Painter};
-use crate::ui::fonts::{TextAlign, TextOptions, VertAlign};
-use crate::ui::surface::{shared_graphics, ImageData};
-use crate::ui::tokens::{radii, spacing, with_alpha, FontWeight, Theme, TypeStyle};
-use crate::ui::window::{
-    CursorKind, HitMap, PointerEvent, SurfaceWindow, WindowConfig, WindowCtx, WindowHandler,
-    WindowMode,
-};
-use crate::ui::{DpiScale, Point, Rect, Size};
+use crate::ui::fonts::{TextAlign, TextOptions};
+#[cfg(test)]
+use crate::ui::fonts::VertAlign;
+#[cfg(test)]
+use crate::ui::surface::ImageData;
+use crate::ui::tokens::{radii, spacing, FontWeight, Theme, TypeStyle};
+#[cfg(test)]
+use crate::ui::tokens::with_alpha;
+#[cfg(test)]
+use crate::ui::window::{CursorKind, HitMap};
+use crate::ui::{Point, Rect, Size};
 use crate::weather::{WeatherIcon, WeatherPayload, WeatherStatus};
 use crate::widgets::{self, WidgetId};
 
@@ -59,42 +51,49 @@ use crate::widgets::{self, WidgetId};
 // Shared Ink desktop widget card metrics (matching src/styles.css)
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 pub const CARD_WIDTH: f32 = spacing::WIDGET_W;
 pub const CARD_RADIUS: f32 = radii::WIDGET_CARD;
 pub const CARD_BORDER: f32 = spacing::BORDER_WIDTH;
 pub const CONTENT_LEFT: f32 = CARD_BORDER + spacing::WIDGET_PAD_X; // 21px
 pub const CONTENT_TOP: f32 = CARD_BORDER + spacing::WIDGET_PAD_Y; // 19px
+#[cfg(test)]
 pub const CONTENT_WIDTH: f32 = CARD_WIDTH - CONTENT_LEFT * 2.0; // 278px
 
 const PERIPHERAL_COLUMNS: usize = 3;
 const PERIPHERAL_ROW_H: f32 = 58.0;
 const BATTERY_RING_SIZE: f32 = 44.0;
+#[cfg(test)]
 pub const MEDIA_ART_SIZE: f32 = 54.0;
 const BATTERY_RING_STROKE: f32 = 3.0;
 pub const BATTERY_WARN_THRESHOLD: u8 = 20;
 
+#[cfg(test)]
 pub const MEDIA_ART_RADIUS: f32 = radii::COVER_LG; // 10px
+#[cfg(test)]
 pub const WIDGET_CTL_BTN_W: f32 = 44.0;
+#[cfg(test)]
 pub const WIDGET_CTL_BTN_H: f32 = 36.0;
+#[cfg(test)]
 pub const WIDGET_CTL_BTN_GAP: f32 = 16.0;
+#[cfg(test)]
 pub const WIDGET_CTL_ICON_SIZE: f32 = 16.0;
 
-const CLOCK_MINUTE_TIMER_ID: usize = 6301;
-const NATIVE_DRAG_TIMER_ID: usize = 6302;
-const NOW_PLAYING_GRACE_TIMER_ID: usize = 6303;
-const NOW_PLAYING_PROGRESS_TIMER_ID: usize = 6304;
-
+#[cfg(test)]
 const HIT_WIDGET_CARD: u32 = 1;
+#[cfg(test)]
 const HIT_BTN_DISABLED: u32 = 2;
-/// Bottom-right resize handle (Edit Widgets mode only).
-const HIT_WIDGET_RESIZE: u32 = 3;
-/// Edit Widgets mode resize handle size (logical px of the card on screen).
-const RESIZE_HANDLE: f32 = 21.0;
+#[cfg(test)]
 const HIT_MEDIA_PREV: u32 = 10;
+#[cfg(test)]
 const HIT_MEDIA_PLAY_PAUSE: u32 = 11;
+#[cfg(test)]
 const HIT_MEDIA_NEXT: u32 = 12;
+#[cfg(test)]
 const HIT_POMODORO_TOGGLE: u32 = 20;
+#[cfg(test)]
 const HIT_POMODORO_RESET: u32 = 21;
+#[cfg(test)]
 const HIT_POMODORO_SKIP: u32 = 22;
 
 const FULL_DAYS: [&str; 7] = [
@@ -371,6 +370,7 @@ pub fn format_weather_aria_label(payload: &WeatherPayload) -> String {
     }
 }
 
+#[cfg(test)]
 /// Formats the Focus timer round caption (e.g. `"2 of 4"`), clamping out-of-range inputs safely.
 pub fn format_pomodoro_round(round: u8, total_rounds: u8) -> String {
     let safe_total = if total_rounds >= 1 { total_rounds } else { 4 };
@@ -399,6 +399,7 @@ pub fn is_widget_media_visible(state: &IslandControllerState, now_ms: u64) -> bo
         != PlaybackState::Idle
 }
 
+#[cfg(test)]
 /// Returns `true` strictly when the 1-second progress tick timer should run on the Now Playing
 /// desktop widget: playing, visible, not covered by fullscreen, and before track end.
 pub fn should_run_now_playing_progress_timer(
@@ -414,14 +415,11 @@ pub fn should_run_now_playing_progress_timer(
         && (duration_ms == 0 || position_ms < duration_ms)
 }
 
-fn monotonic_now_ms() -> u64 {
-    unsafe { GetTickCount64() }
-}
-
 // ---------------------------------------------------------------------------
 // Pure card layout geometry (unit-tested, shared by paint & hit-testing)
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClockCardLayout {
     pub card: Rect,
@@ -431,10 +429,12 @@ pub struct ClockCardLayout {
     pub date_rect: Rect,
 }
 
+#[cfg(test)]
 pub const fn clock_card_height() -> f32 {
     136.0
 }
 
+#[cfg(test)]
 pub fn layout_clock_card(origin: Point) -> ClockCardLayout {
     let x = origin.x + CONTENT_LEFT;
     let y = origin.y + 32.0;
@@ -499,6 +499,7 @@ pub const fn weather_card_height() -> f32 {
     widgets::DEFAULT_WEATHER_LOGICAL_HEIGHT as f32
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NowPlayingCardLayout {
     pub card: Rect,
@@ -512,10 +513,12 @@ pub struct NowPlayingCardLayout {
     pub next_btn: Rect,
 }
 
+#[cfg(test)]
 pub const fn now_playing_card_height() -> f32 {
     180.0
 }
 
+#[cfg(test)]
 pub fn layout_now_playing_card(origin: Point) -> NowPlayingCardLayout {
     let x = origin.x + CONTENT_LEFT;
     let y = origin.y + 38.0;
@@ -552,6 +555,7 @@ pub fn layout_now_playing_card(origin: Point) -> NowPlayingCardLayout {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PomodoroCardLayout {
     pub card: Rect,
@@ -563,11 +567,13 @@ pub struct PomodoroCardLayout {
     pub skip_btn: Rect,
 }
 
+#[cfg(test)]
 pub const fn pomodoro_card_height() -> f32 {
     // 19 top + 16 header + 12 gap + 48 time + 12 gap + 36 controls + 19 bottom = 162
     162.0
 }
 
+#[cfg(test)]
 pub fn layout_pomodoro_card(origin: Point) -> PomodoroCardLayout {
     let x = origin.x + CONTENT_LEFT;
     let y = origin.y + CONTENT_TOP;
@@ -594,6 +600,7 @@ pub fn layout_pomodoro_card(origin: Point) -> PomodoroCardLayout {
 /// - Unlocked: full rounded card (`CursorKind::Move`), disabled buttons absorb clicks (`CursorKind::Arrow`)
 ///   so they never trigger a drag, enabled buttons sit on top (`CursorKind::Hand`).
 /// - Locked: only enabled buttons accept clicks (`CursorKind::Hand`); the rest passes through.
+#[cfg(test)]
 pub fn populate_now_playing_hits(
     hits: &mut HitMap,
     origin: Point,
@@ -630,6 +637,7 @@ pub fn populate_now_playing_hits(
 /// Populates interactive hit regions for the Focus timer (Pomodoro) widget card:
 /// - Unlocked: full rounded card (`CursorKind::Move`) with Start/Pause, Reset, Skip on top (`CursorKind::Hand`).
 /// - Locked: only Start/Pause, Reset, Skip accept clicks (`CursorKind::Hand`); the rest passes through.
+#[cfg(test)]
 pub fn populate_pomodoro_hits(hits: &mut HitMap, origin: Point, locked: bool) {
     let layout = layout_pomodoro_card(origin);
     if !locked {
@@ -659,6 +667,7 @@ pub fn populate_pomodoro_hits(hits: &mut HitMap, origin: Point, locked: bool) {
 // Direct2D card painting (used by BOTH live native windows and offscreen gallery)
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 pub fn paint_clock_card(
     painter: &Painter<'_>,
     theme: &Theme,
@@ -767,6 +776,7 @@ pub fn paint_system_card(
     paint_system_meter(painter, theme, origin, stats, None)
 }
 
+#[cfg(test)]
 pub(crate) fn paint_system_meter(
     painter: &Painter<'_>,
     theme: &Theme,
@@ -911,6 +921,7 @@ pub fn paint_batteries_card(
     paint_power_meter(painter, theme, origin, payload, None)
 }
 
+#[cfg(test)]
 pub(crate) fn paint_power_meter(
     painter: &Painter<'_>,
     theme: &Theme,
@@ -1057,6 +1068,7 @@ pub(crate) fn paint_power_content(
     Ok(Size::new(width, height))
 }
 
+#[cfg(test)]
 pub fn paint_weather_card(
     painter: &Painter<'_>,
     theme: &Theme,
@@ -1212,6 +1224,7 @@ pub(crate) fn paint_weather_content(
     Ok(Size::new(width, height))
 }
 
+#[cfg(test)]
 pub struct NowPlayingPaintInput<'a> {
     pub media: &'a MediaPayload,
     pub cover_art: Option<&'a ImageData>,
@@ -1219,6 +1232,7 @@ pub struct NowPlayingPaintInput<'a> {
     pub hovered_button: Option<MediaAction>,
 }
 
+#[cfg(test)]
 pub fn paint_now_playing_card(
     painter: &Painter<'_>,
     theme: &Theme,
@@ -1392,6 +1406,7 @@ pub fn paint_now_playing_card(
     Ok(Size::new(layout.card.width, layout.card.height))
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PomodoroButton {
     Toggle,
@@ -1399,6 +1414,7 @@ pub enum PomodoroButton {
     Skip,
 }
 
+#[cfg(test)]
 pub fn paint_pomodoro_card(
     painter: &Painter<'_>,
     theme: &Theme,
@@ -1459,1249 +1475,8 @@ pub fn paint_pomodoro_card(
     Ok(Size::new(layout.card.width, layout.card.height))
 }
 
-// ---------------------------------------------------------------------------
-// Live native widget window host (main thread only; zero idle CPU)
-// ---------------------------------------------------------------------------
-
-enum NativeWidgetContent {
-    Clock {
-        time: String,
-        date: String,
-    },
-    NowPlaying {
-        controller: Box<IslandControllerState>,
-        visible: bool,
-    },
-    System(SystemStatsPayload),
-    Batteries(BatteriesPayload),
-    Pomodoro(PomodoroPayload),
-    Weather(WeatherPayload),
-    Notes(Box<NotesCardState>),
-}
-
-impl NativeWidgetContent {
-    fn logical_size(&self) -> Size {
-        let (id, height) = match self {
-            Self::Clock { .. } => (WidgetId::Clock, clock_card_height()),
-            Self::NowPlaying { .. } => (WidgetId::NowPlaying, now_playing_card_height()),
-            Self::System(_) => (WidgetId::System, system_card_height()),
-            Self::Batteries(p) => (WidgetId::Batteries, batteries_card_height(p.devices.len())),
-            Self::Pomodoro(_) => (WidgetId::Pomodoro, pomodoro_card_height()),
-            Self::Weather(_) => (WidgetId::Weather, weather_card_height()),
-            Self::Notes(n) => return n.logical_size(),
-        };
-        Size::new(id.default_logical_size().0 as f32, height)
-    }
-
-    fn is_visible(&self) -> bool {
-        match self {
-            Self::NowPlaying { visible, .. } => *visible,
-            _ => true,
-        }
-    }
-}
-
-struct NativeWidgetState {
-    id: WidgetId,
-    theme: Theme,
-    locked: bool,
-    paused_for_fullscreen: bool,
-    dirty_while_paused: bool,
-    hovered_hit: Option<u32>,
-    border_cursor: Option<Point>,
-    prior_cpu: Option<SystemStatsPayload>,
-    prior_charge: Option<u8>,
-    clock_timer_armed: bool,
-    drag_timer_armed: bool,
-    grace_timer_armed: bool,
-    progress_timer_armed: bool,
-    content: NativeWidgetContent,
-}
-
-fn is_button_hit(hit_id: u32) -> bool {
-    matches!(
-        hit_id,
-        HIT_MEDIA_PREV
-            | HIT_MEDIA_PLAY_PAUSE
-            | HIT_MEDIA_NEXT
-            | HIT_POMODORO_TOGGLE
-            | HIT_POMODORO_RESET
-            | HIT_POMODORO_SKIP
-    )
-}
-
-impl NativeWidgetState {
-    /// The Notes field popup and where it belongs (card DIPs, shown?), cloned out so callers can
-    /// move it after dropping every `RefCell` borrow.
-    fn notes_field(&self) -> Option<(Rc<FieldShared>, Rect, bool)> {
-        let NativeWidgetContent::Notes(ref notes) = self.content else {
-            return None;
-        };
-        let field = notes.field.as_ref()?;
-        let (rect, show) = notes.field_placement();
-        Some((field.shared.clone(), rect, show))
-    }
-
-    fn hovered_media_button(&self) -> Option<MediaAction> {
-        match self.hovered_hit {
-            Some(HIT_MEDIA_PREV) => Some(MediaAction::Previous),
-            Some(HIT_MEDIA_PLAY_PAUSE) => Some(MediaAction::PlayPause),
-            Some(HIT_MEDIA_NEXT) => Some(MediaAction::Next),
-            _ => None,
-        }
-    }
-
-    fn hovered_pomodoro_button(&self) -> Option<PomodoroButton> {
-        match self.hovered_hit {
-            Some(HIT_POMODORO_TOGGLE) => Some(PomodoroButton::Toggle),
-            Some(HIT_POMODORO_RESET) => Some(PomodoroButton::Reset),
-            Some(HIT_POMODORO_SKIP) => Some(PomodoroButton::Skip),
-            _ => None,
-        }
-    }
-
-    fn clear_stale_media_hover(&mut self) {
-        let NativeWidgetContent::NowPlaying {
-            ref controller,
-            visible,
-        } = self.content
-        else {
-            return;
-        };
-        if !visible || controller.display_media.status == PlaybackState::Idle {
-            self.hovered_hit = None;
-            return;
-        }
-        let controls = &controller.display_media.controls;
-        let still_enabled = match self.hovered_hit {
-            Some(HIT_MEDIA_PREV) => controls.can_previous,
-            Some(HIT_MEDIA_PLAY_PAUSE) => controls.can_play_pause,
-            Some(HIT_MEDIA_NEXT) => controls.can_next,
-            _ => true,
-        };
-        if !still_enabled {
-            self.hovered_hit = None;
-        }
-    }
-
-    fn current_now_playing_position_ms(&self, now_ms: u64) -> u64 {
-        let NativeWidgetContent::NowPlaying { ref controller, .. } = self.content else {
-            return 0;
-        };
-        let media = &controller.display_media;
-        if media.status == PlaybackState::Idle {
-            return 0;
-        }
-        let elapsed = now_ms.saturating_sub(controller.position_synced_at_ms);
-        interpolate_position_ms(
-            media.position_ms,
-            media.duration_ms,
-            elapsed,
-            media.status,
-            media.playback_rate,
-        )
-    }
-
-    fn sync_now_playing_timers(&mut self, hwnd: HWND, now_ms: u64) {
-        if self.id != WidgetId::NowPlaying {
-            return;
-        }
-        let (grace_delay, progress_delay) = {
-            let NativeWidgetContent::NowPlaying {
-                ref controller,
-                visible,
-            } = self.content
-            else {
-                return;
-            };
-            let grace = next_island_deadline_ms(controller, now_ms)
-                .map(|dl| dl.saturating_sub(now_ms).saturating_add(16).clamp(16, 60_000) as u32);
-            let cur_pos = self.current_now_playing_position_ms(now_ms);
-            let dur = controller.display_media.duration_ms;
-            let prog = if should_run_now_playing_progress_timer(
-                controller.display_media.status,
-                visible,
-                self.paused_for_fullscreen,
-                cur_pos,
-                dur,
-            ) {
-                next_progress_tick_delay_ms(cur_pos, dur, controller.display_media.playback_rate)
-                    .map(|ms| ms as u32)
-            } else {
-                None
-            };
-            (grace, prog)
-        };
-
-        if let Some(delay) = grace_delay {
-            if unsafe { SetTimer(hwnd, NOW_PLAYING_GRACE_TIMER_ID, delay, None) } != 0 {
-                self.grace_timer_armed = true;
-            }
-        } else if self.grace_timer_armed {
-            unsafe {
-                let _ = KillTimer(hwnd, NOW_PLAYING_GRACE_TIMER_ID);
-            }
-            self.grace_timer_armed = false;
-        }
-
-        if let Some(delay) = progress_delay {
-            if unsafe { SetTimer(hwnd, NOW_PLAYING_PROGRESS_TIMER_ID, delay, None) } != 0 {
-                self.progress_timer_armed = true;
-            }
-        } else if self.progress_timer_armed {
-            unsafe {
-                let _ = KillTimer(hwnd, NOW_PLAYING_PROGRESS_TIMER_ID);
-            }
-            self.progress_timer_armed = false;
-        }
-    }
-
-    fn sync_clock_timer(&mut self, hwnd: HWND) {
-        if self.id != WidgetId::Clock {
-            return;
-        }
-        if self.paused_for_fullscreen {
-            if self.clock_timer_armed {
-                unsafe {
-                    let _ = KillTimer(hwnd, CLOCK_MINUTE_TIMER_ID);
-                }
-                self.clock_timer_armed = false;
-            }
-            return;
-        }
-        let st = current_local_time();
-        let delay = ms_until_next_widget_minute(&st);
-        if unsafe { SetTimer(hwnd, CLOCK_MINUTE_TIMER_ID, delay, None) } != 0 {
-            self.clock_timer_armed = true;
-        }
-    }
-
-    fn refresh_clock_now(&mut self) -> bool {
-        let NativeWidgetContent::Clock {
-            ref mut time,
-            ref mut date,
-        } = self.content
-        else {
-            return false;
-        };
-        let st = current_local_time();
-        let next_time = format_widget_clock_time(&st);
-        let next_date = format_widget_date(&st);
-        if *time != next_time || *date != next_date {
-            *time = next_time;
-            *date = next_date;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-struct NativeWidgetHandler {
-    state: Rc<RefCell<NativeWidgetState>>,
-}
-
-enum NotesClick {
-    Toggle(String),
-    Remove(String),
-    Field(Rc<FieldShared>, Rect),
-}
-
-pub(crate) const TELEMETRY_ANIMATION: u32 = 20;
-pub(crate) const TELEMETRY_DURATION: std::time::Duration = std::time::Duration::from_millis(180);
-
-impl WindowHandler for NativeWidgetHandler {
-    fn paint(
-        &mut self,
-        painter: &mut Painter<'_>,
-        hits: &mut HitMap,
-        ctx: &mut WindowCtx<'_>,
-    ) -> Result<()> {
-        let st = self.state.borrow();
-        let now_ms = monotonic_now_ms();
-        let progress = ctx.animations.eased_progress(TELEMETRY_ANIMATION, std::time::Instant::now());
-        let progress = if ctx.animations.animations_enabled() && !st.paused_for_fullscreen { progress } else { 1.0 };
-        match &st.content {
-            NativeWidgetContent::Clock { time, date } => {
-                let size = paint_clock_card(painter, &st.theme, Point::default(), time, date)?;
-                if !st.locked {
-                    hits.push_rounded(
-                        HIT_WIDGET_CARD,
-                        Rect::from_size(size.width, size.height),
-                        CARD_RADIUS,
-                        CursorKind::Move,
-                    );
-                }
-            }
-            NativeWidgetContent::NowPlaying {
-                controller,
-                visible,
-            } => {
-                if !*visible || controller.display_media.status == PlaybackState::Idle {
-                    return Ok(());
-                }
-                let display_pos = st.current_now_playing_position_ms(now_ms);
-                let input = NowPlayingPaintInput {
-                    media: &controller.display_media,
-                    cover_art: controller.display_cover_art.as_deref(),
-                    display_position_ms: display_pos,
-                    hovered_button: st.hovered_media_button(),
-                };
-                paint_now_playing_card(painter, &st.theme, Point::default(), &input)?;
-                populate_now_playing_hits(
-                    hits,
-                    Point::default(),
-                    st.locked,
-                    controller.display_media.status,
-                    &controller.display_media.controls,
-                );
-            }
-            NativeWidgetContent::System(stats) => {
-                let size = paint_system_meter(painter, &st.theme, Point::default(), stats, st.prior_cpu.as_ref().map(|from| (from, progress)))?;
-                if !st.locked {
-                    hits.push_rounded(
-                        HIT_WIDGET_CARD,
-                        Rect::from_size(size.width, size.height),
-                        CARD_RADIUS,
-                        CursorKind::Move,
-                    );
-                }
-            }
-            NativeWidgetContent::Batteries(payload) => {
-                let size = paint_power_meter(painter, &st.theme, Point::default(), payload, st.prior_charge.map(|from| (from, progress)))?;
-                if !st.locked {
-                    hits.push_rounded(
-                        HIT_WIDGET_CARD,
-                        Rect::from_size(size.width, size.height),
-                        CARD_RADIUS,
-                        CursorKind::Move,
-                    );
-                }
-            }
-            NativeWidgetContent::Pomodoro(payload) => {
-                paint_pomodoro_card(
-                    painter,
-                    &st.theme,
-                    Point::default(),
-                    payload,
-                    st.hovered_pomodoro_button(),
-                )?;
-                populate_pomodoro_hits(hits, Point::default(), st.locked);
-            }
-            NativeWidgetContent::Weather(payload) => {
-                let size = paint_weather_card(painter, &st.theme, Point::default(), payload)?;
-                if !st.locked {
-                    hits.push_rounded(
-                        HIT_WIDGET_CARD,
-                        Rect::from_size(size.width, size.height),
-                        CARD_RADIUS,
-                        CursorKind::Move,
-                    );
-                }
-            }
-            NativeWidgetContent::Notes(notes) => {
-                paint_notes_card(painter, &st.theme, Point::default(), &notes.view(st.hovered_hit))?;
-                populate_notes_hits(
-                    hits,
-                    Point::default(),
-                    &notes.payload,
-                    notes.scroll,
-                    notes.hint().is_some(),
-                    notes.size,
-                    st.locked,
-                    HIT_WIDGET_CARD,
-                );
-            }
-        }
-        if let Some(cursor) = st.border_cursor {
-            let size = st.content.logical_size();
-            painter.stroke_proximity_border(
-                Rect::from_size(size.width, size.height), CARD_RADIUS, cursor, st.theme.palette.ink,
-            )?;
-        }
-        if !st.locked {
-            let size = st.content.logical_size();
-            paint_edit_overlay(painter, &st.theme, size)?;
-            let handle = RESIZE_HANDLE / widgets::card_scale(st.id) as f32;
-            hits.push_rect(
-                HIT_WIDGET_RESIZE,
-                Rect::new(size.width - handle, size.height - handle, handle, handle),
-                CursorKind::ResizeNwse,
-            );
-        }
-        if ctx.has_composition_backdrop() {
-            let size = st.content.logical_size();
-            let card = Rect::from_size(size.width, size.height);
-            if st.theme.palette.material == crate::config::Material::Glass {
-                ctx.set_backdrop_shape(card, CARD_RADIUS);
-            }
-            ctx.set_region_spec(card, CARD_RADIUS, None);
-        }
-        Ok(())
-    }
-
-    fn on_pointer(&mut self, event: PointerEvent, ctx: &mut WindowCtx<'_>) {
-        let mut media_control_to_send: Option<(MediaAction, Option<String>)> = None;
-        let mut pomodoro_action_to_send: Option<PomodoroAction> = None;
-        let mut start_drag: Option<(WidgetId, f64, f64, bool)> = None;
-        let mut step_drag_widget: Option<WidgetId> = None;
-        let mut notes_action: Option<NotesClick> = None;
-
-        match event {
-            PointerEvent::HoverEnter { id: hit_id, .. } => {
-                let notes_row = matches!(
-                    decode_notes_hit(hit_id),
-                    Some(NotesHit::Toggle(_) | NotesHit::Remove(_))
-                ) && self.state.borrow().id == WidgetId::Notes;
-                if is_button_hit(hit_id) || notes_row {
-                    let mut st = self.state.borrow_mut();
-                    if st.hovered_hit != Some(hit_id) {
-                        st.hovered_hit = Some(hit_id);
-                        ctx.request_redraw();
-                    }
-                }
-            }
-            PointerEvent::HoverLeave { id: hit_id } => {
-                let mut st = self.state.borrow_mut();
-                if st.hovered_hit == Some(hit_id) {
-                    st.hovered_hit = None;
-                    ctx.request_redraw();
-                }
-            }
-            PointerEvent::MouseDown {
-                id: hit @ (HIT_WIDGET_CARD | HIT_WIDGET_RESIZE),
-                pos,
-            } => {
-                let st = self.state.borrow();
-                if !st.locked {
-                    // `pos` is in unscaled card DIPs; the drag anchor is in on-screen logical px.
-                    let s = widgets::card_scale(st.id);
-                    let resize = hit == HIT_WIDGET_RESIZE;
-                    start_drag = Some((st.id, pos.x as f64 * s, pos.y as f64 * s, resize));
-                }
-            }
-            PointerEvent::MouseUp { .. } => {
-                let st = self.state.borrow();
-                if st.drag_timer_armed {
-                    step_drag_widget = Some(st.id);
-                }
-            }
-            PointerEvent::Click { id: hit_id, .. } if self.state.borrow().id == WidgetId::Notes => {
-                let st = self.state.borrow();
-                if let NativeWidgetContent::Notes(ref notes) = st.content {
-                    let item_id = |i: usize| notes.payload.items.get(i).map(|it| it.id.clone());
-                    notes_action = match decode_notes_hit(hit_id) {
-                        Some(NotesHit::Toggle(i)) => item_id(i).map(NotesClick::Toggle),
-                        Some(NotesHit::Remove(i)) => item_id(i).map(NotesClick::Remove),
-                        Some(NotesHit::Field) => st
-                            .notes_field()
-                            .map(|(field, rect, _)| NotesClick::Field(field, rect)),
-                        None => None,
-                    };
-                }
-            }
-            PointerEvent::Click { id: hit_id, .. } => {
-                let media_action = match hit_id {
-                    HIT_MEDIA_PREV => Some(MediaAction::Previous),
-                    HIT_MEDIA_PLAY_PAUSE => Some(MediaAction::PlayPause),
-                    HIT_MEDIA_NEXT => Some(MediaAction::Next),
-                    _ => None,
-                };
-                if let Some(action) = media_action {
-                    let now_ms = monotonic_now_ms();
-                    let mut st = self.state.borrow_mut();
-                    if let NativeWidgetContent::NowPlaying {
-                        ref mut controller,
-                        visible,
-                    } = st.content
-                    {
-                        let control_allowed = match action {
-                            MediaAction::Previous => controller.display_media.controls.can_previous,
-                            MediaAction::PlayPause => {
-                                controller.display_media.controls.can_play_pause
-                            }
-                            MediaAction::Next => controller.display_media.controls.can_next,
-                            MediaAction::Seek(_) => false,
-                        };
-                        if visible
-                            && control_allowed
-                            && can_send_media_control(controller, now_ms)
-                        {
-                            let expected_app = {
-                                let s = controller.display_media.source_app_id.trim();
-                                if s.is_empty() {
-                                    None
-                                } else {
-                                    Some(s.to_string())
-                                }
-                            };
-                            **controller = reduce_hover_control(
-                                (**controller).clone(),
-                                now_ms,
-                            );
-                            media_control_to_send = Some((action, expected_app));
-                        }
-                    }
-                } else {
-                    pomodoro_action_to_send = match hit_id {
-                        HIT_POMODORO_TOGGLE => Some(PomodoroAction::Toggle),
-                        HIT_POMODORO_RESET => Some(PomodoroAction::Reset),
-                        HIT_POMODORO_SKIP => Some(PomodoroAction::Skip),
-                        _ => None,
-                    };
-                }
-            }
-            PointerEvent::HoverMove { .. } | PointerEvent::MouseDown { .. } => {}
-        }
-
-        // Dispatch all side effects strictly after dropping RefCell borrows.
-        if let Some((id, x, y, resize)) = start_drag {
-            widgets::start_native_drag_on_main_thread(id, x, y, resize);
-        }
-        if let Some(id) = step_drag_widget {
-            widgets::step_native_drag_on_main_thread(ctx.hwnd, id);
-        }
-        if let Some((action, expected_app)) = media_control_to_send {
-            crate::media::send_control(action, expected_app);
-        }
-        if let Some(action) = pomodoro_action_to_send {
-            crate::pomodoro::handle_action(action);
-        }
-        match notes_action {
-            // Store errors are already logged by `crate::notes` (without the note text).
-            Some(NotesClick::Toggle(id)) => {
-                let _ = crate::notes::toggle_item(id);
-            }
-            Some(NotesClick::Remove(id)) => {
-                let _ = crate::notes::remove_item(id);
-            }
-            Some(NotesClick::Field(field, rect)) => {
-                field.place_over_card(rect, true);
-                field.begin_input();
-            }
-            None => {}
-        }
-    }
-
-    fn on_wheel(&mut self, delta: i32, _hit: u32, ctx: &mut WindowCtx<'_>) {
-        let mut st = self.state.borrow_mut();
-        let paused = st.paused_for_fullscreen;
-        let NativeWidgetContent::Notes(ref mut notes) = st.content else {
-            return;
-        };
-        let next = scroll_after_wheel_in(
-            notes.scroll,
-            delta,
-            notes.payload.items.len(),
-            notes.list_view_h(),
-        );
-        if (next - notes.scroll).abs() > 0.01 {
-            notes.scroll = next;
-            if paused {
-                st.dirty_while_paused = true;
-            } else {
-                ctx.request_redraw();
-            }
-        }
-    }
-
-    fn on_capture_changed(&mut self, ctx: &mut WindowCtx<'_>) {
-        let drag_id = {
-            let st = self.state.borrow();
-            if st.drag_timer_armed {
-                Some(st.id)
-            } else {
-                None
-            }
-        };
-        if let Some(id) = drag_id {
-            widgets::step_native_drag_on_main_thread(ctx.hwnd, id);
-        }
-    }
-
-    fn on_dpi_changed(&mut self, _dpi: DpiScale, _ctx: &mut WindowCtx<'_>) {
-        let id = self.state.borrow().id;
-        widgets::on_native_dpi_changed(id);
-    }
-
-    fn on_timer(&mut self, timer_id: usize, ctx: &mut WindowCtx<'_>) {
-        if timer_id == NOTES_FIELD_TIMER_ID {
-            // The field popup changed focus, emptiness or hint: repaint, resize for the hint line
-            // and show/hide/re-pin the popup.
-            unsafe {
-                let _ = KillTimer(ctx.hwnd, NOTES_FIELD_TIMER_ID);
-            }
-            let (height_change, field) = {
-                let st = self.state.borrow();
-                let h = st.content.logical_size().height;
-                let change = ((h - ctx.logical_size.height).abs() > 0.01).then_some(h);
-                (change, st.notes_field())
-            };
-            if let Some(h) = height_change {
-                report_layout(
-                    WidgetId::Notes,
-                    h,
-                    true,
-                );
-            } else {
-                ctx.request_redraw();
-            }
-            if let Some((field, rect, show)) = field {
-                field.place_over_card(rect, show);
-            }
-            return;
-        }
-        if timer_id == CLOCK_MINUTE_TIMER_ID {
-            let mut st = self.state.borrow_mut();
-            if st.paused_for_fullscreen {
-                st.sync_clock_timer(ctx.hwnd);
-                return;
-            }
-            let changed = st.refresh_clock_now();
-            st.sync_clock_timer(ctx.hwnd);
-            if changed {
-                ctx.request_redraw();
-            }
-            return;
-        }
-        if timer_id == NATIVE_DRAG_TIMER_ID {
-            let id = self.state.borrow().id;
-            widgets::step_native_drag_on_main_thread(ctx.hwnd, id);
-            return;
-        }
-        if timer_id == NOW_PLAYING_GRACE_TIMER_ID {
-            let now_ms = monotonic_now_ms();
-            let (visibility_change, needs_redraw) = {
-                let mut st = self.state.borrow_mut();
-                unsafe {
-                    let _ = KillTimer(ctx.hwnd, NOW_PLAYING_GRACE_TIMER_ID);
-                }
-                st.grace_timer_armed = false;
-                apply_now_playing_update(&mut st, None, ctx.hwnd, now_ms)
-            };
-            if visibility_change == Some(false) {
-                unsafe {
-                    let _ = ShowWindow(ctx.hwnd, SW_HIDE);
-                }
-                // Posted: this handler runs while the card is borrowed.
-                let _ = crate::app::AppHandle.run_on_main_thread(sync_mouse_watch);
-            }
-            if let Some(vis) = visibility_change {
-                report_layout(
-                    WidgetId::NowPlaying,
-                    now_playing_card_height(),
-                    vis,
-                );
-            } else if needs_redraw {
-                ctx.request_redraw();
-            }
-            return;
-        }
-        if timer_id == NOW_PLAYING_PROGRESS_TIMER_ID {
-            let now_ms = monotonic_now_ms();
-            let mut st = self.state.borrow_mut();
-            unsafe {
-                let _ = KillTimer(ctx.hwnd, NOW_PLAYING_PROGRESS_TIMER_ID);
-            }
-            st.progress_timer_armed = false;
-            st.sync_now_playing_timers(ctx.hwnd, now_ms);
-            if st.content.is_visible() && !st.paused_for_fullscreen {
-                ctx.request_redraw();
-            }
-        }
-    }
-
-    fn on_time_change(&mut self, ctx: &mut WindowCtx<'_>) {
-        let mut st = self.state.borrow_mut();
-        if st.id != WidgetId::Clock {
-            return;
-        }
-        let changed = st.refresh_clock_now();
-        st.sync_clock_timer(ctx.hwnd);
-        if changed {
-            if st.paused_for_fullscreen {
-                st.dirty_while_paused = true;
-            } else {
-                ctx.request_redraw();
-            }
-        }
-    }
-
-    fn on_power_resume(&mut self, ctx: &mut WindowCtx<'_>) {
-        let id = self.state.borrow().id;
-        if id == WidgetId::Weather {
-            crate::weather::on_system_resume();
-            return;
-        }
-        if id == WidgetId::Pomodoro {
-            let _ = crate::pomodoro::current_payload();
-            return;
-        }
-        if id == WidgetId::NowPlaying {
-            let now_ms = monotonic_now_ms();
-            let mut st = self.state.borrow_mut();
-            st.sync_now_playing_timers(ctx.hwnd, now_ms);
-            if st.content.is_visible() {
-                if st.paused_for_fullscreen {
-                    st.dirty_while_paused = true;
-                } else {
-                    ctx.request_redraw();
-                }
-            }
-            return;
-        }
-        if id == WidgetId::Clock {
-            let mut st = self.state.borrow_mut();
-            let changed = st.refresh_clock_now();
-            st.sync_clock_timer(ctx.hwnd);
-            if changed {
-                if st.paused_for_fullscreen {
-                    st.dirty_while_paused = true;
-                } else {
-                    ctx.request_redraw();
-                }
-            }
-        }
-    }
-
-    fn on_destroy(&mut self, hwnd: HWND) {
-        unsafe {
-            let _ = KillTimer(hwnd, CLOCK_MINUTE_TIMER_ID);
-            let _ = KillTimer(hwnd, NATIVE_DRAG_TIMER_ID);
-            let _ = KillTimer(hwnd, NOW_PLAYING_GRACE_TIMER_ID);
-            let _ = KillTimer(hwnd, NOW_PLAYING_PROGRESS_TIMER_ID);
-            let _ = KillTimer(hwnd, NOTES_FIELD_TIMER_ID);
-        }
-        let id = {
-            let mut st = self.state.borrow_mut();
-            st.clock_timer_armed = false;
-            st.drag_timer_armed = false;
-            st.grace_timer_armed = false;
-            st.progress_timer_armed = false;
-            st.hovered_hit = None;
-            st.id
-        };
-        let raw = hwnd.0 as isize;
-        // Remove stale registry entry if destruction originated externally (e.g. Explorer restart).
-        NATIVE_WIDGETS.with(|slot| {
-            if let Ok(mut map) = slot.try_borrow_mut() {
-                if map
-                    .get(&id)
-                    .is_some_and(|h| h.window.hwnd().0 as isize == raw)
-                {
-                    map.remove(&id);
-                }
-            }
-        });
-        widgets::on_native_window_destroyed(id, raw);
-    }
-}
-
-/// Applies a media snapshot (or grace timer advance when `snapshot` is `None`) to a Now Playing
-/// `NativeWidgetState`, syncing its grace & 1-second progress timers and returning
-/// `(visibility_change, needs_redraw)`.
-fn apply_now_playing_update(
-    st: &mut NativeWidgetState,
-    snapshot: Option<NativeMediaSnapshot>,
-    hwnd: HWND,
-    now_ms: u64,
-) -> (Option<bool>, bool) {
-    let NativeWidgetContent::NowPlaying {
-        ref mut controller,
-        ref mut visible,
-    } = st.content
-    else {
-        return (None, false);
-    };
-
-    let prev_visible = *visible;
-    let next_ctrl = match snapshot {
-        Some(snap) => reduce_media_payload(
-            (**controller).clone(),
-            snap.payload,
-            snap.cover_art_image,
-            snap.art_included,
-            now_ms,
-            true,
-        ),
-        None => advance_island_timers((**controller).clone(), now_ms),
-    };
-
-    let mut resolved = next_ctrl;
-    if resolved.pending_resync_revision.is_some() {
-        let full = crate::media::current_native_snapshot();
-        resolved = reduce_media_payload(
-            resolved,
-            full.payload,
-            full.cover_art_image,
-            true,
-            now_ms,
-            false,
-        );
-    }
-
-    let next_visible = resolved.display_media.status != PlaybackState::Idle;
-    **controller = resolved;
-    *visible = next_visible;
-
-    st.clear_stale_media_hover();
-    st.sync_now_playing_timers(hwnd, now_ms);
-
-    let visibility_change = if next_visible != prev_visible {
-        Some(next_visible)
-    } else {
-        None
-    };
-
-    let needs_redraw = if !next_visible {
-        st.dirty_while_paused = false;
-        false
-    } else if st.paused_for_fullscreen {
-        st.dirty_while_paused = true;
-        false
-    } else {
-        visibility_change.is_none()
-    };
-
-    (visibility_change, needs_redraw)
-}
-
-struct NativeWidgetHandle {
-    window: SurfaceWindow,
-    state: Rc<RefCell<NativeWidgetState>>,
-}
-
-thread_local! {
-    static NATIVE_WIDGETS: RefCell<HashMap<WidgetId, NativeWidgetHandle>> =
-        RefCell::new(HashMap::new());
-}
-
-pub(crate) fn regional_time_changed() {
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_TIMECHANGE};
-    NATIVE_WIDGETS.with(|slot| {
-        let Ok(widgets) = slot.try_borrow() else { return; };
-        if let Some(clock) = widgets.get(&WidgetId::Clock) {
-            let _ = unsafe { PostMessageW(clock.window.hwnd(), WM_TIMECHANGE, WPARAM(0), LPARAM(0)) };
-        }
-    });
-}
-
-fn initial_content_for(id: WidgetId) -> NativeWidgetContent {
-    match id {
-        WidgetId::Clock => {
-            let st = current_local_time();
-            NativeWidgetContent::Clock {
-                time: format_widget_clock_time(&st),
-                date: format_widget_date(&st),
-            }
-        }
-        WidgetId::NowPlaying => {
-            let now_ms = monotonic_now_ms();
-            let snap = crate::media::current_native_snapshot();
-            let controller = reduce_media_payload(
-                create_initial_island_state(now_ms),
-                snap.payload,
-                snap.cover_art_image,
-                true,
-                now_ms,
-                false,
-            );
-            let visible = controller.display_media.status != PlaybackState::Idle;
-            NativeWidgetContent::NowPlaying {
-                controller: Box::new(controller),
-                visible,
-            }
-        }
-        WidgetId::System => NativeWidgetContent::System(crate::system_stats::current_payload()),
-        WidgetId::Batteries => NativeWidgetContent::Batteries(crate::batteries::current_payload()),
-        WidgetId::Pomodoro => NativeWidgetContent::Pomodoro(crate::pomodoro::current_payload()),
-        WidgetId::Weather => NativeWidgetContent::Weather(crate::weather::current_payload()),
-        WidgetId::Notes => {
-            let mut notes = NotesCardState::new(crate::notes::current_payload());
-            notes.set_size(Some(notes_size_dip()));
-            NativeWidgetContent::Notes(Box::new(notes))
-        }
-    }
-}
-
-/// Computes the current logical `(width, height)` for a native widget from its live backend state.
-/// This is the on-screen size: the card's 100% size times its Edit Widgets scale step.
-pub fn current_logical_size_for(id: WidgetId) -> (f64, f64) {
-    let sz = initial_content_for(id).logical_size();
-    let s = widgets::card_scale(id);
-    (sz.width as f64 * s, sz.height as f64 * s)
-}
-
-/// Creates and pins a native layered desktop widget window on the main UI thread.
-/// Returns `(hwnd, effective_owner, logical_w, logical_h, initial_visible)` on success.
-pub fn create_native_widget_on_main_thread(
-    id: WidgetId,
-    host_hwnd: HWND,
-    rect: RECT,
-    dpi: u32,
-    cfg: &MarginConfig,
-    paused_for_fullscreen: bool,
-) -> Option<(HWND, isize, f64, f64, bool)> {
-    let theme = Theme::from_config(cfg);
-    let gfx = shared_graphics()?;
-
-    // Destroy any stale native instance for this widget outside the borrow.
-    destroy_native_widget_on_main_thread(id);
-
-    let content = initial_content_for(id);
-    let logical_size = content.logical_size();
-    let initial_visible = content.is_visible();
-    let s = widgets::card_scale(id);
-    let (logical_w, logical_h) = (logical_size.width as f64 * s, logical_size.height as f64 * s);
-
-    let state = Rc::new(RefCell::new(NativeWidgetState {
-        id,
-        theme,
-        locked: !crate::edit_mode::is_active(),
-        paused_for_fullscreen,
-        dirty_while_paused: false,
-        hovered_hit: None,
-        border_cursor: None,
-        prior_cpu: None,
-        prior_charge: None,
-        clock_timer_armed: false,
-        drag_timer_armed: false,
-        grace_timer_armed: false,
-        progress_timer_armed: false,
-        content,
-    }));
-
-    let win_cfg = WindowConfig {
-        title: id.title().to_string(),
-        mode: WindowMode::DesktopPinned,
-        position_px: POINT {
-            x: rect.left,
-            y: rect.top,
-        },
-        logical_size,
-        dpi: scaled_dpi(dpi, s),
-        visible: initial_visible,
-    };
-
-    let window = match SurfaceWindow::create_for_material(
-        cfg.appearance.material,
-        gfx,
-        win_cfg,
-        || NativeWidgetHandler {
-            state: state.clone(),
-        },
-    ) {
-        Ok(w) => w,
-        Err(e) => {
-            logger::error(format!(
-                "ui::widgets: window create failed for '{}': {e}",
-                id.key()
-            ));
-            return None;
-        }
-    };
-
-    let hwnd = window.hwnd();
-    widgets::bind_owner_on_main_thread(hwnd, host_hwnd);
-    let effective_owner = widgets::current_owner_raw(hwnd);
-
-    match id {
-        WidgetId::Clock => state.borrow_mut().sync_clock_timer(hwnd),
-        WidgetId::NowPlaying => {
-            let now_ms = monotonic_now_ms();
-            state.borrow_mut().sync_now_playing_timers(hwnd, now_ms);
-        }
-        WidgetId::Notes => {
-            let field = NotesFieldHost::create(
-                hwnd,
-                &theme,
-                dpi,
-                Box::new(|text| crate::notes::add_item(text).map(|_| ())),
-            );
-            if field.is_none() {
-                logger::warn("ui::widgets: Notes field could not be created; the card is read-only");
-            }
-            if let NativeWidgetContent::Notes(ref mut notes) = state.borrow_mut().content {
-                notes.field = field;
-            }
-        }
-        _ => {}
-    }
-
-    NATIVE_WIDGETS.with(|slot| {
-        slot.borrow_mut()
-            .insert(id, NativeWidgetHandle { window, state });
-    });
-    sync_mouse_watch();
-
-    Some((hwnd, effective_owner, logical_w, logical_h, initial_visible))
-}
-
-/// Card windows were created, destroyed or paused: match the raw mouse registration to them.
-fn sync_mouse_watch() {
-    let live = NATIVE_WIDGETS.with(|slot| {
-        slot.borrow().values().any(|h| {
-            let state = h.state.borrow();
-            !state.paused_for_fullscreen && state.content.is_visible()
-        })
-    });
-    crate::app::watch_desktop_mouse(live);
-}
-
-/// Fast check on the UI thread: whether any desktop widget card is currently visible and not
-/// paused for fullscreen, so raw mouse input can skip syscalls in Zen Rail / fullscreen / idle.
-pub fn has_visible_cards() -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
-    NATIVE_WIDGETS.with(|slot| {
-        let Ok(map) = slot.try_borrow() else { return false };
-        map.values().any(|handle| {
-            let Ok(state) = handle.state.try_borrow() else { return false };
-            !state.paused_for_fullscreen && unsafe { IsWindowVisible(handle.window.hwnd()).as_bool() }
-        })
-    })
-}
-
-/// Raw mouse movement also reaches click-through desktop cards without giving them a hit area.
-pub fn update_border_cursor(screen: windows::Win32::Foundation::POINT) {
-    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetClassNameW, GetWindowRect, IsWindowVisible, WindowFromPoint, GA_ROOT};
-    NATIVE_WIDGETS.with(|slot| {
-        let Ok(map) = slot.try_borrow() else { return };
-        if map.is_empty() {
-            return;
-        }
-        let hit = unsafe { WindowFromPoint(screen) };
-        let root = unsafe { GetAncestor(hit, GA_ROOT) };
-        let mut class = [0u16; 128];
-        let len = unsafe { GetClassNameW(root, &mut class) };
-        let desktop = crate::active_window::is_desktop_or_shell_surface(
-            &String::from_utf16_lossy(&class[..len.max(0) as usize]),
-        );
-        for handle in map.values() {
-            let hwnd = handle.window.hwnd();
-            let Ok(mut state) = handle.state.try_borrow_mut() else { continue };
-            let mut rect = RECT::default();
-            let cursor = if (root == hwnd || desktop)
-                && !state.paused_for_fullscreen
-                && unsafe { IsWindowVisible(hwnd).as_bool() && GetWindowRect(hwnd, &mut rect).is_ok() }
-                && crate::dock::contains(rect, screen)
-            {
-                let size = state.content.logical_size();
-                let pos = Point::new(
-                    (screen.x - rect.left) as f32 * size.width / (rect.right - rect.left) as f32,
-                    (screen.y - rect.top) as f32 * size.height / (rect.bottom - rect.top) as f32,
-                );
-                let dist = pos.x.min(pos.y).min(size.width - pos.x).min(size.height - pos.y);
-                (dist < 42.0).then_some(pos)
-            } else {
-                None
-            };
-            if state.border_cursor != cursor {
-                state.border_cursor = cursor;
-                handle.window.request_redraw();
-            }
-        }
-    });
-}
-
-/// Destroys a single native widget window on the main UI thread (outside any `RefCell` borrow).
-pub fn destroy_native_widget_on_main_thread(id: WidgetId) {
-    let removed = NATIVE_WIDGETS.with(|slot| slot.borrow_mut().remove(&id));
-    if let Some(handle) = removed {
-        let hwnd = handle.window.hwnd();
-        unsafe {
-            let _ = KillTimer(hwnd, CLOCK_MINUTE_TIMER_ID);
-            let _ = KillTimer(hwnd, NATIVE_DRAG_TIMER_ID);
-            let _ = KillTimer(hwnd, NOW_PLAYING_GRACE_TIMER_ID);
-            let _ = KillTimer(hwnd, NOW_PLAYING_PROGRESS_TIMER_ID);
-            let _ = ShowWindow(hwnd, SW_HIDE);
-        }
-        drop(handle);
-        sync_mouse_watch();
-    }
-}
-
-/// Destroys all live native widget windows on the main UI thread (called on app exit).
-pub fn destroy_all_native_widgets() {
-    let drained: Vec<(WidgetId, NativeWidgetHandle)> =
-        NATIVE_WIDGETS.with(|slot| slot.borrow_mut().drain().collect());
-    for (_, handle) in drained {
-        let hwnd = handle.window.hwnd();
-        unsafe {
-            let _ = KillTimer(hwnd, CLOCK_MINUTE_TIMER_ID);
-            let _ = KillTimer(hwnd, NATIVE_DRAG_TIMER_ID);
-            let _ = KillTimer(hwnd, NOW_PLAYING_GRACE_TIMER_ID);
-            let _ = KillTimer(hwnd, NOW_PLAYING_PROGRESS_TIMER_ID);
-            let _ = ShowWindow(hwnd, SW_HIDE);
-        }
-        drop(handle);
-    }
-    sync_mouse_watch();
-}
-
-/// Moves and/or resizes a native widget window to `(rect, logical_w, logical_h, dpi)`.
-/// When only position changed on the same DPI, moves via `SetWindowPos` with zero redraw.
-/// When size, DPI, or `force_redraw` changed, re-renders crisply at `dpi` and commits atomically.
-pub fn sync_native_widget_bounds_on_main_thread(
-    id: WidgetId,
-    rect: RECT,
-    logical_w: f64,
-    logical_h: f64,
-    dpi: u32,
-    show: bool,
-    force_redraw: bool,
-) -> bool {
-    let (synced, field) = NATIVE_WIDGETS.with(|slot| {
-        let map = slot.borrow();
-        let Some(handle) = map.get(&id) else {
-            return (false, None);
-        };
-        let pos = POINT {
-            x: rect.left,
-            y: rect.top,
-        };
-        // A scaled card paints at its 100% size into a window with a raised DPI.
-        let s = widgets::card_scale(id);
-        if let NativeWidgetContent::Notes(ref mut notes) = handle.state.borrow_mut().content {
-            notes.set_size(Some(notes_size_dip()));
-        }
-        let size = Size::new((logical_w / s) as f32, (logical_h / s) as f32);
-        handle.window.sync_bounds_dip(pos, size, scaled_dpi(dpi, s), force_redraw);
-        if show {
-            unsafe {
-                let _ = SetWindowPos(
-                    handle.window.hwnd(),
-                    HWND_BOTTOM,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-            }
-        }
-        let field = handle.state.borrow().notes_field();
-        (true, field)
-    });
-    // The Notes field popup follows the card on move, resize, DPI change and show.
-    if let Some((field, rect, show)) = field {
-        field.place_over_card(rect, show);
-    }
-    synced
-}
-
-/// Arms or disarms the 10ms drag timer strictly while a native widget is being dragged.
-pub fn set_native_drag_timer_on_main_thread(id: WidgetId, active: bool, interval_ms: u32) {
-    let found = NATIVE_WIDGETS.with(|slot| {
-        let map = slot.borrow();
-        let Some(handle) = map.get(&id) else {
-            return false;
-        };
-        let hwnd = handle.window.hwnd();
-        let mut st = handle.state.borrow_mut();
-        if active {
-            if unsafe { SetTimer(hwnd, NATIVE_DRAG_TIMER_ID, interval_ms, None) } != 0 {
-                st.drag_timer_armed = true;
-            }
-        } else if st.drag_timer_armed {
-            unsafe {
-                let _ = KillTimer(hwnd, NATIVE_DRAG_TIMER_ID);
-            }
-            st.drag_timer_armed = false;
-        }
-        true
-    });
-    // Outside the borrows: the WM_CAPTURECHANGED this sends reads the widget state.
-    if found && !active {
-        unsafe {
-            let _ = ReleaseCapture();
-        }
-    }
-}
-
-fn scaled_dpi(dpi: u32, scale: f64) -> u32 {
-    (dpi as f64 * scale).round() as u32
-}
-
-/// The Notes card size in DIPs, including the default when it has not been resized.
-fn notes_size_dip() -> Size {
-    let (w, h) = widgets::notes_size().unwrap_or_else(|| WidgetId::Notes.default_logical_size());
-    Size::new(w as f32, h as f32)
-}
-
-/// Reports a card's on-screen logical size (its 100% size times its scale step) to the widget
-/// manager, which places and resizes the window.
-fn report_layout(id: WidgetId, base_h: f32, visible: bool) {
-    let s = widgets::card_scale(id);
-    let base_w = if id == WidgetId::Notes {
-        notes_size_dip().width
-    } else {
-        id.default_logical_size().0 as f32
-    };
-    widgets::update_widget_layout(
-        id,
-        base_w as f64 * s,
-        base_h as f64 * s,
-        CARD_RADIUS as f64 * s,
-        visible,
-    );
-}
-
-/// Re-reports every live card's size, after the saved sizes changed in config.toml.
-fn report_all_layouts() {
-    let sizes: Vec<(WidgetId, f32, bool)> = NATIVE_WIDGETS.with(|slot| {
-        slot.borrow()
-            .iter()
-            .map(|(&id, handle)| {
-                let mut st = handle.state.borrow_mut();
-                if let NativeWidgetContent::Notes(ref mut notes) = st.content {
-                    notes.set_size(Some(notes_size_dip()));
-                }
-                (id, st.content.logical_size().height, st.content.is_visible())
-            })
-            .collect()
-    });
-    for (id, h, visible) in sizes {
-        report_layout(id, h, visible);
-    }
-}
-
-/// Turns Edit Widgets mode on or off for every live card: dashed border, resize handle and a
-/// card-wide drag region while editing; locked hit regions (controls only) otherwise.
-pub fn set_edit_mode_on_main_thread(on: bool) {
-    NATIVE_WIDGETS.with(|slot| {
-        for handle in slot.borrow().values() {
-            let redraw = {
-                let mut st = handle.state.borrow_mut();
-                st.locked = !on;
-                if st.paused_for_fullscreen {
-                    st.dirty_while_paused = true;
-                    false
-                } else {
-                    st.content.is_visible()
-                }
-            };
-            if redraw {
-                handle.window.request_redraw();
-            }
-            // Topmost while editing (over fullscreen and maximised windows), bottom again after.
-            unsafe {
-                let _ = SetWindowPos(
-                    handle.window.hwnd(),
-                    crate::ui::window::pinned_insert_after(on),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
-        }
-    });
-}
-
-/// Edit Widgets mode decoration: a dashed accent border and a two-line grip in the bottom-right
-/// corner (inside the card radius). `size` is the card's unscaled size.
+/// Edit Dashboard mode decoration: a dashed accent border and a two-line grip in the bottom-right
+/// corner (inside the card radius). `size` is the surface's unscaled size.
 pub fn paint_edit_overlay(painter: &Painter<'_>, theme: &Theme, size: Size) -> Result<()> {
     let pal = &theme.palette;
     let card = Rect::from_size(size.width, size.height);
@@ -2720,378 +1495,53 @@ pub fn paint_edit_overlay(painter: &Painter<'_>, theme: &Theme, size: Size) -> R
     Ok(())
 }
 
-/// Applies hot-reloaded configuration (Ink material/mode and card sizes) to every live native
-/// desktop widget on the main UI thread.
-pub fn apply_config(payload: &ConfigPayload) {
-    let theme = Theme::from_config(&payload.config);
-    if widgets::store_card_sizes(&payload.config.widgets) {
-        report_all_layouts();
-    }
-
-    NATIVE_WIDGETS.with(|slot| {
-        let map = slot.borrow();
-        for handle in map.values() {
-            let needs_redraw = {
-                let mut st = handle.state.borrow_mut();
-                let changed = st.theme != theme;
-                if changed {
-                    if st.theme != theme {
-                        if let NativeWidgetContent::Notes(ref notes) = st.content {
-                            if let Some(field) = notes.field.as_ref() {
-                                field.shared.set_theme(&theme);
-                            }
-                        }
-                    }
-                    st.theme = theme;
-                    if !st.content.is_visible() {
-                        false
-                    } else if st.paused_for_fullscreen {
-                        st.dirty_while_paused = true;
-                        false
-                    } else {
-                        true
-                    }
-                } else {
-                    false
-                }
-            };
-            if needs_redraw {
-                handle.window.request_redraw();
-            }
-        }
-    });
-}
-
-/// Pauses Clock minute ticks and Now Playing progress ticks, and defers redraws on native widgets
-/// whose monitor is covered by a fullscreen app, flushing any pending update when fullscreen ends.
-pub fn sync_fullscreen_paused_on_main_thread(paused_states: &[(WidgetId, bool)]) {
-    let now_ms = monotonic_now_ms();
-    NATIVE_WIDGETS.with(|slot| {
-        let map = slot.borrow();
-        for &(id, paused) in paused_states {
-            let Some(handle) = map.get(&id) else {
-                continue;
-            };
-            let hwnd = handle.window.hwnd();
-            let needs_redraw = {
-                let mut st = handle.state.borrow_mut();
-                if st.paused_for_fullscreen == paused {
-                    false
-                } else {
-                    st.paused_for_fullscreen = paused;
-                    if id == WidgetId::Clock {
-                        let clock_changed = if !paused {
-                            st.refresh_clock_now()
-                        } else {
-                            false
-                        };
-                        st.sync_clock_timer(hwnd);
-                        if !paused && (clock_changed || st.dirty_while_paused) {
-                            st.dirty_while_paused = false;
-                            true
-                        } else {
-                            false
-                        }
-                    } else if id == WidgetId::NowPlaying {
-                        st.sync_now_playing_timers(hwnd, now_ms);
-                        let is_playing = matches!(
-                            &st.content,
-                            NativeWidgetContent::NowPlaying { controller, visible: true }
-                                if controller.display_media.status == PlaybackState::Playing
-                        );
-                        if !paused && st.content.is_visible() && (is_playing || st.dirty_while_paused)
-                        {
-                            st.dirty_while_paused = false;
-                            true
-                        } else {
-                            false
-                        }
-                    } else if !paused && st.content.is_visible() && st.dirty_while_paused {
-                        st.dirty_while_paused = false;
-                        true
-                    } else {
-                        false
-                    }
-                }
-            };
-            if needs_redraw {
-                handle.window.request_redraw();
-            }
-        }
-    });
-    sync_mouse_watch();
-}
-
-/// Pushes an updated media snapshot to the live native Now Playing widget on the main UI thread.
-pub fn notify_media_updated(app: &AppHandle, snapshot: NativeMediaSnapshot) {
+/// Pushes an updated media snapshot to live desktop surfaces on the main UI thread.
+pub fn notify_media_updated(app: &AppHandle, _snapshot: NativeMediaSnapshot) {
     let _ = app.run_on_main_thread(move || {
         crate::rail::on_data_changed(WidgetId::NowPlaying);
-        let now_ms = monotonic_now_ms();
-        let visibility_change = NATIVE_WIDGETS.with(|slot| {
-            let map = slot.borrow();
-            let handle = map.get(&WidgetId::NowPlaying)?;
-            let hwnd = handle.window.hwnd();
-            let (vis_change, needs_redraw) = {
-                let mut st = handle.state.borrow_mut();
-                apply_now_playing_update(&mut st, Some(snapshot), hwnd, now_ms)
-            };
-            if vis_change == Some(false) {
-                handle.window.cancel_hover();
-                handle.window.set_visible(false);
-            } else if needs_redraw {
-                handle.window.request_redraw();
-            }
-            vis_change
-        });
-        sync_mouse_watch();
-
-        if let Some(visible) = visibility_change {
-            report_layout(
-                WidgetId::NowPlaying,
-                now_playing_card_height(),
-                visible,
-            );
-        }
     });
 }
 
-/// Pushes updated Focus timer (Pomodoro) state to the live native Pomodoro widget on the main UI thread.
-pub fn notify_pomodoro_updated(app: &AppHandle, payload: PomodoroPayload) {
+/// Pushes updated Focus timer (Pomodoro) state to live desktop surfaces on the main UI thread.
+pub fn notify_pomodoro_updated(app: &AppHandle, _payload: PomodoroPayload) {
     let _ = app.run_on_main_thread(move || {
         crate::rail::on_data_changed(WidgetId::Pomodoro);
-        NATIVE_WIDGETS.with(|slot| {
-            let map = slot.borrow();
-            let Some(handle) = map.get(&WidgetId::Pomodoro) else {
-                return;
-            };
-            let needs_redraw = {
-                let mut st = handle.state.borrow_mut();
-                let changed = match &st.content {
-                    NativeWidgetContent::Pomodoro(prev) => *prev != payload,
-                    _ => true,
-                };
-                if !changed {
-                    false
-                } else {
-                    st.content = NativeWidgetContent::Pomodoro(payload);
-                    if st.paused_for_fullscreen {
-                        st.dirty_while_paused = true;
-                        false
-                    } else {
-                        true
-                    }
-                }
-            };
-            if needs_redraw {
-                handle.window.request_redraw();
-            }
-        });
     });
 }
 
-/// Pushes updated CPU/RAM stats to the live native System widget on the main UI thread.
-pub fn notify_system_stats_updated(app: &AppHandle, payload: SystemStatsPayload) {
+/// Pushes updated CPU/RAM stats to live desktop surfaces on the main UI thread.
+pub fn notify_system_stats_updated(app: &AppHandle, _payload: SystemStatsPayload) {
     let _ = app.run_on_main_thread(move || {
         crate::rail::on_data_changed(WidgetId::System);
-        NATIVE_WIDGETS.with(|slot| {
-            let map = slot.borrow();
-            let Some(handle) = map.get(&WidgetId::System) else {
-                return;
-            };
-            let needs_redraw = {
-                let mut st = handle.state.borrow_mut();
-                let changed = match &st.content {
-                    NativeWidgetContent::System(prev) => *prev != payload,
-                    _ => true,
-                };
-                if !changed {
-                    false
-                } else {
-                    st.prior_cpu = match &st.content {
-                        NativeWidgetContent::System(previous) if !st.paused_for_fullscreen
-                            && (previous.cpu_percent != payload.cpu_percent || previous.cpu_history != payload.cpu_history) =>
-                        {
-                            Some(previous.clone())
-                        }
-                        _ => None,
-                    };
-                    st.content = NativeWidgetContent::System(payload);
-                    if st.paused_for_fullscreen {
-                        st.dirty_while_paused = true;
-                        false
-                    } else {
-                        true
-                    }
-                }
-            };
-            if needs_redraw {
-                if handle.state.borrow().prior_cpu.is_some() {
-                    handle.window.start_transition(TELEMETRY_ANIMATION, TELEMETRY_DURATION, std::time::Instant::now());
-                }
-                handle.window.request_redraw();
-            }
-        });
     });
 }
 
-/// Pushes updated battery list to the live native Batteries widget on the main UI thread,
-/// updating window height whenever row count changes (e.g. crossing 4 devices).
-pub fn notify_batteries_updated(app: &AppHandle, payload: BatteriesPayload) {
+/// Pushes updated power/battery state to live desktop surfaces on the main UI thread.
+pub fn notify_batteries_updated(app: &AppHandle, _payload: BatteriesPayload) {
     let _ = app.run_on_main_thread(move || {
         crate::rail::on_data_changed(WidgetId::Batteries);
-        let new_height_opt = NATIVE_WIDGETS.with(|slot| {
-            let map = slot.borrow();
-            let handle = map.get(&WidgetId::Batteries)?;
-            let (needs_redraw, height_changed) = {
-                let mut st = handle.state.borrow_mut();
-                let changed = match &st.content {
-                    NativeWidgetContent::Batteries(prev) => *prev != payload,
-                    _ => true,
-                };
-                if !changed {
-                    (false, None)
-                } else {
-                    let prev_h = st.content.logical_size().height;
-                    let charge = |payload: &BatteriesPayload| payload.devices.first()
-                        .and_then(|device| clamp_battery_percent(device.percent));
-                    st.prior_charge = match &st.content {
-                        NativeWidgetContent::Batteries(previous) if !st.paused_for_fullscreen
-                            && charge(previous) != charge(&payload) => Some(charge(previous).unwrap_or(0)),
-                        _ => None,
-                    };
-                    st.content = NativeWidgetContent::Batteries(payload);
-                    let next_h = st.content.logical_size().height;
-                    let h_opt = if (prev_h - next_h).abs() > 0.01 {
-                        Some(next_h)
-                    } else {
-                        None
-                    };
-                    if st.paused_for_fullscreen {
-                        st.dirty_while_paused = true;
-                        (false, h_opt)
-                    } else {
-                        (true, h_opt)
-                    }
-                }
-            };
-            if needs_redraw && handle.state.borrow().prior_charge.is_some() {
-                handle.window.start_transition(TELEMETRY_ANIMATION, TELEMETRY_DURATION, std::time::Instant::now());
-            }
-            if needs_redraw && height_changed.is_none() {
-                handle.window.request_redraw();
-            }
-            height_changed
-        });
-
-        if let Some(new_h) = new_height_opt {
-            report_layout(
-                WidgetId::Batteries,
-                new_h,
-                true,
-            );
-        }
     });
 }
 
-/// Pushes updated weather state to the live native Weather widget on the main UI thread,
-/// retaining the card bounds while the reading changes.
-pub fn notify_weather_updated(app: &AppHandle, payload: WeatherPayload) {
+/// Pushes updated weather state to live desktop surfaces on the main UI thread.
+pub fn notify_weather_updated(app: &AppHandle, _payload: WeatherPayload) {
     let _ = app.run_on_main_thread(move || {
         crate::rail::on_data_changed(WidgetId::Weather);
-        let new_height_opt = NATIVE_WIDGETS.with(|slot| {
-            let map = slot.borrow();
-            let handle = map.get(&WidgetId::Weather)?;
-            let (needs_redraw, height_changed) = {
-                let mut st = handle.state.borrow_mut();
-                let changed = match &st.content {
-                    NativeWidgetContent::Weather(prev) => *prev != payload,
-                    _ => true,
-                };
-                if !changed {
-                    (false, None)
-                } else {
-                    let prev_h = st.content.logical_size().height;
-                    st.content = NativeWidgetContent::Weather(payload);
-                    let next_h = st.content.logical_size().height;
-                    let h_opt = if (prev_h - next_h).abs() > 0.01 {
-                        Some(next_h)
-                    } else {
-                        None
-                    };
-                    if st.paused_for_fullscreen {
-                        st.dirty_while_paused = true;
-                        (false, h_opt)
-                    } else {
-                        (true, h_opt)
-                    }
-                }
-            };
-            if needs_redraw && height_changed.is_none() {
-                handle.window.request_redraw();
-            }
-            height_changed
-        });
-
-        if let Some(new_h) = new_height_opt {
-            report_layout(
-                WidgetId::Weather,
-                new_h,
-                true,
-            );
-        }
     });
 }
 
-/// Pushes an updated notes list to the live native Notes card on the main UI thread, resizing
-/// the card when its row count (up to 6 visible rows) changes.
+/// Pushes an updated notes list to the Dashboard and Zen Rail popup on the main UI thread.
 pub fn notify_notes_updated(app: &AppHandle, payload: NotesPayload) {
     let _ = app.run_on_main_thread(move || {
         super::dashboard::on_notes_changed(payload.clone());
-        crate::rail::on_notes_changed(payload.clone());
-        let (height_change, field) = NATIVE_WIDGETS
-            .with(|slot| {
-                let map = slot.borrow();
-                let handle = map.get(&WidgetId::Notes)?;
-                let (needs_redraw, height_change, field) = {
-                    let mut st = handle.state.borrow_mut();
-                    let prev_h = st.content.logical_size().height;
-                    let NativeWidgetContent::Notes(ref mut notes) = st.content else {
-                        return None;
-                    };
-                    notes.set_payload(payload);
-                    let next_h = st.content.logical_size().height;
-                    let h = ((prev_h - next_h).abs() > 0.01).then_some(next_h);
-                    st.hovered_hit = None;
-                    let redraw = if st.paused_for_fullscreen {
-                        st.dirty_while_paused = true;
-                        false
-                    } else {
-                        true
-                    };
-                    (redraw, h, st.notes_field())
-                };
-                if needs_redraw && height_change.is_none() {
-                    handle.window.request_redraw();
-                }
-                Some((height_change, field))
-            })
-            .unwrap_or((None, None));
-
-        if let Some(h) = height_change {
-            report_layout(
-                WidgetId::Notes,
-                h,
-                true,
-            );
-        } else if let Some((field, rect, show)) = field {
-            field.place_over_card(rect, show);
-        }
+        crate::rail::on_notes_changed(payload);
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::DpiScale;
     use crate::weather::WeatherReading;
 
     fn sys_time(date: (u16, u16, u16, u16), time: (u16, u16, u16, u16)) -> SYSTEMTIME {

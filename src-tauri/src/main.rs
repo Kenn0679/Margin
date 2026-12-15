@@ -35,7 +35,6 @@ mod edit_mode;
 mod guard;
 mod island;
 mod kept;
-mod desktop_themes;
 mod launcher;
 mod logger;
 mod lyrics;
@@ -101,7 +100,7 @@ fn main() {
     guard::heal_stale_state();
     guard::spawn();
     appbar::init(app, island_hwnd);
-    widgets::init(app, initial_cfg.widgets.clone());
+    widgets::init(app);
 
     tray::init(dispatcher, &initial_cfg);
     edit_mode::init(app, &initial_cfg.widgets);
@@ -127,7 +126,6 @@ fn main() {
 
     // The loop is about to run: the reconcilers may now wait on the main thread.
     appbar::trigger_initial_reconcile();
-    widgets::trigger_initial_create();
     let _ = app.run_on_main_thread(ui::dashboard::refresh_canvas);
 
     let code = app::run_message_loop();
@@ -153,7 +151,6 @@ fn on_exit() {
     audio_devices::shutdown();
     active_window::shutdown();
     widgets::shutdown();
-    ui::widgets::destroy_all_native_widgets();
     weather::shutdown();
     pomodoro::shutdown();
     system_stats::shutdown();

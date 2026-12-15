@@ -38,6 +38,8 @@ pub enum Icon {
     Play,
     Pause,
     Next,
+    // Only the gallery paints it today.
+    #[cfg_attr(not(test), allow(dead_code))]
     Reset,
     // Bar & App launcher
     Search,

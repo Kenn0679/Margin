@@ -2,6 +2,12 @@
 
 Branch `native-ui` (every surface is native since N7a; since N8b the app is a pure Rust/Win32 exe with no WebView2 or Tauri; release exe at `target/release/margin-core.exe`). The sections below retain the earlier migration record and live test checklist.
 
+## Desktop mode S8 legacy cleanup
+
+- **Removed legacy paths.** Deleted `desktop_themes.rs`, the Settings `Themes` page and `Gallery Local` preset UI/save/apply flow, `ThemeRollback` and its 4 `wallpaper.rs` rollback call sites, the `Pure` toggle, the legacy single-card Zen Rail popup (`rail.rs`), and the standalone loose-widget runtime (`NATIVE_WIDGETS` in `ui/widgets.rs`, `margin-widgets` worker thread and per-card placement/drag/resize in `widgets.rs`, `patch_widget_position_toml`/`save_widget_layout` in `config.rs`, and raw desktop-mouse proximity polling in `app.rs`).
+- **Preserved behavior.** Kept unified `Dashboard / Zen Rail / Off` desktop modes, `Edit Dashboard`, shared painters and providers, native Win32 Notes `EDIT` popups, `Settings -> Desktop`, and the entire independent `Settings -> Wallpaper` stack (`Static`, online feeds, `Ink Shader` presets including `Topographic`, `Local Video`, per-display assignment, renderer and lifecycle). Kept in-memory legacy config migration (`layout_mode`, `widgets.enabled`, `dashboard.enabled`, `rail.clock`, per-widget layout keys) with `"Ignoring removed config keys"` logging, and never deletes a user's `desktop-themes.json` from disk.
+- **Gallery fix & verification.** Increased the `ui-gallery` Dashboard sheet row height from `720` to `904` DIP so `"Zen Rail / Expanded"` renders unclipped at 100% and 125% DPI. Release Clippy (`--all-targets -- -D warnings`), 366 core + 7 guard tests, and release build in `D:\Margin\target-desktop-verify` all passed. Live checks remain for Settings page navigation, Wallpaper apply, Off/Dashboard/Zen Rail switching, and legacy config upgrade.
+
 ## N12 Island Panel and unified summon
 
 - **Island Panel.** Music uses the existing playback controls below a 28px tab strip. A tab press keeps the panel open through pointer exit. Esc or an outside click closes it. Disabling Music in Settings closes an open tab. The shared panel lifecycle and hit regions give later tabs the same interaction path. Island geometry uses a 320ms critically damped spring that stops at its target. Windows reduced motion snaps directly to the target.

@@ -144,17 +144,8 @@ pub fn set(on: bool) {
     }
     logger::info(format!("edit_mode: {}", if on { "on" } else { "off" }));
     let target = if on { target_monitor() } else { None };
-    if on {
-        if let Some(mon) = target.as_ref() {
-            crate::widgets::gather_cards_on_main_thread(mon);
-        }
-    }
-    if !on {
-        let _ = crate::widgets::cancel_active_drag("edit mode off");
-    }
-    crate::ui::widgets::set_edit_mode_on_main_thread(on);
     crate::ui::dashboard::refresh_canvas();
-    // Fullscreen no longer holds back card redraws while editing; restored on exit.
+    // Fullscreen no longer holds back Dashboard redraws while editing; restored on exit.
     crate::widgets::on_fullscreen_changed();
 
     let done = target.as_ref().and_then(create_done_button);
