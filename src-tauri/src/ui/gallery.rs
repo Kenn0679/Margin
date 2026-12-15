@@ -2695,6 +2695,7 @@ fn draw_music_tab_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str)
 
 fn draw_dashboard_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
     use crate::batteries::PcPowerDetail;
+    use crate::config::DashboardTab;
     use crate::ui::dashboard::{self, Readings, Section, Sections, View, PREFERRED_SIZE};
     use crate::ui::notes_card::NotesCardState;
     use crate::ui::tokens::{with_composition_paint, with_test_transparency};
@@ -2702,22 +2703,56 @@ fn draw_dashboard_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str)
 
     let output = gallery_dir().join(filename);
     let context = Readings {
+        time_text: "09:41 AM".into(),
+        date_text: "Tuesday, 15 December".into(),
         weather: Some(WeatherPayload {
             status: WeatherStatus::Ready, configured_city: Some("Hanoi".into()),
             units: WeatherUnits::Celsius, offline: false,
             reading: Some(WeatherReading {
-                city: "Hanoi".into(), temperature: 23, high: Some(25), low: Some(17),
+                city: "Hanoi".into(), temperature: 23, high: Some(27), low: Some(20),
                 units: WeatherUnits::Celsius, weather_code: 2, condition: "Partly cloudy".into(),
-                icon: WeatherIcon::PartlyCloudyDay, updated_at: "09:42".into(),
+                icon: WeatherIcon::PartlyCloudyDay, updated_at: "09:41".into(),
                 forecast: [None; 3], feels_like: Some(22),
                 days: std::array::from_fn(|i| Some(DayForecast {
                     weekday: (i + 1) as u8, high: 24 + i as i32, low: 17, icon: WeatherIcon::PartlyCloudyDay,
                 })),
             }),
         }),
+        media: Some(crate::media::NativeMediaSnapshot {
+            payload: MediaPayload {
+                status: PlaybackState::Playing,
+                title: "A Walk".into(),
+                artist: "Tycho".into(),
+                app_name: "Spotify".into(),
+                source_app_id: "Spotify.exe".into(),
+                position_ms: 82_000,
+                duration_ms: 316_000,
+                playback_rate: 1.0,
+                controls: MediaControls {
+                    can_previous: true,
+                    can_play_pause: true,
+                    can_next: true,
+                    can_seek: false,
+                },
+                cover_art: None,
+                art_revision: 0,
+            },
+            cover_art_image: None,
+            art_included: false,
+        }),
+        pomodoro: Some(PomodoroPayload {
+            phase: PomodoroPhase::Focus,
+            status: PomodoroStatus::Idle,
+            remaining_ms: 25 * 60 * 1000,
+            phase_duration_ms: 25 * 60 * 1000,
+            round: 1,
+            total_rounds: 4,
+            show_in_island: false,
+            island_visible: false,
+        }),
         system: Some(SystemStatsPayload {
-            cpu_percent: Some(31), ram_used_bytes: 11 * 1024_u64.pow(3),
-            ram_total_bytes: 32 * 1024_u64.pow(3), ram_percent: 34,
+            cpu_percent: Some(12), ram_used_bytes: 13 * 1024_u64.pow(3),
+            ram_total_bytes: 32 * 1024_u64.pow(3), ram_percent: 41,
             cpu_history: (0..crate::system_stats::CPU_HISTORY_LEN).map(|i| (i * 17 % 46 + 12) as u8).collect(),
             ram_standby_bytes: Some(6 * 1024_u64.pow(3)),
         }),
@@ -2742,28 +2777,30 @@ fn draw_dashboard_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str)
         (ColorMode::Light, Material::Solid, "Light Solid"),
     ];
     with_test_transparency(true, || DibSurface::render_to_png(
-        gfx.clone(), 1744.0, 2880.0, dpi, rgb(32, 32, 36), &output, |p| {
+        gfx.clone(), 1984.0, 2880.0, dpi, rgb(32, 32, 36), &output, |p| {
             for (index, (mode, material, label)) in modes.into_iter().enumerate() {
                 let row = index as f32 * 720.0;
                 let theme = Theme::new(mode, material, 38);
-                p.fill_rect(Rect::new(0.0, row, 1744.0, 720.0), theme.palette.solid_layer())?;
+                p.fill_rect(Rect::new(0.0, row, 1984.0, 720.0), theme.palette.solid_layer())?;
                 p.draw_text(label, Rect::new(16.0, row + 8.0, 500.0, 20.0),
                     theme.text.widget_body, theme.palette.ink, TextOptions::single_line())?;
                 let cases = [
-                    (16.0, 32.0, "Canvas", View::Canvas),
-                    (880.0, 32.0, "Zen Rail / Expanded", View::Expanded),
-                    (16.0, 468.0, "Zen Rail / Weather", View::Compact(Section::Weather)),
-                    (416.0, 468.0, "Zen Rail / System", View::Compact(Section::System)),
-                    (816.0, 468.0, "Zen Rail / Power", View::Compact(Section::Power)),
+                    (16.0, 32.0, "Dashboard / Overview", View::Canvas, DashboardTab::Overview),
+                    (672.0, 32.0, "Dashboard / Focus", View::Canvas, DashboardTab::Focus),
+                    (1328.0, 32.0, "Dashboard / System", View::Canvas, DashboardTab::System),
+                    (16.0, 468.0, "Zen Rail / Weather", View::Compact(Section::Weather), DashboardTab::Overview),
+                    (416.0, 468.0, "Zen Rail / System", View::Compact(Section::System), DashboardTab::System),
+                    (816.0, 468.0, "Zen Rail / Power", View::Compact(Section::Power), DashboardTab::System),
+                    (1216.0, 468.0, "Zen Rail / Expanded", View::Expanded, DashboardTab::Overview),
                 ];
-                for (x, y, title, view) in cases {
+                for (x, y, title, view, tab) in cases {
                     p.draw_text(title, Rect::new(x, row + y, 350.0, 18.0), theme.text.widget_mono_detail,
                         theme.palette.muted, TextOptions::single_line())?;
                     let size = view.fit(PREFERRED_SIZE, PREFERRED_SIZE);
-                    let layout = dashboard::layout(size, view, sections);
+                    let layout = dashboard::layout(size, view, tab, sections);
                     notes.set_size(layout.section(Section::Notes).map(|r| Size::new(r.width, r.height)));
                     p.with_offset_scale(Point::new(x, row + y + 20.0), 1.0, |p| {
-                        let render = || dashboard::paint(p, &theme, &layout, view, &context, &notes, None);
+                        let render = || dashboard::paint(p, &theme, &layout, view, tab, sections, &context, &notes, None, false, false);
                         if material == Material::Glass { with_composition_paint(render) } else { render() }
                     })?;
                 }
@@ -2778,8 +2815,8 @@ fn draw_dashboard_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str)
 fn offscreen_gallery_writes_dashboard_at_100_and_125_dpi() {
     let gfx = Graphics::new().expect("create graphics for Dashboard gallery");
     for (dpi, width, height, filename) in [
-        (96, 1744, 2880, "dashboard-100.png"),
-        (120, 2180, 3600, "dashboard-125.png"),
+        (96, 1984, 2880, "dashboard-100.png"),
+        (120, 2480, 3600, "dashboard-125.png"),
     ] {
         let path = draw_dashboard_gallery(&gfx, dpi, filename).expect("render Dashboard gallery");
         let bytes = std::fs::read(path).expect("read Dashboard gallery");

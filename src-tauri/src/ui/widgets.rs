@@ -127,7 +127,7 @@ const FULL_MONTHS: [&str; 12] = [
 // ---------------------------------------------------------------------------
 
 /// Formats local time with the current Windows user's Short time pattern.
-fn format_widget_clock_time(st: &SYSTEMTIME) -> String {
+pub(crate) fn format_widget_clock_time(st: &SYSTEMTIME) -> String {
     let locale = PCWSTR::null();
     let mut pattern = [0; 128];
     if unsafe { GetLocaleInfoEx(locale, LOCALE_SSHORTTIME, Some(&mut pattern)) } > 1 {
@@ -2825,6 +2825,7 @@ pub fn sync_fullscreen_paused_on_main_thread(paused_states: &[(WidgetId, bool)])
 /// Pushes an updated media snapshot to the live native Now Playing widget on the main UI thread.
 pub fn notify_media_updated(app: &AppHandle, snapshot: NativeMediaSnapshot) {
     let _ = app.run_on_main_thread(move || {
+        crate::rail::on_data_changed(WidgetId::NowPlaying);
         let now_ms = monotonic_now_ms();
         let visibility_change = NATIVE_WIDGETS.with(|slot| {
             let map = slot.borrow();
@@ -2857,6 +2858,7 @@ pub fn notify_media_updated(app: &AppHandle, snapshot: NativeMediaSnapshot) {
 /// Pushes updated Focus timer (Pomodoro) state to the live native Pomodoro widget on the main UI thread.
 pub fn notify_pomodoro_updated(app: &AppHandle, payload: PomodoroPayload) {
     let _ = app.run_on_main_thread(move || {
+        crate::rail::on_data_changed(WidgetId::Pomodoro);
         NATIVE_WIDGETS.with(|slot| {
             let map = slot.borrow();
             let Some(handle) = map.get(&WidgetId::Pomodoro) else {

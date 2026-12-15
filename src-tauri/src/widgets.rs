@@ -193,8 +193,8 @@ impl WidgetId {
 }
 
 pub fn active_mask_for_config(cfg: &WidgetsConfig) -> u8 {
-    // Zen Rail shows no desktop cards; saved positions stay in config for Canvas.
-    if !cfg.cards_shown() {
+    // Dashboard replaces all standalone desktop widget windows; Zen Rail and Off show no cards.
+    if !cfg.cards_shown() || cfg.mode == crate::config::DesktopMode::Dashboard {
         return 0;
     }
     let mut mask = 0u8;
@@ -3595,23 +3595,14 @@ mod tests {
     #[test]
     fn active_mask_respects_master_and_per_widget_flags() {
         let mut cfg = WidgetsConfig::default();
-        assert_eq!(
-            active_mask_for_config(&cfg),
-            WidgetId::System.bit() | WidgetId::Batteries.bit() | WidgetId::Notes.bit() | WidgetId::Weather.bit()
-        );
+        // DesktopMode::Dashboard suppresses all standalone widget windows.
+        assert_eq!(active_mask_for_config(&cfg), 0);
 
-        cfg.clock.enabled = true;
-        cfg.now_playing.enabled = true;
-        cfg.system.enabled = false;
-        cfg.batteries.enabled = false;
-        cfg.pomodoro.enabled = false;
-        cfg.notes.enabled = false;
-        cfg.weather.enabled = false;
-        assert_eq!(
-            active_mask_for_config(&cfg),
-            WidgetId::Clock.bit() | WidgetId::NowPlaying.bit()
-        );
+        cfg.mode = crate::config::DesktopMode::ZenRail;
+        cfg.layout_mode = crate::config::LayoutMode::ZenRail;
+        assert_eq!(active_mask_for_config(&cfg), 0);
 
+        cfg.mode = crate::config::DesktopMode::Off;
         cfg.enabled = false;
         assert_eq!(active_mask_for_config(&cfg), 0);
     }
@@ -3619,8 +3610,9 @@ mod tests {
     #[test]
     fn zen_rail_hides_every_card_and_keeps_samplers_for_its_chips() {
         let mut cfg = WidgetsConfig::default();
-        assert_ne!(active_mask_for_config(&cfg), 0);
-        assert_eq!(rail_mask_for_config(&cfg), 0, "canvas needs no chip samplers");
+        assert_eq!(active_mask_for_config(&cfg), 0, "dashboard mode creates no standalone cards");
+        assert_eq!(rail_mask_for_config(&cfg), 0, "dashboard needs no chip samplers");
+        cfg.mode = crate::config::DesktopMode::ZenRail;
         cfg.layout_mode = crate::config::LayoutMode::ZenRail;
         assert_eq!(active_mask_for_config(&cfg), 0);
         assert_eq!(
