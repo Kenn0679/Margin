@@ -994,7 +994,6 @@ pub enum DashboardTab {
 }
 
 impl DashboardTab {
-    #[allow(dead_code)]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Overview => "overview",

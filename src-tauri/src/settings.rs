@@ -53,8 +53,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{
     WallpaperConfig, WallpaperMode, WallpaperPreset, WallpaperSection, WallpaperSource,
-    self, parse_hotkey, BarEdge, BarMonitorsMode, ClockDigits, ColorMode, ConfigPayload, DockMonitor, DockSpeed, DockVisibility, DockWidth, LayoutMode, MarginConfig,
-    Material,
+    self, parse_hotkey, BarEdge, BarMonitorsMode, ClockDigits, ColorMode, ConfigPayload,
+    DashboardPlacement, DashboardTab, DesktopMode, DockMonitor, DockSpeed, DockVisibility,
+    DockWidth, LayoutMode, MarginConfig, Material, WidgetPosition,
     MAX_WEATHER_CITY_CHARS, format_hotkey,
 };
 use crate::logger;
@@ -98,7 +99,7 @@ impl Page {
             Self::Wallpaper => "Wallpaper",
             Self::Themes => "Themes",
             Self::Dock => "Dock",
-            Self::Widgets => "Widgets",
+            Self::Widgets => "Desktop",
             Self::Shortcuts => "Shortcuts & Location",
             Self::About => "About",
         }
@@ -110,7 +111,7 @@ impl Page {
             Self::Wallpaper => "Preview a background, then apply it to the desktop.",
             Self::Themes => "Apply a wallpaper and widget layout together or separately.",
             Self::Dock => "Choose how the app Dock shows, hides and behaves.",
-            Self::Widgets => "Choose what appears on the desktop or in Zen Rail.",
+            Self::Widgets => "Choose Dashboard, Zen Rail or Off, and customize desktop sections.",
             Self::Shortcuts => "Set your shortcuts, weather city, and startup preference.",
             Self::About => concat!("Margin ", env!("CARGO_PKG_VERSION"), " for Windows"),
         }
@@ -128,11 +129,17 @@ pub enum Ctl {
     OpenUserCss,
     ReloadConfig,
     Layout(LayoutMode),
+    DesktopMode(DesktopMode),
+    DashboardDisplay,
+    DashboardTab(DashboardTab),
+    DashboardSection(&'static str),
     EditWidgets,
     Rail(&'static str),
     Pure,
+    #[allow(dead_code)]
     Dashboard,
     AudioVisualizer,
+    #[allow(dead_code)]
     Widget(&'static str),
     Material(Material),
     GlassClarity,
@@ -186,6 +193,7 @@ pub enum Ctl {
 pub enum Section {
     DockStyle,
     DockWindows,
+    #[allow(dead_code)]
     ZenRail,
     IslandTabs,
 }
@@ -224,7 +232,6 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::ThemeApply(crate::desktop_themes::Scope::Layout), "Widget layout only"),
     (Ctl::Section(Section::DockStyle), "Size and motion"),
     (Ctl::Section(Section::DockWindows), "Windows integration and shortcuts"),
-    (Ctl::Section(Section::ZenRail), "Zen Rail chips"),
     (Ctl::Section(Section::IslandTabs), "Island tabs and popups"),
     (Ctl::ClockDigits(ClockDigits::Inter), "Inter"),
     (Ctl::ClockDigits(ClockDigits::Dot), "Dot matrix"),
@@ -235,20 +242,25 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::SettingsHotkey, "Open Settings"),
     (Ctl::Layout(LayoutMode::Canvas), "Canvas"),
     (Ctl::Layout(LayoutMode::ZenRail), "Zen Rail"),
-    (Ctl::EditWidgets, "Edit on desktop"),
+    (Ctl::DesktopMode(DesktopMode::Dashboard), "Dashboard"),
+    (Ctl::DesktopMode(DesktopMode::ZenRail), "Zen Rail"),
+    (Ctl::DesktopMode(DesktopMode::Off), "Off"),
+    (Ctl::DashboardDisplay, "Display"),
+    (Ctl::DashboardTab(DashboardTab::Overview), "Overview"),
+    (Ctl::DashboardTab(DashboardTab::Focus), "Focus"),
+    (Ctl::DashboardTab(DashboardTab::System), "System"),
+    (Ctl::DashboardSection("clock"), "Clock"),
+    (Ctl::DashboardSection("weather"), "Weather"),
+    (Ctl::DashboardSection("now_playing"), "Now Playing"),
+    (Ctl::DashboardSection("focus_timer"), "Focus Timer"),
+    (Ctl::DashboardSection("notes"), "Notes"),
+    (Ctl::DashboardSection("system"), "System"),
+    (Ctl::DashboardSection("batteries"), "Power"),
+    (Ctl::EditWidgets, "Edit Dashboard"),
     (Ctl::Rail("weather"), "Weather"),
     (Ctl::Rail("system"), "CPU / RAM"),
-    (Ctl::Rail("batteries"), "Battery"),
-    (Ctl::Pure, "Pure"),
-    (Ctl::Dashboard, "Dashboard"),
+    (Ctl::Rail("batteries"), "Power"),
     (Ctl::AudioVisualizer, "Audio visualizer"),
-    (Ctl::Widget("clock"), "Clock"),
-    (Ctl::Widget("weather"), "Weather"),
-    (Ctl::Widget("now_playing"), "Now playing"),
-    (Ctl::Widget("system"), "System monitor"),
-    (Ctl::Widget("batteries"), "Batteries"),
-    (Ctl::Widget("pomodoro"), "Focus timer"),
-    (Ctl::Widget("notes"), "Notes"),
     (Ctl::Material(Material::Glass), "Glass"),
     (Ctl::Material(Material::Solid), "Solid"),
     (Ctl::GlassClarity, "Glass clarity"),
@@ -346,14 +358,15 @@ pub const fn kind(ctl: Ctl) -> Kind {
     match ctl {
         Ctl::ClockDigits(_) => Kind::Segment,
         Ctl::Section(_) | Ctl::OpenConfig | Ctl::OpenLogs | Ctl::OpenUserCss | Ctl::ReloadConfig => Kind::Button,
-        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
+        Ctl::Layout(_) | Ctl::DesktopMode(_) | Ctl::DashboardTab(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
             Kind::Segment
         }
-        Ctl::Page(_) | Ctl::EditWidgets | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins | Ctl::ThemeDisplay | Ctl::ThemeChoose | Ctl::ThemeSave | Ctl::ThemeApply(_) => Kind::Button,
+        Ctl::Page(_) | Ctl::EditWidgets | Ctl::DashboardDisplay | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins | Ctl::ThemeDisplay | Ctl::ThemeChoose | Ctl::ThemeSave | Ctl::ThemeApply(_) => Kind::Button,
         Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey => Kind::Shortcut,
         Ctl::GlassClarity => Kind::Slider,
         Ctl::City => Kind::Text,
         Ctl::Rail(_)
+        | Ctl::DashboardSection(_)
         | Ctl::Pure
         | Ctl::Dashboard
         | Ctl::IslandTab(_)
@@ -408,7 +421,24 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::ClockDigits(digits) => (cfg.modules.clock.digits == digits, true),
         Ctl::Page(_) => (false, true),
         Ctl::Layout(m) => (w.layout_mode == m, true),
-        Ctl::EditWidgets => (editing, w.cards_shown()),
+        Ctl::DesktopMode(m) => (w.mode == m, true),
+        Ctl::DashboardDisplay => (false, w.mode == DesktopMode::Dashboard),
+        Ctl::DashboardTab(tab) => (w.dashboard.default_tab == tab, w.mode == DesktopMode::Dashboard),
+        Ctl::DashboardSection(k) => {
+            let s = w.dashboard.sections;
+            let on = match k {
+                "clock" => s.clock,
+                "weather" => s.weather,
+                "now_playing" => s.now_playing,
+                "focus_timer" => s.focus_timer,
+                "notes" => s.notes,
+                "system" => s.system,
+                "batteries" => s.batteries,
+                _ => false,
+            };
+            (on, w.mode == DesktopMode::Dashboard)
+        }
+        Ctl::EditWidgets => (editing, w.mode == DesktopMode::Dashboard),
         Ctl::Rail(k) => (w.rail.chip_on(k), true),
         Ctl::Pure => (!w.enabled, true),
         Ctl::Dashboard => (w.dashboard.enabled, true),
@@ -416,7 +446,7 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::IslandLyrics => (cfg.island.lyrics, true),
         Ctl::CalendarAlerts => (cfg.island.calendar_alerts, true),
         Ctl::IslandOsd => (cfg.island.osd, true),
-        Ctl::AudioVisualizer => (w.audio_visualizer, w.enabled),
+        Ctl::AudioVisualizer => (w.audio_visualizer, w.mode != DesktopMode::Off),
         Ctl::Widget(k) => (w.is_widget_enabled(k), w.enabled),
         Ctl::Material(m) => (cfg.appearance.material == m, true),
         Ctl::GlassClarity => (false, cfg.appearance.material == Material::Glass),
@@ -461,7 +491,7 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
 pub fn accessible_name(ctl: Ctl, state: CtlState) -> String {
     let l = label(ctl);
     match ctl {
-        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
+        Ctl::Layout(_) | Ctl::DesktopMode(_) | Ctl::DashboardTab(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
             let group = match ctl {
                 Ctl::DockVisibility(_) => "Dock visibility",
                 Ctl::DockMonitor(_) => "Dock monitor",
@@ -477,6 +507,7 @@ pub fn accessible_name(ctl: Ctl, state: CtlState) -> String {
             format!("{group}: {l}{}", if state.on { ", selected" } else { "" })
         }
         Ctl::Rail(_) => format!("{l} chip, {}", if state.on { "on" } else { "off" }),
+        Ctl::DashboardSection(_) => format!("{l} section, {}", if state.on { "on" } else { "off" }),
         Ctl::IslandTab(_) => format!("{l} Island tab, {}", if state.on { "on" } else { "off" }),
         Ctl::Widget(_) => format!("{l} widget, {}", if state.on { "on" } else { "off" }),
         Ctl::Pure => {
@@ -552,12 +583,15 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
     }
     let s = |v: &str| EditValue::Str(v.to_string());
     match ctl {
-        Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_)
+        Ctl::Layout(_) | Ctl::DesktopMode(_) | Ctl::DashboardTab(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_)
             if st.on =>
         {
             None
         }
         Ctl::Layout(m) => edit("widgets", "layout_mode", s(m.as_str())),
+        Ctl::DesktopMode(m) => edit("widgets", "mode", s(m.as_str())),
+        Ctl::DashboardTab(tab) => edit("widgets.dashboard", "default_tab", s(tab.as_str())),
+        Ctl::DashboardSection(k) => edit("widgets.dashboard.sections", k, EditValue::Bool(!st.on)),
         Ctl::Material(m) => edit("appearance", "material", s(m.as_str())),
         Ctl::Mode(m) => edit("appearance", "mode", s(m.as_str())),
         Ctl::Edge(e) => edit("bar", "edge", s(e.as_str())),
@@ -597,7 +631,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::ClockDigits(ClockDigits::Inter) => edit("modules.clock", "digits", s("inter")),
         Ctl::ClockDigits(ClockDigits::Dot) => edit("modules.clock", "digits", s("dot")),
         Ctl::Section(_) | Ctl::OpenConfig | Ctl::OpenLogs | Ctl::OpenUserCss | Ctl::ReloadConfig => None,
-        Ctl::Page(_) | Ctl::EditWidgets | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey | Ctl::GlassClarity | Ctl::City | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins | Ctl::ThemeDisplay | Ctl::ThemeChoose | Ctl::ThemeSave | Ctl::ThemeApply(_) => None,
+        Ctl::Page(_) | Ctl::EditWidgets | Ctl::DashboardDisplay | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey | Ctl::GlassClarity | Ctl::City | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins | Ctl::ThemeDisplay | Ctl::ThemeChoose | Ctl::ThemeSave | Ctl::ThemeApply(_) => None,
     }
 }
 
@@ -751,6 +785,9 @@ impl SettingsLayout {
 pub fn row_label(ctl: Ctl) -> &'static str {
     match ctl {
         Ctl::Layout(_) => "Layout mode",
+        Ctl::DesktopMode(_) => "Desktop mode",
+        Ctl::DashboardDisplay => "Display",
+        Ctl::DashboardTab(_) => "Default tab",
         Ctl::Material(_) => "Material",
         Ctl::GlassClarity => "Glass clarity",
         Ctl::Mode(_) => "Theme",
@@ -784,10 +821,18 @@ pub fn layout_settings(page: Page, width: f32, height: f32) -> SettingsLayout {
 }
 
 fn layout_page(page: Page, width: f32, height: f32, wallpaper: &WallpaperConfig, scroll: f32) -> SettingsLayout {
-    layout_with_sections(page, width, height, wallpaper, scroll, 0)
+    layout_with_sections(page, width, height, wallpaper, scroll, 0, DesktopMode::Dashboard)
 }
 
-fn layout_with_sections(page: Page, width: f32, height: f32, wallpaper: &WallpaperConfig, scroll: f32, sections: u8) -> SettingsLayout {
+fn layout_with_sections(
+    page: Page,
+    width: f32,
+    height: f32,
+    wallpaper: &WallpaperConfig,
+    scroll: f32,
+    sections: u8,
+    desktop_mode: DesktopMode,
+) -> SettingsLayout {
     let left = SIDEBAR_W + PAD;
     let content_w = (width - left - PAD).max(1.0);
     let label_w = match page {
@@ -1025,32 +1070,70 @@ fn layout_with_sections(page: Page, width: f32, height: f32, wallpaper: &Wallpap
             }
         }
         Page::Widgets => {
-            heading(&mut out, &mut y, "Desktop widgets");
-            tiles(&mut out, &mut y, &[Ctl::Pure, Ctl::EditWidgets], 2);
-            out.labels.push((
-                PURE_DESCRIPTION,
-                Rect::new(left, y, content_w, 20.0),
-            ));
-            y += 24.0;
-            let widget_toggles: Vec<Ctl> = controls()
-                .iter()
-                .map(|(ctl, _)| *ctl)
-                .filter(|ctl| matches!(ctl, Ctl::Widget(_)))
-                .collect();
-            tiles(&mut out, &mut y, &widget_toggles, 2);
-            tiles(&mut out, &mut y, &[Ctl::AudioVisualizer], 2);
-            tiles(&mut out, &mut y, &[Ctl::Dashboard], 2);
-            section(&mut out, &mut y, Section::ZenRail);
-            if Section::ZenRail.is_open(sections) { tiles(
+            row(
                 &mut out,
                 &mut y,
                 &[
-                    Ctl::Rail("weather"),
-                    Ctl::Rail("system"),
-                    Ctl::Rail("batteries"),
+                    Ctl::DesktopMode(DesktopMode::Dashboard),
+                    Ctl::DesktopMode(DesktopMode::ZenRail),
+                    Ctl::DesktopMode(DesktopMode::Off),
                 ],
-                3,
-            ); }
+            );
+            let preview_h = 84.0f32;
+            out.preview = Some(Rect::new(left, y, content_w, preview_h));
+            y += preview_h + 14.0;
+            match desktop_mode {
+                DesktopMode::Dashboard => {
+                    row(&mut out, &mut y, &[Ctl::DashboardDisplay]);
+                    row(
+                        &mut out,
+                        &mut y,
+                        &[
+                            Ctl::DashboardTab(DashboardTab::Overview),
+                            Ctl::DashboardTab(DashboardTab::Focus),
+                            Ctl::DashboardTab(DashboardTab::System),
+                        ],
+                    );
+                    heading(&mut out, &mut y, "Dashboard sections");
+                    tiles(&mut out, &mut y, &[Ctl::EditWidgets], 2);
+                    tiles(
+                        &mut out,
+                        &mut y,
+                        &[
+                            Ctl::DashboardSection("clock"),
+                            Ctl::DashboardSection("weather"),
+                            Ctl::DashboardSection("now_playing"),
+                            Ctl::DashboardSection("focus_timer"),
+                            Ctl::DashboardSection("notes"),
+                            Ctl::DashboardSection("system"),
+                            Ctl::DashboardSection("batteries"),
+                        ],
+                        2,
+                    );
+                    tiles(&mut out, &mut y, &[Ctl::AudioVisualizer], 2);
+                }
+                DesktopMode::ZenRail => {
+                    heading(&mut out, &mut y, "Zen Rail chips");
+                    tiles(
+                        &mut out,
+                        &mut y,
+                        &[
+                            Ctl::Rail("weather"),
+                            Ctl::Rail("system"),
+                            Ctl::Rail("batteries"),
+                        ],
+                        3,
+                    );
+                    tiles(&mut out, &mut y, &[Ctl::AudioVisualizer], 2);
+                }
+                DesktopMode::Off => {
+                    out.labels.push((
+                        "Dashboard, Zen Rail chips, and Audio Visualizer are hidden.",
+                        Rect::new(left, y, content_w, 22.0),
+                    ));
+                    y += 28.0;
+                }
+            }
             section(&mut out, &mut y, Section::IslandTabs);
             if Section::IslandTabs.is_open(sections) {
                 let tab_switches: Vec<_> = controls().iter().map(|(ctl, _)| *ctl)
@@ -1304,6 +1387,105 @@ fn paint_wallpaper(
     Ok(())
 }
 
+fn paint_desktop_preview(
+    p: &Painter<'_>,
+    theme: &Theme,
+    layout: &SettingsLayout,
+    cfg: &MarginConfig,
+) -> Result<()> {
+    if layout.page != Page::Widgets {
+        return Ok(());
+    }
+    let Some(rect) = layout.preview.filter(|r| layout.body_fits(*r)) else {
+        return Ok(());
+    };
+    let pal = &theme.palette;
+    p.fill_and_stroke_rounded_rect(rect, radii::INPUT, pal.solid_layer(), pal.line)?;
+    let one = TextOptions {
+        valign: VertAlign::Center,
+        ..TextOptions::single_line()
+    };
+    match cfg.widgets.mode {
+        DesktopMode::Dashboard => {
+            let card = Rect::new(rect.x + 14.0, rect.y + 10.0, 152.0, rect.height - 20.0);
+            p.fill_and_stroke_rounded_rect(card, 8.0, pal.solid, pal.line)?;
+            p.fill_rect(Rect::new(card.x + 8.0, card.y + 18.0, 32.0, 2.0), pal.accent)?;
+            p.draw_text(
+                "Overview · Focus · System",
+                Rect::new(card.x + 8.0, card.y + 4.0, card.width - 16.0, 14.0),
+                TypeStyle::inter(FontWeight::Medium, 9.5, 1.1),
+                pal.ink,
+                one,
+            )?;
+            p.draw_text(
+                "09:41   23°",
+                Rect::new(card.x + 8.0, card.y + 24.0, card.width - 16.0, 18.0),
+                TypeStyle::mono(11.0, 1.1),
+                pal.ink,
+                one,
+            )?;
+            p.draw_text(
+                "CPU 12% · RAM 41% · 74%",
+                Rect::new(card.x + 8.0, card.y + 44.0, card.width - 16.0, 14.0),
+                TypeStyle::mono(9.0, 1.1),
+                pal.muted,
+                one,
+            )?;
+            let tx = card.right() + 14.0;
+            p.draw_text(
+                "Dashboard",
+                Rect::new(tx, rect.y + 18.0, (rect.right() - tx - 10.0).max(1.0), 20.0),
+                TypeStyle::inter(FontWeight::SemiBold, 13.0, 1.2),
+                pal.ink,
+                one,
+            )?;
+            p.draw_text(
+                "Single tabbed surface pinned on your desktop.",
+                Rect::new(tx, rect.y + 40.0, (rect.right() - tx - 10.0).max(1.0), 18.0),
+                body(),
+                pal.muted,
+                one,
+            )?;
+        }
+        DesktopMode::ZenRail => {
+            let bar = Rect::new(rect.x + 14.0, rect.y + 16.0, 152.0, 24.0);
+            p.fill_and_stroke_rounded_rect(bar, 6.0, pal.solid, pal.line)?;
+            p.draw_text(
+                "23° · CPU 12% · Power",
+                bar.inset(8.0, 0.0),
+                TypeStyle::mono(9.5, 1.1),
+                pal.ink,
+                one,
+            )?;
+            let tx = bar.right() + 14.0;
+            p.draw_text(
+                "Zen Rail",
+                Rect::new(tx, rect.y + 18.0, (rect.right() - tx - 10.0).max(1.0), 20.0),
+                TypeStyle::inter(FontWeight::SemiBold, 13.0, 1.2),
+                pal.ink,
+                one,
+            )?;
+            p.draw_text(
+                "Compact chips in the Topbar with click-to-expand popovers.",
+                Rect::new(tx, rect.y + 40.0, (rect.right() - tx - 10.0).max(1.0), 18.0),
+                body(),
+                pal.muted,
+                one,
+            )?;
+        }
+        DesktopMode::Off => {
+            p.draw_text(
+                "Off — clean desktop with no Dashboard, Zen Rail chips, or Visualizer.",
+                rect.inset(14.0, 0.0),
+                body(),
+                pal.muted,
+                one,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn display_label(display: &str) -> String {
     display.strip_prefix("DISPLAY").map_or_else(|| display.to_owned(), |number| format!("Display {number}"))
 }
@@ -1403,7 +1585,7 @@ pub(crate) fn paint_compact_dock_sample(
 ) -> Result<()> {
     let sections = if expanded { 1 << Section::DockWindows as u8 } else { 0 };
     let scroll = if expanded { 140.0 } else { 0.0 };
-    let layout = layout_with_sections(Page::Dock, width, height, &cfg.wallpaper, scroll, sections);
+    let layout = layout_with_sections(Page::Dock, width, height, &cfg.wallpaper, scroll, sections, cfg.widgets.mode);
     let theme = settings_theme(cfg);
     p.fill_rect(layout.size, theme.palette.solid)?;
     paint_backdrop(p, &theme, &layout, "", None)?;
@@ -2399,6 +2581,7 @@ fn resize_layout(hwnd: HWND) {
             &w.wallpaper.next,
             w.scroll,
             w.sections,
+            w.cfg.widgets.mode,
         );
         w.scroll = w.scroll.min(w.layout.scroll_max);
     });
@@ -2447,10 +2630,12 @@ fn refresh_controls(reload_fields: bool) {
             } else {
                 let name = if matches!(ctl, Ctl::WallpaperDisplay | Ctl::ThemeDisplay) {
                     format!("Wallpaper display, {}", display_label(&display))
+                } else if ctl == Ctl::DashboardDisplay {
+                    format!("Dashboard display, {}", dashboard_display_label(&cfg))
                 } else if ctl == Ctl::ThemeChoose {
                     format!("Desktop theme, {preset}")
-                } else if ctl == Ctl::EditWidgets && cfg.widgets.layout_mode == LayoutMode::ZenRail {
-                    "Edit on desktop is available in Canvas".into()
+                } else if ctl == Ctl::EditWidgets && cfg.widgets.mode != DesktopMode::Dashboard {
+                    "Edit Dashboard is available in Dashboard mode".into()
                 } else { accessible_name(ctl, st) };
                 let _ = SetWindowTextW(c, &HSTRING::from(name));
                 let _ = EnableWindow(c, st.enabled);
@@ -2494,20 +2679,24 @@ fn sync_wallpaper_loader_timer(hwnd: HWND) {
 /// Hot-reloaded config: refresh the window when it is open (main thread).
 pub fn apply_config(payload: &ConfigPayload) {
     configure_shortcut(&payload.config);
-    let Some((old_theme, refresh_preview)) = with_win(|w| {
+    let Some((hwnd, old_theme, refresh_preview, relayout_desktop)) = with_win(|w| {
         let t = settings_theme(&w.cfg);
         let applied = payload.config.wallpaper_for(&w.wallpaper_display);
         let changed = w.cfg.wallpaper_for(&w.wallpaper_display) != applied;
         let reset = changed && !w.wallpaper.dirty() && !w.wallpaper.saving;
+        let mode_changed = w.layout.page == Page::Widgets && w.cfg.widgets.mode != payload.config.widgets.mode;
         if reset { w.wallpaper = WallpaperDraft::new(applied); }
         w.cfg = payload.config.clone();
-        (t, reset && w.layout.page == Page::Wallpaper)
+        (w.hwnd, t, reset && w.layout.page == Page::Wallpaper, mode_changed)
     }) else {
         return;
     };
     let theme = settings_theme(&payload.config);
     if theme != old_theme {
         apply_theme(&theme);
+    }
+    if relayout_desktop {
+        resize_layout(hwnd);
     }
     refresh_controls(true);
     if refresh_preview { update_wallpaper_page(); }
@@ -2871,6 +3060,10 @@ fn on_click(ctl: Ctl) {
         pick_wallpaper_video();
         return;
     }
+    if ctl == Ctl::DashboardDisplay {
+        choose_dashboard_display();
+        return;
+    }
     if matches!(ctl, Ctl::WallpaperDisplay | Ctl::ThemeDisplay) {
         choose_wallpaper_display(ctl);
         return;
@@ -2935,6 +3128,115 @@ fn on_click(ctl: Ctl) {
     };
     if let Some(edit) = click_edit(ctl, &cfg) {
         write(edit);
+    }
+}
+
+fn dashboard_display_label(cfg: &MarginConfig) -> String {
+    match &cfg.widgets.dashboard.placement {
+        Some(p) if !p.position.monitor.is_empty() => display_label(&p.position.monitor),
+        _ => "Primary display".to_owned(),
+    }
+}
+
+/// Computes the saved Dashboard placement when switching displays in Settings → Desktop:
+/// preserves the current DIP width/height (default 640×400) and clamps `(x, y)` inside the
+/// target display's usable work area.
+pub(crate) fn dashboard_placement_for_display(
+    saved: Option<&DashboardPlacement>,
+    target: &crate::monitor::MonitorInfo,
+) -> DashboardPlacement {
+    let area = crate::widgets::effective_work_area(target);
+    let clear = crate::dock::clear_of_dock(area, &target.name);
+    let dpi = DpiScale::from_dpi(target.dpi);
+    let avail_w = dpi.px_to_dip((clear.right - clear.left).max(1));
+    let avail_h = dpi.px_to_dip((clear.bottom - clear.top).max(1));
+    let width = saved.map_or(crate::ui::dashboard::PREFERRED_SIZE.width as u32, |p| p.width);
+    let height = saved.map_or(crate::ui::dashboard::PREFERRED_SIZE.height as u32, |p| p.height);
+    let eff_w = (width as f32).min(avail_w.max(1.0));
+    let eff_h = (height as f32).min(avail_h.max(1.0));
+    let (raw_x, raw_y) = saved.map_or((16, 16), |p| (p.position.x, p.position.y));
+    let left = (area.left + dpi.dip_to_px(raw_x as f32)).clamp(
+        clear.left,
+        (clear.right - dpi.dip_to_px(eff_w)).max(clear.left),
+    );
+    let top = (area.top + dpi.dip_to_px(raw_y as f32)).clamp(
+        clear.top,
+        (clear.bottom - dpi.dip_to_px(eff_h)).max(clear.top),
+    );
+    DashboardPlacement {
+        position: WidgetPosition {
+            monitor: target.name.clone(),
+            x: dpi.px_to_dip(left - area.left).round() as i32,
+            y: dpi.px_to_dip(top - area.top).round() as i32,
+        },
+        width,
+        height,
+    }
+}
+
+fn choose_dashboard_display() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, DestroyMenu, GetWindowRect, TrackPopupMenuEx, MF_CHECKED,
+        MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD,
+    };
+    let Some(Some((owner, button, saved))) = with_win(|w| {
+        let button = w.children.iter().find(|(child, _)| *child == Ctl::DashboardDisplay)?.1;
+        Some((w.hwnd, button, w.cfg.widgets.dashboard.placement.clone()))
+    }) else {
+        return;
+    };
+    let monitors = crate::monitor::enumerate_monitors();
+    if monitors.is_empty() {
+        return;
+    }
+    let current_mon = saved
+        .as_ref()
+        .map(|p| p.position.monitor.as_str())
+        .or_else(|| monitors.iter().find(|m| m.is_primary).map(|m| m.name.as_str()))
+        .unwrap_or("");
+    let chosen = unsafe {
+        let mut rect = RECT::default();
+        if GetWindowRect(button, &mut rect).is_err() {
+            return;
+        }
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        for (index, monitor) in monitors.iter().enumerate() {
+            let primary = if monitor.is_primary { " · Primary" } else { "" };
+            let label = HSTRING::from(format!(
+                "{} · {}×{}{}",
+                display_label(&monitor.name),
+                monitor.bounds.right - monitor.bounds.left,
+                monitor.bounds.bottom - monitor.bounds.top,
+                primary
+            ));
+            let checked = if current_mon == monitor.name {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            let _ = AppendMenuW(menu, checked, index + 1, PCWSTR(label.as_ptr()));
+        }
+        let id = TrackPopupMenuEx(
+            menu,
+            (TPM_RETURNCMD | TPM_NONOTIFY).0,
+            rect.left,
+            rect.bottom,
+            owner,
+            None,
+        )
+        .0 as usize;
+        let _ = DestroyMenu(menu);
+        id
+    };
+    if let Some(target) = chosen.checked_sub(1).and_then(|i| monitors.get(i)) {
+        let placement = dashboard_placement_for_display(saved.as_ref(), target);
+        if let Err(err) = config::save_dashboard_placement(&placement) {
+            set_status(format!("Could not save Dashboard display: {err}"));
+        } else {
+            set_status(String::new());
+        }
     }
 }
 
@@ -3407,6 +3709,7 @@ fn paint_window(hwnd: HWND) {
             if let Ok(mut surf) = DibSurface::new_px(gfx, rc.right.max(1), rc.bottom.max(1), dpi) {
                 let ok = surf.render(theme.palette.solid, |p| {
                     paint_backdrop(p, &theme, &layout, &status, focused)?;
+                    paint_desktop_preview(p, &theme, &layout, &cfg)?;
                     paint_wallpaper(p, &theme, &layout, &wallpaper)
                 });
                 if ok.is_ok() {
@@ -3472,6 +3775,9 @@ fn draw_item(di: &DrawItem) {
     let visual = Rect::new(RING, RING, scale.px_to_dip(w) - RING * 2.0, scale.px_to_dip(h) - RING * 2.0);
     if let Ok(mut surf) = DibSurface::new_px(gfx, w.max(1), h.max(1), dpi) {
         let ok = surf.render(control_background(&theme, ctl), |p| {
+            if ctl == Ctl::DashboardDisplay {
+                return paint_picker_button(p, &theme, visual, &dashboard_display_label(&cfg), st, focused);
+            }
             if matches!(ctl, Ctl::WallpaperDisplay | Ctl::ThemeDisplay) {
                 return paint_display_button(p, &theme, visual, &display, st, focused);
             }
@@ -3890,7 +4196,11 @@ mod tests {
             assert_eq!(ctl_from_id(ctl_id(*ctl)), Some(*ctl));
             let visible_pages = Page::ALL
                 .into_iter()
-                .filter(|&page| cases.iter().any(|cfg| layout_with_sections(page, WIDTH, HEIGHT, cfg, 0.0, u8::MAX).rect_of(*ctl).is_some()))
+                .filter(|&page| cases.iter().any(|cfg| {
+                    [DesktopMode::Dashboard, DesktopMode::ZenRail, DesktopMode::Off]
+                        .into_iter()
+                        .any(|dm| layout_with_sections(page, WIDTH, HEIGHT, cfg, 0.0, u8::MAX, dm).rect_of(*ctl).is_some())
+                }))
                 .count();
             assert_eq!(
                 visible_pages,
@@ -3938,12 +4248,12 @@ mod tests {
     #[test]
     fn the_dock_keeps_its_advanced_rows_reachable_in_a_short_window() {
         let wallpaper = WallpaperConfig::default();
-        let collapsed = layout_with_sections(Page::Dock, MIN_WIDTH, 500.0, &wallpaper, 0.0, 0);
+        let collapsed = layout_with_sections(Page::Dock, MIN_WIDTH, 500.0, &wallpaper, 0.0, 0, DesktopMode::Dashboard);
         assert!(collapsed.rect_of(Ctl::Section(Section::DockWindows)).is_some());
         assert!(collapsed.rect_of(Ctl::DockWheel).is_none());
-        let expanded = layout_with_sections(Page::Dock, MIN_WIDTH, 500.0, &wallpaper, 0.0, u8::MAX);
+        let expanded = layout_with_sections(Page::Dock, MIN_WIDTH, 500.0, &wallpaper, 0.0, u8::MAX, DesktopMode::Dashboard);
         assert!(expanded.scroll_max > 0.0);
-        let end = layout_with_sections(Page::Dock, MIN_WIDTH, 500.0, &wallpaper, expanded.scroll_max, u8::MAX);
+        let end = layout_with_sections(Page::Dock, MIN_WIDTH, 500.0, &wallpaper, expanded.scroll_max, u8::MAX, DesktopMode::Dashboard);
         assert!(end.body_fits(end.rect_of(Ctl::DockImportPins).unwrap()));
     }
 
@@ -4041,11 +4351,14 @@ mod tests {
         assert!(ctl_state(Ctl::EditWidgets, &cfg, false).enabled);
         assert!(ctl_state(Ctl::EditWidgets, &cfg, true).on);
 
+        cfg.widgets.mode = DesktopMode::ZenRail;
         cfg.widgets.layout_mode = LayoutMode::ZenRail;
-        assert!(!ctl_state(Ctl::EditWidgets, &cfg, false).enabled, "Edit widgets is Canvas only");
+        assert!(!ctl_state(Ctl::EditWidgets, &cfg, false).enabled, "Edit Dashboard is Dashboard only");
+        assert!(!ctl_state(Ctl::DashboardDisplay, &cfg, false).enabled);
+        cfg.widgets.mode = DesktopMode::Off;
         cfg.widgets.enabled = false;
-        assert!(!ctl_state(Ctl::Widget("clock"), &cfg, false).enabled);
-        assert!(ctl_state(Ctl::Pure, &cfg, false).enabled);
+        assert!(!ctl_state(Ctl::AudioVisualizer, &cfg, false).enabled);
+        assert!(ctl_state(Ctl::DesktopMode(DesktopMode::Off), &cfg, false).on);
         assert_eq!(
             accessible_name(
                 Ctl::Layout(LayoutMode::ZenRail),
@@ -4065,14 +4378,36 @@ mod tests {
         );
         assert_eq!(
             accessible_name(
-                Ctl::Widget("notes"),
+                Ctl::DashboardSection("batteries"),
                 CtlState {
                     on: true,
                     enabled: true
                 }
             ),
-            "Notes widget, on"
+            "Power section, on"
         );
+    }
+
+    #[test]
+    fn dashboard_display_switch_preserves_size_and_clamps_to_target_work_area() {
+        let target = crate::monitor::MonitorInfo {
+            name: "DISPLAY2".into(),
+            bounds: RECT { left: 1920, top: 0, right: 3200, bottom: 720 },
+            work: RECT { left: 1920, top: 38, right: 3200, bottom: 720 },
+            dpi: 120,
+            is_primary: false,
+        };
+        let saved = DashboardPlacement {
+            position: WidgetPosition { monitor: "DISPLAY1".into(), x: 900, y: 500 },
+            width: 720,
+            height: 420,
+        };
+        let next = dashboard_placement_for_display(Some(&saved), &target);
+        assert_eq!(next.position.monitor, "DISPLAY2");
+        assert_eq!((next.width, next.height), (720, 420));
+        // Target work area at 125% DPI is 1024×545.6 DIP; x=900 must clamp to <= 304, y=500 <= 125.
+        assert!(next.position.x <= 305 && next.position.x >= 0);
+        assert!(next.position.y <= 126 && next.position.y >= 0);
     }
 
     #[test]
