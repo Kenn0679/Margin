@@ -490,7 +490,9 @@ impl CompWindowInner {
                 backdrop_shapes: Some(backdrop_shapes),
                 region_specs: Some(region_specs),
             };
-            let r = self.handler.paint(&mut painter, &mut self.hits, &mut ctx);
+            let r = super::tokens::with_composition_paint(|| {
+                self.handler.paint(&mut painter, &mut self.hits, &mut ctx)
+            });
             dc.PopAxisAlignedClip();
             dc.SetTransform(&Matrix3x2::identity());
             r

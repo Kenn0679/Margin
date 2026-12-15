@@ -26,8 +26,8 @@ use crate::ui::fonts::{TextAlign, TextOptions, VertAlign};
 use crate::ui::surface::{Graphics, ImageData};
 use crate::ui::tokens::{radii, spacing, with_alpha, BarMetrics, Theme};
 use crate::ui::window::{
-    AnimationClock, CursorKind, HitMap, LayeredWindow, PointerEvent, WindowConfig, WindowCtx,
-    WindowHandler, WindowMode,
+    AnimationClock, CursorKind, HitMap, LayeredWindow, PointerEvent, SurfaceWindow, WindowConfig,
+    WindowCtx, WindowHandler, WindowMode,
 };
 use crate::ui::{DpiScale, Point, Rect, Size};
 
@@ -1342,6 +1342,16 @@ impl WindowHandler for BarWindowHandler {
             Some(hits),
         )?;
 
+        if ctx.has_composition_backdrop() {
+            let glass = st.theme.palette.material == crate::config::Material::Glass;
+            for item in &layout.items {
+                if glass {
+                    ctx.push_backdrop_shape(item.rect, item.radius);
+                }
+                ctx.push_region_spec(item.rect, item.radius, None);
+            }
+        }
+
         st.last_app_pill_rect = layout.find(ModuleKind::ActiveApp).map(|m| m.rect);
         st.last_error_pill_rect = layout.find(ModuleKind::ConfigError).map(|m| m.rect);
         st.last_audio_rect = layout.find(ModuleKind::Audio).map(|m| m.rect);
@@ -1483,7 +1493,7 @@ impl WindowHandler for BarWindowHandler {
 }
 
 struct NativeBarHandle {
-    window: LayeredWindow,
+    window: SurfaceWindow,
     state: Rc<RefCell<BarState>>,
 }
 
@@ -1660,17 +1670,18 @@ pub fn create_bar_window(
         visible: false,
     };
 
-    let window = match LayeredWindow::create(
+    let window = match SurfaceWindow::create_for_material(
+        payload.config.appearance.material,
         gfx,
         cfg,
-        BarWindowHandler {
+        || BarWindowHandler {
             state: state.clone(),
         },
     ) {
         Ok(w) => w,
         Err(e) => {
             logger::error(format!(
-                "bar: LayeredWindow::create failed for {}: {e}",
+                "bar: window create failed for {}: {e}",
                 monitor.name
             ));
             return None;

@@ -152,6 +152,9 @@ fn muted_line_style() -> TypeStyle {
 /// token opacity the windows behind bleed through the result rows and tags (no blur; the layered
 /// window gets no DWM backdrop).
 pub fn launcher_fill(pal: &Palette) -> D2D1_COLOR_F {
+    if crate::ui::tokens::in_composition_paint() {
+        return pal.glass_panel_surface(true);
+    }
     match (pal.material, pal.mode) {
         (Material::Glass, ColorMode::Dark) => D2D1_COLOR_F { a: 0.92, ..pal.glass },
         (Material::Glass, ColorMode::Light) => D2D1_COLOR_F { a: 0.94, ..pal.glass },

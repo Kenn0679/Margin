@@ -13,6 +13,28 @@ use crate::config::{AppearanceConfig, BarConfig, ClockDigits, ColorMode, MarginC
 
 static TRANSPARENCY: AtomicBool = AtomicBool::new(true);
 
+thread_local! {
+    static IN_COMP_PAINT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Scopes `Palette::surface()` and `launcher_fill()` to frosted-glass tint alphas while a
+/// `CompositionWindow` frame is painting (leaving `LayeredWindow` / `DibSurface` / gallery
+/// renders untouched).
+pub(crate) fn with_composition_paint<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            IN_COMP_PAINT.set(self.0);
+        }
+    }
+    let _reset = Reset(IN_COMP_PAINT.replace(true));
+    f()
+}
+
+pub(crate) fn in_composition_paint() -> bool {
+    IN_COMP_PAINT.get()
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_TRANSPARENCY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -167,7 +189,11 @@ impl Palette {
 
     pub fn surface(&self) -> D2D1_COLOR_F {
         if self.material == Material::Glass {
-            Self::new(self.mode, self.material).surface
+            if in_composition_paint() {
+                self.glass_surface(true)
+            } else {
+                Self::new(self.mode, self.material).surface
+            }
         } else {
             self.solid
         }
