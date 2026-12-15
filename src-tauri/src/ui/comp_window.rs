@@ -19,17 +19,16 @@ use windows::System::DispatcherQueueController;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     CompositionBackdropBrush, CompositionDrawingSurface, CompositionGeometricClip,
-    CompositionGraphicsDevice, CompositionRoundedRectangleGeometry, Compositor, ContainerVisual,
-    SpriteVisual,
+    CompositionGraphicsDevice, CompositionRoundedRectangleGeometry, CompositionStretch, Compositor,
+    ContainerVisual, SpriteVisual,
 };
 use windows::Win32::Foundation::{
     D2DERR_RECREATE_TARGET, E_FAIL, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget,
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1, ID2D1RenderTarget,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -253,7 +252,10 @@ struct CompDevices {
 }
 
 impl CompDevices {
-    fn new(compositor: &Compositor) -> Result<Self> {
+    /// Creates the D3D11/D2D1/Composition graphics device using the **same** `ID2D1Factory`
+    /// owned by `Graphics` (`gfx.d2d`) so stroke styles and geometries created by `Painter`
+    /// never fail with `D2DERR_WRONG_FACTORY` (`0x88990012`).
+    fn new(compositor: &Compositor, shared_d2d: &ID2D1Factory) -> Result<Self> {
         unsafe {
             let mut d3d: Option<ID3D11Device> = None;
             D3D11CreateDevice(
@@ -269,8 +271,7 @@ impl CompDevices {
             )?;
             let d3d = d3d.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
             let dxgi: IDXGIDevice = d3d.cast()?;
-            let d2d_factory: ID2D1Factory1 =
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let d2d_factory: ID2D1Factory1 = shared_d2d.cast()?;
             let d2d_device = d2d_factory.CreateDevice(&dxgi)?;
             let interop: ICompositorInterop = compositor.cast()?;
             let graphics_device = interop.CreateGraphicsDevice(&d2d_device)?;
@@ -288,11 +289,12 @@ impl CompDevices {
 struct CompGraphics {
     _dq: Option<DispatcherQueueController>,
     compositor: Compositor,
+    d2d_factory: ID2D1Factory,
     devices: RefCell<CompDevices>,
 }
 
 impl CompGraphics {
-    fn new() -> Result<Rc<Self>> {
+    fn new(shared_d2d: &ID2D1Factory) -> Result<Rc<Self>> {
         let dq = unsafe {
             // A DispatcherQueue may already be attached to the UI thread; try creating
             // Compositor directly if this fails.
@@ -304,10 +306,11 @@ impl CompGraphics {
             .ok()
         };
         let compositor = Compositor::new()?;
-        let devices = CompDevices::new(&compositor)?;
+        let devices = CompDevices::new(&compositor, shared_d2d)?;
         Ok(Rc::new(Self {
             _dq: dq,
             compositor,
+            d2d_factory: shared_d2d.clone(),
             devices: RefCell::new(devices),
         }))
     }
@@ -324,7 +327,7 @@ impl CompGraphics {
     }
 
     fn recreate_devices(&self) -> Result<()> {
-        let fresh = CompDevices::new(&self.compositor)?;
+        let fresh = CompDevices::new(&self.compositor, &self.d2d_factory)?;
         *self.devices.borrow_mut() = fresh;
         Ok(())
     }
@@ -334,12 +337,12 @@ thread_local! {
     static SHARED_COMP: RefCell<Option<Rc<CompGraphics>>> = const { RefCell::new(None) };
 }
 
-fn shared_comp_graphics() -> Result<Rc<CompGraphics>> {
+fn shared_comp_graphics(shared_d2d: &ID2D1Factory) -> Result<Rc<CompGraphics>> {
     SHARED_COMP.with(|slot| {
         if let Some(cg) = slot.borrow().as_ref() {
             return Ok(cg.clone());
         }
-        let cg = CompGraphics::new()?;
+        let cg = CompGraphics::new(shared_d2d)?;
         *slot.borrow_mut() = Some(cg.clone());
         Ok(cg)
     })
@@ -440,6 +443,9 @@ impl CompWindowInner {
         self.comp.recreate_devices()?;
         let fresh = self.comp.create_drawing_surface(self.width_px, self.height_px)?;
         let brush = self.comp.compositor.CreateSurfaceBrushWithSurface(&fresh)?;
+        brush.SetStretch(CompositionStretch::None)?;
+        brush.SetHorizontalAlignmentRatio(0.0)?;
+        brush.SetVerticalAlignmentRatio(0.0)?;
         self.content.SetBrush(&brush)?;
         self.surface = fresh;
         Ok(())
@@ -495,7 +501,8 @@ impl CompWindowInner {
             });
             dc.PopAxisAlignedClip();
             dc.SetTransform(&Matrix3x2::identity());
-            r
+            let flush = dc.Flush(None, None);
+            r.and(flush)
         };
 
         let end_res = unsafe { interop.EndDraw() };
@@ -670,7 +677,7 @@ impl CompositionWindow {
             return Err(windows::core::Error::from(E_FAIL));
         }
 
-        let comp = match shared_comp_graphics() {
+        let comp = match shared_comp_graphics(&gfx.d2d) {
             Ok(c) => c,
             Err(e) => {
                 log_fallback_once(format!("CompGraphics init failed: {e}"));
@@ -743,6 +750,9 @@ impl CompositionWindow {
                 let surface = comp.create_drawing_surface(w_px, h_px)?;
                 let content = comp.compositor.CreateSpriteVisual()?;
                 let content_brush = comp.compositor.CreateSurfaceBrushWithSurface(&surface)?;
+                content_brush.SetStretch(CompositionStretch::None)?;
+                content_brush.SetHorizontalAlignmentRatio(0.0)?;
+                content_brush.SetVerticalAlignmentRatio(0.0)?;
                 content.SetBrush(&content_brush)?;
                 content.SetSize(Vector2 {
                     X: w_px as f32,
@@ -1492,5 +1502,194 @@ mod tests {
         assert_ne!(ex.0 & WS_EX_TOOLWINDOW.0, 0);
         assert_ne!(ex.0 & WS_EX_NOACTIVATE.0, 0);
         assert_eq!(ex.0 & WS_EX_APPWINDOW.0, 0);
+    }
+
+    #[test]
+    fn painter_renders_icons_glows_images_and_text_on_composition_drawing_surface_across_dpis() {
+        if !is_os_supported() {
+            return;
+        }
+        let gfx = Graphics::new().expect("Graphics");
+        let comp = CompGraphics::new(&gfx.d2d).expect("CompGraphics");
+        let icon_img = crate::ui::surface::ImageData::from_rgba(
+            16,
+            16,
+            &[0xEF, 0x44, 0x44, 0xFF].repeat(16 * 16),
+        )
+        .expect("img");
+        let theme = crate::ui::tokens::Theme::from_config(&crate::config::MarginConfig::default());
+        let cfg = crate::config::MarginConfig::default();
+
+        for dpi in [96u32, 120, 144] {
+            let scale = DpiScale::from_dpi(dpi);
+            let dpi_f = scale.dpi() as f32;
+
+            // 1) Bar-sized surface (1920x38): verify DPI, atlas offset transform, clip rect,
+            //    and every factory-backed Painter primitive (icons, radial glow, rounded image,
+            //    dashed stroke, ring, rounded clip, text, and full bar scene).
+            let bar_w = scale.dip_to_px(1920.0);
+            let bar_h = scale.dip_to_px(38.0);
+            let bar_surf = comp.create_drawing_surface(bar_w, bar_h).expect("bar surface");
+            let brush = comp
+                .compositor
+                .CreateSurfaceBrushWithSurface(&bar_surf)
+                .expect("surface brush");
+            brush.SetStretch(CompositionStretch::None).unwrap();
+            brush.SetHorizontalAlignmentRatio(0.0).unwrap();
+            brush.SetVerticalAlignmentRatio(0.0).unwrap();
+            assert_eq!(brush.Stretch().unwrap(), CompositionStretch::None);
+            assert_eq!(brush.HorizontalAlignmentRatio().unwrap(), 0.0);
+            assert_eq!(brush.VerticalAlignmentRatio().unwrap(), 0.0);
+
+            let interop: ICompositionDrawingSurfaceInterop = bar_surf.cast().unwrap();
+            let mut off = POINT::default();
+            let dc: ID2D1DeviceContext =
+                unsafe { interop.BeginDraw(None, &mut off).expect("BeginDraw bar") };
+            let draw_res = unsafe {
+                dc.SetDpi(dpi_f, dpi_f);
+                dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                let tx = scale.px_to_dip(off.x);
+                let ty = scale.px_to_dip(off.y);
+                let expected_xform = Matrix3x2::translation(tx, ty);
+                dc.SetTransform(&expected_xform);
+                let clip_rc = D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: 1920.0,
+                    bottom: 38.0,
+                };
+                dc.PushAxisAlignedClip(&clip_rc, D2D1_ANTIALIAS_MODE_ALIASED);
+                dc.Clear(Some(&TRANSPARENT));
+
+                let mut got_dx = 0.0f32;
+                let mut got_dy = 0.0f32;
+                dc.GetDpi(&mut got_dx, &mut got_dy);
+                assert!((got_dx - dpi_f).abs() < 0.01 && (got_dy - dpi_f).abs() < 0.01);
+
+                let base_rt: ID2D1RenderTarget = dc.cast().unwrap();
+                let p = Painter::new(&base_rt, &gfx, scale);
+                let ink = crate::ui::tokens::rgb(244, 244, 246);
+                let accent = crate::ui::tokens::rgb(239, 68, 68);
+
+                let r1 = p.draw_icon(crate::ui::draw::Icon::Search, Rect::new(11.0, 11.0, 16.0, 16.0), ink);
+                let mut after_icon = Matrix3x2::identity();
+                dc.GetTransform(&mut after_icon);
+                assert_eq!(after_icon, expected_xform, "draw_icon must restore atlas transform");
+
+                let r2 = p.draw_radial_glow(
+                    Rect::new(39.0, 5.0, 46.0, 28.0),
+                    10.0,
+                    Point::new(56.0, 19.0),
+                    18.0,
+                    accent,
+                    0.28,
+                );
+                let r3 = p.draw_image(&icon_img, Rect::new(48.0, 11.0, 16.0, 16.0), 4.0);
+                let r4 = p.draw_ring(Point::new(120.0, 19.0), 10.0, 2.0, Some(0.65), ink, accent);
+                let r5 = p.stroke_dashed_rounded_rect(Rect::new(150.0, 5.0, 40.0, 28.0), 8.0, 1.0, ink);
+                let r6 = p.with_rounded_clip(Rect::new(200.0, 5.0, 80.0, 28.0), 10.0, |p| {
+                    p.draw_text(
+                        "12:34",
+                        Rect::new(200.0, 5.0, 80.0, 28.0),
+                        theme.text.bar_clock,
+                        ink,
+                        crate::ui::fonts::TextOptions::single_line(),
+                    )
+                });
+                let mut hits = HitMap::default();
+                let r7 = crate::bar::paint_bar_scene(
+                    &p,
+                    &theme,
+                    &cfg,
+                    crate::config::BarEdge::Top,
+                    Size::new(1920.0, 38.0),
+                    "12:34",
+                    None,
+                    false,
+                    Some(&mut hits),
+                )
+                .map(|_| ());
+
+                let mut after_all = Matrix3x2::identity();
+                dc.GetTransform(&mut after_all);
+                assert_eq!(after_all, expected_xform, "bar paint must preserve atlas transform");
+
+                dc.PopAxisAlignedClip();
+                dc.SetTransform(&Matrix3x2::identity());
+                let flush = dc.Flush(None, None);
+                r1.and(r2).and(r3).and(r4).and(r5).and(r6).and(r7).and(flush)
+            };
+            let end_res = unsafe { interop.EndDraw() };
+            assert!(draw_res.is_ok(), "bar draw failed at dpi={dpi}: {draw_res:?}");
+            assert!(end_res.is_ok(), "bar EndDraw failed at dpi={dpi} (off={off:?}): {end_res:?}");
+
+            // 2) Dock-sized surface resized from 68x60 -> 400x60: verify Resize updates surface
+            //    dimensions, transform is preserved across with_offset_scale + paint_dock, and
+            //    Flush/EndDraw succeed cleanly.
+            let dock_surf = comp
+                .create_drawing_surface(scale.dip_to_px(68.0), scale.dip_to_px(60.0))
+                .expect("dock surface");
+            let dock_io: ICompositionDrawingSurfaceInterop = dock_surf.cast().unwrap();
+            let new_w = scale.dip_to_px(400.0);
+            let new_h = scale.dip_to_px(60.0);
+            unsafe {
+                dock_io
+                    .Resize(SIZE { cx: new_w, cy: new_h })
+                    .expect("dock Resize");
+            }
+            let sz = dock_surf.Size().expect("dock surface size");
+            assert_eq!(sz.Width as i32, new_w);
+            assert_eq!(sz.Height as i32, new_h);
+
+            let mut off2 = POINT::default();
+            let dc2: ID2D1DeviceContext =
+                unsafe { dock_io.BeginDraw(None, &mut off2).expect("BeginDraw dock") };
+            let draw_res2 = unsafe {
+                dc2.SetDpi(dpi_f, dpi_f);
+                dc2.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                let expected2 =
+                    Matrix3x2::translation(scale.px_to_dip(off2.x), scale.px_to_dip(off2.y));
+                dc2.SetTransform(&expected2);
+                let clip_rc = D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: 400.0,
+                    bottom: 60.0,
+                };
+                dc2.PushAxisAlignedClip(&clip_rc, D2D1_ANTIALIAS_MODE_ALIASED);
+                dc2.Clear(Some(&TRANSPARENT));
+                let base_rt: ID2D1RenderTarget = dc2.cast().unwrap();
+                let p = Painter::new(&base_rt, &gfx, scale);
+                let items = [
+                    crate::dock::ItemView {
+                        icon: Some(&icon_img),
+                        windows: 1,
+                        active: true,
+                        glow: Some(crate::ui::tokens::rgb(56, 189, 248)),
+                        flash: false,
+                    },
+                    crate::dock::ItemView {
+                        icon: Some(&icon_img),
+                        windows: 2,
+                        active: false,
+                        glow: None,
+                        flash: false,
+                    },
+                ];
+                let r = p.with_offset_scale(Point::new(8.0, 4.0), 1.0, |p| {
+                    crate::dock::paint_dock(p, &theme, true, &items, 1, Some(0), true)
+                });
+                let mut after_dock = Matrix3x2::identity();
+                dc2.GetTransform(&mut after_dock);
+                assert_eq!(after_dock, expected2, "with_offset_scale + paint_dock must restore atlas transform");
+                dc2.PopAxisAlignedClip();
+                dc2.SetTransform(&Matrix3x2::identity());
+                let flush2 = dc2.Flush(None, None);
+                r.and(flush2)
+            };
+            let end_res2 = unsafe { dock_io.EndDraw() };
+            assert!(draw_res2.is_ok(), "dock draw failed at dpi={dpi}: {draw_res2:?}");
+            assert!(end_res2.is_ok(), "dock EndDraw failed at dpi={dpi} (off={off2:?}): {end_res2:?}");
+        }
     }
 }
