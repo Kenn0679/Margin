@@ -4503,4 +4503,41 @@ notes = true
         let p = restored.widgets.dashboard.placement.unwrap();
         assert_eq!((p.position.monitor.as_str(), p.position.x, p.position.y, p.width, p.height), ("DISPLAY2", 40, 24, 700, 420));
     }
+
+    #[test]
+    fn desktop_migration_and_settings_write_preserve_all_wallpaper_configs() {
+        let legacy = r#"
+# user header comment
+[widgets]
+enabled = true
+layout_mode = "canvas"
+
+[wallpaper]
+mode = "ink_shader"
+shader_preset = "topographic"
+
+[wallpaper_displays.DISPLAY1]
+mode = "static"
+source = "wallhaven"
+section = "calm"
+daily = true
+
+[wallpaper_displays.DISPLAY2]
+mode = "video"
+video_path = "C:\\Videos\\loop.mp4"
+fps_cap = 30
+"#;
+        let parsed = parse_and_validate(legacy).unwrap();
+        assert_eq!(parsed.widgets.mode, DesktopMode::Dashboard);
+        assert_eq!(parsed.wallpaper.mode, WallpaperMode::InkShader);
+        assert_eq!(parsed.wallpaper.shader_preset, WallpaperPreset::Topographic);
+        assert_eq!(parsed.wallpaper_for("DISPLAY1").source, WallpaperSource::Wallhaven);
+        assert_eq!(parsed.wallpaper_for("DISPLAY2").mode, WallpaperMode::Video);
+
+        let migrated = canonicalize_desktop_config(legacy).unwrap();
+        assert!(migrated.contains("# user header comment"));
+        let after = parse_and_validate(&migrated).unwrap();
+        assert_eq!(after.wallpaper, parsed.wallpaper);
+        assert_eq!(after.wallpaper_displays, parsed.wallpaper_displays);
+    }
 }
