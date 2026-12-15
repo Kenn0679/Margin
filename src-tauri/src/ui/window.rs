@@ -45,10 +45,12 @@ use crate::ui::tokens::TRANSPARENT;
 use crate::ui::{system_animations_enabled, DpiScale, Point, Rect, Size};
 use crate::widgets;
 
+pub use super::comp_window::CompositionWindow;
+
 const WINDOW_CLASS: PCWSTR = w!("MarginNativeUiLayeredWindow");
-const ANIM_TIMER_ID: usize = 6101;
-const WM_APP_REDRAW: u32 = WM_APP + 1;
-const WM_MOUSELEAVE: u32 = 0x02A3;
+pub(crate) const ANIM_TIMER_ID: usize = 6101;
+pub(crate) const WM_APP_REDRAW: u32 = WM_APP + 1;
+pub(crate) const WM_MOUSELEAVE: u32 = 0x02A3;
 const DEFAULT_ANIM_FRAME_MS: u32 = 16;
 
 static REGISTER_CLASS_ONCE: Once = Once::new();
@@ -164,13 +166,13 @@ pub enum PointerEvent {
 
 /// Pure pointer-state tracker turning raw hit-test results into clean hover/click transitions.
 #[derive(Debug, Default)]
-struct PointerTracker {
+pub(crate) struct PointerTracker {
     hovered: Option<u32>,
     pressed: Option<u32>,
 }
 
 impl PointerTracker {
-    fn on_move(&mut self, hit: Option<u32>, pos: Point, out: &mut Vec<PointerEvent>) {
+    pub(crate) fn on_move(&mut self, hit: Option<u32>, pos: Point, out: &mut Vec<PointerEvent>) {
         if self.hovered != hit {
             if let Some(prev) = self.hovered.take() {
                 out.push(PointerEvent::HoverLeave { id: prev });
@@ -184,13 +186,13 @@ impl PointerTracker {
         }
     }
 
-    fn on_leave(&mut self, out: &mut Vec<PointerEvent>) {
+    pub(crate) fn on_leave(&mut self, out: &mut Vec<PointerEvent>) {
         if let Some(prev) = self.hovered.take() {
             out.push(PointerEvent::HoverLeave { id: prev });
         }
     }
 
-    fn on_down(&mut self, hit: Option<u32>, pos: Point, out: &mut Vec<PointerEvent>) {
+    pub(crate) fn on_down(&mut self, hit: Option<u32>, pos: Point, out: &mut Vec<PointerEvent>) {
         self.on_move(hit, pos, out);
         if let Some(id) = hit {
             self.pressed = Some(id);
@@ -198,7 +200,7 @@ impl PointerTracker {
         }
     }
 
-    fn on_up(&mut self, hit: Option<u32>, pos: Point, out: &mut Vec<PointerEvent>) {
+    pub(crate) fn on_up(&mut self, hit: Option<u32>, pos: Point, out: &mut Vec<PointerEvent>) {
         if let Some(pressed_id) = self.pressed.take() {
             out.push(PointerEvent::MouseUp {
                 id: pressed_id,
@@ -213,7 +215,7 @@ impl PointerTracker {
         }
     }
 
-    fn on_cancel(&mut self) {
+    pub(crate) fn on_cancel(&mut self) {
         self.pressed = None;
     }
 }
@@ -335,7 +337,7 @@ impl AnimationClock {
         self.animations_enabled && (!self.finite.is_empty() || !self.loops.is_empty())
     }
 
-    fn sync_timer(&mut self, hwnd: HWND) {
+    pub(crate) fn sync_timer(&mut self, hwnd: HWND) {
         let want = self.is_running();
         if want && !self.timer_armed {
             unsafe {
@@ -410,18 +412,56 @@ pub struct WindowConfig {
     pub visible: bool,
 }
 
+/// Logical rounded-rect geometry for `CompositionWindow`'s `HostBackdropBrush` clip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BackdropShape {
+    pub(crate) pill: Rect,
+    pub(crate) radius: f32,
+}
+
+/// Logical click-through region geometry for `CompositionWindow`'s hybrid `SetWindowRgn`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RegionSpec {
+    pub(crate) pill: Rect,
+    pub(crate) radius: f32,
+    pub(crate) bridge: Option<Rect>,
+}
+
 /// Frame context handed to [`WindowHandler`] during `paint` and event callbacks.
 pub struct WindowCtx<'a> {
     pub hwnd: HWND,
     pub dpi: DpiScale,
     pub logical_size: Size,
     pub animations: &'a mut AnimationClock,
-    dirty: &'a mut bool,
+    pub(crate) dirty: &'a mut bool,
+    pub(crate) composition_backdrop: bool,
+    pub(crate) backdrop_shape: Option<&'a mut Option<BackdropShape>>,
+    pub(crate) region_spec: Option<&'a mut Option<RegionSpec>>,
 }
 
 impl<'a> WindowCtx<'a> {
     pub fn request_redraw(&mut self) {
         *self.dirty = true;
+    }
+
+    pub(crate) fn has_composition_backdrop(&self) -> bool {
+        self.composition_backdrop
+    }
+
+    pub(crate) fn set_backdrop_shape(&mut self, pill: Rect, radius: f32) {
+        if let Some(slot) = self.backdrop_shape.as_deref_mut() {
+            *slot = Some(BackdropShape { pill, radius });
+        }
+    }
+
+    pub(crate) fn set_region_spec(&mut self, pill: Rect, radius: f32, bridge: Option<Rect>) {
+        if let Some(slot) = self.region_spec.as_deref_mut() {
+            *slot = Some(RegionSpec {
+                pill,
+                radius,
+                bridge,
+            });
+        }
     }
 }
 
@@ -509,6 +549,9 @@ impl WindowInner {
                 logical_size,
                 animations,
                 dirty: &mut dirty_during_paint,
+                composition_backdrop: false,
+                backdrop_shape: None,
+                region_spec: None,
             };
             handler.paint(painter, hits, &mut ctx)
         })?;
@@ -541,6 +584,9 @@ impl WindowInner {
             logical_size: self.logical_size,
             animations: &mut self.animations,
             dirty: &mut dirty,
+            composition_backdrop: false,
+            backdrop_shape: None,
+            region_spec: None,
         };
         for &ev in events {
             self.handler.on_pointer(ev, &mut ctx);
@@ -847,6 +893,97 @@ impl Drop for LayeredWindow {
     }
 }
 
+/// Window host abstraction allowing a surface (currently the Island) to run on either the
+/// `UpdateLayeredWindow` backend or the `Windows.UI.Composition` frosted-glass backend.
+pub enum SurfaceWindow {
+    Layered(LayeredWindow),
+    Composition(CompositionWindow),
+}
+
+impl SurfaceWindow {
+    pub(crate) fn create_layered<H: WindowHandler + 'static>(
+        gfx: Rc<Graphics>,
+        cfg: WindowConfig,
+        handler: H,
+    ) -> Result<Self> {
+        Ok(Self::Layered(LayeredWindow::create(gfx, cfg, handler)?))
+    }
+
+    pub(crate) fn create_composition_or_layered<H: WindowHandler + 'static>(
+        gfx: Rc<Graphics>,
+        cfg: WindowConfig,
+        make_handler: impl Fn() -> H,
+    ) -> Result<Self> {
+        if let Ok(win) = CompositionWindow::create(gfx.clone(), cfg.clone(), make_handler()) {
+            return Ok(Self::Composition(win));
+        }
+        Self::create_layered(gfx, cfg, make_handler())
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        match self {
+            Self::Layered(w) => w.hwnd(),
+            Self::Composition(w) => w.hwnd(),
+        }
+    }
+
+    pub fn request_redraw(&self) {
+        match self {
+            Self::Layered(w) => w.request_redraw(),
+            Self::Composition(w) => w.request_redraw(),
+        }
+    }
+
+    pub fn set_bounds_px(&self, rect: RECT, dpi: u32) {
+        match self {
+            Self::Layered(w) => w.set_bounds_px(rect, dpi),
+            Self::Composition(w) => w.set_bounds_px(rect, dpi),
+        }
+    }
+
+    pub fn start_transition(&self, id: u32, duration: Duration, now: Instant) {
+        match self {
+            Self::Layered(w) => w.start_transition(id, duration, now),
+            Self::Composition(w) => w.start_transition(id, duration, now),
+        }
+    }
+
+    pub fn stop_transition(&self, id: u32) {
+        match self {
+            Self::Layered(w) => w.stop_transition(id),
+            Self::Composition(w) => w.stop_transition(id),
+        }
+    }
+
+    pub fn set_loop(&self, id: u32, active: bool, now: Instant) {
+        match self {
+            Self::Layered(w) => w.set_loop(id, active, now),
+            Self::Composition(w) => w.set_loop(id, active, now),
+        }
+    }
+
+    pub fn is_animations_enabled(&self) -> bool {
+        match self {
+            Self::Layered(w) => w.is_animations_enabled(),
+            Self::Composition(w) => w.is_animations_enabled(),
+        }
+    }
+
+    pub fn progress(&self, id: u32, now: Instant) -> f32 {
+        match self {
+            Self::Layered(w) => w.progress(id, now),
+            Self::Composition(w) => w.progress(id, now),
+        }
+    }
+
+    pub fn cancel_hover(&self) {
+        match self {
+            Self::Layered(w) => w.cancel_hover(),
+            Self::Composition(w) => w.cancel_hover(),
+        }
+    }
+}
+
 unsafe fn inner_mut<'a>(hwnd: HWND) -> Option<&'a mut WindowInner> {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowInner;
     if ptr.is_null() {
@@ -856,7 +993,7 @@ unsafe fn inner_mut<'a>(hwnd: HWND) -> Option<&'a mut WindowInner> {
     }
 }
 
-fn lparam_point(lparam: LPARAM) -> POINT {
+pub(crate) fn lparam_point(lparam: LPARAM) -> POINT {
     POINT {
         x: (lparam.0 & 0xFFFF) as i16 as i32,
         y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
@@ -1007,6 +1144,9 @@ unsafe extern "system" fn wnd_proc(
                         logical_size: inner.logical_size,
                         animations: &mut inner.animations,
                         dirty: &mut dirty,
+                        composition_backdrop: false,
+                        backdrop_shape: None,
+                        region_spec: None,
                     };
                     inner.handler.on_context_menu(screen, &mut ctx);
                     if dirty {
@@ -1026,6 +1166,9 @@ unsafe extern "system" fn wnd_proc(
                         logical_size: inner.logical_size,
                         animations: &mut inner.animations,
                         dirty: &mut dirty,
+                        composition_backdrop: false,
+                        backdrop_shape: None,
+                        region_spec: None,
                     };
                     inner.handler.on_middle_click(hit, &mut ctx);
                     if dirty {
@@ -1052,6 +1195,9 @@ unsafe extern "system" fn wnd_proc(
                         logical_size: inner.logical_size,
                         animations: &mut inner.animations,
                         dirty: &mut dirty,
+                        composition_backdrop: false,
+                        backdrop_shape: None,
+                        region_spec: None,
                     };
                     inner.handler.on_wheel(delta, id, &mut ctx);
                     if dirty {
@@ -1071,6 +1217,9 @@ unsafe extern "system" fn wnd_proc(
                     logical_size: inner.logical_size,
                     animations: &mut inner.animations,
                     dirty: &mut dirty,
+                    composition_backdrop: false,
+                    backdrop_shape: None,
+                    region_spec: None,
                 };
                 inner.handler.on_capture_changed(&mut ctx);
                 inner.animations.sync_timer(hwnd);
@@ -1101,6 +1250,9 @@ unsafe extern "system" fn wnd_proc(
                         logical_size: inner.logical_size,
                         animations: &mut inner.animations,
                         dirty: &mut dirty,
+                        composition_backdrop: false,
+                        backdrop_shape: None,
+                        region_spec: None,
                     };
                     inner.handler.on_dpi_changed(inner.dpi, &mut ctx);
                     let _ = inner.redraw(hwnd, suggested);
@@ -1122,6 +1274,9 @@ unsafe extern "system" fn wnd_proc(
                         logical_size: inner.logical_size,
                         animations: &mut inner.animations,
                         dirty: &mut dirty,
+                        composition_backdrop: false,
+                        backdrop_shape: None,
+                        region_spec: None,
                     };
                     inner.handler.on_animations_changed(enabled, &mut ctx);
                     inner.animations.sync_timer(hwnd);
@@ -1141,6 +1296,9 @@ unsafe extern "system" fn wnd_proc(
                     logical_size: inner.logical_size,
                     animations: &mut inner.animations,
                     dirty: &mut dirty,
+                    composition_backdrop: false,
+                    backdrop_shape: None,
+                    region_spec: None,
                 };
                 inner.handler.on_time_change(&mut ctx);
                 inner.animations.sync_timer(hwnd);
@@ -1161,6 +1319,9 @@ unsafe extern "system" fn wnd_proc(
                         logical_size: inner.logical_size,
                         animations: &mut inner.animations,
                         dirty: &mut dirty,
+                        composition_backdrop: false,
+                        backdrop_shape: None,
+                        region_spec: None,
                     };
                     inner.handler.on_power_resume(&mut ctx);
                     inner.animations.sync_timer(hwnd);
@@ -1181,6 +1342,9 @@ unsafe extern "system" fn wnd_proc(
                     logical_size: inner.logical_size,
                     animations: &mut inner.animations,
                     dirty: &mut dirty,
+                    composition_backdrop: false,
+                    backdrop_shape: None,
+                    region_spec: None,
                 };
                 inner.handler.on_animation_tick(now, &mut ctx);
                 if !still_running {
@@ -1201,6 +1365,9 @@ unsafe extern "system" fn wnd_proc(
                     logical_size: inner.logical_size,
                     animations: &mut inner.animations,
                     dirty: &mut dirty,
+                    composition_backdrop: false,
+                    backdrop_shape: None,
+                    region_spec: None,
                 };
                 inner.handler.on_timer(wparam.0, &mut ctx);
                 inner.animations.sync_timer(hwnd);

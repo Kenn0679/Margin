@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_DPICHANGED, WM_NCDESTROY, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
 };
 
-use crate::config::{BarEdge, ConfigPayload, MarginConfig};
+use crate::config::{BarEdge, ConfigPayload, MarginConfig, Material};
 use crate::media::{MediaAction, MediaControls, MediaPayload, NativeMediaSnapshot, PlaybackState};
 use crate::pomodoro::{PomodoroPayload, PomodoroPhase, PomodoroStatus};
 use crate::ui::draw::{Icon, Painter};
@@ -33,7 +33,7 @@ use crate::ui::panel::Panel;
 use crate::ui::surface::{shared_graphics, ImageData};
 use crate::ui::tokens::{radii, rgba, spacing, Theme, TypeStyle};
 use crate::ui::window::{
-    CursorKind, HitMap, LayeredWindow, PointerEvent, WindowConfig, WindowCtx, WindowHandler,
+    CursorKind, HitMap, PointerEvent, SurfaceWindow, WindowConfig, WindowCtx, WindowHandler,
     WindowMode,
 };
 use crate::ui::{Point, Rect, Size};
@@ -1218,12 +1218,24 @@ pub struct IslandPaintInput<'a> {
 
 /// Paints the Island onto `painter` inside a logical `stage_size` (480x200) and optionally
 /// populates `hits` for live Win32 pointer hit-testing.
+#[cfg(test)]
 pub fn paint_island_scene(
     painter: &Painter<'_>,
     theme: &Theme,
     stage_size: Size,
     input: &IslandPaintInput<'_>,
+    hits: Option<&mut HitMap>,
+) -> Result<()> {
+    paint_island_scene_inner(painter, theme, stage_size, input, hits, false)
+}
+
+fn paint_island_scene_inner(
+    painter: &Painter<'_>,
+    theme: &Theme,
+    stage_size: Size,
+    input: &IslandPaintInput<'_>,
     mut hits: Option<&mut HitMap>,
+    comp_blur: bool,
 ) -> Result<()> {
     if input.view.kind == IslandViewKind::Hidden {
         return Ok(());
@@ -1240,6 +1252,7 @@ pub fn paint_island_scene(
 
     // 1. Live window hit-capture backing (alpha=1/255 in the 5px top-edge hover bridge and
     //    across the full open Hover region during spring expansion).
+    //    Skipped on CompositionWindow where SetWindowRgn provides the hit region directly.
     if let Some(hit_map) = hits.as_deref_mut() {
         if input.hover_backing_open {
             let open_r = open_visible_rect();
@@ -1256,8 +1269,10 @@ pub fn paint_island_scene(
                 bridge_r.width as f32,
                 bridge_r.height as f32,
             );
-            painter.fill_rect(bridge_rect, HIT_BACKING_COLOR)?;
-            painter.fill_rounded_rect(open_rect, open_r.radius as f32, HIT_BACKING_COLOR)?;
+            if !comp_blur {
+                painter.fill_rect(bridge_rect, HIT_BACKING_COLOR)?;
+                painter.fill_rounded_rect(open_rect, open_r.radius as f32, HIT_BACKING_COLOR)?;
+            }
             hit_map.push_rect(HIT_HOVER_CARD, bridge_rect, CursorKind::Arrow);
             hit_map.push_rounded(
                 HIT_HOVER_CARD,
@@ -1275,10 +1290,12 @@ pub fn paint_island_scene(
                 pill.width,
                 (pill.y + g.radius).min(pill.bottom()),
             );
-            painter.fill_rect(
-                Rect::new(pill.x, 0.0, pill.width, pill.y + 1.0),
-                HIT_BACKING_COLOR,
-            )?;
+            if !comp_blur {
+                painter.fill_rect(
+                    Rect::new(pill.x, 0.0, pill.width, pill.y + 1.0),
+                    HIT_BACKING_COLOR,
+                )?;
+            }
             hit_map.push_rect(HIT_COLLAPSED, top_strip, CursorKind::Arrow);
             hit_map.push_rounded(HIT_COLLAPSED, pill, g.radius, CursorKind::Arrow);
         }
@@ -1286,7 +1303,12 @@ pub fn paint_island_scene(
     }
 
     // 2. Pill surface fill
-    painter.fill_rounded_rect(pill, g.radius, pal.surface())?;
+    let fill = if comp_blur {
+        pal.island_blurred_surface()
+    } else {
+        pal.surface()
+    };
+    painter.fill_rounded_rect(pill, g.radius, fill)?;
 
     // 3. Pill interior content (strictly clipped to animated rounded rect during spring motion)
     let mut draw_interior = |p: &Painter<'_>| -> Result<()> {
@@ -2071,7 +2093,7 @@ impl IslandRuntimeState {
 }
 
 struct NativeIslandHost {
-    window: LayeredWindow,
+    window: SurfaceWindow,
     state: Rc<RefCell<IslandRuntimeState>>,
 }
 
@@ -2240,14 +2262,57 @@ impl WindowHandler for IslandWindowHandler {
             hovered_button: st.hovered_button_action(),
         };
 
-        if let Some(result) = paint_tab(painter, hits, &st) {
+        let comp_blur = ctx.has_composition_backdrop();
+        if let Some(result) = paint_tab(painter, hits, &st, ctx) {
             return result;
         }
-        paint_island_scene(painter, &st.theme, ctx.logical_size, &input, Some(hits))?;
+        paint_island_scene_inner(painter, &st.theme, ctx.logical_size, &input, Some(hits), comp_blur)?;
         if matches!(view.kind, IslandViewKind::Date | IslandViewKind::Timer) {
             let x = (ctx.logical_size.width - pill_geom.width) * 0.5;
             hits.push_rounded(TAB_OPEN, Rect::new(x, 5.0, pill_geom.width, pill_geom.height),
                 pill_geom.radius, CursorKind::Hand);
+        }
+        if comp_blur && view.kind != IslandViewKind::Hidden {
+            let pill = Rect::new(
+                (ctx.logical_size.width - pill_geom.width) * 0.5,
+                ISLAND_TOP_OFFSET_LOGICAL as f32,
+                pill_geom.width,
+                pill_geom.height,
+            );
+            if st.theme.palette.material == Material::Glass {
+                ctx.set_backdrop_shape(pill, pill_geom.radius);
+            }
+            if input.hover_backing_open || input.is_animating_size {
+                let open_r = open_visible_rect();
+                let bridge_r = open_top_bridge_rect();
+                ctx.set_region_spec(
+                    Rect::new(
+                        open_r.x as f32,
+                        open_r.y as f32,
+                        open_r.width as f32,
+                        open_r.height as f32,
+                    ),
+                    open_r.radius as f32,
+                    Some(Rect::new(
+                        bridge_r.x as f32,
+                        bridge_r.y as f32,
+                        bridge_r.width as f32,
+                        bridge_r.height as f32,
+                    )),
+                );
+            } else {
+                let bridge = matches!(
+                    view.kind,
+                    IslandViewKind::Compact | IslandViewKind::Pill
+                )
+                .then_some(Rect::new(
+                    pill.x,
+                    0.0,
+                    pill.width,
+                    ISLAND_TOP_OFFSET_LOGICAL as f32 + 1.0,
+                ));
+                ctx.set_region_spec(pill, pill_geom.radius, bridge);
+            }
         }
         Ok(())
     }
@@ -2826,16 +2891,22 @@ pub fn init(app: AppHandle, initial_payload: &ConfigPayload) -> HWND {
         visible: false,
     };
 
-    let window = match LayeredWindow::create(
-        gfx,
-        cfg,
-        IslandWindowHandler {
+    let window = match if initial_payload.config.appearance.material == Material::Glass {
+        SurfaceWindow::create_composition_or_layered(gfx, cfg, || IslandWindowHandler {
             state: state.clone(),
-        },
-    ) {
+        })
+    } else {
+        SurfaceWindow::create_layered(
+            gfx,
+            cfg,
+            IslandWindowHandler {
+                state: state.clone(),
+            },
+        )
+    } {
         Ok(w) => w,
         Err(e) => {
-            logger::error(format!("island::init: LayeredWindow::create failed: {e}"));
+            logger::error(format!("island::init: window create failed: {e}"));
             return HWND::default();
         }
     };
@@ -3058,14 +3129,30 @@ pub(crate) fn tab_tooltip_rect(cell: Rect, text_w: f32, panel_w: f32) -> Rect {
     Rect::new(x, cell.bottom() + GAP, w, H)
 }
 
-fn paint_tab(painter: &Painter<'_>, hits: &mut HitMap, state: &IslandRuntimeState) -> Option<Result<()>> {
+fn paint_tab(
+    painter: &Painter<'_>,
+    hits: &mut HitMap,
+    state: &IslandRuntimeState,
+    ctx: &mut WindowCtx<'_>,
+) -> Option<Result<()>> {
     let id = tab_active()?;
     let tabs = active_tabs();
     let hovered = HOVERED_TAB.with(|h| h.get());
     let theme = &state.theme;
+    let comp_blur = ctx.has_composition_backdrop();
+    let background = Rect::new(0.0, 0.0, TAB_W, id.height());
+    if comp_blur {
+        if theme.palette.material == Material::Glass {
+            ctx.set_backdrop_shape(background, 14.0);
+        }
+        ctx.set_region_spec(background, 14.0, None);
+    }
     let paint = || -> Result<()> {
-        let fill = crate::ui::panels::search::launcher_fill(&theme.palette);
-        let background = Rect::new(0.0, 0.0, TAB_W, id.height());
+        let fill = if comp_blur {
+            theme.palette.island_panel_blurred_surface()
+        } else {
+            crate::ui::panels::search::launcher_fill(&theme.palette)
+        };
         painter.fill_rounded_rect(background, 14.0, fill)?;
         painter.stroke_rounded_rect(background, 14.0, 1.0, theme.palette.line)?;
         for (slot, tab) in tabs.iter().enumerate() {

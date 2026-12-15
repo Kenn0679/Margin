@@ -1,0 +1,1317 @@
+//! Windows.UI.Composition frosted-glass window host (`HostBackdropBrush` + `CompositionDrawingSurface`)
+//! behind the shared [`WindowHandler`] trait.
+//!
+//! Used by the Island when `Material::Glass` is active on Windows 10 1903+ (build >= 18362).
+//! Falls back to [`super::window::LayeredWindow`] on older Windows or if Composition init fails.
+
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt;
+use std::rc::Rc;
+use std::sync::Once;
+use std::time::{Duration, Instant};
+
+use windows::core::{s, w, Interface, Result, PCWSTR};
+use windows::Foundation::Numerics::{Matrix3x2, Vector2, Vector3};
+use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
+use windows::System::DispatcherQueueController;
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::{
+    CompositionDrawingSurface, CompositionGeometricClip, CompositionGraphicsDevice,
+    CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, SpriteVisual,
+};
+use windows::Win32::Foundation::{
+    D2DERR_RECREATE_TARGET, E_FAIL, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIDevice, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, ScreenToClient,
+    SetWindowRgn, HRGN, RGN_OR,
+};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+use windows::Win32::System::WinRT::Composition::{
+    ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop,
+};
+use windows::Win32::System::WinRT::{
+    CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindow, KillTimer,
+    LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetWindowLongPtrW, SetWindowPos,
+    GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW,
+    IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENWSE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WINDOWPOS,
+    WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCHITTEST, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER, WM_WINDOWPOSCHANGING,
+    WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
+};
+
+use crate::logger;
+use crate::ui::draw::Painter;
+use crate::ui::surface::Graphics;
+use crate::ui::tokens::{transparency_enabled, TRANSPARENT};
+use crate::ui::window::{
+    clamp_windowpos_for_mode, lparam_point, AnimationClock, BackdropShape, CursorKind, HitMap,
+    PointerEvent, PointerTracker, RegionSpec, WindowConfig, WindowCtx, WindowHandler, WindowMode,
+    ANIM_TIMER_ID, WM_APP_REDRAW, WM_MOUSELEAVE,
+};
+use crate::ui::{system_animations_enabled, DpiScale, Point, Size};
+use crate::widgets;
+
+const COMP_WINDOW_CLASS: PCWSTR = w!("MarginNativeUiCompWindow");
+const DWMWA_USE_HOSTBACKDROPBRUSH: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(17);
+const MIN_HOSTBACKDROP_BUILD: u32 = 18362; // Windows 10 1903
+
+static REGISTER_COMP_CLASS_ONCE: Once = Once::new();
+static LOG_FALLBACK_ONCE: Once = Once::new();
+
+fn log_fallback_once(reason: impl std::fmt::Display) {
+    LOG_FALLBACK_ONCE.call_once(|| {
+        logger::warn(format!(
+            "comp_window: falling back to LayeredWindow ({reason})"
+        ));
+    });
+}
+
+/// Queries the real OS build number via `ntdll!RtlGetVersion` (unaffected by compatibility shims).
+fn os_build_number() -> Option<u32> {
+    unsafe {
+        let ntdll = GetModuleHandleW(w!("ntdll.dll")).ok()?;
+        let proc = GetProcAddress(ntdll, s!("RtlGetVersion"))?;
+        let rtl_get_version: extern "system" fn(*mut OSVERSIONINFOW) -> i32 =
+            std::mem::transmute(proc);
+        let mut info = OSVERSIONINFOW {
+            dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+            ..Default::default()
+        };
+        if rtl_get_version(&mut info) == 0 {
+            Some(info.dwBuildNumber)
+        } else {
+            None
+        }
+    }
+}
+
+pub(crate) fn is_os_supported() -> bool {
+    os_build_number().is_some_and(|b| b >= MIN_HOSTBACKDROP_BUILD)
+}
+
+/// Physical-pixel geometry for the hybrid `SetWindowRgn` click-through mask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RegionPx {
+    /// Rounded-rect bounds expanded by +1 physical px on each side for AA headroom.
+    pub(crate) pill: RECT,
+    /// Corner ellipse diameter in physical pixels for `CreateRoundRectRgn`.
+    pub(crate) ellipse_diam: i32,
+    /// Optional 5px top-edge hover bridge rectangle in physical pixels.
+    pub(crate) bridge: Option<RECT>,
+}
+
+/// Converts a logical [`RegionSpec`] to physical pixels with a +1px anti-aliasing margin on the
+/// rounded pill so `SetWindowRgn`'s 1-bit mask never clips DComp's anti-aliased corner edge.
+pub(crate) fn compute_region_px(spec: RegionSpec, scale: DpiScale) -> RegionPx {
+    let f = scale.factor();
+    let left = ((spec.pill.x * f).floor() as i32 - 1).max(0);
+    let top = ((spec.pill.y * f).floor() as i32 - 1).max(0);
+    let right = (spec.pill.right() * f).ceil() as i32 + 1;
+    let bottom = (spec.pill.bottom() * f).ceil() as i32 + 1;
+    let ellipse_diam = ((spec.radius * f).round() as i32 * 2).max(0);
+
+    let bridge = spec.bridge.and_then(|b| {
+        if b.width <= 0.0 || b.height <= 0.0 {
+            return None;
+        }
+        let bl = ((b.x * f).floor() as i32).max(0);
+        let bt = ((b.y * f).floor() as i32).max(0);
+        let br = (b.right() * f).ceil() as i32;
+        let bb = (b.bottom() * f).ceil() as i32;
+        if br > bl && bb > bt {
+            Some(RECT {
+                left: bl,
+                top: bt,
+                right: br,
+                bottom: bb,
+            })
+        } else {
+            None
+        }
+    });
+
+    RegionPx {
+        pill: RECT {
+            left,
+            top,
+            right: right.max(left + 1),
+            bottom: bottom.max(top + 1),
+        },
+        ellipse_diam,
+        bridge,
+    }
+}
+
+/// Applies `region` to `hwnd` via `SetWindowRgn(hwnd, rgn, false)`. Ownership of the created HRGN
+/// transfers to Windows on success; on failure it is deleted.
+unsafe fn apply_window_region(hwnd: HWND, region: RegionPx) {
+    let pill_rgn = CreateRoundRectRgn(
+        region.pill.left,
+        region.pill.top,
+        region.pill.right + 1,
+        region.pill.bottom + 1,
+        region.ellipse_diam,
+        region.ellipse_diam,
+    );
+    if pill_rgn.0.is_null() {
+        return;
+    }
+
+    let final_rgn = if let Some(b) = region.bridge {
+        let bridge_rgn = CreateRectRgn(b.left, b.top, b.right, b.bottom);
+        if !bridge_rgn.0.is_null() {
+            let combined = CreateRectRgn(0, 0, 0, 0);
+            if !combined.0.is_null() {
+                let _ = CombineRgn(combined, pill_rgn, bridge_rgn, RGN_OR);
+                let _ = DeleteObject(pill_rgn);
+                let _ = DeleteObject(bridge_rgn);
+                combined
+            } else {
+                let _ = DeleteObject(bridge_rgn);
+                pill_rgn
+            }
+        } else {
+            pill_rgn
+        }
+    } else {
+        pill_rgn
+    };
+
+    if SetWindowRgn(hwnd, final_rgn, false) == 0 {
+        let _ = DeleteObject(final_rgn);
+    }
+}
+
+unsafe fn clear_window_region(hwnd: HWND) {
+    let _ = SetWindowRgn(hwnd, HRGN::default(), false);
+}
+
+struct CompDevices {
+    _d3d: ID3D11Device,
+    _d2d_factory: ID2D1Factory1,
+    _d2d_device: ID2D1Device,
+    graphics_device: CompositionGraphicsDevice,
+}
+
+impl CompDevices {
+    fn new(compositor: &Compositor) -> Result<Self> {
+        unsafe {
+            let mut d3d: Option<ID3D11Device> = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut d3d),
+                None,
+                None,
+            )?;
+            let d3d = d3d.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            let dxgi: IDXGIDevice = d3d.cast()?;
+            let d2d_factory: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let d2d_device = d2d_factory.CreateDevice(&dxgi)?;
+            let interop: ICompositorInterop = compositor.cast()?;
+            let graphics_device = interop.CreateGraphicsDevice(&d2d_device)?;
+            Ok(Self {
+                _d3d: d3d,
+                _d2d_factory: d2d_factory,
+                _d2d_device: d2d_device,
+                graphics_device,
+            })
+        }
+    }
+}
+
+/// Lazy shared `Windows.UI.Composition` + D3D11/D2D1 graphics context on the main UI thread.
+struct CompGraphics {
+    _dq: Option<DispatcherQueueController>,
+    compositor: Compositor,
+    devices: RefCell<CompDevices>,
+}
+
+impl CompGraphics {
+    fn new() -> Result<Rc<Self>> {
+        let dq = unsafe {
+            // A DispatcherQueue may already be attached to the UI thread; try creating
+            // Compositor directly if this fails.
+            CreateDispatcherQueueController(DispatcherQueueOptions {
+                dwSize: size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_NONE,
+            })
+            .ok()
+        };
+        let compositor = Compositor::new()?;
+        let devices = CompDevices::new(&compositor)?;
+        Ok(Rc::new(Self {
+            _dq: dq,
+            compositor,
+            devices: RefCell::new(devices),
+        }))
+    }
+
+    fn create_drawing_surface(&self, w_px: i32, h_px: i32) -> Result<CompositionDrawingSurface> {
+        self.devices.borrow().graphics_device.CreateDrawingSurface(
+            windows::Foundation::Size {
+                Width: w_px.max(1) as f32,
+                Height: h_px.max(1) as f32,
+            },
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            DirectXAlphaMode::Premultiplied,
+        )
+    }
+
+    fn recreate_devices(&self) -> Result<()> {
+        let fresh = CompDevices::new(&self.compositor)?;
+        *self.devices.borrow_mut() = fresh;
+        Ok(())
+    }
+}
+
+thread_local! {
+    static SHARED_COMP: RefCell<Option<Rc<CompGraphics>>> = const { RefCell::new(None) };
+}
+
+fn shared_comp_graphics() -> Result<Rc<CompGraphics>> {
+    SHARED_COMP.with(|slot| {
+        if let Some(cg) = slot.borrow().as_ref() {
+            return Ok(cg.clone());
+        }
+        let cg = CompGraphics::new()?;
+        *slot.borrow_mut() = Some(cg.clone());
+        Ok(cg)
+    })
+}
+
+fn is_device_lost(err: &windows::core::Error) -> bool {
+    let code = err.code();
+    code == D2DERR_RECREATE_TARGET
+        || code == DXGI_ERROR_DEVICE_REMOVED
+        || code == DXGI_ERROR_DEVICE_RESET
+}
+
+fn compute_comp_ex_style(mode: WindowMode) -> WINDOW_EX_STYLE {
+    let base = match mode {
+        WindowMode::Topmost => {
+            (WS_EX_NOREDIRECTIONBITMAP.0
+                | WS_EX_TOOLWINDOW.0
+                | WS_EX_TOPMOST.0
+                | WS_EX_NOACTIVATE.0)
+                & !WS_EX_APPWINDOW.0
+        }
+        WindowMode::DesktopPinned => {
+            (WS_EX_NOREDIRECTIONBITMAP.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)
+                & !(WS_EX_APPWINDOW.0 | WS_EX_TOPMOST.0)
+        }
+    };
+    WINDOW_EX_STYLE(base)
+}
+
+struct CompWindowInner {
+    mode: WindowMode,
+    gfx: Rc<Graphics>,
+    comp: Rc<CompGraphics>,
+    _target: DesktopWindowTarget,
+    _root: ContainerVisual,
+    backdrop: SpriteVisual,
+    backdrop_geom: CompositionRoundedRectangleGeometry,
+    _backdrop_clip: CompositionGeometricClip,
+    content: SpriteVisual,
+    surface: CompositionDrawingSurface,
+    width_px: i32,
+    height_px: i32,
+    logical_size: Size,
+    physical_size: Option<(i32, i32)>,
+    dpi: DpiScale,
+    hits: HitMap,
+    pointer: PointerTracker,
+    tracking_mouse: bool,
+    animations: AnimationClock,
+    redraw_pending: bool,
+    last_region: Option<RegionPx>,
+    handler: Box<dyn WindowHandler>,
+}
+
+impl CompWindowInner {
+    fn resize_surface_if_needed(&mut self, w_px: i32, h_px: i32) -> Result<bool> {
+        let w = w_px.max(1);
+        let h = h_px.max(1);
+        if w == self.width_px && h == self.height_px {
+            return Ok(false);
+        }
+        let interop: ICompositionDrawingSurfaceInterop = self.surface.cast()?;
+        unsafe {
+            interop.Resize(SIZE { cx: w, cy: h })?;
+        }
+        self.content.SetSize(Vector2 {
+            X: w as f32,
+            Y: h as f32,
+        })?;
+        self.width_px = w;
+        self.height_px = h;
+        Ok(true)
+    }
+
+    fn recreate_surface(&mut self) -> Result<()> {
+        self.comp.recreate_devices()?;
+        let fresh = self.comp.create_drawing_surface(self.width_px, self.height_px)?;
+        let brush = self.comp.compositor.CreateSurfaceBrushWithSurface(&fresh)?;
+        self.content.SetBrush(&brush)?;
+        self.surface = fresh;
+        Ok(())
+    }
+
+    fn render_surface_once(
+        &mut self,
+        hwnd: HWND,
+        backdrop_shape: &mut Option<BackdropShape>,
+        region_spec: &mut Option<RegionSpec>,
+        dirty_during_paint: &mut bool,
+    ) -> Result<()> {
+        let interop: ICompositionDrawingSurfaceInterop = self.surface.cast()?;
+        let mut off = POINT::default();
+        let dc: ID2D1DeviceContext = unsafe { interop.BeginDraw(None, &mut off)? };
+
+        let scale = self.dpi;
+        let logical_size = self.logical_size;
+        let dpi_f = scale.dpi() as f32;
+        let tx = scale.px_to_dip(off.x);
+        let ty = scale.px_to_dip(off.y);
+        let clip_rc = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: logical_size.width,
+            bottom: logical_size.height,
+        };
+
+        let draw_res = unsafe {
+            dc.SetDpi(dpi_f, dpi_f);
+            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            dc.SetTransform(&Matrix3x2::translation(tx, ty));
+            dc.PushAxisAlignedClip(&clip_rc, D2D1_ANTIALIAS_MODE_ALIASED);
+            dc.Clear(Some(&TRANSPARENT));
+
+            let base_rt: ID2D1RenderTarget = dc.cast()?;
+            let mut painter = Painter::new(&base_rt, &self.gfx, scale);
+            self.hits.clear();
+            *backdrop_shape = None;
+            *region_spec = None;
+            let mut ctx = WindowCtx {
+                hwnd,
+                dpi: scale,
+                logical_size,
+                animations: &mut self.animations,
+                dirty: dirty_during_paint,
+                composition_backdrop: true,
+                backdrop_shape: Some(backdrop_shape),
+                region_spec: Some(region_spec),
+            };
+            let r = self.handler.paint(&mut painter, &mut self.hits, &mut ctx);
+            dc.PopAxisAlignedClip();
+            dc.SetTransform(&Matrix3x2::identity());
+            r
+        };
+
+        let end_res = unsafe { interop.EndDraw() };
+        end_res?;
+        draw_res
+    }
+
+    fn update_backdrop_visual(&self, shape: Option<BackdropShape>) -> Result<()> {
+        if let (Some(s), true) = (shape, transparency_enabled()) {
+            let f = self.dpi.factor();
+            let x = (s.pill.x * f).round();
+            let y = (s.pill.y * f).round();
+            let w = (s.pill.width * f).round().max(1.0);
+            let h = (s.pill.height * f).round().max(1.0);
+            let r = (s.radius * f).min(w * 0.5).min(h * 0.5).max(0.0);
+            self.backdrop.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
+            self.backdrop.SetSize(Vector2 { X: w, Y: h })?;
+            self.backdrop_geom.SetSize(Vector2 { X: w, Y: h })?;
+            self.backdrop_geom.SetCornerRadius(Vector2 { X: r, Y: r })?;
+            self.backdrop.SetIsVisible(true)?;
+        } else {
+            self.backdrop.SetIsVisible(false)?;
+        }
+        Ok(())
+    }
+
+    fn sync_region(&mut self, hwnd: HWND, spec: Option<RegionSpec>) {
+        let next = spec.map(|s| compute_region_px(s, self.dpi));
+        if next == self.last_region {
+            return;
+        }
+        unsafe {
+            match next {
+                Some(r) => apply_window_region(hwnd, r),
+                None => clear_window_region(hwnd),
+            }
+        }
+        self.last_region = next;
+    }
+
+    fn redraw(&mut self, hwnd: HWND, new_pos: Option<POINT>) -> Result<()> {
+        self.redraw_pending = false;
+        let (target_w, target_h) = if let Some((w_px, h_px)) = self.physical_size {
+            self.logical_size = Size::new(self.dpi.px_to_dip(w_px), self.dpi.px_to_dip(h_px));
+            (w_px.max(1), h_px.max(1))
+        } else {
+            (
+                self.dpi.dip_to_px(self.logical_size.width),
+                self.dpi.dip_to_px(self.logical_size.height),
+            )
+        };
+        let resized = self.resize_surface_if_needed(target_w, target_h)?;
+
+        let mut backdrop_shape = None;
+        let mut region_spec = None;
+        let mut dirty_during_paint = false;
+
+        for attempt in 0..2 {
+            let res = self.render_surface_once(
+                hwnd,
+                &mut backdrop_shape,
+                &mut region_spec,
+                &mut dirty_during_paint,
+            );
+            match res {
+                Ok(()) => break,
+                Err(e) if attempt == 0 && is_device_lost(&e) => {
+                    self.recreate_surface()?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        self.update_backdrop_visual(backdrop_shape)?;
+        self.sync_region(hwnd, region_spec);
+
+        if new_pos.is_some() || resized {
+            let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            let (x, y) = match new_pos {
+                Some(p) => (p.x, p.y),
+                None => {
+                    flags |= SWP_NOMOVE;
+                    (0, 0)
+                }
+            };
+            if !resized {
+                flags |= SWP_NOSIZE;
+            }
+            unsafe {
+                let _ = SetWindowPos(hwnd, HWND::default(), x, y, target_w, target_h, flags);
+            }
+        }
+
+        self.animations.sync_timer(hwnd);
+        if dirty_during_paint {
+            self.schedule_redraw(hwnd);
+        }
+        Ok(())
+    }
+
+    fn schedule_redraw(&mut self, hwnd: HWND) {
+        if !self.redraw_pending {
+            self.redraw_pending = true;
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_APP_REDRAW, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn dispatch_pointer_events(&mut self, hwnd: HWND, events: &[PointerEvent]) {
+        if events.is_empty() {
+            return;
+        }
+        let mut dirty = false;
+        let mut ctx = WindowCtx {
+            hwnd,
+            dpi: self.dpi,
+            logical_size: self.logical_size,
+            animations: &mut self.animations,
+            dirty: &mut dirty,
+            composition_backdrop: true,
+            backdrop_shape: None,
+            region_spec: None,
+        };
+        for &ev in events {
+            self.handler.on_pointer(ev, &mut ctx);
+        }
+        self.animations.sync_timer(hwnd);
+        if dirty {
+            self.schedule_redraw(hwnd);
+        }
+    }
+}
+
+/// Handle to a live `Windows.UI.Composition` frosted-glass window.
+/// Dropping `CompositionWindow` destroys the OS window if still alive.
+pub struct CompositionWindow {
+    hwnd: HWND,
+}
+
+impl CompositionWindow {
+    pub(crate) fn create<H: WindowHandler + 'static>(
+        gfx: Rc<Graphics>,
+        cfg: WindowConfig,
+        handler: H,
+    ) -> Result<Self> {
+        if !is_os_supported() {
+            log_fallback_once("OS build < 18362 (pre-1903)");
+            return Err(windows::core::Error::from(E_FAIL));
+        }
+
+        let comp = match shared_comp_graphics() {
+            Ok(c) => c,
+            Err(e) => {
+                log_fallback_once(format!("CompGraphics init failed: {e}"));
+                return Err(e);
+            }
+        };
+
+        unsafe {
+            let hinst = GetModuleHandleW(None)?;
+            REGISTER_COMP_CLASS_ONCE.call_once(|| {
+                let wc = WNDCLASSEXW {
+                    cbSize: size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(comp_wnd_proc),
+                    hInstance: hinst.into(),
+                    lpszClassName: COMP_WINDOW_CLASS,
+                    ..Default::default()
+                };
+                RegisterClassExW(&wc);
+            });
+
+            let dpi = DpiScale::from_dpi(cfg.dpi);
+            let w_px = dpi.dip_to_px(cfg.logical_size.width);
+            let h_px = dpi.dip_to_px(cfg.logical_size.height);
+
+            let title_w: Vec<u16> = std::ffi::OsStr::new(&cfg.title)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let ex_style = compute_comp_ex_style(cfg.mode);
+
+            let hwnd = CreateWindowExW(
+                ex_style,
+                COMP_WINDOW_CLASS,
+                PCWSTR(title_w.as_ptr()),
+                WS_POPUP,
+                cfg.position_px.x,
+                cfg.position_px.y,
+                w_px,
+                h_px,
+                None,
+                None,
+                hinst,
+                None,
+            )?;
+
+            let enable_backdrop: i32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_HOSTBACKDROPBRUSH,
+                &enable_backdrop as *const i32 as *const c_void,
+                size_of::<i32>() as u32,
+            );
+
+            let setup = (|| -> Result<Box<CompWindowInner>> {
+                let interop: ICompositorDesktopInterop = comp.compositor.cast()?;
+                let target: DesktopWindowTarget = interop.CreateDesktopWindowTarget(hwnd, true)?;
+                let root = comp.compositor.CreateContainerVisual()?;
+                target.SetRoot(&root)?;
+
+                let backdrop = comp.compositor.CreateSpriteVisual()?;
+                let backdrop_brush = comp.compositor.CreateHostBackdropBrush()?;
+                backdrop.SetBrush(&backdrop_brush)?;
+                backdrop.SetIsVisible(false)?;
+                let backdrop_geom = comp.compositor.CreateRoundedRectangleGeometry()?;
+                let backdrop_clip = comp
+                    .compositor
+                    .CreateGeometricClipWithGeometry(&backdrop_geom)?;
+                backdrop.SetClip(&backdrop_clip)?;
+
+                let surface = comp.create_drawing_surface(w_px, h_px)?;
+                let content = comp.compositor.CreateSpriteVisual()?;
+                let content_brush = comp.compositor.CreateSurfaceBrushWithSurface(&surface)?;
+                content.SetBrush(&content_brush)?;
+                content.SetSize(Vector2 {
+                    X: w_px as f32,
+                    Y: h_px as f32,
+                })?;
+
+                let kids = root.Children()?;
+                kids.InsertAtTop(&backdrop)?;
+                kids.InsertAtTop(&content)?;
+
+                Ok(Box::new(CompWindowInner {
+                    mode: cfg.mode,
+                    gfx,
+                    comp,
+                    _target: target,
+                    _root: root,
+                    backdrop,
+                    backdrop_geom,
+                    _backdrop_clip: backdrop_clip,
+                    content,
+                    surface,
+                    width_px: w_px,
+                    height_px: h_px,
+                    logical_size: cfg.logical_size,
+                    physical_size: None,
+                    dpi,
+                    hits: HitMap::default(),
+                    pointer: PointerTracker::default(),
+                    tracking_mouse: false,
+                    animations: AnimationClock::new(system_animations_enabled()),
+                    redraw_pending: false,
+                    last_region: None,
+                    handler: Box::new(handler),
+                }))
+            })();
+
+            let inner = match setup {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = DestroyWindow(hwnd);
+                    log_fallback_once(format!("Composition visual setup failed: {e}"));
+                    return Err(e);
+                }
+            };
+
+            let inner_ptr = Box::into_raw(inner);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, inner_ptr as isize);
+
+            if let Err(e) = (*inner_ptr).redraw(hwnd, Some(cfg.position_px)) {
+                let _ = DestroyWindow(hwnd);
+                log_fallback_once(format!("initial Composition redraw failed: {e}"));
+                return Err(e);
+            }
+
+            let z_after = match cfg.mode {
+                WindowMode::Topmost => HWND_TOPMOST,
+                WindowMode::DesktopPinned => HWND_BOTTOM,
+            };
+            let show_flags = if cfg.visible {
+                SWP_NOACTIVATE | SWP_SHOWWINDOW
+            } else {
+                SWP_NOACTIVATE
+            };
+            let _ = SetWindowPos(
+                hwnd,
+                z_after,
+                cfg.position_px.x,
+                cfg.position_px.y,
+                w_px,
+                h_px,
+                show_flags,
+            );
+
+            Ok(Self { hwnd })
+        }
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub fn request_redraw(&self) {
+        unsafe {
+            if let Some(inner) = comp_inner_mut(self.hwnd) {
+                inner.schedule_redraw(self.hwnd);
+            }
+        }
+    }
+
+    pub fn set_bounds_px(&self, rect: RECT, dpi: u32) {
+        let w_px = (rect.right - rect.left).max(1);
+        let h_px = (rect.bottom - rect.top).max(1);
+        let scale = DpiScale::from_dpi(dpi);
+        unsafe {
+            if let Some(inner) = comp_inner_mut(self.hwnd) {
+                inner.dpi = scale;
+                inner.physical_size = Some((w_px, h_px));
+                inner.logical_size = Size::new(scale.px_to_dip(w_px), scale.px_to_dip(h_px));
+                let _ = inner.redraw(
+                    self.hwnd,
+                    Some(POINT {
+                        x: rect.left,
+                        y: rect.top,
+                    }),
+                );
+            }
+        }
+    }
+
+    pub fn start_transition(&self, id: u32, duration: Duration, now: Instant) {
+        unsafe {
+            if let Some(inner) = comp_inner_mut(self.hwnd) {
+                inner.animations.start_transition(id, duration, now);
+                inner.animations.sync_timer(self.hwnd);
+                inner.schedule_redraw(self.hwnd);
+            }
+        }
+    }
+
+    pub fn stop_transition(&self, id: u32) {
+        unsafe {
+            if let Some(inner) = comp_inner_mut(self.hwnd) {
+                inner.animations.stop_transition(id);
+                inner.animations.sync_timer(self.hwnd);
+            }
+        }
+    }
+
+    pub fn set_loop(&self, id: u32, active: bool, now: Instant) {
+        unsafe {
+            if let Some(inner) = comp_inner_mut(self.hwnd) {
+                inner.animations.set_loop(id, active, now);
+                inner.animations.sync_timer(self.hwnd);
+            }
+        }
+    }
+
+    pub fn is_animations_enabled(&self) -> bool {
+        unsafe {
+            comp_inner_mut(self.hwnd)
+                .map(|inner| inner.animations.animations_enabled())
+                .unwrap_or(false)
+        }
+    }
+
+    pub fn progress(&self, id: u32, now: Instant) -> f32 {
+        unsafe {
+            comp_inner_mut(self.hwnd)
+                .map(|inner| inner.animations.progress(id, now))
+                .unwrap_or(1.0)
+        }
+    }
+
+    pub fn cancel_hover(&self) {
+        unsafe {
+            if let Some(inner) = comp_inner_mut(self.hwnd) {
+                inner.tracking_mouse = false;
+                let mut events = Vec::with_capacity(1);
+                inner.pointer.on_leave(&mut events);
+                inner.pointer.on_cancel();
+                inner.dispatch_pointer_events(self.hwnd, &events);
+            }
+        }
+    }
+}
+
+impl Drop for CompositionWindow {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hwnd.0.is_null() && IsWindow(self.hwnd).as_bool() {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+unsafe fn comp_inner_mut<'a>(hwnd: HWND) -> Option<&'a mut CompWindowInner> {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CompWindowInner;
+    if ptr.is_null() {
+        None
+    } else {
+        Some(&mut *ptr)
+    }
+}
+
+unsafe extern "system" fn comp_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => {
+            if let Some(code) = widgets::notes_mouse_activate_override(false) {
+                return LRESULT(code as isize);
+            }
+        }
+        WM_WINDOWPOSCHANGING => {
+            if lparam.0 != 0 {
+                if let Some(inner) = comp_inner_mut(hwnd) {
+                    let wp = &mut *(lparam.0 as *mut WINDOWPOS);
+                    let (flags, after) = clamp_windowpos_for_mode(
+                        inner.mode,
+                        crate::edit_mode::is_active(),
+                        wp.flags,
+                        wp.hwndInsertAfter,
+                    );
+                    wp.flags = flags;
+                    wp.hwndInsertAfter = after;
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_NCHITTEST => {
+            if let Some(inner) = comp_inner_mut(hwnd) {
+                let mut pt = lparam_point(lparam);
+                if ScreenToClient(hwnd, &mut pt).as_bool()
+                    && inner.hits.hit_test_px(pt, inner.dpi).is_some()
+                {
+                    return LRESULT(HTCLIENT as isize);
+                }
+                return LRESULT(HTTRANSPARENT as isize);
+            }
+        }
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                if let Some(inner) = comp_inner_mut(hwnd) {
+                    let mut pt = POINT::default();
+                    let kind = if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt)
+                        .is_ok()
+                        && ScreenToClient(hwnd, &mut pt).as_bool()
+                    {
+                        inner
+                            .hits
+                            .hit_test_px(pt, inner.dpi)
+                            .map(|r| r.cursor)
+                            .unwrap_or(CursorKind::Arrow)
+                    } else {
+                        CursorKind::Arrow
+                    };
+                    let id = match kind {
+                        CursorKind::Arrow => IDC_ARROW,
+                        CursorKind::Hand => IDC_HAND,
+                        CursorKind::Move => IDC_SIZEALL,
+                        CursorKind::IBeam => IDC_IBEAM,
+                        CursorKind::ResizeNwse => IDC_SIZENWSE,
+                    };
+                    if let Ok(cur) = LoadCursorW(None, id) {
+                        SetCursor(cur);
+                        return LRESULT(1);
+                    }
+                }
+            }
+        }
+        WM_MOUSEMOVE => {
+            if let Some(inner) = comp_inner_mut(hwnd) {
+                if !inner.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    if TrackMouseEvent(&mut tme).is_ok() {
+                        inner.tracking_mouse = true;
+                    }
+                }
+                let pt_px = lparam_point(lparam);
+                let hit = inner.hits.hit_test_px(pt_px, inner.dpi).map(|r| r.id);
+                let pos = Point::new(inner.dpi.px_to_dip(pt_px.x), inner.dpi.px_to_dip(pt_px.y));
+                let mut events = Vec::with_capacity(2);
+                inner.pointer.on_move(hit, pos, &mut events);
+                inner.handler.on_mouse_move(pos);
+                inner.dispatch_pointer_events(hwnd, &events);
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            if let Some(inner) = comp_inner_mut(hwnd) {
+                inner.tracking_mouse = false;
+                let mut events = Vec::with_capacity(1);
+                inner.pointer.on_leave(&mut events);
+                inner.dispatch_pointer_events(hwnd, &events);
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            if let Some(inner) = comp_inner_mut(hwnd) {
+                let pt_px = lparam_point(lparam);
+                let hit = inner.hits.hit_test_px(pt_px, inner.dpi).map(|r| r.id);
+                let pos = Point::new(inner.dpi.px_to_dip(pt_px.x), inner.dpi.px_to_dip(pt_px.y));
+                if hit.is_some() {
+                    SetCapture(hwnd);
+                }
+                let mut events = Vec::with_capacity(2);
+                inner.pointer.on_down(hit, pos, &mut events);
+                inner.dispatch_pointer_events(hwnd, &events);
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            if let Some(inner) = comp_inner_mut(hwnd) {
+                let pt_px = lparam_point(lparam);
+                let hit = inner.hits.hit_test_px(pt_px, inner.dpi).map(|r| r.id);
+                let pos = Point::new(inner.dpi.px_to_dip(pt_px.x), inner.dpi.px_to_dip(pt_px.y));
+                let mut events = Vec::with_capacity(2);
+                inner.pointer.on_up(hit, pos, &mut events);
+                inner.dispatch_pointer_events(hwnd, &events);
+            }
+            let _ = ReleaseCapture();
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP => {
+            if let Some(inner) = comp_inner_mut(hwnd) {
+                let pt_px = lparam_point(lparam);
+                if inner.hits.hit_test_px(pt_px, inner.dpi).is_some() {
+                    let mut screen = pt_px;
+                    let _ = ClientToScreen(hwnd, &mut screen);
+                    let mut dirty = false;
+                    let mut ctx = WindowCtx {
+                        hwnd,
+                        dpi: inner.dpi,
+                        logical_size: inner.logical_size,
+                        animations: &mut inner.animations,
+                        dirty: &mut dirty,
+                        composition_backdrop: true,
+                        backdrop_shape: None,
+                        region_spec: None,
+                    };
+                    inner.handler.on_context_menu(screen, &mut ctx);
+                    if dirty {
+                        inner.schedule_redraw(hwnd);
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_MBUTTONUP => {
+            if let Some(inner) = comp_inner_mut(hwnd) {
+                if let Some(hit) = inner
+                    .hits
+                    .hit_test_px(lparam_point(lparam), inner.dpi)
+                    .map(|r| r.id)
+                {
+                    let mut dirty = false;
+                    let mut ctx = WindowCtx {
+                        hwnd,
+                        dpi: inner.dpi,
+                        logical_size: inner.logical_size,
+                        animations: &mut inner.animations,
+                        dirty: &mut dirty,
+                        composition_backdrop: true,
+                        backdrop_shape: None,
+                        region_spec: None,
+                    };
+                    inner.handler.on_middle_click(hit, &mut ctx);
+                    if dirty {
+                        inner.schedule_redraw(hwnd);
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL => {
+            if let Some(inner) = comp_inner_mut(hwnd) {
+                let mut pt = lparam_point(lparam);
+                let hit = if ScreenToClient(hwnd, &mut pt).as_bool() {
+                    inner.hits.hit_test_px(pt, inner.dpi).map(|r| r.id)
+                } else {
+                    None
+                };
+                if let Some(id) = hit {
+                    let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                    let mut dirty = false;
+                    let mut ctx = WindowCtx {
+                        hwnd,
+                        dpi: inner.dpi,
+                        logical_size: inner.logical_size,
+                        animations: &mut inner.animations,
+                        dirty: &mut dirty,
+                        composition_backdrop: true,
+                        backdrop_shape: None,
+                        region_spec: None,
+                    };
+                    inner.handler.on_wheel(delta, id, &mut ctx);
+                    if dirty {
+                        inner.schedule_redraw(hwnd);
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            if let Some(inner) = comp_inner_mut(hwnd) {
+                inner.pointer.on_cancel();
+                let mut dirty = false;
+                let mut ctx = WindowCtx {
+                    hwnd,
+                    dpi: inner.dpi,
+                    logical_size: inner.logical_size,
+                    animations: &mut inner.animations,
+                    dirty: &mut dirty,
+                    composition_backdrop: true,
+                    backdrop_shape: None,
+                    region_spec: None,
+                };
+                inner.handler.on_capture_changed(&mut ctx);
+                inner.animations.sync_timer(hwnd);
+                if dirty {
+                    inner.schedule_redraw(hwnd);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_DPICHANGED => {
+            if let Some(inner) = comp_inner_mut(hwnd) {
+                let new_dpi = (wparam.0 & 0xFFFF) as u32;
+                if new_dpi > 0 && new_dpi != inner.dpi.dpi() {
+                    inner.dpi = DpiScale::from_dpi(new_dpi);
+                    let suggested = if lparam.0 != 0 {
+                        let rc = *(lparam.0 as *const RECT);
+                        Some(POINT {
+                            x: rc.left,
+                            y: rc.top,
+                        })
+                    } else {
+                        None
+                    };
+                    let mut dirty = false;
+                    let mut ctx = WindowCtx {
+                        hwnd,
+                        dpi: inner.dpi,
+                        logical_size: inner.logical_size,
+                        animations: &mut inner.animations,
+                        dirty: &mut dirty,
+                        composition_backdrop: true,
+                        backdrop_shape: None,
+                        region_spec: None,
+                    };
+                    inner.handler.on_dpi_changed(inner.dpi, &mut ctx);
+                    let _ = inner.redraw(hwnd, suggested);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_SETTINGCHANGE => {
+            super::tokens::refresh_transparency();
+            if let Some(inner) = comp_inner_mut(hwnd) {
+                inner.schedule_redraw(hwnd);
+                let enabled = system_animations_enabled();
+                if enabled != inner.animations.animations_enabled() {
+                    inner.animations.set_animations_enabled(enabled);
+                    let mut dirty = true;
+                    let mut ctx = WindowCtx {
+                        hwnd,
+                        dpi: inner.dpi,
+                        logical_size: inner.logical_size,
+                        animations: &mut inner.animations,
+                        dirty: &mut dirty,
+                        composition_backdrop: true,
+                        backdrop_shape: None,
+                        region_spec: None,
+                    };
+                    inner.handler.on_animations_changed(enabled, &mut ctx);
+                    inner.animations.sync_timer(hwnd);
+                    if dirty {
+                        inner.schedule_redraw(hwnd);
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_TIMECHANGE => {
+            if let Some(inner) = comp_inner_mut(hwnd) {
+                let mut dirty = false;
+                let mut ctx = WindowCtx {
+                    hwnd,
+                    dpi: inner.dpi,
+                    logical_size: inner.logical_size,
+                    animations: &mut inner.animations,
+                    dirty: &mut dirty,
+                    composition_backdrop: true,
+                    backdrop_shape: None,
+                    region_spec: None,
+                };
+                inner.handler.on_time_change(&mut ctx);
+                inner.animations.sync_timer(hwnd);
+                if dirty {
+                    inner.schedule_redraw(hwnd);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_POWERBROADCAST => {
+            let ev = wparam.0 as u32;
+            if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
+                if let Some(inner) = comp_inner_mut(hwnd) {
+                    let mut dirty = false;
+                    let mut ctx = WindowCtx {
+                        hwnd,
+                        dpi: inner.dpi,
+                        logical_size: inner.logical_size,
+                        animations: &mut inner.animations,
+                        dirty: &mut dirty,
+                        composition_backdrop: true,
+                        backdrop_shape: None,
+                        region_spec: None,
+                    };
+                    inner.handler.on_power_resume(&mut ctx);
+                    inner.animations.sync_timer(hwnd);
+                    if dirty {
+                        inner.schedule_redraw(hwnd);
+                    }
+                }
+            }
+        }
+        WM_TIMER if wparam.0 == ANIM_TIMER_ID => {
+            if let Some(inner) = comp_inner_mut(hwnd) {
+                let now = Instant::now();
+                let still_running = inner.animations.tick(now);
+                let mut dirty = true;
+                let mut ctx = WindowCtx {
+                    hwnd,
+                    dpi: inner.dpi,
+                    logical_size: inner.logical_size,
+                    animations: &mut inner.animations,
+                    dirty: &mut dirty,
+                    composition_backdrop: true,
+                    backdrop_shape: None,
+                    region_spec: None,
+                };
+                inner.handler.on_animation_tick(now, &mut ctx);
+                if !still_running {
+                    inner.animations.sync_timer(hwnd);
+                }
+                if dirty {
+                    let _ = inner.redraw(hwnd, None);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_TIMER => {
+            if let Some(inner) = comp_inner_mut(hwnd) {
+                let mut dirty = false;
+                let mut ctx = WindowCtx {
+                    hwnd,
+                    dpi: inner.dpi,
+                    logical_size: inner.logical_size,
+                    animations: &mut inner.animations,
+                    dirty: &mut dirty,
+                    composition_backdrop: true,
+                    backdrop_shape: None,
+                    region_spec: None,
+                };
+                inner.handler.on_timer(wparam.0, &mut ctx);
+                inner.animations.sync_timer(hwnd);
+                if dirty {
+                    inner.schedule_redraw(hwnd);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_APP_REDRAW => {
+            if let Some(inner) = comp_inner_mut(hwnd) {
+                let _ = inner.redraw(hwnd, None);
+            }
+            return LRESULT(0);
+        }
+        WM_NCDESTROY => {
+            let _ = KillTimer(hwnd, ANIM_TIMER_ID);
+            let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut CompWindowInner;
+            if !ptr.is_null() {
+                let mut boxed = Box::from_raw(ptr);
+                boxed.handler.on_destroy(hwnd);
+                drop(boxed);
+            }
+        }
+        _ => {}
+    }
+
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::Rect;
+
+    #[test]
+    fn region_geometry_collapsed_hover_and_panel_across_dpis() {
+        // Collapsed 190x28 pill centered in 480x200 at y=5, radius 10, with 5px top bridge.
+        let collapsed = RegionSpec {
+            pill: Rect::new(145.0, 5.0, 190.0, 28.0),
+            radius: 10.0,
+            bridge: Some(Rect::new(145.0, 0.0, 190.0, 6.0)),
+        };
+        // Hover 360x160 card centered in 480x200 at y=5, radius 22, with flat-span top bridge.
+        let hover = RegionSpec {
+            pill: Rect::new(60.0, 5.0, 360.0, 160.0),
+            radius: 22.0,
+            bridge: Some(Rect::new(82.0, 0.0, 316.0, 6.0)),
+        };
+        // Island Panel 540x260 at (0, 0), radius 14, no top bridge.
+        let panel = RegionSpec {
+            pill: Rect::new(0.0, 0.0, 540.0, 260.0),
+            radius: 14.0,
+            bridge: None,
+        };
+
+        for (dpi, scale_f) in [(96u32, 1.0f32), (120, 1.25), (144, 1.5)] {
+            let s = DpiScale::from_dpi(dpi);
+
+            let c = compute_region_px(collapsed, s);
+            assert_eq!(c.pill.left, ((145.0 * scale_f).floor() as i32 - 1).max(0));
+            assert_eq!(c.pill.top, ((5.0 * scale_f).floor() as i32 - 1).max(0));
+            assert_eq!(c.pill.right, (335.0 * scale_f).ceil() as i32 + 1);
+            assert_eq!(c.pill.bottom, (33.0 * scale_f).ceil() as i32 + 1);
+            assert_eq!(c.ellipse_diam, (10.0 * scale_f).round() as i32 * 2);
+            let cb = c.bridge.expect("collapsed bridge");
+            assert_eq!(cb.top, 0);
+            assert!(cb.bottom >= (5.0 * scale_f).ceil() as i32);
+
+            let h = compute_region_px(hover, s);
+            assert_eq!(h.pill.left, ((60.0 * scale_f).floor() as i32 - 1).max(0));
+            assert_eq!(h.pill.right, (420.0 * scale_f).ceil() as i32 + 1);
+            assert_eq!(h.pill.bottom, (165.0 * scale_f).ceil() as i32 + 1);
+            assert_eq!(h.ellipse_diam, (22.0 * scale_f).round() as i32 * 2);
+            let hb = h.bridge.expect("hover bridge");
+            assert_eq!(hb.top, 0);
+            assert!(hb.left > h.pill.left && hb.right < h.pill.right);
+
+            let p = compute_region_px(panel, s);
+            assert_eq!(p.pill.left, 0, "left clamped at 0 despite -1 AA margin");
+            assert_eq!(p.pill.top, 0, "top clamped at 0 despite -1 AA margin");
+            assert_eq!(p.pill.right, (540.0 * scale_f).ceil() as i32 + 1);
+            assert_eq!(p.pill.bottom, (260.0 * scale_f).ceil() as i32 + 1);
+            assert_eq!(p.ellipse_diam, (14.0 * scale_f).round() as i32 * 2);
+            assert!(p.bridge.is_none());
+        }
+    }
+
+    #[test]
+    fn comp_ex_style_uses_noredirectionbitmap_without_layered() {
+        let ex = compute_comp_ex_style(WindowMode::Topmost);
+        assert_ne!(ex.0 & WS_EX_NOREDIRECTIONBITMAP.0, 0);
+        assert_ne!(ex.0 & WS_EX_TOPMOST.0, 0);
+        assert_ne!(ex.0 & WS_EX_TOOLWINDOW.0, 0);
+        assert_ne!(ex.0 & WS_EX_NOACTIVATE.0, 0);
+        assert_eq!(ex.0 & WS_EX_APPWINDOW.0, 0);
+    }
+}

@@ -47,6 +47,21 @@ pub fn refresh_transparency() {
     TRANSPARENCY.store(result != ERROR_SUCCESS || enabled != 0, Ordering::Relaxed);
 }
 
+pub(crate) fn transparency_enabled() -> bool {
+    let enabled = TRANSPARENCY.load(Ordering::Relaxed);
+    #[cfg(test)]
+    let enabled = TEST_TRANSPARENCY.get().unwrap_or(enabled);
+    enabled
+}
+
+/// Named Island frosted-glass tint alphas (for visual review; RGB stays locked to Ink Glass).
+pub(crate) const ISLAND_BLUR_DARK_ALPHA: f32 = 0.56;
+pub(crate) const ISLAND_BLUR_LIGHT_ALPHA: f32 = 0.64;
+pub(crate) const ISLAND_PANEL_BLUR_DARK_ALPHA: f32 = 0.68;
+pub(crate) const ISLAND_PANEL_BLUR_LIGHT_ALPHA: f32 = 0.74;
+pub(crate) const TRANSPARENCY_OFF_DARK_ALPHA: f32 = 0.92;
+pub(crate) const TRANSPARENCY_OFF_LIGHT_ALPHA: f32 = 0.94;
+
 /// Constructs a straight-alpha `D2D1_COLOR_F` from sRGB 0..=255 components and alpha 0.0..=1.0.
 pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
@@ -154,6 +169,33 @@ impl Palette {
         } else {
             self.solid
         }
+    }
+
+    /// Island collapsed/hover fill when backed by `CompositionWindow` backdrop blur.
+    /// Falls back to the 0.92/0.94 Ink Glass floor when Windows Transparency effects are off.
+    pub(crate) fn island_blurred_surface(&self) -> D2D1_COLOR_F {
+        self.island_blurred_fill(false)
+    }
+
+    /// Island Panel fill when backed by `CompositionWindow` backdrop blur.
+    /// Falls back to the 0.92/0.94 Ink Glass floor when Windows Transparency effects are off.
+    pub(crate) fn island_panel_blurred_surface(&self) -> D2D1_COLOR_F {
+        self.island_blurred_fill(true)
+    }
+
+    fn island_blurred_fill(&self, panel: bool) -> D2D1_COLOR_F {
+        if self.material != Material::Glass {
+            return self.solid;
+        }
+        let alpha = match (self.mode, transparency_enabled(), panel) {
+            (ColorMode::Dark, true, false) => ISLAND_BLUR_DARK_ALPHA,
+            (ColorMode::Light, true, false) => ISLAND_BLUR_LIGHT_ALPHA,
+            (ColorMode::Dark, true, true) => ISLAND_PANEL_BLUR_DARK_ALPHA,
+            (ColorMode::Light, true, true) => ISLAND_PANEL_BLUR_LIGHT_ALPHA,
+            (ColorMode::Dark, false, _) => TRANSPARENCY_OFF_DARK_ALPHA,
+            (ColorMode::Light, false, _) => TRANSPARENCY_OFF_LIGHT_ALPHA,
+        };
+        with_alpha(self.glass, alpha)
     }
 
     /// Opaque version of a subtle Ink overlay on the solid surface, for native edit controls.
@@ -460,6 +502,36 @@ mod tests {
             assert_eq!(fallback.surface, with_alpha(glass.surface, floor));
             assert_eq!(Palette::with_transparency(mode, Material::Solid, false).surface.a, 1.0);
         }
+    }
+
+    #[test]
+    fn island_blurred_tint_constants_and_transparency_off_fallback() {
+        with_test_transparency(true, || {
+            let dark = Palette::new(ColorMode::Dark, Material::Glass);
+            assert_eq!(dark.island_blurred_surface(), rgba(17, 17, 20, ISLAND_BLUR_DARK_ALPHA));
+            assert_eq!(dark.island_panel_blurred_surface(), rgba(17, 17, 20, ISLAND_PANEL_BLUR_DARK_ALPHA));
+            // Non-Island surface tokens remain unchanged.
+            assert_eq!(dark.surface(), rgba(17, 17, 20, 0.84));
+
+            let light = Palette::new(ColorMode::Light, Material::Glass);
+            assert_eq!(light.island_blurred_surface(), rgba(248, 248, 250, ISLAND_BLUR_LIGHT_ALPHA));
+            assert_eq!(light.island_panel_blurred_surface(), rgba(248, 248, 250, ISLAND_PANEL_BLUR_LIGHT_ALPHA));
+            assert_eq!(light.surface(), rgba(248, 248, 250, 0.88));
+
+            let solid = Palette::new(ColorMode::Dark, Material::Solid);
+            assert_eq!(solid.island_blurred_surface(), solid.solid);
+            assert_eq!(solid.island_panel_blurred_surface(), solid.solid);
+        });
+
+        with_test_transparency(false, || {
+            let dark = Palette::new(ColorMode::Dark, Material::Glass);
+            assert_eq!(dark.island_blurred_surface(), rgba(17, 17, 20, 0.92));
+            assert_eq!(dark.island_panel_blurred_surface(), rgba(17, 17, 20, 0.92));
+
+            let light = Palette::new(ColorMode::Light, Material::Glass);
+            assert_eq!(light.island_blurred_surface(), rgba(248, 248, 250, 0.94));
+            assert_eq!(light.island_panel_blurred_surface(), rgba(248, 248, 250, 0.94));
+        });
     }
 
 
