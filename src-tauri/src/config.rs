@@ -40,16 +40,11 @@ format = "%H:%M"          # tokens: %H %M %S %d %m %Y %a %b %%
 digits = "inter"          # inter | dot
 
 [widgets]
-enabled = true            # show desktop widgets on the primary monitor
-locked = false            # unused since Edit Widgets mode: cards only move while editing
+mode = "dashboard"        # dashboard | zen_rail | off
 # Global hotkey that toggles Edit Widgets mode (move and resize cards; Esc or Done ends it).
 # Modifiers: Alt, Ctrl, Shift, Win; key: A-Z, 0-9, F1-F24, Space or Backtick/Grave. While Margin runs, this
 # combination no longer reaches other apps (Alt+E often opens an app's Edit menu).
 edit_hotkey = "Alt+E"
-# canvas: desktop cards placed where you put them. zen_rail: no desktop cards; compact chips
-# for Weather, CPU/RAM and Battery sit in the bar before the clock (click one to open its card).
-# Saved card positions and sizes are kept while in zen_rail.
-layout_mode = "canvas"     # canvas | zen_rail
 
 [widgets.clock]
 enabled = false           # the Bar already shows time
@@ -61,7 +56,7 @@ enabled = false           # the Island already shows playback
 enabled = false           # optional desktop Focus Timer
 
 [widgets.rail]
-weather = true            # Zen Rail chips (only shown when layout_mode = "zen_rail")
+weather = true            # Shown in Zen Rail mode
 system = true
 batteries = true
 
@@ -902,6 +897,7 @@ impl WeatherWidgetConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WidgetsConfig {
+    pub mode: DesktopMode,
     pub enabled: bool,
     pub audio_visualizer: bool,
     /// Kept so older config files still load; cards are locked unless Edit Widgets mode is on.
@@ -922,6 +918,7 @@ pub struct WidgetsConfig {
 impl Default for WidgetsConfig {
     fn default() -> Self {
         Self {
+            mode: DesktopMode::Dashboard,
             enabled: true,
             audio_visualizer: false,
             locked: false,
@@ -953,8 +950,66 @@ impl Default for WidgetsConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct DashboardConfig {
     pub enabled: bool,
+    pub default_tab: DashboardTab,
+    pub sections: DashboardSections,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placement: Option<DashboardPlacement>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopMode {
+    #[default]
+    Dashboard,
+    ZenRail,
+    Off,
+}
+
+impl DesktopMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dashboard => "dashboard",
+            Self::ZenRail => "zen_rail",
+            Self::Off => "off",
+        }
+    }
+
+    fn from_value(value: &toml::Value) -> Option<Self> {
+        match value.as_str()? {
+            "dashboard" => Some(Self::Dashboard),
+            "zen_rail" => Some(Self::ZenRail),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DashboardTab {
+    #[default]
+    Overview,
+    Focus,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DashboardSections {
+    pub clock: bool,
+    pub weather: bool,
+    pub now_playing: bool,
+    pub focus_timer: bool,
+    pub notes: bool,
+    pub system: bool,
+    pub batteries: bool,
+}
+
+impl Default for DashboardSections {
+    fn default() -> Self {
+        Self { clock: true, weather: true, now_playing: true, focus_timer: true,
+            notes: true, system: true, batteries: true }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1320,8 +1375,8 @@ impl ConfigState {
     /// config and recording `error` on failure. Returns `Ok(bar_changed)` on success, where
     /// `bar_changed` is true when the bar's geometry or display placement changes.
     pub fn apply_toml(&mut self, raw: &str) -> Result<bool, String> {
-        match parse_and_validate_with_warnings(raw) {
-            Ok((next, removed)) => {
+        match parse_runtime_config(raw) {
+            Ok((next, removed, mode_error)) => {
                 if !removed.is_empty() {
                     if self.last_warned_removed != removed {
                         logger::warn(format!(
@@ -1339,7 +1394,12 @@ impl ConfigState {
                     || next.bar.monitors != self.current.bar.monitors
                     || next.bar.monitor != self.current.bar.monitor;
                 self.current = next;
-                self.error = None;
+                if let Some(error) = &mode_error {
+                    if self.error.as_ref() != Some(error) {
+                        logger::error(format!("{error}. Using Dashboard."));
+                    }
+                }
+                self.error = mode_error;
                 Ok(bar_changed)
             }
             Err(err) => {
@@ -1368,13 +1428,34 @@ pub fn config_dir() -> PathBuf {
     base.join(".margin")
 }
 
-/// Parses and validates `raw`, ignoring removed legacy keys (`general.theme`, `[theme.*]`,
-/// `[backdrop]`) and returning their names so callers can log a single warning.
+type RuntimeConfig = (MarginConfig, Vec<&'static str>, Option<String>);
+
+fn parse_runtime_config(raw: &str) -> Result<RuntimeConfig, String> {
+    let mut table: toml::Table =
+        toml::from_str(raw).map_err(|e| format!("TOML parse error: {e}"))?;
+    let mut mode_error = None;
+    if let Some(widgets) = table.get_mut("widgets").and_then(toml::Value::as_table_mut) {
+        if widgets.get("mode").is_some_and(|value| DesktopMode::from_value(value).is_none()) {
+            mode_error = Some("widgets.mode must be dashboard, zen_rail or off".to_owned());
+            widgets.insert("mode".into(), DesktopMode::Dashboard.as_str().into());
+        }
+    }
+    let (config, removed) = parse_config_table(table)?;
+    Ok((config, removed, mode_error))
+}
+
+/// Strict validation for config edits. The runtime loader can recover an invalid desktop mode.
 pub fn parse_and_validate_with_warnings(
     raw: &str,
 ) -> Result<(MarginConfig, Vec<&'static str>), String> {
-    let mut table: toml::Table =
-        toml::from_str(raw).map_err(|e| format!("TOML parse error: {e}"))?;
+    let (config, removed, error) = parse_runtime_config(raw)?;
+    if let Some(error) = error {
+        return Err(error);
+    }
+    Ok((config, removed))
+}
+
+fn parse_config_table(mut table: toml::Table) -> Result<(MarginConfig, Vec<&'static str>), String> {
 
     let mut removed: Vec<&'static str> = Vec::new();
     if let Some(toml::Value::Table(general)) = table.get_mut("general") {
@@ -1389,10 +1470,52 @@ pub fn parse_and_validate_with_warnings(
         removed.push("[backdrop]");
     }
 
+    let explicit_mode = table.get("widgets").and_then(toml::Value::as_table)
+        .is_some_and(|widgets| widgets.contains_key("mode"));
+    if let Some(widgets) = table.get_mut("widgets").and_then(toml::Value::as_table_mut) {
+        if let Some(rail) = widgets.get_mut("rail").and_then(toml::Value::as_table_mut) {
+            if rail.remove("clock").is_some() {
+                removed.push("widgets.rail.clock");
+            }
+        }
+        if explicit_mode {
+            for key in ["enabled", "layout_mode", "locked"] {
+                if widgets.remove(key).is_some() {
+                    removed.push(match key {
+                        "enabled" => "widgets.enabled",
+                        "layout_mode" => "widgets.layout_mode",
+                        _ => "widgets.locked",
+                    });
+                }
+            }
+            if let Some(dashboard) = widgets.get_mut("dashboard").and_then(toml::Value::as_table_mut) {
+                if dashboard.remove("enabled").is_some() {
+                    removed.push("widgets.dashboard.enabled");
+                }
+            }
+        }
+    }
+
     let mut cfg: MarginConfig = toml::Value::Table(table)
         .try_into()
         .map_err(|e| format!("TOML parse error: {e}"))?;
     cfg.appearance.glass_clarity = cfg.appearance.glass_clarity.min(100);
+    let widgets = &mut cfg.widgets;
+    if explicit_mode {
+        widgets.enabled = widgets.mode != DesktopMode::Off;
+        widgets.layout_mode = if widgets.mode == DesktopMode::ZenRail { LayoutMode::ZenRail } else { LayoutMode::Canvas };
+    } else {
+        widgets.mode = if !widgets.enabled {
+            DesktopMode::Off
+        } else if widgets.layout_mode == LayoutMode::ZenRail {
+            DesktopMode::ZenRail
+        } else {
+            DesktopMode::Dashboard
+        };
+        widgets.rail.weather &= widgets.weather.enabled;
+        widgets.rail.system &= widgets.system.enabled;
+        widgets.rail.batteries &= widgets.batteries.enabled;
+    }
 
     if !(24..=64).contains(&cfg.bar.height) {
         return Err(format!(
@@ -1623,7 +1746,7 @@ fn load_startup_toml(state: &mut ConfigState, raw: Option<&str>) -> bool {
         return false;
     };
     match state.apply_toml(raw) {
-        Ok(_) => true,
+        Ok(_) => state.error.is_none(),
         Err(err) => {
             if err.starts_with("dock.hotkey:") || err.starts_with("overlay.summon_hotkey:") {
                 logger::warn(format!("Config validation failed on startup: {err}"));
@@ -1825,6 +1948,18 @@ pub fn patch_widget_position_toml(
 }
 
 fn patch_setting(raw: &str, section: &str, key: &str, value: toml_edit::Value) -> Result<String, String> {
+    if section == "widgets" && matches!(key, "enabled" | "layout_mode") {
+        let desktop = parse_and_validate(raw)?.widgets.mode;
+        let new_mode = match (key, value.as_bool(), value.as_str()) {
+            ("enabled", Some(false), _) => DesktopMode::Off,
+            ("enabled", Some(true), _) if desktop == DesktopMode::Off => DesktopMode::Dashboard,
+            ("enabled", Some(true), _) => desktop,
+            ("layout_mode", _, Some("canvas")) => DesktopMode::Dashboard,
+            ("layout_mode", _, Some("zen_rail")) => DesktopMode::ZenRail,
+            _ => return Err("Invalid desktop mode setting".into()),
+        };
+        return patch_toml_value(&canonicalize_desktop_config(raw)?, "widgets", "mode", new_mode.as_str());
+    }
     let mut updated = patch_toml_value(raw, section, key, value.clone())?;
     if (section, key) == ("overlay", "summon_hotkey") {
         let doc = raw.parse::<toml_edit::DocumentMut>()
@@ -1916,7 +2051,20 @@ fn patch_desktop_theme(
             return Err("Widget layout changed. Try applying the theme again.".into());
         }
         if layout.mode != preset.layout.mode {
-            updated = patch_toml_value(&updated, "widgets", "layout_mode", preset.layout.mode.as_str())?;
+            let has_mode = raw.parse::<toml_edit::DocumentMut>().map_err(|e| e.to_string())?
+                .get("widgets").and_then(|widgets| widgets.get("mode")).is_some();
+            if has_mode {
+                let mode = if current.widgets.mode == DesktopMode::Off {
+                    DesktopMode::Off
+                } else if preset.layout.mode == LayoutMode::ZenRail {
+                    DesktopMode::ZenRail
+                } else {
+                    DesktopMode::Dashboard
+                };
+                updated = patch_toml_value(&updated, "widgets", "mode", mode.as_str())?;
+            } else {
+                updated = patch_toml_value(&updated, "widgets", "layout_mode", preset.layout.mode.as_str())?;
+            }
         }
         let mut doc = updated.parse::<toml_edit::DocumentMut>().map_err(|err| err.to_string())?;
         for (key, slot) in &preset.layout.widgets {
@@ -2060,6 +2208,7 @@ edge = "top"
             position: WidgetPosition { monitor: "DISCONNECTED_DISPLAY".into(), x: 48, y: 64 },
             width: 848, height: 400,
         }),
+        ..DashboardConfig::default()
     };
     preset.layout.dashboard = Some(dashboard.clone());
     let displays = ["DISPLAY1".to_owned()];
@@ -2181,6 +2330,37 @@ pub(crate) fn save_dashboard_placement(placement: &DashboardPlacement) -> Result
     )
 }
 
+fn canonicalize_desktop_config(raw: &str) -> Result<String, String> {
+    let config = parse_and_validate(raw)?;
+    let mut doc = raw.parse::<toml_edit::DocumentMut>().map_err(|error| error.to_string())?;
+    let widgets = doc["widgets"].or_insert(toml_edit::table());
+    let explicit_mode = widgets.get("mode").is_some();
+    let rail = child_config_table(widgets, "rail").as_table_like_mut().ok_or("widgets.rail must be a table")?;
+    rail.remove("clock");
+    if !explicit_mode {
+        for (key, enabled) in [
+            ("weather", config.widgets.rail.weather),
+            ("system", config.widgets.rail.system),
+            ("batteries", config.widgets.rail.batteries),
+        ] {
+            if !enabled || rail.contains_key(key) {
+                set_table_value_preserving_decor(rail, key, enabled.into());
+            }
+        }
+    }
+    if let Some(dashboard) = widgets.get_mut("dashboard").and_then(toml_edit::Item::as_table_like_mut) {
+        dashboard.remove("enabled");
+    }
+    let widgets = widgets.as_table_like_mut().ok_or("widgets must be a table")?;
+    for key in ["enabled", "layout_mode", "locked"] {
+        widgets.remove(key);
+    }
+    set_table_value_preserving_decor(widgets, "mode", config.widgets.mode.as_str().into());
+    let result = doc.to_string();
+    parse_and_validate(&result)?;
+    Ok(result)
+}
+
 fn edit_config_file(
     patch: impl FnOnce(&str) -> Result<String, String>,
     atomic: bool,
@@ -2209,6 +2389,10 @@ fn edit_config_file_then(
     parse_and_validate(&raw)?;
 
     let updated = patch(&raw)?;
+    if updated == raw {
+        return Ok(());
+    }
+    let updated = canonicalize_desktop_config(&updated)?;
     {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         guard.clear_self_write();
@@ -2303,7 +2487,7 @@ pub fn patch_weather_city_if_unset_toml(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaveWeatherCityOutcome {
-    Written,
+    Written { persisted: bool },
     AlreadyConfigured,
     WidgetInactive,
     ConfigBroken,
@@ -2346,7 +2530,9 @@ pub fn save_weather_city_if_unset(city: &str) -> Result<SaveWeatherCityOutcome, 
         }
     };
 
-    // Record self-write BEFORE touching disk so the watcher recognizes it even if notified immediately.
+    let has_mode = raw.parse::<toml_edit::DocumentMut>().map_err(|error| error.to_string())?
+        .get("widgets").and_then(|widgets| widgets.get("mode")).is_some();
+    // The first migrated write belongs to a desktop settings action, not auto-detection.
     {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         if guard.error.is_some() {
@@ -2357,6 +2543,10 @@ pub fn save_weather_city_if_unset(city: &str) -> Result<SaveWeatherCityOutcome, 
         }
         if guard.current.widgets.weather.configured_city().is_some() {
             return Ok(SaveWeatherCityOutcome::AlreadyConfigured);
+        }
+        if !has_mode {
+            guard.current.widgets.weather.city = Some(city.to_string());
+            return Ok(SaveWeatherCityOutcome::Written { persisted: false });
         }
         guard.record_self_write(updated.clone(), Instant::now());
     }
@@ -2372,7 +2562,7 @@ pub fn save_weather_city_if_unset(city: &str) -> Result<SaveWeatherCityOutcome, 
         guard.current.widgets.weather.city = Some(city.to_string());
     }
 
-    Ok(SaveWeatherCityOutcome::Written)
+    Ok(SaveWeatherCityOutcome::Written { persisted: true })
 }
 
 fn is_relevant_event(event: &Event) -> bool {
@@ -3144,8 +3334,8 @@ mod tests {
         assert_eq!(
             patched_off,
             DEFAULT_CONFIG_TOML.replacen(
-                "enabled = true            # show desktop widgets on the primary monitor",
-                "enabled = false            # show desktop widgets on the primary monitor",
+                "mode = \"dashboard\"        # dashboard | zen_rail | off",
+                "mode = \"off\"        # dashboard | zen_rail | off",
                 1,
             )
         );
@@ -3225,7 +3415,7 @@ mod tests {
 
     #[test]
     fn widgets_locked_and_positions_parse_validate_and_reject_invalid() {
-        assert!(DEFAULT_CONFIG_TOML.contains("locked = false"));
+        assert!(!DEFAULT_CONFIG_TOML.contains("locked ="));
 
         // Defaults include only the four clean Canvas cards, with no saved positions.
         let empty = parse_and_validate("").expect("empty config");
@@ -3388,7 +3578,7 @@ mod tests {
         let patched = patch_widget_position_toml(DEFAULT_CONFIG_TOML, "clock", &pos1, None)
             .expect("patching clock position into default config should succeed");
         assert!(patched.contains("# Margin configuration"));
-        assert!(patched.contains("# show desktop widgets on the primary monitor"));
+        assert!(patched.contains("# dashboard | zen_rail | off"));
         assert!(patched.contains("[widgets.clock]"));
         let parsed = parse_and_validate(&patched).expect("patched default config valid");
         assert_eq!(parsed.widgets.clock.position(), Some(pos1.clone()));
@@ -4031,6 +4221,47 @@ mod tests {
     }
 
     #[test]
+    fn desktop_mode_migration_preserves_precedence_and_rail_state() {
+        for (raw, expected) in [
+            ("", DesktopMode::Dashboard),
+            ("[widgets]\nlayout_mode = 'canvas'\n", DesktopMode::Dashboard),
+            ("[widgets]\nlayout_mode = 'zen_rail'\n", DesktopMode::ZenRail),
+            ("[widgets]\nenabled = false\nlayout_mode = 'zen_rail'\n", DesktopMode::Off),
+            ("[widgets.dashboard]\nenabled = false\n", DesktopMode::Dashboard),
+            ("[widgets]\nmode = 'dashboard'\nenabled = false\nlayout_mode = 'zen_rail'\n", DesktopMode::Dashboard),
+        ] {
+            assert_eq!(parse_and_validate(raw).unwrap().widgets.mode, expected);
+        }
+        let legacy = "# keep header\n[widgets]\nlayout_mode = 'zen_rail' # old\n[widgets.rail]\nclock = true\n[widgets.system]\nenabled = false\n[widgets.weather]\ncity = 'Hanoi' # keep city\n";
+        let (config, removed) = parse_and_validate_with_warnings(legacy).unwrap();
+        assert_eq!(config.widgets.dashboard.sections, DashboardSections::default());
+        assert!(!config.widgets.rail.system);
+        assert!(removed.contains(&"widgets.rail.clock"));
+        let updated = canonicalize_desktop_config(legacy).unwrap();
+        assert!(updated.contains("# keep header"));
+        assert!(updated.contains("# keep city"));
+        assert!(!updated.contains("layout_mode"));
+        assert!(!updated.contains("clock = true"));
+        assert_eq!(parse_and_validate(&updated).unwrap().widgets.rail, config.widgets.rail);
+        assert_eq!(canonicalize_desktop_config(&updated).unwrap(), updated);
+    }
+
+    #[test]
+    fn invalid_desktop_mode_uses_dashboard_and_keeps_other_runtime_settings() {
+        let mut state = ConfigState::new();
+        state.apply_toml("[widgets]\nmode = 'off'\n").unwrap();
+        let raw = "[widgets]\nmode = 'typo'\n[bar]\nheight = 40\n";
+        assert!(parse_and_validate(raw).is_err());
+        state.apply_toml(raw).unwrap();
+        assert_eq!(state.current.widgets.mode, DesktopMode::Dashboard);
+        assert_eq!(state.current.bar.height, 40);
+        assert!(state.error.as_ref().is_some_and(|message| message.contains("widgets.mode")));
+        state.apply_toml("[widgets]\nmode = 'zen_rail'\n").unwrap();
+        assert_eq!(state.current.widgets.mode, DesktopMode::ZenRail);
+        assert!(state.error.is_none());
+    }
+
+    #[test]
     fn layout_mode_rail_and_launcher_parse_validate_and_round_trip() {
         let cfg = parse_and_validate(DEFAULT_CONFIG_TOML).expect("default valid");
         assert_eq!(cfg.widgets.layout_mode, LayoutMode::Canvas);
@@ -4060,7 +4291,6 @@ mod tests {
         for bad in [
             "[widgets]\nlayout_mode = \"rail\"\n",
             "[widgets]\nlayout_mode = \"ZEN_RAIL\"\n",
-            "[widgets.rail]\nclock = true\n",
             "[launcher]\nhotkey = \"Space\"\n",
             "[launcher]\nhotkey = \"Alt+Spacebar\"\n",
             "[launcher]\nother = 1\n",
@@ -4071,16 +4301,16 @@ mod tests {
         assert!(err.starts_with("launcher.hotkey"), "{err}");
 
         // Settings writes go through patch_toml_value; comments survive and the value round-trips.
-        let patched = patch_toml_value(DEFAULT_CONFIG_TOML, "widgets", "layout_mode", "zen_rail")
+        let patched = patch_toml_value(DEFAULT_CONFIG_TOML, "widgets", "mode", "zen_rail")
             .expect("patch layout");
-        assert!(patched.contains("# canvas | zen_rail"));
+        assert!(patched.contains("# dashboard | zen_rail | off"));
         let patched = patch_toml_value(&patched, "widgets.rail", "weather", false).expect("patch rail");
         let patched = patch_toml_value(&patched, "launcher", "hotkey", "Win+Space").expect("patch hk");
         let back = parse_and_validate(&patched).expect("round trip");
         assert_eq!(back.widgets.layout_mode, LayoutMode::ZenRail);
         assert!(!back.widgets.rail.weather);
         assert_eq!(back.launcher.hotkey, "Win+Space");
-        assert!(patch_toml_value(&patched, "widgets", "layout_mode", "grid").is_err());
+        assert!(patch_toml_value(&patched, "widgets", "mode", "grid").is_err());
         assert!(patch_toml_value(&patched, "launcher", "hotkey", "Space").is_err());
         // Saved card positions are untouched by switching layouts.
         let with_pos = patch_toml_value(

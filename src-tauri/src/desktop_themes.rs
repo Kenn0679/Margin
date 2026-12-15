@@ -216,6 +216,7 @@ mod tests {
                     position: WidgetPosition { monitor: "DISPLAY2".into(), x: 8, y: 16 },
                     width: 848, height: 400,
                 }),
+                ..DashboardConfig::default()
             },
             ..WidgetsConfig::default()
         };

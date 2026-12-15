@@ -52,6 +52,8 @@ The HTML mockups under .claude/design record earlier iterations. This specificat
 | Island tabs (`[island] tabs`) | Enabled Island Panel tabs | Music |
 | Weather location (`[weather] auto_location`) | auto (Windows location), saved city | saved city (false) |
 
+Desktop settings use `[widgets].mode` with `dashboard` (default), `zen_rail` and `off`. Dashboard uses `[widgets.dashboard].default_tab` (overview by default) and separate all-on `[widgets.dashboard.sections]` switches for clock, weather, now_playing, focus_timer, notes, system and batteries. The three Zen Rail switches stay in `[widgets.rail]`. Legacy files are interpreted in memory until a settings edit. The mode field wins, and an old disabled widgets master becomes Off before checking the old layout. An invalid mode reports a config error and uses Dashboard.
+
 ## Color tokens
 
 | Token | Dark | Light | Role |

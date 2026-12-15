@@ -1959,8 +1959,10 @@ fn handle_auto_detect_result(
 
     match result {
         Ok((city, location)) => match config::save_weather_city_if_unset(&city) {
-            Ok(SaveWeatherCityOutcome::Written) => {
-                logger::info("weather: auto-detected city saved to config.toml");
+            Ok(SaveWeatherCityOutcome::Written { persisted }) => {
+                if persisted {
+                    logger::info("weather: auto-detected city saved to config.toml");
+                }
                 engine.on_auto_detect_committed(city, location, now_ms)
             }
             Ok(SaveWeatherCityOutcome::AlreadyConfigured) => {
