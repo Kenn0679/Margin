@@ -73,6 +73,7 @@ pub enum Page {
     #[default]
     Appearance,
     Wallpaper,
+    Themes,
     Dock,
     Widgets,
     Shortcuts,
@@ -80,9 +81,10 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Appearance,
         Self::Wallpaper,
+        Self::Themes,
         Self::Dock,
         Self::Widgets,
         Self::Shortcuts,
@@ -93,6 +95,7 @@ impl Page {
         match self {
             Self::Appearance => "Appearance",
             Self::Wallpaper => "Wallpaper",
+            Self::Themes => "Themes",
             Self::Dock => "Dock",
             Self::Widgets => "Widgets",
             Self::Shortcuts => "Shortcuts & Location",
@@ -104,6 +107,7 @@ impl Page {
         match self {
             Self::Appearance => "Choose how Margin looks and where it sits.",
             Self::Wallpaper => "Preview a background, then apply it to the desktop.",
+            Self::Themes => "Apply a wallpaper and widget layout together or separately.",
             Self::Dock => "Choose how the app Dock shows, hides and behaves.",
             Self::Widgets => "Choose what appears on the desktop or in Zen Rail.",
             Self::Shortcuts => "Set your shortcuts, weather city, and startup preference.",
@@ -158,6 +162,7 @@ pub enum Ctl {
     WallpaperApply,
     WallpaperDiscard,
     WallpaperWindowsSettings,
+    ThemeApply(crate::desktop_themes::Scope),
     EditHotkey,
     LauncherHotkey,
     DockHotkey,
@@ -198,10 +203,14 @@ const PURE_DESCRIPTION: &str = "Hide Canvas widgets, Zen Rail, and the Audio Vis
 const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::Page(Page::Appearance), Page::Appearance.name()),
     (Ctl::Page(Page::Wallpaper), Page::Wallpaper.name()),
+    (Ctl::Page(Page::Themes), Page::Themes.name()),
     (Ctl::Page(Page::Dock), Page::Dock.name()),
     (Ctl::Page(Page::Widgets), Page::Widgets.name()),
     (Ctl::Page(Page::Shortcuts), Page::Shortcuts.name()),
     (Ctl::Page(Page::About), Page::About.name()),
+    (Ctl::ThemeApply(crate::desktop_themes::Scope::All), "Apply all"),
+    (Ctl::ThemeApply(crate::desktop_themes::Scope::Wallpaper), "Wallpaper only"),
+    (Ctl::ThemeApply(crate::desktop_themes::Scope::Layout), "Widget layout only"),
     (Ctl::Section(Section::DockStyle), "Size and motion"),
     (Ctl::Section(Section::DockWindows), "Windows integration and shortcuts"),
     (Ctl::Section(Section::ZenRail), "Zen Rail chips"),
@@ -327,7 +336,7 @@ pub const fn kind(ctl: Ctl) -> Kind {
         Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
             Kind::Segment
         }
-        Ctl::Page(_) | Ctl::EditWidgets | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins => Kind::Button,
+        Ctl::Page(_) | Ctl::EditWidgets | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins | Ctl::ThemeApply(_) => Kind::Button,
         Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey => Kind::Shortcut,
         Ctl::City => Kind::Text,
         Ctl::Rail(_)
@@ -423,7 +432,7 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::WallpaperDaily => (cfg.wallpaper.daily, online_wallpaper(&cfg.wallpaper)),
         Ctl::WallpaperRefresh => (false, online_wallpaper(&cfg.wallpaper)),
         Ctl::WallpaperApply | Ctl::WallpaperDiscard => (false, false),
-        Ctl::WallpaperDisplay | Ctl::WallpaperWindowsSettings => (false, true),
+        Ctl::WallpaperDisplay | Ctl::WallpaperWindowsSettings | Ctl::ThemeApply(_) => (false, true),
         Ctl::Autostart => (cfg.general.autostart, true),
         Ctl::AutoLocation => (cfg.weather.auto_location, true),
         Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey | Ctl::City => (false, true),
@@ -569,7 +578,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::ClockDigits(ClockDigits::Inter) => edit("modules.clock", "digits", s("inter")),
         Ctl::ClockDigits(ClockDigits::Dot) => edit("modules.clock", "digits", s("dot")),
         Ctl::Section(_) | Ctl::OpenConfig | Ctl::OpenLogs | Ctl::OpenUserCss | Ctl::ReloadConfig => None,
-        Ctl::Page(_) | Ctl::EditWidgets | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey | Ctl::City | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins => None,
+        Ctl::Page(_) | Ctl::EditWidgets | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey | Ctl::City | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins | Ctl::ThemeApply(_) => None,
     }
 }
 
@@ -767,6 +776,7 @@ fn layout_with_sections(page: Page, width: f32, height: f32, wallpaper: &Wallpap
     };
     let field_x = left + label_w;
     let field_w = (content_w - label_w).max(1.0);
+    let nav_step = ((height - 85.0) / Page::ALL.len() as f32).clamp(28.0, 43.0);
     let mut out = SettingsLayout {
         page,
         size: Rect::from_size(width, height),
@@ -776,7 +786,7 @@ fn layout_with_sections(page: Page, width: f32, height: f32, wallpaper: &Wallpap
             .map(|(i, page)| {
                 (
                     Ctl::Page(*page),
-                    Rect::new(12.0, 68.0 + i as f32 * 43.0, SIDEBAR_W - 24.0, 35.0),
+                    Rect::new(12.0, 68.0 + i as f32 * nav_step, SIDEBAR_W - 24.0, (nav_step - 4.0).min(35.0)),
                 )
             })
             .collect(),
@@ -912,6 +922,16 @@ fn layout_with_sections(page: Page, width: f32, height: f32, wallpaper: &Wallpap
                 (Ctl::WallpaperDiscard, Rect::new(right - 156.0, footer_y, 74.0, ROW_H)),
                 (Ctl::WallpaperApply, Rect::new(right - 74.0, footer_y, 74.0, ROW_H)),
             ]);
+        }
+        Page::Themes => {
+            use crate::desktop_themes::Scope;
+            heading(&mut out, &mut y, "Topographic");
+            row(&mut out, &mut y, &[Ctl::WallpaperDisplay]);
+            tiles(&mut out, &mut y, &[
+                Ctl::ThemeApply(Scope::All),
+                Ctl::ThemeApply(Scope::Wallpaper),
+                Ctl::ThemeApply(Scope::Layout),
+            ], 1);
         }
         Page::Dock => {
             heading(&mut out, &mut y, "Placement and visibility");
@@ -1463,7 +1483,7 @@ pub fn paint_control(
                 );
                 match page {
                     Page::Appearance => p.draw_icon(Icon::WeatherClearDay, icon, color)?,
-                    Page::Wallpaper => p.stroke_rounded_rect(icon.inset(0.0, 2.0), 2.0, 1.0, color)?,
+                    Page::Wallpaper | Page::Themes => p.stroke_rounded_rect(icon.inset(0.0, 2.0), 2.0, 1.0, color)?,
                     Page::Shortcuts => p.draw_icon(Icon::DeviceKeyboard, icon, color)?,
                     Page::Dock => p.stroke_rounded_rect(Rect::new(icon.x, icon.y + 4.0, 15.0, 8.0), 3.0, 1.0, color)?,
                     Page::Widgets => {
@@ -1721,6 +1741,7 @@ struct Win {
     wallpaper: WallpaperDraft,
     wallpaper_display: String,
     all_wallpaper_displays: Option<Vec<(String, WallpaperConfig)>>,
+    theme_applying: bool,
     scroll: f32,
     sections: u8,
 }
@@ -1729,6 +1750,12 @@ impl Win {
     fn control_state(&self, ctl: Ctl, editing: bool) -> CtlState {
         if let Ctl::Section(section) = ctl {
             return CtlState { enabled: true, on: section.is_open(self.sections) };
+        }
+        if (self.theme_applying && matches!(ctl, Ctl::ThemeApply(_) | Ctl::WallpaperApply
+            | Ctl::WallpaperDisplay | Ctl::WallpaperRefresh))
+            || (self.wallpaper.saving && matches!(ctl, Ctl::ThemeApply(_)))
+        {
+            return CtlState { enabled: false, on: false };
         }
         self.wallpaper.state(ctl, &self.cfg, editing, self.layout.page)
     }
@@ -1974,6 +2001,7 @@ fn create(visible: bool) -> Result<()> {
                 wallpaper: WallpaperDraft::new(cfg.wallpaper_for(&wallpaper_display)),
                 wallpaper_display,
                 all_wallpaper_displays: None,
+                theme_applying: false,
                 scroll: 0.0,
                 sections: 0,
             })
@@ -2531,7 +2559,12 @@ fn on_click(ctl: Ctl) {
         if let Some((hwnd, button)) = with_win(|w| {
             if w.layout.page != page {
                 w.wallpaper = WallpaperDraft::new(w.cfg.wallpaper_for(&w.wallpaper_display));
-                w.all_wallpaper_displays = None;
+                if let Some(displays) = &mut w.all_wallpaper_displays {
+                    for (display, wallpaper) in displays.iter_mut() {
+                        wallpaper.clone_from(w.cfg.wallpaper_for(display));
+                    }
+                    w.wallpaper.mixed = displays.iter().any(|(_, wallpaper)| wallpaper != &w.wallpaper.base);
+                }
                 w.scroll = 0.0;
                 w.status.clear();
             }
@@ -2560,6 +2593,10 @@ fn on_click(ctl: Ctl) {
                 let _ = InvalidateRect(hwnd, None, BOOL(0));
             }
         }
+        return;
+    }
+    if let Ctl::ThemeApply(scope) = ctl {
+        apply_theme_preset(scope);
         return;
     }
     if ctl == Ctl::EditWidgets {
@@ -2695,7 +2732,11 @@ fn choose_wallpaper_display() {
             discarded
         }).unwrap_or(false);
         set_status(if discarded { "Unapplied changes discarded".into() } else { String::new() });
-        update_wallpaper_page();
+        if with_win(|w| w.layout.page == Page::Wallpaper) == Some(true) {
+            update_wallpaper_page();
+        } else {
+            refresh_controls(false);
+        }
     }
 }
 
@@ -2783,6 +2824,48 @@ fn finish_wallpaper_preview(token: u64, status: VideoStatus, image: Option<Image
         true
     });
     if active == Some(true) { refresh_controls(false); }
+}
+
+fn apply_theme_preset(scope: crate::desktop_themes::Scope) {
+    let monitors = crate::monitor::enumerate_monitors();
+    let Some(Some((owner, cfg, displays))) = with_win(|w| {
+        if w.theme_applying || w.wallpaper.saving {
+            return None;
+        }
+        w.theme_applying = true;
+        let displays: Vec<String> = if w.all_wallpaper_displays.is_some() {
+            monitors.iter().map(|monitor| monitor.name.clone()).collect()
+        } else {
+            monitors.iter().filter(|monitor| monitor.name == w.wallpaper_display)
+                .map(|monitor| monitor.name.clone()).collect()
+        };
+        Some((w.hwnd.0 as isize, w.cfg.clone(), displays))
+    }) else { return; };
+    let preset = crate::desktop_themes::Preset::topographic(&monitors, &cfg.widgets);
+    set_status("Applying theme…".into());
+    refresh_controls(false);
+    let spawned = std::thread::Builder::new().name("margin-theme-apply".into()).spawn(move || {
+        let result = crate::desktop_themes::apply(&preset, scope, &displays, &cfg);
+        let _ = AppHandle.run_on_main_thread(move || theme_applied(owner, result));
+    });
+    if spawned.is_err() {
+        theme_applied(owner, Err("Could not start theme Apply.".into()));
+    }
+}
+
+fn theme_applied(owner: isize, result: std::result::Result<(), String>) {
+    if with_win(|w| {
+        if w.hwnd.0 as isize != owner { return false; }
+        w.theme_applying = false;
+        true
+    }) == Some(true) {
+        set_status(result.map_or_else(|error| error, |()| "Theme applied".into()));
+        refresh_controls(false);
+    }
+}
+
+pub(crate) fn theme_wallpaper_rolled_back() {
+    set_status("Could not open the theme wallpaper. Previous settings restored.".into());
 }
 
 fn apply_wallpaper() {

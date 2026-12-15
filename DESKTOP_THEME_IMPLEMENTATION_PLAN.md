@@ -6,7 +6,7 @@
 
 1. Đọc mục **Bàn giao** cuối file. Kiểm tra `git status --short --branch` và `git log -8 --oneline`. Bảo toàn thay đổi đã có.
 2. Đọc `AGENTS.md`, `CLAUDE.md`, [spec Ink](.claude/DESIGN_FROZEN.md) và [hiện trạng kho mã](MARGIN_CURRENT_CONTEXT.md). Đối chiếu tài liệu với mã nguồn. [MIGRATION_PLAN.md](MIGRATION_PLAN.md) là hồ sơ migration N12–N17.
-3. Chỉ làm mốc hiện đang được duyệt. Khi kết thúc phiên, cập nhật checklist và **Bàn giao** với commit hoặc diff, kết quả kiểm tra, việc còn mở và mục tiếp theo. Đánh dấu `[x]` khi có bằng chứng hoàn thành.
+3. Triển khai tuần tự theo mốc. Khi kết thúc phiên, cập nhật checklist và **Bàn giao** với commit hoặc diff, kết quả kiểm tra, việc còn mở và mục tiếp theo. Đánh dấu `[x]` khi có bằng chứng hoàn thành. Theo chỉ đạo ngày 15/12/2026, hoàn tất phần triển khai của cả ba mốc trước build đầu tiên. Các mục live/demo cần binary mới nằm trong cổng xác minh và vẫn để `[ ]` cho đến khi chạy.
 
 Giữ wallpaper làm chủ thể. Dùng lại Settings native, Ink, config, provider và renderer hiện tại. Mọi mốc dùng chung [cổng xác minh](#xác-minh-và-bàn-giao-khi-ship).
 
@@ -20,28 +20,26 @@ Giữ wallpaper làm chủ thể. Dùng lại Settings native, Ink, config, prov
   - `settings.rs` (`ctl_state`, `pure_edit`, `click_edit`, `layout_with_sections` và phần vẽ toggle), `.claude/DESIGN_FROZEN.md`, `DESIGN.md`. Commit `8a724f7`.
 - [x] **M1.2** — Viết unit test cho ánh xạ Pure ⇄ `widgets.enabled` (bật, tắt, lặp cùng trạng thái), và dùng action Settings trong test patch hiện có để kiểm tra comment cùng các section khác. Chờ cổng xác minh chung để chạy.
   - `settings.rs` (`pure_state_and_edits_invert_widgets_enabled`), `config.rs` (`widgets_enabled_patch_preserves_comments_and_creates_missing_section`). Commit `8a724f7`.
-- [ ] **M1.3** — Live check bổ sung: Alt+E khi đang Pure (xác minh Edit Mode xử lý thế nào khi master switch tắt, hiện chưa kiểm); popup Zen Rail đang mở lúc bật Pure phải đóng; timer/provider của System, Batteries, Weather và visualizer dừng thật (`sync_sampler_activity`); Now Playing và Island vẫn hoạt động.
-  - IN PROGRESS: Đã đọc `edit_mode::set`, `rail::apply_config`, `widgets::sync_sampler_activity` và `visualizer::refresh`. Với binary trước Pure, watcher đưa active mask của Canvas từ `0b1001111` về `0b0000` khi tắt `[widgets].enabled`; gửi thông điệp Alt+E đến cửa sổ hotkey của Margin không mở Edit Widgets. Đã khôi phục config gốc theo từng byte. Còn lại: kiểm tra qua công tắc Pure, gồm popup Zen Rail, hoạt động thực tế của sampler/capture và luồng Now Playing của Island. Cần binary có Pure.
-- [ ] **M1.4** — Demo trên wallpaper hiện tại hoặc Neon Harbor local. Bật Pure, xác nhận cả ba bề mặt bị ẩn theo chế độ tương ứng. Tắt Pure, xác nhận các widget đã bật quay lại đúng vị trí, kích thước và layout trước đó. Kiểm tra trạng thái Pure sau khi đổi `[widgets].enabled` qua config và khi mở lại Settings sau restart.
 
 ## Mốc 2 — Apply theo phạm vi
 
-**Điều kiện:** Mốc 1 hoàn thành. Duyệt riêng phạm vi áp dụng trước khi code.
+**Điều kiện:** Hoàn thành phần triển khai Mốc 1. Phạm vi áp dụng dùng mặc định được đề xuất.
 
-**Định nghĩa phạm vi (đề xuất, chờ duyệt):**
+**Định nghĩa phạm vi:**
 - **Layout** gồm: enable từng widget, vị trí, kích thước, chọn Canvas/Zen Rail. **Không gồm master switch**, nên "Widget layout only" không thể tắt hết widget của người dùng. Pure vẫn là mốc 1 độc lập.
 - **Vị trí widget** lưu theo tên màn hình. Preset built-in không viết cứng vị trí theo máy: chỉ áp lên màn hình chính, dùng vị trí tương đối theo vùng làm việc, và bỏ qua mục không phân giải được.
 - **Đường ghi:** hiện chưa có hàm nào ghi cùng lúc `[wallpaper]` và `[widgets]`. `save_wallpaper` dùng draft/expected, `save_widget_layout` ghi trực tiếp một vị trí. Mốc 2 thêm **một hàm apply mới** dưới `config_io_lock`, kiểm tra candidate trước, patch các trường trong phạm vi, ghi nguyên tử một lần, dùng watcher hiện có. Nếu wallpaper mở lỗi bất đồng bộ sau commit thì chỉ rollback khi config vẫn khớp bản vừa áp dụng.
 
-- [ ] Dùng một preset demo gồm hai phần từ kiểu cấu hình hiện có, một wallpaper được hỗ trợ và layout từ các widget hiện tại. Cung cấp ba lựa chọn trong Settings: **Apply all**, **Wallpaper only**, **Widget layout only**. Dùng layout và wallpaper hiện có để demo, không cần schema Local, kiểu widget mới hay shader mới.
-- [ ] Áp dụng đúng các trường theo lựa chọn. Wallpaper giữ phạm vi display đã chọn. Layout giữ phạm vi widget, vị trí và kích thước được preset mô tả. Kiểm tra asset và config trước khi ghi. Dùng đường patch có khóa, ghi nguyên tử và watcher hiện tại. Từ chối draft cũ để tránh ghi đè chỉnh sửa mới.
-- [ ] Demo lần lượt cả ba lựa chọn với một wallpaper và một layout đang khác preset. Xác nhận lựa chọn một phần giữ phần còn lại, thao tác lặp lại ổn định và asset bị thiếu hoặc draft cũ giữ config trước đó. Phần code dự kiến ở `config.rs` và `settings.rs`.
+- [x] **M2.1** — Thêm Themes và preset Topographic với **Apply all**, **Wallpaper only**, **Widget layout only**.
+  - `desktop_themes.rs` (`Preset::topographic`), `settings.rs` (`layout_with_sections`, `apply_theme_preset`), spec và mirror.
+- [x] **M2.2** — Áp dụng theo display và layout đã chọn. Kiểm tra asset và config, patch có khóa và ghi nguyên tử, giữ watcher. Từ chối draft cũ và rollback lỗi khởi động wallpaper khi file còn khớp. Viết test patch theo phạm vi.
+  - `config.rs` (`patch_desktop_theme`, `apply_desktop_theme`, `desktop_theme_wallpaper_finished`), `wallpaper.rs` (`Worker::start`, `run`), `desktop_themes.rs` (`apply`).
 
 ## Mốc 3 — Gallery Local
 
-**Điều kiện:** Mốc 2 hoàn thành. Duyệt riêng cách lưu preset và phạm vi Gallery trước khi code.
+**Điều kiện:** Hoàn thành phần triển khai Mốc 2. Cách lưu preset dùng mặc định được đề xuất.
 
-**Khuyến nghị lưu trữ (chờ duyệt):** `MarginConfig` dùng `deny_unknown_fields`, nên bản Margin cũ từ chối key lạ. Lưu preset Local ở file riêng trong thư mục dữ liệu của Margin, không ghi vào `config.toml`. Quay lại binary cũ khi đó chỉ không thấy Gallery, config vẫn đọc được.
+**Lưu trữ:** `MarginConfig` dùng `deny_unknown_fields`. Preset Local lưu ở file riêng trong thư mục dữ liệu của Margin để bản cũ vẫn đọc được `config.toml`.
 
 - [ ] Thêm Gallery Local trong Settings native. Cho phép lưu desktop hiện tại thành preset có tên, liệt kê preset đã lưu, chọn và áp dụng lại qua các lựa chọn của mốc 2. Dùng thumbnail tĩnh từ đường preview hiện có khi có dữ liệu.
 - [ ] Dùng biểu diễn khai báo có phiên bản tối thiểu, tái sử dụng kiểu wallpaper và layout đã có. Lưu tham chiếu asset local. Báo asset bị mất và giữ config hiện tại khi không áp dụng được. Gallery chỉ phục vụ theme trên máy. Import/export gói, Discover và tải catalog nằm trong backlog.
@@ -49,6 +47,10 @@ Giữ wallpaper làm chủ thể. Dùng lại Settings native, Ink, config, prov
 
 ## Xác minh và bàn giao khi ship
 
+- [ ] **M1.3** — Live check Alt+E khi Pure bật, đóng popup Zen Rail, System/Batteries/Weather và Visualizer ngừng lấy mẫu, và Now Playing của Island tiếp tục hoạt động.
+  - IN PROGRESS: Với binary trước Pure, watcher đưa active mask của Canvas từ `0b1001111` về `0b0000` khi tắt master switch. Thông điệp Alt+E không mở Edit Widgets. Config đã được khôi phục từng byte (`927956d`). Còn lại: xác nhận trên binary chứa Pure và kiểm tra popup, provider, capture, Island.
+- [ ] **M1.4** — Demo Pure trên wallpaper hiện tại hoặc Neon Harbor. Xác nhận Canvas, Zen Rail và Visualizer ẩn theo chế độ. Tắt Pure và kiểm tra layout được khôi phục. Đổi master switch qua config và mở lại Settings sau restart để xác nhận trạng thái.
+- [ ] **M2.3** — Demo cả ba phạm vi khi wallpaper và layout đang khác preset. Kiểm tra phần ngoài phạm vi, thao tác lặp, asset bị thiếu và draft cũ.
 - Chạy release build, workspace tests và Clippy với `-D warnings`. Dùng `target/verify` nếu exe đang chạy khóa `target/release`. Kiểm tra gallery 100%/125% cho UI thay đổi và demo theo tiêu chí của mốc.
 - Cập nhật frozen spec, `DESIGN.md` và handover theo thay đổi thực tế. Ghi test live chưa chạy và kết quả từng lệnh. Điểm tiếp tục nằm trong mục Bàn giao.
 - **GDI Static — theo dõi riêng.** Lệnh tái hiện trên phiên Windows tương tác là `cargo test --release -p margin-core wallpaper::tests::static_wallpaper_paints_the_bitmap_with_gdi -- --exact`. Dùng target riêng nếu cần. Ghi kết quả tách khỏi xác minh tương tác Pure. Khi suite đỏ, ghi rõ số test và test nào fail. Điều tra lỗi trước khi thay đổi đường vẽ Static. Giá trị đo (235, 16085011) tương ứng `0x0000EB` và `0xF57013`: màu lệch phi tuyến, không phải hoán đổi kênh RGB/BGR, nghi do quản lý màu hoặc resample của DC tương thích màn hình (chưa kiểm chứng). Việc cần làm: so một wallpaper online đã cache với ảnh gốc trên màn hình. Nếu màu lệch thì đây là bug sản phẩm, nếu không thì test mong manh cần sửa. Không chặn Pure.
@@ -56,8 +58,8 @@ Giữ wallpaper làm chủ thể. Dùng lại Settings native, Ink, config, prov
 ## Quyết định còn mở
 
 - [x] **Pure so với master switch trong Settings.** Ken chốt phương án B ngày 15/12/2026. Pure thay công tắc cũ ở đúng vị trí. Nhãn **Pure**, mô tả “Hide Canvas widgets, Zen Rail, and the Audio Visualizer.”, trạng thái **On / Off**. **On** tương ứng `[widgets].enabled = false`.
-- [ ] Mốc 2: duyệt định nghĩa layout (không gồm master switch) và quy tắc vị trí widget nêu ở trên.
-- [ ] Mốc 3: duyệt vị trí lưu preset (khuyến nghị file riêng, ngoài `config.toml`).
+- [x] Mốc 2: dùng phạm vi đề xuất theo chỉ đạo ngày 15/12/2026. Layout giữ master switch. Vị trí built-in tính theo vùng làm việc của màn hình chính, bỏ qua khi không phân giải được.
+- [x] Mốc 3: dùng file riêng ngoài `config.toml` theo mặc định đã đề xuất.
 
 ## Vệ sinh repo
 

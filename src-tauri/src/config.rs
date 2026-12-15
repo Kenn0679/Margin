@@ -1812,6 +1812,145 @@ pub(crate) fn save_wallpaper(
     edit_config_file(|raw| patch_wallpapers(raw, displays, next), true)
 }
 
+struct ThemeRollback {
+    before: String,
+    applied: String,
+    wallpaper: WallpaperConfig,
+    waiting: Vec<String>,
+}
+
+static THEME_ROLLBACK: Mutex<Option<ThemeRollback>> = Mutex::new(None);
+
+pub(crate) fn apply_desktop_theme(
+    preset: &crate::desktop_themes::Preset,
+    scope: crate::desktop_themes::Scope,
+    displays: &[String],
+    expected: &MarginConfig,
+) -> Result<(), String> {
+    edit_config_file_then(|raw| patch_desktop_theme(raw, preset, scope, displays, expected), true,
+        |before, applied| {
+            let waiting = if scope.wallpaper() && (preset.wallpaper.mode != WallpaperMode::Static
+                || preset.wallpaper.source != WallpaperSource::Local)
+            {
+                displays.iter().filter(|display| expected.wallpaper_for(display) != &preset.wallpaper)
+                    .cloned().collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            *THEME_ROLLBACK.lock().unwrap_or_else(|p| p.into_inner()) =
+                (!waiting.is_empty()).then(|| ThemeRollback {
+                    before, applied, wallpaper: preset.wallpaper.clone(), waiting,
+                });
+        })
+}
+
+fn patch_desktop_theme(
+    raw: &str,
+    preset: &crate::desktop_themes::Preset,
+    scope: crate::desktop_themes::Scope,
+    displays: &[String],
+    expected: &MarginConfig,
+) -> Result<String, String> {
+    use crate::desktop_themes::Layout;
+    let current = parse_and_validate(raw)?;
+    let mut updated = raw.to_owned();
+    if scope.wallpaper() {
+        for display in displays {
+            let base = expected.wallpaper_for(display);
+            if current.wallpaper_for(display) != base {
+                return Err("Wallpaper settings changed. Try applying the theme again.".into());
+            }
+            if base != &preset.wallpaper {
+                updated = patch_wallpaper(&updated, display, base, &preset.wallpaper)?;
+            }
+        }
+    }
+    if scope.layout() {
+        let layout = Layout::capture(&current.widgets);
+        let expected_layout = Layout::capture(&expected.widgets);
+        if layout.mode != expected_layout.mode || preset.layout.widgets.keys()
+            .any(|key| layout.widgets.get(key) != expected_layout.widgets.get(key))
+        {
+            return Err("Widget layout changed. Try applying the theme again.".into());
+        }
+        if layout.mode != preset.layout.mode {
+            updated = patch_toml_value(&updated, "widgets", "layout_mode", preset.layout.mode.as_str())?;
+        }
+        let mut doc = updated.parse::<toml_edit::DocumentMut>().map_err(|err| err.to_string())?;
+        for (key, slot) in &preset.layout.widgets {
+            let old = layout.widgets.get(key).ok_or("The preset contains an unknown widget.")?;
+            if old == slot {
+                continue;
+            }
+            if !doc.contains_key("widgets") {
+                doc["widgets"] = toml_edit::Item::Table(toml_edit::Table::new());
+            }
+            let widgets = doc["widgets"].as_table_like_mut().ok_or("Invalid widget settings.")?;
+            if !widgets.contains_key(key) {
+                widgets.insert(key, toml_edit::Item::Table(toml_edit::Table::new()));
+            }
+            let table = widgets.get_mut(key).and_then(toml_edit::Item::as_table_like_mut)
+                .ok_or("Invalid widget settings.")?;
+            if old.enabled != slot.enabled {
+                set_table_value_preserving_decor(table, "enabled", slot.enabled.into());
+            }
+            if old.monitor != slot.monitor {
+                if let Some(monitor) = &slot.monitor {
+                    set_table_value_preserving_decor(table, "monitor", monitor.as_str().into());
+                } else {
+                    table.remove("monitor");
+                }
+            }
+            let fields = [
+                ("x", old.x.map(i64::from), slot.x.map(i64::from)),
+                ("y", old.y.map(i64::from), slot.y.map(i64::from)),
+                ("scale", old.scale.map(i64::from), slot.scale.map(i64::from)),
+                ("width", old.width.map(i64::from), slot.width.map(i64::from)),
+                ("height", old.height.map(i64::from), slot.height.map(i64::from)),
+            ];
+            for (field, before, after) in fields {
+                if before == after {
+                    continue;
+                }
+                if let Some(value) = after {
+                    set_table_value_preserving_decor(table, field, value.into());
+                } else {
+                    table.remove(field);
+                }
+            }
+        }
+        updated = doc.to_string();
+    }
+    parse_and_validate(&updated)?;
+    Ok(updated)
+}
+
+/// A wallpaper startup failure may undo the transaction only while the exact file it wrote is current.
+pub(crate) fn desktop_theme_wallpaper_finished(display: &str, wallpaper: &WallpaperConfig, ready: bool) {
+    let _guard = config_io_lock().lock().unwrap_or_else(|p| p.into_inner());
+    let mut pending = THEME_ROLLBACK.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(transaction) = pending.as_mut().filter(|transaction| {
+        &transaction.wallpaper == wallpaper && transaction.waiting.iter().any(|target| target == display)
+    }) else { return; };
+    if ready {
+        transaction.waiting.retain(|target| target != display);
+        if transaction.waiting.is_empty() {
+            *pending = None;
+        }
+        return;
+    }
+    let transaction = pending.take().expect("matching theme transaction");
+    let path = config_dir().join("config.toml");
+    if read_file_with_retry(&path).is_ok_and(|current| current == transaction.applied) {
+        match crate::kept::write_bytes_atomic(&path, transaction.before.as_bytes()) {
+            Ok(()) => {
+                let _ = crate::app::AppHandle.run_on_main_thread(crate::settings::theme_wallpaper_rolled_back);
+            }
+            Err(error) => logger::warn(format!("desktop theme rollback: {error}")),
+        }
+    }
+}
+
 fn patch_wallpapers(raw: &str, displays: &[(String, WallpaperConfig)], next: &WallpaperConfig) -> Result<String, String> {
     displays.iter().try_fold(raw.to_owned(), |text, (display, expected)| {
         patch_wallpaper(&text, display, expected, next)
@@ -1838,6 +1977,43 @@ fn patch_wallpaper(raw: &str, display: &str, expected: &WallpaperConfig, next: &
         .try_fold(raw.to_owned(), |text, (_, key, value)| patch_toml_value(&text, &section, key, value))?;
     parse_and_validate(&updated)?;
     Ok(updated)
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_theme_scopes_keep_unrelated_config_and_reject_stale_inputs() {
+    use crate::desktop_themes::{Layout, Preset, Scope};
+    let original = r#"# config comment
+[widgets]
+enabled = false # Pure stays on
+layout_mode = "zen_rail"
+[widgets.weather]
+city = "Hanoi" # preserve
+[bar]
+edge = "top"
+"#;
+    let base = parse_and_validate(original).unwrap();
+    let mut preset = Preset {
+        wallpaper: WallpaperConfig { mode: WallpaperMode::InkShader, ..WallpaperConfig::default() },
+        layout: Layout::capture(&base.widgets),
+    };
+    preset.layout.mode = LayoutMode::Canvas;
+    preset.layout.widgets.get_mut("weather").unwrap().enabled = false;
+    let displays = ["DISPLAY1".to_owned()];
+    for scope in [Scope::All, Scope::Wallpaper, Scope::Layout] {
+        let patched = patch_desktop_theme(original, &preset, scope, &displays, &base).unwrap();
+        let config = parse_and_validate(&patched).unwrap();
+        assert_eq!(config.wallpaper_for("DISPLAY1") == &preset.wallpaper, scope.wallpaper());
+        assert_eq!(config.wallpaper_for("DISPLAY2"), base.wallpaper_for("DISPLAY2"));
+        assert_eq!(config.widgets.layout_mode == LayoutMode::Canvas, scope.layout());
+        assert_eq!(config.widgets.weather.enabled, !scope.layout());
+        assert!(!config.widgets.enabled);
+        assert_eq!(config.bar, base.bar);
+        assert!(patched.contains("city = \"Hanoi\" # preserve"));
+        assert!(patched.contains("enabled = false # Pure stays on"));
+        assert!(patch_desktop_theme(&patched, &preset, scope, &displays, &base).is_err());
+        assert_eq!(patch_desktop_theme(&patched, &preset, scope, &displays, &config).unwrap(), patched);
+    }
 }
 
 #[cfg(test)]
@@ -1874,6 +2050,14 @@ fn edit_config_file(
     patch: impl FnOnce(&str) -> Result<String, String>,
     atomic: bool,
 ) -> Result<(), String> {
+    edit_config_file_then(patch, atomic, |_, _| {})
+}
+
+fn edit_config_file_then(
+    patch: impl FnOnce(&str) -> Result<String, String>,
+    atomic: bool,
+    committed: impl FnOnce(String, String),
+) -> Result<(), String> {
     let _io_guard = config_io_lock().lock().unwrap_or_else(|p| p.into_inner());
 
     // Do not overwrite config.toml while it currently has a validation error.
@@ -1895,10 +2079,15 @@ fn edit_config_file(
         guard.clear_self_write();
     }
     if atomic {
-        crate::kept::write_bytes_atomic(&path, updated.as_bytes())
+        if updated != raw {
+            crate::kept::write_bytes_atomic(&path, updated.as_bytes())?;
+            committed(raw, updated);
+        }
     } else {
-        fs::write(&path, updated).map_err(|e| format!("failed to write {}: {e}", path.display()))
+        fs::write(&path, &updated).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        committed(raw, updated);
     }
+    Ok(())
 }
 
 /// Persists a single widget's position to `config.toml` while preserving user comments and
