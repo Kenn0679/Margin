@@ -46,7 +46,8 @@ Nhánh `dashboard-canvas` trong `D:/Margin-glass`, từ `glass-blur-all@b495647`
 - [x] **D5.1** — Pure ẩn Dashboard và đóng popup cùng ô Notes. Rời Pure khôi phục layout Canvas đã chọn. Cập nhật khi đổi Material, DPI, màn hình và fullscreen theo hành vi hiện có.
   - `ui/dashboard.rs::refresh_canvas/Surface::set_editing`, `rail.rs::apply_config/on_bar_hidden`, `widgets.rs::request_dashboard_refresh`. Commit `ea4754e`.
 - [x] **D5.2** — Tổng hợp subscriber theo từng provider và bề mặt từ Canvas, popup và chip. Mỗi provider dùng một đường cập nhật. Đóng, đổi chip hoặc thu popup giải phóng subscriber tương ứng. Chỉ dừng cập nhật khi không còn subscriber cần dữ liệu. Viết test chip còn dùng khi popup đóng, popup cần phần vừa mở, Pure, fullscreen theo màn hình và tránh đăng ký trùng.
-- [ ] **D5.3** — Chuẩn bị ca gallery cho Canvas và popup Zen Rail ở Dark/Light, Glass/Solid, với phần thu gọn và mở rộng. Tập hợp thay đổi và đối chiếu lại frozen spec, mirror, compatibility của Gallery Local và danh sách kiểm tra tay. Chờ cổng xác minh để chạy.
+  - `widgets.rs::provider_subscribers/sync_sampler_activity`, `ui/dashboard.rs::Sections::provider_mask`, `rail.rs`, `bar.rs`. Commit `bb3b65a`.
+- [x] **D5.3** — Chuẩn bị ca gallery cho Canvas và popup Zen Rail ở Dark/Light, Glass/Solid, với phần thu gọn và mở rộng. Tập hợp thay đổi và đối chiếu lại frozen spec, mirror, compatibility của Gallery Local và danh sách kiểm tra tay. Chờ cổng xác minh để chạy.
 
 ## Quyết định còn mở
 
@@ -60,9 +61,10 @@ Các quyết định của Ken ngày 15/12/2026.
 
 Sau khi mọi mục D1.1–D5.3 được tick, đặt `CARGO_TARGET_DIR=D:\Margin\target-glass-verify` và chạy `cargo build --release --workspace`, `cargo test --release --workspace`, `cargo clippy --release --workspace --all-targets -- -D warnings` và gallery 100%/125% DPI. Ghi kết quả từng lệnh và sửa lỗi phát sinh. Cập nhật `NATIVE_UI_HANDOVER_REPORT.md` với triển khai, kiểm tra và điểm còn treo.
 
-Dùng chính instance Margin của người dùng để thử tay. Pure ẩn Dashboard và đóng popup. Các chip mở đúng phần. Esc hoặc bấm ngoài đóng. UniKey hoạt động trong Notes ghim và Notes trong popup. Kiểm tra bốn cạnh Topbar, hai màn hình, fullscreen và restart. Giữ nguyên instance đang chạy khi thực hiện cổng xác minh.
+Manual checks on the running Margin instance: Pure hides Dashboard and closes the popup. Verify chip selection, switching and Expand, then Escape and outside-click dismissal. Try UniKey in Notes on Canvas and in the popup. Check Topbar on all four edges, two monitors with disconnect and reconnect, fullscreen, restart and Apply with old and new presets.
 
 ## Handoff log
 
 - **15/12/2026** — Đã tạo nhánh từ `glass-blur-all@b495647` trong worktree `D:/Margin-glass`, đọc tài liệu bắt buộc và ghi checklist từ kế hoạch 5 bước trong cuộc trao đổi cùng các bổ sung mới. Mục tiếp theo là D1.1. Còn treo hình học, phạm vi bật thử, màn hình đích và quy tắc Apply preset cũ. Chưa sửa mã và chưa chạy cổng xác minh.
 - **15/12/2026** — Đã sửa nguồn nhánh và ghi ba quyết định của Ken. Tiếp theo D1.1, đồng bộ hình học vào spec. Hiện chưa có mục triển khai hoàn tất và chưa chạy xác minh.
+- **15/12/2026** — D1.1–D5.3 complete. Next: release workspace verification and Dashboard gallery at 100% and 125%, followed by manual checks in the existing Margin instance.

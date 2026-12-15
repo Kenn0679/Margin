@@ -1,6 +1,10 @@
 //! Geometry shared by the Canvas dashboard and the Zen Rail dashboard popover.
 
-use std::{cell::RefCell, rc::Rc, sync::{Arc, atomic::AtomicBool}};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{atomic::AtomicBool, Arc},
+};
 
 use windows::core::Result;
 use windows::Win32::Foundation::{POINT, RECT};
@@ -16,8 +20,8 @@ use crate::widgets::WidgetId;
 use super::draw::{Icon, Painter};
 use super::fonts::TextOptions;
 use super::notes_card::{
-    decode_notes_hit, layout_notes_card_in, paint_notes_content, populate_notes_hits,
-    scroll_after_wheel_in, NotesCardState, NotesFieldHost, NotesHit, NOTES_FIELD_TIMER_ID,
+    decode_notes_hit, paint_notes_content, populate_notes_hits, scroll_after_wheel_in,
+    NotesCardState, NotesFieldHost, NotesHit, NOTES_FIELD_TIMER_ID,
 };
 use super::tokens::{FontWeight, Theme, TypeStyle};
 use super::window::{
@@ -102,8 +106,12 @@ impl Sections {
     }
 
     pub(crate) fn provider_mask(self, view: View) -> u8 {
-        Section::ALL.into_iter()
-            .filter(|&section| self.contains(section) && !matches!(view, View::Compact(selected) if selected != section))
+        Section::ALL
+            .into_iter()
+            .filter(|&section| {
+                self.contains(section)
+                    && !matches!(view, View::Compact(selected) if selected != section)
+            })
             .fold(0, |mask, section| mask | section.widget().bit())
     }
 
@@ -138,7 +146,12 @@ pub(crate) fn layout(size: Size, view: View, visible: Sections) -> Layout {
     let frame = Rect::from_size(size.width, size.height);
     let pad = PADDING.min(size.width.min(size.height) * 0.10);
     let mut body = frame.inset(pad, pad);
-    let mut out = Layout { frame, action: None, dividers: Vec::new(), sections: [None; 4] };
+    let mut out = Layout {
+        frame,
+        action: None,
+        dividers: Vec::new(),
+        sections: [None; 4],
+    };
     if view != View::Canvas {
         let height = POPUP_ACTION_HEIGHT.min(body.height * 0.20);
         let width = 100.0_f32.min(body.width);
@@ -164,7 +177,10 @@ pub(crate) fn layout(size: Size, view: View, visible: Sections) -> Layout {
         let seam = content.right();
         out.dividers.push(Rect::new(seam, body.y, 1.0, body.height));
         let x = (seam + pad).min(body.right());
-        out.set(Section::Notes, Rect::new(x, body.y, body.right() - x, body.height));
+        out.set(
+            Section::Notes,
+            Rect::new(x, body.y, body.right() - x, body.height),
+        );
         content.width = (content.width - pad).max(0.0);
     } else if notes {
         out.set(Section::Notes, body);
@@ -174,12 +190,20 @@ pub(crate) fn layout(size: Size, view: View, visible: Sections) -> Layout {
     let strip_h = TELEMETRY_HEIGHT.min(content.height * 0.45);
     let split = content.bottom() - strip_h;
     if weather {
-        let height = if telemetry { (split - content.y - pad).max(0.0) } else { content.height };
-        out.set(Section::Weather, Rect::new(content.x, content.y, content.width, height));
+        let height = if telemetry {
+            (split - content.y - pad).max(0.0)
+        } else {
+            content.height
+        };
+        out.set(
+            Section::Weather,
+            Rect::new(content.x, content.y, content.width, height),
+        );
     }
     if telemetry {
         let (y, h) = if weather {
-            out.dividers.push(Rect::new(content.x, split, content.width, 1.0));
+            out.dividers
+                .push(Rect::new(content.x, split, content.width, 1.0));
             (split + pad.min(strip_h), (strip_h - pad).max(0.0))
         } else {
             (content.y, content.height)
@@ -187,15 +211,47 @@ pub(crate) fn layout(size: Size, view: View, visible: Sections) -> Layout {
         if system && power {
             let mid = content.x + content.width * 0.60;
             let gap = pad.min(content.width * 0.20);
-            out.set(Section::System, Rect::new(content.x, y, mid - content.x - gap, h));
+            out.set(
+                Section::System,
+                Rect::new(content.x, y, mid - content.x - gap, h),
+            );
             out.dividers.push(Rect::new(mid, y, 1.0, h));
-            out.set(Section::Power, Rect::new(mid + gap, y, content.right() - mid - gap, h));
+            out.set(
+                Section::Power,
+                Rect::new(mid + gap, y, content.right() - mid - gap, h),
+            );
         } else {
-            let section = if system { Section::System } else { Section::Power };
+            let section = if system {
+                Section::System
+            } else {
+                Section::Power
+            };
             out.set(section, Rect::new(content.x, y, content.width, h));
         }
     }
     out
+}
+
+pub(crate) struct Readings {
+    pub(crate) weather: Option<crate::weather::WeatherPayload>,
+    pub(crate) system: Option<crate::system_stats::SystemStatsPayload>,
+    pub(crate) power: Option<crate::batteries::BatteriesPayload>,
+}
+
+impl Readings {
+    fn live(geometry: &Layout) -> Self {
+        Self {
+            weather: geometry
+                .section(Section::Weather)
+                .map(|_| crate::weather::current_payload()),
+            system: geometry
+                .section(Section::System)
+                .map(|_| crate::system_stats::current_payload()),
+            power: geometry
+                .section(Section::Power)
+                .map(|_| crate::batteries::current_payload()),
+        }
+    }
 }
 
 pub(crate) fn paint(
@@ -203,6 +259,7 @@ pub(crate) fn paint(
     theme: &Theme,
     geometry: &Layout,
     view: View,
+    readings: &Readings,
     notes: &NotesCardState,
     hovered: Option<u32>,
 ) -> Result<()> {
@@ -213,94 +270,181 @@ pub(crate) fn paint(
         painter.fill_rect(rule, pal.line)?;
     }
     for section in Section::ALL {
-        let Some(rect) = geometry.section(section).filter(|r| r.width > 0.0 && r.height > 0.0) else {
+        let Some(rect) = geometry
+            .section(section)
+            .filter(|r| r.width > 0.0 && r.height > 0.0)
+        else {
             continue;
         };
-        painter.with_rounded_clip(rect, 0.0, |p| {
-            match section {
-                Section::Weather => {
-                    let data = crate::weather::current_payload();
-                    let base = Size::new(crate::widgets::WEATHER_LOGICAL_WIDTH as f32, widgets::weather_card_height());
-                    let scale = (rect.width / base.width).min(rect.height / base.height).min(1.6);
+        painter.with_rounded_clip(rect, 0.0, |p| match section {
+            Section::Weather => {
+                let Some(data) = &readings.weather else {
+                    return Ok(());
+                };
+                let base = Size::new(
+                    crate::widgets::WEATHER_LOGICAL_WIDTH as f32,
+                    widgets::weather_card_height(),
+                );
+                let scale = (rect.width / base.width)
+                    .min(rect.height / base.height)
+                    .min(1.6);
+                p.with_offset_scale(Point::new(rect.x, rect.y), scale, |p| {
+                    widgets::paint_weather_content(p, theme, Point::default(), data, false)?;
+                    Ok(())
+                })
+            }
+            Section::System => {
+                let Some(data) = &readings.system else {
+                    return Ok(());
+                };
+                if matches!(view, View::Compact(_)) {
+                    let scale = compact_scale(
+                        rect,
+                        crate::widgets::SYSTEM_LOGICAL_WIDTH,
+                        widgets::system_card_height(),
+                    );
                     p.with_offset_scale(Point::new(rect.x, rect.y), scale, |p| {
-                        widgets::paint_weather_content(p, theme, Point::default(), &data, false)?;
+                        widgets::paint_system_content(
+                            p,
+                            theme,
+                            Point::default(),
+                            data,
+                            None,
+                            false,
+                        )?;
                         Ok(())
-                    })
+                    })?;
+                } else {
+                    paint_system_strip(p, theme, rect, data)?;
                 }
-                Section::System => {
-                    let data = crate::system_stats::current_payload();
-                    if matches!(view, View::Compact(_)) {
-                        let scale = compact_scale(rect, crate::widgets::SYSTEM_LOGICAL_WIDTH, widgets::system_card_height());
-                        p.with_offset_scale(Point::new(rect.x, rect.y), scale, |p| {
-                            widgets::paint_system_content(p, theme, Point::default(), &data, None, false)?;
-                            Ok(())
-                        })?;
-                    } else {
-                        paint_system_strip(p, theme, rect, &data)?;
-                    }
-                    Ok(())
+                Ok(())
+            }
+            Section::Power => {
+                let Some(data) = &readings.power else {
+                    return Ok(());
+                };
+                if matches!(view, View::Compact(_)) {
+                    let scale = compact_scale(
+                        rect,
+                        crate::widgets::BATTERIES_LOGICAL_WIDTH,
+                        widgets::batteries_card_height(data.devices.len()),
+                    );
+                    p.with_offset_scale(Point::new(rect.x, rect.y), scale, |p| {
+                        widgets::paint_power_content(
+                            p,
+                            theme,
+                            Point::default(),
+                            data,
+                            None,
+                            false,
+                        )?;
+                        Ok(())
+                    })?;
+                } else {
+                    paint_power_strip(p, theme, rect, data)?;
                 }
-                Section::Power => {
-                    let data = crate::batteries::current_payload();
-                    if matches!(view, View::Compact(_)) {
-                        let scale = compact_scale(rect, crate::widgets::BATTERIES_LOGICAL_WIDTH, widgets::batteries_card_height(data.devices.len()));
-                        p.with_offset_scale(Point::new(rect.x, rect.y), scale, |p| {
-                            widgets::paint_power_content(p, theme, Point::default(), &data, None, false)?;
-                            Ok(())
-                        })?;
-                    } else {
-                        paint_power_strip(p, theme, rect, &data)?;
-                    }
-                    Ok(())
-                }
-                Section::Notes => {
-                    paint_notes_content(p, theme, Point::new(rect.x, rect.y), &notes.view(hovered), false)?;
-                    Ok(())
-                }
+                Ok(())
+            }
+            Section::Notes => {
+                paint_notes_content(
+                    p,
+                    theme,
+                    Point::new(rect.x, rect.y),
+                    &notes.view(hovered),
+                    false,
+                )?;
+                Ok(())
             }
         })?;
     }
     if let Some(action) = geometry.action {
         painter.fill_and_stroke_rounded_rect(action, 8.0, pal.solid_layer(), pal.line)?;
-        let label = if view == View::Expanded { "Collapse" } else { "Expand" };
-        painter.draw_text(label, action.inset(8.0, 0.0), theme.text.widget_body, pal.ink, TextOptions::single_line())?;
+        let label = if view == View::Expanded {
+            "Collapse"
+        } else {
+            "Expand"
+        };
+        painter.draw_text(
+            label,
+            action.inset(8.0, 0.0),
+            theme.text.widget_body,
+            pal.ink,
+            TextOptions::single_line(),
+        )?;
     }
     Ok(())
 }
 
 fn compact_scale(rect: Rect, width: f64, height: f32) -> f32 {
-    (rect.width / width as f32).min(rect.height / height).min(1.0)
+    (rect.width / width as f32)
+        .min(rect.height / height)
+        .min(1.0)
 }
 
 fn paint_system_strip(
-    painter: &Painter<'_>, theme: &Theme, rect: Rect, stats: &crate::system_stats::SystemStatsPayload,
+    painter: &Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    stats: &crate::system_stats::SystemStatsPayload,
 ) -> Result<()> {
     let pal = &theme.palette;
     let width = rect.width * 0.5;
     let one = TextOptions::single_line();
     let mono = TypeStyle::mono(13.0, 1.15);
     let cpu = format!("CPU {}", widgets::format_cpu_percent(stats.cpu_percent));
-    let ram = if stats.ram_total_bytes > 0 { format!("RAM {}%", stats.ram_percent) } else { "RAM —".into() };
-    painter.draw_text(&cpu, Rect::new(rect.x, rect.y, width, 22.0), mono, pal.ink, one)?;
-    painter.draw_text(&ram, Rect::new(rect.x + width, rect.y, width, 22.0), mono, pal.ink, one)?;
+    let ram = if stats.ram_total_bytes > 0 {
+        format!("RAM {}%", stats.ram_percent)
+    } else {
+        "RAM —".into()
+    };
+    painter.draw_text(
+        &cpu,
+        Rect::new(rect.x, rect.y, width, 22.0),
+        mono,
+        pal.ink,
+        one,
+    )?;
+    painter.draw_text(
+        &ram,
+        Rect::new(rect.x + width, rect.y, width, 22.0),
+        mono,
+        pal.ink,
+        one,
+    )?;
     let graph = Rect::new(rect.x, rect.y + 26.0, (width - 8.0).max(0.0), 15.0);
     let step = graph.width / (crate::system_stats::CPU_HISTORY_LEN - 1) as f32;
-    for (index, &value) in stats.cpu_history.iter().rev().take(crate::system_stats::CPU_HISTORY_LEN).enumerate() {
-        let point = Point::new(graph.right() - index as f32 * step, graph.bottom() - graph.height * f32::from(value.min(100)) / 100.0);
+    for (index, &value) in stats
+        .cpu_history
+        .iter()
+        .rev()
+        .take(crate::system_stats::CPU_HISTORY_LEN)
+        .enumerate()
+    {
+        let point = Point::new(
+            graph.right() - index as f32 * step,
+            graph.bottom() - graph.height * f32::from(value.min(100)) / 100.0,
+        );
         painter.fill_circle(point, 1.0, pal.accent)?;
     }
     painter.draw_progress_line(
         Rect::new(rect.x + width, rect.y + 32.0, (width - 4.0).max(0.0), 4.0),
-        f32::from(stats.ram_percent.min(100)) / 100.0, pal.line, pal.muted,
+        f32::from(stats.ram_percent.min(100)) / 100.0,
+        pal.line,
+        pal.muted,
     )
 }
 
 fn paint_power_strip(
-    painter: &Painter<'_>, theme: &Theme, rect: Rect, batteries: &crate::batteries::BatteriesPayload,
+    painter: &Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    batteries: &crate::batteries::BatteriesPayload,
 ) -> Result<()> {
     let pal = &theme.palette;
     let pc = batteries.devices.first();
-    let ac = pc.and_then(|device| device.pc_power).and_then(|power| power.ac_connected);
+    let ac = pc
+        .and_then(|device| device.pc_power)
+        .and_then(|power| power.ac_connected);
     let percent = widgets::clamp_battery_percent(pc.and_then(|device| device.percent));
     let (icon, caption) = match ac {
         Some(true) => (Icon::Plug, "Plugged in"),
@@ -310,10 +454,20 @@ fn paint_power_strip(
     let one = TextOptions::single_line();
     painter.draw_icon(icon, Rect::new(rect.x, rect.y + 2.0, 16.0, 16.0), pal.ink)?;
     let readout = percent.map_or_else(|| "—".into(), |value| format!("{value}%"));
-    painter.draw_text(&readout, Rect::new(rect.x + 22.0, rect.y, (rect.width - 22.0).max(0.0), 22.0),
-        TypeStyle::mono(13.0, 1.15), pal.ink, one)?;
-    painter.draw_text(caption, Rect::new(rect.x, rect.y + 23.0, rect.width, 18.0),
-        TypeStyle::inter(FontWeight::Regular, 11.5, 1.15), pal.muted, one)
+    painter.draw_text(
+        &readout,
+        Rect::new(rect.x + 22.0, rect.y, (rect.width - 22.0).max(0.0), 22.0),
+        TypeStyle::mono(13.0, 1.15),
+        pal.ink,
+        one,
+    )?;
+    painter.draw_text(
+        caption,
+        Rect::new(rect.x, rect.y + 23.0, rect.width, 18.0),
+        TypeStyle::inter(FontWeight::Regular, 11.5, 1.15),
+        pal.muted,
+        one,
+    )
 }
 
 struct Drag {
@@ -346,7 +500,8 @@ impl State {
     }
 
     fn notes_rect(&self) -> Option<Rect> {
-        self.layout().section(Section::Notes)
+        self.layout()
+            .section(Section::Notes)
             .filter(|r| !self.editing && r.width >= 120.0 && r.height >= 124.0)
     }
 
@@ -360,7 +515,12 @@ impl State {
             if let Some(field) = &self.notes.field {
                 let (input, show) = self.notes.field_placement();
                 field.shared.place_over_card(
-                    Rect::new(rect.x + input.x, rect.y + input.y, input.width, input.height),
+                    Rect::new(
+                        rect.x + input.x,
+                        rect.y + input.y,
+                        input.width,
+                        input.height,
+                    ),
                     show && input.bottom() <= rect.height,
                 );
             }
@@ -377,18 +537,30 @@ pub(crate) struct Surface {
 
 impl Surface {
     pub(crate) fn create(
-        theme: Theme, config: WindowConfig, view: View, sections: Sections,
+        theme: Theme,
+        config: WindowConfig,
+        view: View,
+        sections: Sections,
     ) -> Result<Option<Self>> {
-        let Some(gfx) = super::surface::shared_graphics() else { return Ok(None); };
+        let Some(gfx) = super::surface::shared_graphics() else {
+            return Ok(None);
+        };
         let size = config.logical_size;
         let state = Rc::new(RefCell::new(State {
-            theme, view, sections, notes: NotesCardState::new(crate::notes::current_payload()),
-            hovered: None, editing: false, size, drag: None,
+            theme,
+            view,
+            sections,
+            notes: NotesCardState::new(crate::notes::current_payload()),
+            hovered: None,
+            editing: false,
+            size,
+            drag: None,
             notes_composing: Arc::new(AtomicBool::new(false)),
         }));
-        let window = SurfaceWindow::create_for_material(theme.palette.material, gfx, config, || {
-            Handler { state: state.clone() }
-        })?;
+        let window =
+            SurfaceWindow::create_for_material(theme.palette.material, gfx, config, || Handler {
+                state: state.clone(),
+            })?;
         Ok(Some(Self { window, state }))
     }
 
@@ -426,8 +598,13 @@ impl Surface {
         if changed {
             unsafe {
                 let _ = SetWindowPos(
-                    self.window.hwnd(), super::window::pinned_insert_after(editing),
-                    0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    self.window.hwnd(),
+                    super::window::pinned_insert_after(editing),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 );
             }
             self.window.request_redraw();
@@ -464,7 +641,12 @@ struct Handler {
 }
 
 impl WindowHandler for Handler {
-    fn paint(&mut self, painter: &mut Painter<'_>, hits: &mut HitMap, ctx: &mut WindowCtx<'_>) -> Result<()> {
+    fn paint(
+        &mut self,
+        painter: &mut Painter<'_>,
+        hits: &mut HitMap,
+        ctx: &mut WindowCtx<'_>,
+    ) -> Result<()> {
         let mut state = self.state.borrow_mut();
         state.size = ctx.logical_size;
         let geometry = state.layout();
@@ -475,7 +657,11 @@ impl WindowHandler for Handler {
             }
         }
         if state.view != View::Canvas || state.editing {
-            let cursor = if state.editing { CursorKind::Move } else { CursorKind::Arrow };
+            let cursor = if state.editing {
+                CursorKind::Move
+            } else {
+                CursorKind::Arrow
+            };
             hits.push_rounded(HIT_FRAME, geometry.frame, 16.0, cursor);
         }
         if let Some(action) = geometry.action {
@@ -483,21 +669,40 @@ impl WindowHandler for Handler {
         }
         if state.editing {
             let rect = Rect::new(
-                state.size.width - RESIZE_HANDLE, state.size.height - RESIZE_HANDLE,
-                RESIZE_HANDLE, RESIZE_HANDLE,
+                state.size.width - RESIZE_HANDLE,
+                state.size.height - RESIZE_HANDLE,
+                RESIZE_HANDLE,
+                RESIZE_HANDLE,
             );
             hits.push_rect(HIT_RESIZE, rect, CursorKind::ResizeNwse);
         }
         if let Some(rect) = state.notes_rect() {
             let notes = &state.notes;
-            populate_notes_hits(hits, Point::new(rect.x, rect.y), &notes.payload,
-                notes.scroll, notes.hint().is_some(), notes.size, true, HIT_FRAME);
+            populate_notes_hits(
+                hits,
+                Point::new(rect.x, rect.y),
+                &notes.payload,
+                notes.scroll,
+                notes.hint().is_some(),
+                notes.size,
+                true,
+                HIT_FRAME,
+            );
         }
         if ctx.has_composition_backdrop() {
             ctx.set_backdrop_shape(geometry.frame, 16.0);
             ctx.set_region_spec(geometry.frame, 16.0, None);
         }
-        paint(painter, &state.theme, &geometry, state.view, &state.notes, state.hovered)?;
+        let readings = Readings::live(&geometry);
+        paint(
+            painter,
+            &state.theme,
+            &geometry,
+            state.view,
+            &readings,
+            &state.notes,
+            state.hovered,
+        )?;
         if state.editing {
             widgets::paint_edit_overlay(painter, &state.theme, state.size)?;
         }
@@ -506,20 +711,44 @@ impl WindowHandler for Handler {
 
     fn on_pointer(&mut self, event: PointerEvent, ctx: &mut WindowCtx<'_>) {
         match event {
-            PointerEvent::MouseDown { id: id @ (HIT_FRAME | HIT_RESIZE), pos }
-                if self.state.borrow().editing =>
-            {
+            PointerEvent::MouseDown {
+                id: id @ (HIT_FRAME | HIT_RESIZE),
+                pos,
+            } if self.state.borrow().editing => {
                 let mut cursor = POINT::default();
                 let mut rect = RECT::default();
-                if unsafe { GetCursorPos(&mut cursor).and_then(|()| GetWindowRect(ctx.hwnd, &mut rect)) }.is_err() {
+                if unsafe {
+                    GetCursorPos(&mut cursor).and_then(|()| GetWindowRect(ctx.hwnd, &mut rect))
+                }
+                .is_err()
+                {
                     return;
                 }
-                let Some(monitor) = crate::monitor::monitor_for_window(ctx.hwnd) else { return; };
+                let Some(monitor) = crate::monitor::monitor_for_window(ctx.hwnd) else {
+                    return;
+                };
                 let mut state = self.state.borrow_mut();
-                let preferred = saved_size(crate::config::current_payload().config.widgets.dashboard.placement.as_ref());
+                let preferred = saved_size(
+                    crate::config::current_payload()
+                        .config
+                        .widgets
+                        .dashboard
+                        .placement
+                        .as_ref(),
+                );
                 state.drag = Some(Drag {
-                    start: cursor, origin: POINT { x: rect.left, y: rect.top }, monitor: monitor.name,
-                    anchor: pos, size: state.size, preferred, dpi: ctx.dpi.dpi(), resize: id == HIT_RESIZE, moved: false,
+                    start: cursor,
+                    origin: POINT {
+                        x: rect.left,
+                        y: rect.top,
+                    },
+                    monitor: monitor.name,
+                    anchor: pos,
+                    size: state.size,
+                    preferred,
+                    dpi: ctx.dpi.dpi(),
+                    resize: id == HIT_RESIZE,
+                    moved: false,
                 });
             }
             PointerEvent::MouseUp { .. } if self.state.borrow().drag.is_some() => queue_drag(true),
@@ -528,21 +757,30 @@ impl WindowHandler for Handler {
                 ctx.request_redraw();
             }
             PointerEvent::HoverLeave { .. } => {
-                if self.state.borrow_mut().hovered.take().is_some() { ctx.request_redraw(); }
+                if self.state.borrow_mut().hovered.take().is_some() {
+                    ctx.request_redraw();
+                }
             }
             PointerEvent::Click { id: HIT_EXPAND, .. } => {
                 let window = ctx.hwnd.0 as usize;
-                let _ = crate::app::AppHandle.run_on_main_thread(move || crate::rail::toggle_dashboard_expanded(window));
+                let _ = crate::app::AppHandle
+                    .run_on_main_thread(move || crate::rail::toggle_dashboard_expanded(window));
             }
             PointerEvent::Click { id, .. } => {
-                let Some(hit) = decode_notes_hit(id) else { return; };
+                let Some(hit) = decode_notes_hit(id) else {
+                    return;
+                };
                 let mut state = self.state.borrow_mut();
-                if state.notes_rect().is_none() { return; }
+                if state.notes_rect().is_none() {
+                    return;
+                }
                 match hit {
                     NotesHit::Field => {
                         if state.notes.field.is_none() {
                             state.notes.field = NotesFieldHost::create_with_composition(
-                                ctx.hwnd, &state.theme, ctx.dpi.dpi(),
+                                ctx.hwnd,
+                                &state.theme,
+                                ctx.dpi.dpi(),
                                 Box::new(|text| crate::notes::add_item(text).map(|_| ())),
                                 Some(state.notes_composing.clone()),
                             );
@@ -555,14 +793,21 @@ impl WindowHandler for Handler {
                         }
                     }
                     NotesHit::Toggle(index) | NotesHit::Remove(index) => {
-                        let item = state.notes.payload.items.get(index).map(|item| item.id.clone());
+                        let item = state
+                            .notes
+                            .payload
+                            .items
+                            .get(index)
+                            .map(|item| item.id.clone());
                         drop(state);
                         if let Some(item) = item {
                             let result = match hit {
                                 NotesHit::Toggle(_) => crate::notes::toggle_item(item),
                                 _ => crate::notes::remove_item(item),
                             };
-                            if let Ok(payload) = result { self.state.borrow_mut().notes.set_payload(payload); }
+                            if let Ok(payload) = result {
+                                self.state.borrow_mut().notes.set_payload(payload);
+                            }
                         }
                     }
                 }
@@ -585,10 +830,17 @@ impl WindowHandler for Handler {
     }
 
     fn on_wheel(&mut self, delta: i32, hit: u32, ctx: &mut WindowCtx<'_>) {
-        if decode_notes_hit(hit).is_none() { return; }
+        if decode_notes_hit(hit).is_none() {
+            return;
+        }
         let mut state = self.state.borrow_mut();
         let notes = &mut state.notes;
-        notes.scroll = scroll_after_wheel_in(notes.scroll, delta, notes.payload.items.len(), notes.list_view_h());
+        notes.scroll = scroll_after_wheel_in(
+            notes.scroll,
+            delta,
+            notes.payload.items.len(),
+            notes.list_view_h(),
+        );
         ctx.request_redraw();
     }
 
@@ -614,9 +866,11 @@ struct Canvas {
 }
 
 pub(crate) fn provider_source() -> Option<(String, u8)> {
-    CANVAS.with(|slot| slot.borrow().as_ref().map(|canvas| {
-        (canvas.monitor.clone(), canvas.surface.provider_mask())
-    }))
+    CANVAS.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|canvas| (canvas.monitor.clone(), canvas.surface.provider_mask()))
+    })
 }
 
 thread_local! {
@@ -642,7 +896,10 @@ fn usable_area(monitor: &MonitorInfo) -> RECT {
 }
 
 fn available_size(rect: RECT, dpi: DpiScale) -> Size {
-    Size::new(dpi.px_to_dip(rect.right - rect.left), dpi.px_to_dip(rect.bottom - rect.top))
+    Size::new(
+        dpi.px_to_dip(rect.right - rect.left),
+        dpi.px_to_dip(rect.bottom - rect.top),
+    )
 }
 
 fn step_drag(cursor: POINT, finish: bool) {
@@ -650,15 +907,27 @@ fn step_drag(cursor: POINT, finish: bool) {
     let mut placement = None;
     CANVAS.with(|slot| {
         let canvas = slot.borrow();
-        let Some(canvas) = canvas.as_ref() else { return; };
+        let Some(canvas) = canvas.as_ref() else {
+            return;
+        };
         let mut state = canvas.surface.state.borrow_mut();
-        let Some(drag) = state.drag.as_mut() else { return; };
+        let Some(drag) = state.drag.as_mut() else {
+            return;
+        };
         drag.moved |= crate::widgets::exceeds_drag_threshold(drag.start, cursor, drag.dpi);
         if drag.moved {
             let alt = unsafe { GetKeyState(i32::from(VK_MENU.0)) } < 0;
-            if let Some((saved, rect, size, dpi)) = drag_frame(drag, cursor, &monitors, alt, finish) {
+            if let Some((saved, rect, size, dpi)) = drag_frame(drag, cursor, &monitors, alt, finish)
+            {
                 drop(state);
-                canvas.surface.set_bounds(POINT { x: rect.left, y: rect.top }, size, dpi);
+                canvas.surface.set_bounds(
+                    POINT {
+                        x: rect.left,
+                        y: rect.top,
+                    },
+                    size,
+                    dpi,
+                );
                 state = canvas.surface.state.borrow_mut();
                 placement = Some(saved);
             }
@@ -678,10 +947,16 @@ fn step_drag(cursor: POINT, finish: bool) {
 }
 
 fn drag_frame(
-    drag: &Drag, cursor: POINT, monitors: &[MonitorInfo], alt: bool, finish: bool,
+    drag: &Drag,
+    cursor: POINT,
+    monitors: &[MonitorInfo],
+    alt: bool,
+    finish: bool,
 ) -> Option<(DashboardPlacement, RECT, Size, u32)> {
     let monitor = if drag.resize {
-        monitors.iter().find(|monitor| monitor.name == drag.monitor)?
+        monitors
+            .iter()
+            .find(|monitor| monitor.name == drag.monitor)?
     } else {
         crate::widgets::monitor_at_point(monitors, cursor)?
     };
@@ -690,7 +965,13 @@ fn drag_frame(
     let clear = usable_area(monitor);
     let mut requested = drag.preferred;
     let point = if drag.resize {
-        let snap = |value: f32| if alt { value } else { crate::widgets::snap_to_grid(value.into()) as f32 };
+        let snap = |value: f32| {
+            if alt {
+                value
+            } else {
+                crate::widgets::snap_to_grid(value.into()) as f32
+            }
+        };
         requested = Size::new(
             snap(drag.size.width + dpi.px_to_dip(cursor.x - drag.start.x)),
             snap(drag.size.height + dpi.px_to_dip(cursor.y - drag.start.y)),
@@ -701,23 +982,46 @@ fn drag_frame(
     };
     let mut available = available_size(clear, dpi);
     if drag.resize {
-        available.width = available.width.min(dpi.px_to_dip(clear.right - drag.origin.x).max(MIN_SIZE.width));
-        available.height = available.height.min(dpi.px_to_dip(clear.bottom - drag.origin.y).max(MIN_SIZE.height));
+        available.width = available.width.min(
+            dpi.px_to_dip(clear.right - drag.origin.x)
+                .max(MIN_SIZE.width),
+        );
+        available.height = available.height.min(
+            dpi.px_to_dip(clear.bottom - drag.origin.y)
+                .max(MIN_SIZE.height),
+        );
     }
     let size = View::Canvas.fit(requested, available);
     let (left, top) = if drag.resize {
         (
-            point.x.clamp(clear.left, (clear.right - dpi.dip_to_px(size.width)).max(clear.left)),
-            point.y.clamp(clear.top, (clear.bottom - dpi.dip_to_px(size.height)).max(clear.top)),
+            point.x.clamp(
+                clear.left,
+                (clear.right - dpi.dip_to_px(size.width)).max(clear.left),
+            ),
+            point.y.clamp(
+                clear.top,
+                (clear.bottom - dpi.dip_to_px(size.height)).max(clear.top),
+            ),
         )
     } else {
         let frame = crate::widgets::compute_drag_frame(
-            point, drag.anchor.x.into(), drag.anchor.y.into(),
-            size.width.into(), size.height.into(), monitors, alt, finish,
+            point,
+            drag.anchor.x.into(),
+            drag.anchor.y.into(),
+            size.width.into(),
+            size.height.into(),
+            monitors,
+            alt,
+            finish,
         )?;
         (frame.rect.left, frame.rect.top)
     };
-    let rect = RECT { left, top, right: left + dpi.dip_to_px(size.width), bottom: top + dpi.dip_to_px(size.height) };
+    let rect = RECT {
+        left,
+        top,
+        right: left + dpi.dip_to_px(size.width),
+        bottom: top + dpi.dip_to_px(size.height),
+    };
     let saved_size = if drag.resize { size } else { requested };
     let saved = DashboardPlacement {
         position: WidgetPosition {
@@ -732,14 +1036,17 @@ fn drag_frame(
 }
 
 fn saved_size(placement: Option<&DashboardPlacement>) -> Size {
-    placement.map_or(PREFERRED_SIZE, |p| Size::new(p.width as f32, p.height as f32))
+    placement.map_or(PREFERRED_SIZE, |p| {
+        Size::new(p.width as f32, p.height as f32)
+    })
 }
 
 fn canvas_placement(
     saved: Option<&crate::config::DashboardPlacement>,
     monitors: &[crate::monitor::MonitorInfo],
 ) -> Option<(String, RECT, Size, u32)> {
-    let monitor = saved.and_then(|saved| monitors.iter().find(|m| m.name == saved.position.monitor))
+    let monitor = saved
+        .and_then(|saved| monitors.iter().find(|m| m.name == saved.position.monitor))
         .or_else(|| monitors.iter().find(|m| m.is_primary))
         .or_else(|| monitors.first())?;
     let area = crate::widgets::effective_work_area(monitor);
@@ -748,14 +1055,22 @@ fn canvas_placement(
     let available = available_size(work, dpi);
     let requested = saved_size(saved);
     let size = View::Canvas.fit(requested, available);
-    let (x, y) = saved.filter(|p| p.position.monitor == monitor.name)
-        .map_or((16.0, 16.0), |p| (f64::from(p.position.x), f64::from(p.position.y)));
-    let left = (area.left + dpi.dip_to_px(x as f32))
-        .clamp(work.left, (work.right - dpi.dip_to_px(size.width)).max(work.left));
-    let top = (area.top + dpi.dip_to_px(y as f32))
-        .clamp(work.top, (work.bottom - dpi.dip_to_px(size.height)).max(work.top));
+    let (x, y) = saved
+        .filter(|p| p.position.monitor == monitor.name)
+        .map_or((16.0, 16.0), |p| {
+            (f64::from(p.position.x), f64::from(p.position.y))
+        });
+    let left = (area.left + (x as f32 * dpi.factor()).round() as i32).clamp(
+        work.left,
+        (work.right - dpi.dip_to_px(size.width)).max(work.left),
+    );
+    let top = (area.top + (y as f32 * dpi.factor()).round() as i32).clamp(
+        work.top,
+        (work.bottom - dpi.dip_to_px(size.height)).max(work.top),
+    );
     let rect = RECT {
-        left, top,
+        left,
+        top,
         right: left + dpi.dip_to_px(size.width),
         bottom: top + dpi.dip_to_px(size.height),
     };
@@ -771,12 +1086,17 @@ fn reconcile_canvas() {
     use super::window::WindowMode;
     let cfg = crate::config::current_payload().config;
     let sections = Sections::from_config(&cfg.widgets);
-    if !cfg.widgets.cards_shown() || !cfg.widgets.dashboard.enabled || sections == Sections::default() {
+    if !cfg.widgets.cards_shown()
+        || !cfg.widgets.dashboard.enabled
+        || sections == Sections::default()
+    {
         close_canvas();
         return;
     }
     let monitors = crate::monitor::enumerate_monitors();
-    let Some((monitor, rect, size, dpi)) = canvas_placement(cfg.widgets.dashboard.placement.as_ref(), &monitors) else {
+    let Some((monitor, rect, size, dpi)) =
+        canvas_placement(cfg.widgets.dashboard.placement.as_ref(), &monitors)
+    else {
         close_canvas();
         return;
     };
@@ -787,10 +1107,16 @@ fn reconcile_canvas() {
         close_canvas();
         return;
     };
-    let pos = POINT { x: rect.left, y: rect.top };
-    let reusable = CANVAS.with(|slot| slot.borrow().as_ref().is_some_and(|canvas| {
-        canvas.material == theme.palette.material && unsafe { IsWindow(canvas.surface.window.hwnd()).as_bool() }
-    }));
+    let pos = POINT {
+        x: rect.left,
+        y: rect.top,
+    };
+    let reusable = CANVAS.with(|slot| {
+        slot.borrow().as_ref().is_some_and(|canvas| {
+            canvas.material == theme.palette.material
+                && unsafe { IsWindow(canvas.surface.window.hwnd()).as_bool() }
+        })
+    });
     if reusable {
         CANVAS.with(|slot| {
             if let Some(canvas) = slot.borrow_mut().as_mut() {
@@ -809,14 +1135,24 @@ fn reconcile_canvas() {
     }
     close_canvas();
     let config = WindowConfig {
-        title: "Margin Dashboard".into(), mode: WindowMode::DesktopPinned, position_px: pos,
-        logical_size: size, dpi, visible,
+        title: "Margin Dashboard".into(),
+        mode: WindowMode::DesktopPinned,
+        position_px: pos,
+        logical_size: size,
+        dpi,
+        visible,
     };
     match Surface::create(theme, config, View::Canvas, sections) {
         Ok(Some(surface)) => {
             crate::widgets::bind_owner_on_main_thread(surface.window.hwnd(), host.hwnd);
             surface.set_editing(editing);
-            CANVAS.with(|slot| *slot.borrow_mut() = Some(Canvas { surface, material: theme.palette.material, monitor }));
+            CANVAS.with(|slot| {
+                *slot.borrow_mut() = Some(Canvas {
+                    surface,
+                    material: theme.palette.material,
+                    monitor,
+                })
+            });
         }
         Ok(None) => {}
         Err(error) => crate::logger::warn(format!("dashboard: create Canvas surface: {error}")),
@@ -827,7 +1163,8 @@ pub(crate) fn on_data_changed(id: WidgetId) {
     CANVAS.with(|slot| {
         if let Some(canvas) = slot.borrow().as_ref().filter(|canvas| {
             canvas.surface.provider_mask() & id.bit() != 0
-                && (crate::edit_mode::is_active() || !crate::appbar::is_monitor_fullscreen(&canvas.monitor))
+                && (crate::edit_mode::is_active()
+                    || !crate::appbar::is_monitor_fullscreen(&canvas.monitor))
         }) {
             canvas.surface.window.request_redraw();
         }
@@ -836,7 +1173,11 @@ pub(crate) fn on_data_changed(id: WidgetId) {
 
 pub(crate) fn on_notes_changed(payload: crate::notes::NotesPayload) {
     CANVAS.with(|slot| {
-        if let Some(canvas) = slot.borrow().as_ref().filter(|canvas| canvas.surface.provider_mask() & WidgetId::Notes.bit() != 0) {
+        if let Some(canvas) = slot
+            .borrow()
+            .as_ref()
+            .filter(|canvas| canvas.surface.provider_mask() & WidgetId::Notes.bit() != 0)
+        {
             canvas.surface.update_notes(payload);
         }
     });
@@ -856,7 +1197,10 @@ mod tests {
 
     #[test]
     fn minimum_only_applies_when_work_area_can_fit_it() {
-        assert_eq!(View::Canvas.fit(Size::new(20.0, 20.0), PREFERRED_SIZE), MIN_SIZE);
+        assert_eq!(
+            View::Canvas.fit(Size::new(20.0, 20.0), PREFERRED_SIZE),
+            MIN_SIZE
+        );
         let available = Size::new(520.0, 205.0);
         let size = View::Canvas.fit(PREFERRED_SIZE, available);
         assert_eq!(size, available);
@@ -870,12 +1214,25 @@ mod tests {
 
     #[test]
     fn opening_switching_and_collapsing_uses_one_mask_per_surface() {
-        let enabled = sections(&[Section::Weather, Section::System, Section::Notes, Section::Notes]);
-        assert_eq!(enabled.provider_mask(View::Compact(Section::System)), WidgetId::System.bit());
+        let enabled = sections(&[
+            Section::Weather,
+            Section::System,
+            Section::Notes,
+            Section::Notes,
+        ]);
+        assert_eq!(
+            enabled.provider_mask(View::Compact(Section::System)),
+            WidgetId::System.bit()
+        );
         assert_eq!(enabled.provider_mask(View::Compact(Section::Power)), 0);
-        assert_eq!(enabled.provider_mask(View::Expanded),
-            WidgetId::System.bit() | WidgetId::Weather.bit() | WidgetId::Notes.bit());
-        assert_eq!(enabled.provider_mask(View::Compact(Section::Weather)), WidgetId::Weather.bit());
+        assert_eq!(
+            enabled.provider_mask(View::Expanded),
+            WidgetId::System.bit() | WidgetId::Weather.bit() | WidgetId::Notes.bit()
+        );
+        assert_eq!(
+            enabled.provider_mask(View::Compact(Section::Weather)),
+            WidgetId::Weather.bit()
+        );
     }
 
     #[test]
@@ -891,8 +1248,19 @@ mod tests {
     }
 
     fn display(name: &str, left: i32, width: i32, dpi: u32, primary: bool) -> MonitorInfo {
-        let bounds = RECT { left, top: 0, right: left + width, bottom: 1000 };
-        MonitorInfo { name: name.into(), bounds, work: RECT { top: 40, ..bounds }, dpi, is_primary: primary }
+        let bounds = RECT {
+            left,
+            top: 0,
+            right: left + width,
+            bottom: 1000,
+        };
+        MonitorInfo {
+            name: name.into(),
+            bounds,
+            work: RECT { top: 40, ..bounds },
+            dpi,
+            is_primary: primary,
+        }
     }
 
     #[test]
@@ -900,18 +1268,42 @@ mod tests {
         let primary = display("DASHBOARD_TEST_A", 0, 1920, 96, true);
         let mut secondary = display("DASHBOARD_TEST_B", 1920, 1600, 120, false);
         let saved = DashboardPlacement {
-            position: WidgetPosition { monitor: secondary.name.clone(), x: 80, y: 48 },
-            width: 800, height: 360,
+            position: WidgetPosition {
+                monitor: secondary.name.clone(),
+                x: 80,
+                y: 48,
+            },
+            width: 800,
+            height: 360,
         };
-        let (name, initial, _, dpi) = canvas_placement(Some(&saved), &[primary.clone(), secondary.clone()]).unwrap();
-        assert_eq!((name, initial.left, initial.top, initial.right - initial.left, dpi),
-            (secondary.name.clone(), 2020, 100, 1000, 120));
-        let (name, _, size, dpi) = canvas_placement(Some(&saved), std::slice::from_ref(&primary)).unwrap();
-        assert_eq!((name, size, dpi), (primary.name.clone(), Size::new(800.0, 360.0), 96));
-        assert_eq!(canvas_placement(Some(&saved), &[primary.clone(), secondary.clone()]).unwrap().1, initial);
+        let (name, initial, _, dpi) =
+            canvas_placement(Some(&saved), &[primary.clone(), secondary.clone()]).unwrap();
+        assert_eq!(
+            (
+                name,
+                initial.left,
+                initial.top,
+                initial.right - initial.left,
+                dpi
+            ),
+            (secondary.name.clone(), 2020, 100, 1000, 120)
+        );
+        let (name, _, size, dpi) =
+            canvas_placement(Some(&saved), std::slice::from_ref(&primary)).unwrap();
+        assert_eq!(
+            (name, size, dpi),
+            (primary.name.clone(), Size::new(800.0, 360.0), 96)
+        );
+        assert_eq!(
+            canvas_placement(Some(&saved), &[primary.clone(), secondary.clone()])
+                .unwrap()
+                .1,
+            initial
+        );
 
         secondary.work.right = 2500;
-        let (_, changed, _, _) = canvas_placement(Some(&saved), &[primary, secondary.clone()]).unwrap();
+        let (_, changed, _, _) =
+            canvas_placement(Some(&saved), &[primary, secondary.clone()]).unwrap();
         assert_eq!(changed.left, secondary.work.left);
         assert_eq!(changed.right, secondary.work.right);
     }
@@ -921,13 +1313,24 @@ mod tests {
         let primary = display("DASHBOARD_TEST_A", 0, 1920, 96, true);
         let secondary = display("DASHBOARD_TEST_B", 1920, 1600, 120, false);
         let drag = Drag {
-            start: POINT { x: 150, y: 120 }, origin: POINT { x: 110, y: 104 },
-            monitor: primary.name.clone(), anchor: Point::new(40.0, 16.0),
-            size: PREFERRED_SIZE, preferred: PREFERRED_SIZE, dpi: 96, resize: false, moved: true,
+            start: POINT { x: 150, y: 120 },
+            origin: POINT { x: 110, y: 104 },
+            monitor: primary.name.clone(),
+            anchor: Point::new(40.0, 16.0),
+            size: PREFERRED_SIZE,
+            preferred: PREFERRED_SIZE,
+            dpi: 96,
+            resize: false,
+            moved: true,
         };
         let (saved, rect, _, dpi) = drag_frame(
-            &drag, POINT { x: 2090, y: 140 }, &[primary, secondary.clone()], false, true,
-        ).unwrap();
+            &drag,
+            POINT { x: 2090, y: 140 },
+            &[primary, secondary.clone()],
+            false,
+            true,
+        )
+        .unwrap();
         assert_eq!(saved.position.monitor, secondary.name);
         assert_eq!(saved.position.x, 96);
         assert_eq!(saved.position.y, 64);
@@ -939,14 +1342,24 @@ mod tests {
         let parts = sections(&Section::ALL);
         let state = |view, size| State {
             theme: Theme::from_config(&crate::config::MarginConfig::default()),
-            view, sections: parts, notes: NotesCardState::new(crate::notes::NotesPayload {
-                available: true, items: Vec::new(), open_count: 0, max_items: 200,
+            view,
+            sections: parts,
+            notes: NotesCardState::new(crate::notes::NotesPayload {
+                available: true,
+                items: Vec::new(),
+                open_count: 0,
+                max_items: 200,
                 max_text_chars: 240,
             }),
-            hovered: None, editing: false, size, drag: None,
+            hovered: None,
+            editing: false,
+            size,
+            drag: None,
             notes_composing: Arc::new(AtomicBool::new(false)),
         };
-        assert!(state(View::Compact(Section::System), SHORT_SIZE).notes_rect().is_none());
+        assert!(state(View::Compact(Section::System), SHORT_SIZE)
+            .notes_rect()
+            .is_none());
         for size in [MIN_SIZE, PREFERRED_SIZE] {
             let anchor = state(View::Expanded, size).notes_rect().unwrap();
             assert!(anchor.right() <= size.width && anchor.bottom() <= size.height);
