@@ -48,7 +48,7 @@ use crate::ui::fonts::{TextAlign, TextOptions, VertAlign};
 use crate::ui::surface::{shared_graphics, ImageData};
 use crate::ui::tokens::{radii, spacing, with_alpha, FontWeight, Theme, TypeStyle};
 use crate::ui::window::{
-    CursorKind, HitMap, LayeredWindow, PointerEvent, WindowConfig, WindowCtx, WindowHandler,
+    CursorKind, HitMap, PointerEvent, SurfaceWindow, WindowConfig, WindowCtx, WindowHandler,
     WindowMode,
 };
 use crate::ui::{DpiScale, Point, Rect, Size};
@@ -1791,6 +1791,14 @@ impl WindowHandler for NativeWidgetHandler {
                 CursorKind::ResizeNwse,
             );
         }
+        if ctx.has_composition_backdrop() {
+            let size = st.content.logical_size();
+            let card = Rect::from_size(size.width, size.height);
+            if st.theme.palette.material == crate::config::Material::Glass {
+                ctx.set_backdrop_shape(card, CARD_RADIUS);
+            }
+            ctx.set_region_spec(card, CARD_RADIUS, None);
+        }
         Ok(())
     }
 
@@ -2221,7 +2229,7 @@ fn apply_now_playing_update(
 }
 
 struct NativeWidgetHandle {
-    window: LayeredWindow,
+    window: SurfaceWindow,
     state: Rc<RefCell<NativeWidgetState>>,
 }
 
@@ -2338,17 +2346,18 @@ pub fn create_native_widget_on_main_thread(
         visible: initial_visible,
     };
 
-    let window = match LayeredWindow::create(
+    let window = match SurfaceWindow::create_for_material(
+        cfg.appearance.material,
         gfx,
         win_cfg,
-        NativeWidgetHandler {
+        || NativeWidgetHandler {
             state: state.clone(),
         },
     ) {
         Ok(w) => w,
         Err(e) => {
             logger::error(format!(
-                "ui::widgets: LayeredWindow::create failed for '{}': {e}",
+                "ui::widgets: window create failed for '{}': {e}",
                 id.key()
             ));
             return None;
