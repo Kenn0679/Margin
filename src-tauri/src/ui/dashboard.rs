@@ -1,11 +1,14 @@
 //! Geometry shared by the Canvas dashboard and the Zen Rail dashboard popover.
 
+use std::{cell::RefCell, rc::Rc};
+
 use windows::core::Result;
 
 use super::draw::{Icon, Painter};
 use super::fonts::TextOptions;
 use super::notes_card::{paint_notes_content, NotesCardState};
 use super::tokens::{FontWeight, Theme, TypeStyle};
+use super::window::{CursorKind, HitMap, SurfaceWindow, WindowConfig, WindowCtx, WindowHandler};
 use super::{widgets, Point, Rect, Size};
 
 pub(crate) const PREFERRED_SIZE: Size = Size::new(848.0, 400.0);
@@ -14,6 +17,7 @@ const SHORT_SIZE: Size = Size::new(384.0, 232.0);
 const PADDING: f32 = 16.0;
 const TELEMETRY_HEIGHT: f32 = 80.0;
 const POPUP_ACTION_HEIGHT: f32 = 28.0;
+const HIT_FRAME: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Section {
@@ -256,6 +260,58 @@ fn paint_power_strip(
         TypeStyle::mono(13.0, 1.15), pal.ink, one)?;
     painter.draw_text(caption, Rect::new(rect.x, rect.y + 23.0, rect.width, 18.0),
         TypeStyle::inter(FontWeight::Regular, 11.5, 1.15), pal.muted, one)
+}
+
+struct State {
+    theme: Theme,
+    view: View,
+    sections: Sections,
+    notes: NotesCardState,
+}
+
+pub(crate) struct Surface {
+    pub(crate) window: SurfaceWindow,
+    state: Rc<RefCell<State>>,
+}
+
+impl Surface {
+    pub(crate) fn create(
+        theme: Theme, config: WindowConfig, view: View, sections: Sections,
+    ) -> Result<Option<Self>> {
+        let Some(gfx) = super::surface::shared_graphics() else { return Ok(None); };
+        let state = Rc::new(RefCell::new(State {
+            theme, view, sections, notes: NotesCardState::new(crate::notes::current_payload()),
+        }));
+        let window = SurfaceWindow::create_for_material(theme.palette.material, gfx, config, || {
+            Handler { state: state.clone() }
+        })?;
+        Ok(Some(Self { window, state }))
+    }
+}
+
+struct Handler {
+    state: Rc<RefCell<State>>,
+}
+
+impl WindowHandler for Handler {
+    fn paint(&mut self, painter: &Painter<'_>, hits: &mut HitMap, ctx: &mut WindowCtx<'_>) -> Result<()> {
+        let mut state = self.state.borrow_mut();
+        let geometry = layout(ctx.logical_size, state.view, state.sections);
+        if let Some(notes) = geometry.section(Section::Notes) {
+            let size = Some(Size::new(notes.width, notes.height));
+            if state.notes.size != size {
+                state.notes.set_size(size);
+            }
+        }
+        if state.view != View::Canvas {
+            hits.push_rounded(HIT_FRAME, geometry.frame, 16.0, CursorKind::Arrow);
+        }
+        if ctx.has_composition_backdrop() {
+            ctx.set_backdrop_shape(geometry.frame, 16.0);
+            ctx.set_region_spec(geometry.frame, 16.0, None);
+        }
+        paint(painter, &state.theme, &geometry, state.view, &state.notes, None)
+    }
 }
 
 #[cfg(test)]
