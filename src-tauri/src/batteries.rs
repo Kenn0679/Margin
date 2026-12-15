@@ -124,7 +124,6 @@ pub struct RawBluetoothNode {
 }
 
 enum BatteryCmd {
-    SetActive(bool),
     SetState { active: bool, paused: bool },
     DeviceChanged,
     Shutdown,
@@ -802,15 +801,6 @@ pub fn init(app: AppHandle) {
     }
 }
 
-pub fn set_active(active: bool) {
-    if SHUTTING_DOWN.load(Ordering::SeqCst) {
-        return;
-    }
-    if let Some(tx) = CMD_TX.get() {
-        let _ = tx.send(BatteryCmd::SetActive(active));
-    }
-}
-
 pub fn set_state(active: bool, paused: bool) {
     if SHUTTING_DOWN.load(Ordering::SeqCst) {
         return;
@@ -905,12 +895,6 @@ fn run_worker(app: AppHandle, tx: mpsc::Sender<BatteryCmd>, rx: mpsc::Receiver<B
         let mut saw_device_changed = false;
         for cmd in batch.drain(..) {
             match cmd {
-                BatteryCmd::SetActive(next) => {
-                    if !next {
-                        saw_pause_or_deactivate = true;
-                    }
-                    desired_active = next;
-                }
                 BatteryCmd::SetState { active, paused } => {
                     if !active || paused {
                         saw_pause_or_deactivate = true;

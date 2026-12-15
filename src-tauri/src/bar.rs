@@ -1374,6 +1374,7 @@ impl WindowHandler for BarWindowHandler {
         if st.last_chip_rects != chip_rects {
             st.last_chip_rects = chip_rects;
             rail::request_dashboard_anchor_refresh();
+            let _ = crate::app::AppHandle.run_on_main_thread(crate::widgets::sync_dashboard_subscribers_on_main_thread);
         }
         Ok(())
     }
@@ -1814,6 +1815,7 @@ pub fn destroy_bar_window(hwnd: HWND) {
         }
     });
     rail::refresh_dashboard_anchor();
+    crate::widgets::sync_dashboard_subscribers_on_main_thread();
 }
 
 /// Destroys all native bar windows and the tooltip window on the main UI thread (shutdown).
@@ -1935,6 +1937,17 @@ pub(crate) fn dashboard_anchors(owner: isize, chip: RailChip) -> (Option<ChipAnc
             }
         }
         (anchor, triggers)
+    })
+}
+
+pub(crate) fn rail_provider_sources() -> Vec<(String, u8)> {
+    NATIVE_BARS.with(|bars| {
+        bars.borrow().values().filter_map(|bar| {
+            let state = bar.state.borrow();
+            let mask = state.last_chip_rects.iter().filter(|(chip, _)| state.config.widgets.rail_chip_active(chip.key()))
+                .fold(0, |mask, (chip, _)| mask | chip.section().widget().bit());
+            (mask != 0).then(|| (state.monitor_name.clone(), mask))
+        }).collect()
     })
 }
 

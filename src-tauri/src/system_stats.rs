@@ -39,7 +39,6 @@ pub struct SystemStatsPayload {
 }
 
 enum SystemCmd {
-    SetActive(bool),
     SetState { active: bool, paused: bool },
     Shutdown,
 }
@@ -246,15 +245,6 @@ pub fn init(app: AppHandle) {
     }
 }
 
-pub fn set_active(active: bool) {
-    if SHUTTING_DOWN.load(Ordering::SeqCst) {
-        return;
-    }
-    if let Some(tx) = CMD_TX.get() {
-        let _ = tx.send(SystemCmd::SetActive(active));
-    }
-}
-
 pub fn set_state(active: bool, paused: bool) {
     if SHUTTING_DOWN.load(Ordering::SeqCst) {
         return;
@@ -366,12 +356,6 @@ fn run_worker(app: AppHandle, rx: mpsc::Receiver<SystemCmd>) {
         let mut saw_pause_or_deactivate = false;
         for cmd in batch.drain(..) {
             match cmd {
-                SystemCmd::SetActive(next) => {
-                    if !next {
-                        saw_pause_or_deactivate = true;
-                    }
-                    desired_active = next;
-                }
                 SystemCmd::SetState { active, paused } => {
                     if !active || paused {
                         saw_pause_or_deactivate = true;

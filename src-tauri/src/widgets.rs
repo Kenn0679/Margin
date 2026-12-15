@@ -1368,8 +1368,9 @@ static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 static CMD_TX: OnceLock<mpsc::Sender<WidgetCmd>> = OnceLock::new();
 static STATE: OnceLock<Mutex<WidgetsManagerState>> = OnceLock::new();
 static ACTIVE_MASK: AtomicU8 = AtomicU8::new(0);
-/// Zen Rail chips that need live data (System, Batteries, Weather bits), so samplers run without cards.
-static RAIL_MASK: AtomicU8 = AtomicU8::new(0);
+static PROVIDER_SOURCES: Mutex<ProviderSources> = Mutex::new(ProviderSources {
+    canvas: None, popup: None, chips: Vec::new(),
+});
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static INITIAL_TRIGGERED: AtomicBool = AtomicBool::new(false);
 
@@ -1377,15 +1378,79 @@ pub fn is_widget_active(id: WidgetId) -> bool {
     (ACTIVE_MASK.load(Ordering::SeqCst) & id.bit()) != 0
 }
 
-pub fn rail_mask_for_config(cfg: &WidgetsConfig) -> u8 {
+#[cfg(test)]
+fn rail_mask_for_config(cfg: &WidgetsConfig) -> u8 {
     [WidgetId::System, WidgetId::Batteries, WidgetId::Weather]
         .into_iter()
         .filter(|id| cfg.rail_chip_active(id.key()))
         .fold(0, |m, id| m | id.bit())
 }
 
-fn rail_needs(id: WidgetId) -> bool {
-    (RAIL_MASK.load(Ordering::SeqCst) & id.bit()) != 0
+#[derive(Default, PartialEq, Eq)]
+struct ProviderSources {
+    canvas: Option<(String, u8)>,
+    popup: Option<(String, u8)>,
+    chips: Vec<(String, u8)>,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct SubscriberCount {
+    total: usize,
+    unpaused: usize,
+}
+
+impl SubscriberCount {
+    fn add(&mut self, activity: SamplerActivity) {
+        self.total += usize::from(activity.active);
+        self.unpaused += usize::from(activity.active && !activity.paused);
+    }
+
+    fn activity(&self) -> SamplerActivity {
+        SamplerActivity { active: self.total > 0, paused: self.total > 0 && self.unpaused == 0 }
+    }
+}
+
+fn provider_subscribers(
+    id: WidgetId,
+    sources: &ProviderSources,
+    standalone: SamplerActivity,
+    enabled: bool,
+    editing: bool,
+    fullscreen: impl Fn(&str) -> bool,
+) -> SubscriberCount {
+    let mut count = SubscriberCount::default();
+    if !enabled {
+        return count;
+    }
+    count.add(standalone);
+    let bit = id.bit();
+    let activities = sources.canvas.iter().map(|source| (source, editing))
+        .chain(sources.popup.iter().chain(&sources.chips).map(|source| (source, false)));
+    for ((monitor, mask), can_edit) in activities {
+        count.add(SamplerActivity {
+            active: *mask & bit != 0,
+            paused: card_monitor_paused(monitor, can_edit, &fullscreen),
+        });
+    }
+    count
+}
+
+pub(crate) fn sync_dashboard_subscribers_on_main_thread() {
+    let mut chips = crate::bar::rail_provider_sources();
+    chips.sort_unstable();
+    let sources = ProviderSources {
+        canvas: crate::ui::dashboard::provider_source(),
+        popup: crate::rail::dashboard_provider_source(),
+        chips,
+    };
+    {
+        let mut current = PROVIDER_SOURCES.lock().unwrap_or_else(|p| p.into_inner());
+        if *current == sources {
+            return;
+        }
+        *current = sources;
+    }
+    sync_sampler_activity();
 }
 
 fn any_widget_active() -> bool {
@@ -1428,104 +1493,33 @@ fn card_monitor_paused(
 }
 
 fn sync_sampler_activity() {
+    // Serialize publishing against new subscription snapshots and worker lifecycle changes.
+    let sources = PROVIDER_SOURCES.lock().unwrap_or_else(|p| p.into_inner());
     let shutting_down = SHUTTING_DOWN.load(Ordering::SeqCst);
+    let config = crate::config::current_payload().config.widgets;
     let editing = crate::edit_mode::is_active();
-    let fullscreen =
-        move |m: &str| card_monitor_paused(m, editing, crate::appbar::is_monitor_fullscreen);
-    let (
-        sys_enabled,
-        sys_hwnd,
-        sys_monitor,
-        bat_enabled,
-        bat_hwnd,
-        bat_monitor,
-        weather_exists,
-        native_monitors,
-    ) = if shutting_down {
-        (
-            false,
-            false,
-            String::new(),
-            false,
-            false,
-            String::new(),
-            false,
-            Vec::new(),
-        )
-    } else {
+    let fullscreen = |m: &str| card_monitor_paused(m, editing, crate::appbar::is_monitor_fullscreen);
+    let native_monitors: Vec<_> = {
         let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
-        let (sys_hwnd, sys_monitor) = guard
-            .instances
-            .get(&WidgetId::System)
-            .map(|i| (i.hwnd != 0, i.monitor_name.clone()))
-            .unwrap_or((false, String::new()));
-        let (bat_hwnd, bat_monitor) = guard
-            .instances
-            .get(&WidgetId::Batteries)
-            .map(|i| (i.hwnd != 0, i.monitor_name.clone()))
-            .unwrap_or((false, String::new()));
-        let wx = is_widget_active(WidgetId::Weather)
-            && guard
-                .instances
-                .get(&WidgetId::Weather)
-                .is_some_and(|i| i.hwnd != 0);
-        let mut nat = Vec::with_capacity(WidgetId::ALL.len());
-        for id in WidgetId::ALL {
-            if let Some(inst) = guard.instances.get(&id) {
-                if inst.hwnd != 0 {
-                    nat.push((id, inst.monitor_name.clone()));
-                }
-            }
-        }
-        (
-            is_widget_active(WidgetId::System),
-            sys_hwnd,
-            sys_monitor,
-            is_widget_active(WidgetId::Batteries),
-            bat_hwnd,
-            bat_monitor,
-            wx,
-            nat,
-        )
+        guard.instances.iter().filter(|(_, instance)| instance.hwnd != 0)
+            .map(|(&id, instance)| (id, instance.monitor_name.clone())).collect()
     };
-
-    let mut sys = decide_sampler_activity(
-        shutting_down,
-        sys_enabled,
-        sys_hwnd,
-        &sys_monitor,
-        fullscreen,
-    );
-    let mut bat = decide_sampler_activity(
-        shutting_down,
-        bat_enabled,
-        bat_hwnd,
-        &bat_monitor,
-        fullscreen,
-    );
-    // Zen Rail chips live in the primary bar: sample for them, paused while it is fullscreen.
-    let rail_monitor = if rail_needs(WidgetId::System) || rail_needs(WidgetId::Batteries) {
-        crate::monitor::resolve_primary_monitor(HWND::default())
-            .map(|m| m.name)
-            .unwrap_or_default()
-    } else {
-        String::new()
+    let activity = |id| {
+        let native = native_monitors.iter().find(|(native_id, _)| *native_id == id);
+        let name = native.map_or("", |(_, name)| name.as_str());
+        let standalone = decide_sampler_activity(shutting_down, is_widget_active(id), native.is_some(), name, fullscreen);
+        provider_subscribers(
+            id, &sources, standalone, !shutting_down && config.is_widget_active(id.key()),
+            editing, crate::appbar::is_monitor_fullscreen,
+        ).activity()
     };
-    for (id, activity) in [(WidgetId::System, &mut sys), (WidgetId::Batteries, &mut bat)] {
-        if !activity.active && rail_needs(id) {
-            *activity = decide_sampler_activity(
-                shutting_down,
-                true,
-                true,
-                &rail_monitor,
-                crate::appbar::is_monitor_fullscreen,
-            );
-        }
-    }
-
+    let sys = activity(WidgetId::System);
+    let bat = activity(WidgetId::Batteries);
+    let wx = activity(WidgetId::Weather);
     crate::system_stats::set_state(sys.active, sys.paused);
     crate::batteries::set_state(bat.active, bat.paused);
-    crate::weather::set_active(!shutting_down && (weather_exists || rail_needs(WidgetId::Weather)));
+    crate::weather::set_active(wx.active && !wx.paused);
+    drop(sources);
 
     if !shutting_down && !native_monitors.is_empty() {
         let paused_states: Vec<(WidgetId, bool)> = native_monitors
@@ -1575,7 +1569,6 @@ pub fn init(app: AppHandle, initial_cfg: WidgetsConfig) {
     let _ = APP_HANDLE.set(app);
     let initial_mask = active_mask_for_config(&initial_cfg);
     ACTIVE_MASK.store(initial_mask, Ordering::SeqCst);
-    RAIL_MASK.store(rail_mask_for_config(&initial_cfg), Ordering::SeqCst);
     store_card_sizes(&initial_cfg);
 
     let _ = STATE.set(Mutex::new(WidgetsManagerState::new(&initial_cfg)));
@@ -1626,8 +1619,6 @@ pub(crate) fn cancel_active_drag(reason: &str) -> Option<(WidgetId, isize, bool)
 pub fn apply_config(cfg: &WidgetsConfig) {
     let next_mask = active_mask_for_config(cfg);
     let prev_mask = ACTIVE_MASK.swap(next_mask, Ordering::SeqCst);
-    let next_rail = rail_mask_for_config(cfg);
-    let rail_changed = RAIL_MASK.swap(next_rail, Ordering::SeqCst) != next_rail;
 
     let (positions_changed, drag_conflict_reason) = {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
@@ -1671,17 +1662,6 @@ pub fn apply_config(cfg: &WidgetsConfig) {
         logger::info(format!(
             "widgets: active mask changed {prev_mask:#06b} -> {next_mask:#06b}"
         ));
-        // Stop samplers immediately when their widget is disabled, without waiting for window destroy.
-        let needed = next_mask | next_rail;
-        if (needed & WidgetId::System.bit()) == 0 {
-            crate::system_stats::set_active(false);
-        }
-        if (needed & WidgetId::Batteries.bit()) == 0 {
-            crate::batteries::set_active(false);
-        }
-        if (needed & WidgetId::Weather.bit()) == 0 {
-            crate::weather::set_active(false);
-        }
         send_cmd(WidgetCmd::SetActiveMask(next_mask));
         if next_mask != 0 && (positions_changed || drag_conflict_reason.is_some()) {
             send_cmd(WidgetCmd::Reposition {
@@ -1697,9 +1677,7 @@ pub fn apply_config(cfg: &WidgetsConfig) {
             force: positions_changed || drag_conflict_reason.is_some(),
         });
     }
-    if rail_changed {
-        sync_sampler_activity();
-    }
+    sync_sampler_activity();
 }
 
 pub fn trigger_initial_create() {
@@ -1717,9 +1695,7 @@ pub fn shutdown() {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         guard.active_drag = None;
     }
-    crate::system_stats::set_active(false);
-    crate::batteries::set_active(false);
-    crate::weather::set_active(false);
+    sync_sampler_activity();
     send_cmd(WidgetCmd::Shutdown);
 }
 
@@ -3664,6 +3640,34 @@ mod tests {
         assert!(!card_monitor_paused("DISPLAY2", true, |_| true));
         assert!(!card_monitor_paused("", false, |_| true));
         assert!(!card_monitor_paused("DISPLAY2", false, |_| false));
+    }
+
+    #[test]
+    fn provider_subscriptions_follow_chips_popup_and_fullscreen_per_display() {
+        let id = WidgetId::System;
+        let standalone = SamplerActivity { active: false, paused: false };
+        let fullscreen = |monitor: &str| monitor == "DISPLAY2";
+        let mut sources = ProviderSources {
+            canvas: None,
+            popup: Some(("DISPLAY2".into(), id.bit() | WidgetId::Notes.bit())),
+            chips: vec![("DISPLAY1".into(), id.bit())],
+        };
+        let count = |sources: &ProviderSources, enabled, editing| {
+            provider_subscribers(id, sources, standalone, enabled, editing, fullscreen)
+        };
+        assert_eq!(count(&sources, true, false), SubscriberCount { total: 2, unpaused: 1 });
+        assert_eq!(count(&sources, false, false), SubscriberCount::default());
+        sources.popup = None;
+        assert_eq!(count(&sources, true, false), SubscriberCount { total: 1, unpaused: 1 });
+
+        sources.chips[0].0 = "DISPLAY2".into();
+        assert_eq!(count(&sources, true, false).activity(), SamplerActivity { active: true, paused: true });
+        assert_eq!(count(&sources, true, true).unpaused, 0);
+        sources.canvas = Some(("DISPLAY2".into(), id.bit()));
+        assert_eq!(count(&sources, true, true), SubscriberCount { total: 2, unpaused: 1 });
+        sources.chips.clear();
+        sources.canvas = None;
+        assert_eq!(count(&sources, true, false).activity(), standalone);
     }
 
     #[test]

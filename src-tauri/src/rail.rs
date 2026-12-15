@@ -46,6 +46,7 @@ use crate::ui::window::{
 };
 use crate::ui::{DpiScale, Point, Rect, Size};
 use crate::weather::WeatherPayload;
+use crate::widgets::WidgetId;
 
 /// Icon size inside a chip and the gap between icon and value.
 pub const CHIP_ICON: f32 = 14.0;
@@ -72,7 +73,7 @@ impl RailChip {
         }
     }
 
-    const fn section(self) -> Section {
+    pub(crate) const fn section(self) -> Section {
         match self {
             Self::Weather => Section::Weather,
             Self::System => Section::System,
@@ -444,6 +445,7 @@ struct DashboardPopup {
     chip: RailChip,
     anchor: ChipAnchor,
     owner: isize,
+    monitor: String,
     view: View,
     theme: Theme,
     surface: dashboard::Surface,
@@ -619,7 +621,19 @@ fn place_dashboard_in(view: View, anchor: ChipAnchor, work: RECT) -> (POINT, Siz
     (POINT { x: rect.left, y: rect.top }, size, rect)
 }
 
-fn update_dashboard_popup(popup: &DashboardPopup, sections: Sections) {
+fn anchor_monitor(anchor: ChipAnchor) -> String {
+    crate::monitor::enumerate_monitors().into_iter().find(|m| m.bounds == anchor.monitor_bounds)
+        .map_or_else(String::new, |monitor| monitor.name)
+}
+
+pub(crate) fn dashboard_provider_source() -> Option<(String, u8)> {
+    DASHBOARD_OPEN.with(|slot| slot.borrow().as_ref().map(|popup| {
+        (popup.monitor.clone(), popup.surface.provider_mask())
+    }))
+}
+
+fn update_dashboard_popup(popup: &mut DashboardPopup, sections: Sections) {
+    popup.monitor = anchor_monitor(popup.anchor);
     let (pos, size, rect) = dashboard_place(popup.view, popup.anchor);
     popup.dismiss.set_card_rect(rect);
     popup.surface.update(popup.theme, popup.view, sections);
@@ -653,6 +667,7 @@ fn toggle_dashboard(chip: RailChip, owner: isize, theme: Theme, sections: Sectio
         true
     });
     if reused {
+        crate::widgets::sync_dashboard_subscribers_on_main_thread();
         return;
     }
 
@@ -674,8 +689,9 @@ fn create_dashboard_popup(
             crate::overlay::refresh_z_order(surface.window.hwnd());
             let dismiss = DismissHooks::install(rect, triggers, close, false, false, Some(surface.notes_composition()));
             DASHBOARD_OPEN.with(|slot| *slot.borrow_mut() = Some(DashboardPopup {
-                chip, anchor, owner, view, theme, surface, dismiss,
+                chip, anchor, owner, monitor: anchor_monitor(anchor), view, theme, surface, dismiss,
             }));
+            crate::widgets::sync_dashboard_subscribers_on_main_thread();
         }
         Ok(None) => {}
         Err(error) => logger::warn(format!("rail: Dashboard popup failed: {error}")),
@@ -705,6 +721,7 @@ pub(crate) fn refresh_dashboard_anchor() {
             }
         }
     });
+    crate::widgets::sync_dashboard_subscribers_on_main_thread();
 }
 
 pub(crate) fn toggle_dashboard_expanded(window: usize) {
@@ -717,6 +734,7 @@ pub(crate) fn toggle_dashboard_expanded(window: usize) {
         popup.view = if popup.view == View::Expanded { View::Compact(popup.chip.section()) } else { View::Expanded };
         update_dashboard_popup(popup, Sections::from_config(&config.widgets));
     });
+    crate::widgets::sync_dashboard_subscribers_on_main_thread();
 }
 
 /// Opens `chip`'s card beside the chip, or closes it when it is already open.
@@ -774,7 +792,10 @@ pub fn close() {
     let old = OPEN.with(|o| o.borrow_mut().take());
     let dashboard = DASHBOARD_OPEN.with(|o| o.borrow_mut().take());
     drop(old);
-    drop(dashboard);
+    if dashboard.is_some() {
+        drop(dashboard);
+        crate::widgets::sync_dashboard_subscribers_on_main_thread();
+    }
 }
 
 /// The chip whose card is open, for the bar's pressed look and tests.
@@ -785,7 +806,7 @@ pub fn open_chip() -> Option<RailChip> {
 
 pub(crate) fn on_notes_changed(payload: crate::notes::NotesPayload) {
     DASHBOARD_OPEN.with(|slot| {
-        if let Some(popup) = slot.borrow().as_ref() {
+        if let Some(popup) = slot.borrow().as_ref().filter(|popup| popup.surface.provider_mask() & WidgetId::Notes.bit() != 0) {
             popup.surface.update_notes(payload);
         }
     });
@@ -803,17 +824,17 @@ fn post_close(watch: &Watch) {
 
 /// Sampler data changed: repaint the bars' chips and the open card, re-placing it when its
 /// height changed (main thread).
-pub fn on_data_changed() {
-    crate::ui::dashboard::on_data_changed();
+pub fn on_data_changed(id: WidgetId) {
+    crate::ui::dashboard::on_data_changed(id);
     crate::bar::redraw_rail_chips();
     DASHBOARD_OPEN.with(|slot| {
-        if let Some(popup) = slot.borrow().as_ref() {
+        if let Some(popup) = slot.borrow().as_ref().filter(|popup| popup.surface.provider_mask() & id.bit() != 0) {
             popup.surface.window.request_redraw();
         }
     });
     OPEN.with(|o| {
         let guard = o.borrow();
-        let Some(op) = guard.as_ref() else { return };
+        let Some(op) = guard.as_ref().filter(|op| op.chip.section().widget() == id) else { return };
         if op.motion.borrow_mut().update(op.chip, &crate::batteries::current_payload()) {
             use crate::ui::widgets::{TELEMETRY_ANIMATION, TELEMETRY_DURATION};
             op.window.start_transition(TELEMETRY_ANIMATION, TELEMETRY_DURATION, std::time::Instant::now());
@@ -827,6 +848,7 @@ pub fn on_data_changed() {
 /// Config reloaded: close the card when its chip is gone (Canvas, chip or widget off) (main thread).
 pub fn apply_config(config: &crate::config::MarginConfig) {
     let cfg = &config.widgets;
+    crate::widgets::sync_dashboard_subscribers_on_main_thread();
     let Some(chip) = open_chip() else { return; };
     let target = DASHBOARD_OPEN.with(|slot| slot.borrow().as_ref().map(|p| (p.owner, p.view, p.theme)));
     if !cfg.rail_chip_active(chip.key()) || cfg.dashboard.enabled != target.is_some() {
@@ -850,6 +872,7 @@ pub fn apply_config(config: &crate::config::MarginConfig) {
                 update_dashboard_popup(popup, sections);
             }
         });
+        crate::widgets::sync_dashboard_subscribers_on_main_thread();
     }
 }
 

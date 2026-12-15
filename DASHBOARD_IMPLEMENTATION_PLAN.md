@@ -44,7 +44,8 @@ Nhánh `dashboard-canvas` trong `D:/Margin-glass`, từ `glass-blur-all@b495647`
 ## Bước 5 — Pure, vòng đời provider và chuẩn bị xác minh
 
 - [x] **D5.1** — Pure ẩn Dashboard và đóng popup cùng ô Notes. Rời Pure khôi phục layout Canvas đã chọn. Cập nhật khi đổi Material, DPI, màn hình và fullscreen theo hành vi hiện có.
-- [ ] **D5.2** — Tổng hợp subscriber theo từng provider và bề mặt từ Canvas, popup và chip. Mỗi provider dùng một đường cập nhật. Đóng, đổi chip hoặc thu popup giải phóng subscriber tương ứng. Chỉ dừng cập nhật khi không còn subscriber cần dữ liệu. Viết test chip còn dùng khi popup đóng, popup cần phần vừa mở, Pure, fullscreen theo màn hình và tránh đăng ký trùng.
+  - `ui/dashboard.rs::refresh_canvas/Surface::set_editing`, `rail.rs::apply_config/on_bar_hidden`, `widgets.rs::request_dashboard_refresh`. Commit `ea4754e`.
+- [x] **D5.2** — Tổng hợp subscriber theo từng provider và bề mặt từ Canvas, popup và chip. Mỗi provider dùng một đường cập nhật. Đóng, đổi chip hoặc thu popup giải phóng subscriber tương ứng. Chỉ dừng cập nhật khi không còn subscriber cần dữ liệu. Viết test chip còn dùng khi popup đóng, popup cần phần vừa mở, Pure, fullscreen theo màn hình và tránh đăng ký trùng.
 - [ ] **D5.3** — Chuẩn bị ca gallery cho Canvas và popup Zen Rail ở Dark/Light, Glass/Solid, với phần thu gọn và mở rộng. Tập hợp thay đổi và đối chiếu lại frozen spec, mirror, compatibility của Gallery Local và danh sách kiểm tra tay. Chờ cổng xác minh để chạy.
 
 ## Quyết định còn mở

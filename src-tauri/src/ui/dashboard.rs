@@ -11,6 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{DashboardPlacement, WidgetPosition};
 use crate::monitor::MonitorInfo;
+use crate::widgets::WidgetId;
 
 use super::draw::{Icon, Painter};
 use super::fonts::TextOptions;
@@ -55,12 +56,12 @@ impl Section {
         }
     }
 
-    const fn key(self) -> &'static str {
+    pub(crate) const fn widget(self) -> WidgetId {
         match self {
-            Self::Weather => "weather",
-            Self::System => "system",
-            Self::Power => "batteries",
-            Self::Notes => "notes",
+            Self::Weather => WidgetId::Weather,
+            Self::System => WidgetId::System,
+            Self::Power => WidgetId::Batteries,
+            Self::Notes => WidgetId::Notes,
         }
     }
 }
@@ -93,11 +94,17 @@ impl Sections {
     pub(crate) fn from_config(cfg: &crate::config::WidgetsConfig) -> Self {
         let mut sections = Self::default();
         for section in Section::ALL {
-            if cfg.is_widget_enabled(section.key()) {
+            if cfg.is_widget_enabled(section.widget().key()) {
                 sections.insert(section);
             }
         }
         sections
+    }
+
+    pub(crate) fn provider_mask(self, view: View) -> u8 {
+        Section::ALL.into_iter()
+            .filter(|&section| self.contains(section) && !matches!(view, View::Compact(selected) if selected != section))
+            .fold(0, |mask, section| mask | section.widget().bit())
     }
 
     pub(crate) fn insert(&mut self, section: Section) {
@@ -385,6 +392,11 @@ impl Surface {
         Ok(Some(Self { window, state }))
     }
 
+    pub(crate) fn provider_mask(&self) -> u8 {
+        let state = self.state.borrow();
+        state.sections.provider_mask(state.view)
+    }
+
     pub(crate) fn notes_composition(&self) -> Arc<AtomicBool> {
         self.state.borrow().notes_composing.clone()
     }
@@ -429,9 +441,13 @@ impl Surface {
                 field.shared.set_theme(&theme);
             }
         }
+        let entered_notes = state.layout().section(Section::Notes).is_none();
         state.theme = theme;
         state.view = view;
         state.sections = sections;
+        if entered_notes && state.layout().section(Section::Notes).is_some() {
+            state.notes.set_payload(crate::notes::current_payload());
+        }
         state.sync_notes();
         self.window.request_redraw();
     }
@@ -594,6 +610,13 @@ impl WindowHandler for Handler {
 struct Canvas {
     surface: Surface,
     material: crate::config::Material,
+    monitor: String,
+}
+
+pub(crate) fn provider_source() -> Option<(String, u8)> {
+    CANVAS.with(|slot| slot.borrow().as_ref().map(|canvas| {
+        (canvas.monitor.clone(), canvas.surface.provider_mask())
+    }))
 }
 
 thread_local! {
@@ -740,6 +763,11 @@ fn canvas_placement(
 }
 
 pub(crate) fn refresh_canvas() {
+    reconcile_canvas();
+    crate::widgets::sync_dashboard_subscribers_on_main_thread();
+}
+
+fn reconcile_canvas() {
     use super::window::WindowMode;
     let cfg = crate::config::current_payload().config;
     let sections = Sections::from_config(&cfg.widgets);
@@ -765,7 +793,8 @@ pub(crate) fn refresh_canvas() {
     }));
     if reusable {
         CANVAS.with(|slot| {
-            if let Some(canvas) = slot.borrow().as_ref() {
+            if let Some(canvas) = slot.borrow_mut().as_mut() {
+                canvas.monitor = monitor;
                 crate::widgets::bind_owner_on_main_thread(canvas.surface.window.hwnd(), host.hwnd);
                 if !visible {
                     canvas.surface.state.borrow_mut().notes.field = None;
@@ -787,16 +816,19 @@ pub(crate) fn refresh_canvas() {
         Ok(Some(surface)) => {
             crate::widgets::bind_owner_on_main_thread(surface.window.hwnd(), host.hwnd);
             surface.set_editing(editing);
-            CANVAS.with(|slot| *slot.borrow_mut() = Some(Canvas { surface, material: theme.palette.material }));
+            CANVAS.with(|slot| *slot.borrow_mut() = Some(Canvas { surface, material: theme.palette.material, monitor }));
         }
         Ok(None) => {}
         Err(error) => crate::logger::warn(format!("dashboard: create Canvas surface: {error}")),
     }
 }
 
-pub(crate) fn on_data_changed() {
+pub(crate) fn on_data_changed(id: WidgetId) {
     CANVAS.with(|slot| {
-        if let Some(canvas) = slot.borrow().as_ref() {
+        if let Some(canvas) = slot.borrow().as_ref().filter(|canvas| {
+            canvas.surface.provider_mask() & id.bit() != 0
+                && (crate::edit_mode::is_active() || !crate::appbar::is_monitor_fullscreen(&canvas.monitor))
+        }) {
             canvas.surface.window.request_redraw();
         }
     });
@@ -804,7 +836,7 @@ pub(crate) fn on_data_changed() {
 
 pub(crate) fn on_notes_changed(payload: crate::notes::NotesPayload) {
     CANVAS.with(|slot| {
-        if let Some(canvas) = slot.borrow().as_ref() {
+        if let Some(canvas) = slot.borrow().as_ref().filter(|canvas| canvas.surface.provider_mask() & WidgetId::Notes.bit() != 0) {
             canvas.surface.update_notes(payload);
         }
     });
@@ -834,6 +866,16 @@ mod tests {
         let power = layout.section(Section::Power).unwrap();
         assert!(weather.right() < notes.x && weather.bottom() < power.y);
         assert!(notes.bottom() <= layout.frame.bottom());
+    }
+
+    #[test]
+    fn opening_switching_and_collapsing_uses_one_mask_per_surface() {
+        let enabled = sections(&[Section::Weather, Section::System, Section::Notes, Section::Notes]);
+        assert_eq!(enabled.provider_mask(View::Compact(Section::System)), WidgetId::System.bit());
+        assert_eq!(enabled.provider_mask(View::Compact(Section::Power)), 0);
+        assert_eq!(enabled.provider_mask(View::Expanded),
+            WidgetId::System.bit() | WidgetId::Weather.bit() | WidgetId::Notes.bit());
+        assert_eq!(enabled.provider_mask(View::Compact(Section::Weather)), WidgetId::Weather.bit());
     }
 
     #[test]
