@@ -2007,7 +2007,7 @@ impl IslandRuntimeState {
 
     fn current_view(&self, now_ms: u64) -> IslandViewState {
         let timer_in_island = is_pomodoro_visible_in_island(&self.pomodoro);
-        let primary_bar_on_top = self.primary_edge == BarEdge::Top || crate::overlay::target().is_some();
+        let primary_bar_on_top = self.primary_edge == BarEdge::Top;
         select_island_view(
             &self.controller,
             now_ms,
@@ -2621,7 +2621,7 @@ impl WindowHandler for IslandWindowHandler {
 fn sync_island_state_on_main_thread() {
     let now_ms = monotonic_now_ms();
     let now_inst = Instant::now();
-    let summoned = crate::overlay::target().is_some() || tab_active() == Some(crate::ui::panel::PanelId::Search);
+    let summoned = tab_active() == Some(crate::ui::panel::PanelId::Search);
     let fullscreen = !summoned && appbar::primary_is_fullscreen();
 
     let (
@@ -3073,6 +3073,13 @@ fn active_tabs() -> Vec<crate::ui::panel::PanelId> {
     }).collect()
 }
 
+fn choose_island_monitor_name<'a>(
+    tab_session_monitor: Option<&'a str>,
+    configured_island_monitor: Option<&'a str>,
+) -> Option<&'a str> {
+    tab_session_monitor.or(configured_island_monitor)
+}
+
 fn activate_tab(id: u32) {
     use crate::ui::panel::PanelId;
     let tab = if id == TAB_OPEN {
@@ -3083,8 +3090,17 @@ fn activate_tab(id: u32) {
     let Some(tab) = tab else { return };
     let name = TAB_SESSION.with(|s| s.borrow().as_ref().map(|t| t.monitor.clone()));
     let owner = HWND(hwnd() as *mut c_void);
-    let Some(mon) = name.and_then(|name| monitor::resolve_monitor_by_name(&name, owner))
-        .or_else(crate::edit_mode::target_monitor) else { return };
+    let mon = if tab == PanelId::Search && name.is_none() {
+        crate::edit_mode::target_monitor()
+    } else {
+        name.and_then(|name| monitor::resolve_monitor_by_name(&name, owner))
+            .or_else(|| {
+                appbar::island_monitor_name()
+                    .and_then(|name| monitor::resolve_monitor_by_name(&name, owner))
+            })
+            .or_else(|| monitor::resolve_primary_monitor(owner))
+    };
+    let Some(mon) = mon else { return };
     if tab == PanelId::Search {
         let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
         show_tab(tab, &mon);
@@ -3240,15 +3256,16 @@ fn reposition_inner(force: bool) {
     let hwnd = HWND(raw as *mut c_void);
 
     let tab_monitor = TAB_SESSION.with(|s| s.borrow().as_ref().map(|tab| tab.monitor.clone()));
-    let Some(mon) = tab_monitor.clone().or_else(crate::overlay::target).and_then(|name| monitor::resolve_monitor_by_name(&name, hwnd))
-        .or_else(|| appbar::island_monitor_name().and_then(|name| monitor::resolve_monitor_by_name(&name, hwnd)))
+    let configured_monitor = appbar::island_monitor_name();
+    let Some(mon) = choose_island_monitor_name(tab_monitor.as_deref(), configured_monitor.as_deref())
+        .and_then(|name| monitor::resolve_monitor_by_name(name, hwnd))
         .or_else(|| monitor::resolve_primary_monitor(hwnd)) else {
         logger::warn("island::reposition: primary monitor unavailable");
         return;
     };
 
     let now_ms = monotonic_now_ms();
-    let summoned = crate::overlay::target().is_some() || tab_active() == Some(crate::ui::panel::PanelId::Search);
+    let summoned = tab_active() == Some(crate::ui::panel::PanelId::Search);
     let fullscreen = !summoned && appbar::primary_is_fullscreen();
 
     let (prev_rect, prev_dpi, prev_visible, want_visible) = ISLAND_HOST.with(|slot| {
@@ -3374,24 +3391,10 @@ fn reposition_inner(force: bool) {
     ));
 }
 
-pub(crate) fn summon_changed() {
-    reposition_inner(true);
-    sync_island_state_on_main_thread();
-    crate::overlay::refresh_z_order(crate::overlay::window(hwnd()));
-}
-
-pub(crate) fn panel_latched() -> bool {
-    if tab_active().is_some() { return true; }
-    ISLAND_HOST.with(|slot| slot.borrow().as_ref()
-        .is_some_and(|host| host.state.borrow().music_panel.holds_open()))
-}
-
 /// Suspends (hides and stops all animations/timers) while a fullscreen app covers the primary
 /// monitor; restores cleanly on exit. Called on the main UI thread by `appbar.rs`.
 pub fn set_suspended(suspend: bool) {
-    if suspend && tab_active().is_some_and(|id| id != crate::ui::panel::PanelId::Search)
-        && crate::overlay::target().is_none()
-    {
+    if suspend && tab_active().is_some_and(|id| id != crate::ui::panel::PanelId::Search) {
         close_tab();
     }
 
@@ -4536,5 +4539,103 @@ mod tests {
         assert!(PanelId::Widgets.height() < 470.0);
         // 1080p at 150%: 720 DIP minus the Topbar and the 5 DIP anchor.
         assert!(PanelId::ALL.iter().all(|t| t.height() + 5.0 + 40.0 <= 720.0));
+    }
+
+    #[test]
+    fn search_session_follows_active_display_and_restores_configured_anchor_on_close() {
+        // While Search is open on DISPLAY2, the Island temporarily anchors to DISPLAY2.
+        assert_eq!(
+            choose_island_monitor_name(Some("DISPLAY2"), Some("DISPLAY1")),
+            Some("DISPLAY2")
+        );
+        // Once Search closes (TAB_SESSION cleared), the Island returns to its configured monitor.
+        assert_eq!(
+            choose_island_monitor_name(None, Some("DISPLAY1")),
+            Some("DISPLAY1")
+        );
+        assert_eq!(
+            choose_island_monitor_name(None, Some("DISPLAY2")),
+            Some("DISPLAY2")
+        );
+        // No configured override falls back cleanly to None (primary monitor).
+        assert_eq!(choose_island_monitor_name(None, None), None);
+    }
+
+    #[test]
+    fn date_pill_composition_window_clicks_open_panel_and_margins_stay_click_through() {
+        use std::cell::Cell;
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SendMessageW, HTCLIENT, HTTRANSPARENT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST,
+        };
+        use crate::ui::window::{
+            CompositionWindow, CursorKind, HitMap, PointerEvent, WindowConfig, WindowCtx,
+            WindowHandler, WindowMode,
+        };
+
+        struct DatePillTestHandler {
+            pill: Rect,
+            clicked: Rc<Cell<Option<u32>>>,
+        }
+        impl WindowHandler for DatePillTestHandler {
+            fn paint(
+                &mut self,
+                p: &mut Painter<'_>,
+                hits: &mut HitMap,
+                ctx: &mut WindowCtx<'_>,
+            ) -> windows::core::Result<()> {
+                p.fill_rounded_rect(self.pill, 10.0, crate::ui::tokens::rgb(17, 17, 20))?;
+                hits.push_rounded(TAB_OPEN, self.pill, 10.0, CursorKind::Hand);
+                if ctx.has_composition_backdrop() {
+                    ctx.set_backdrop_shape(self.pill, 10.0);
+                    ctx.set_region_spec(self.pill, 10.0, None);
+                }
+                Ok(())
+            }
+            fn on_pointer(&mut self, event: PointerEvent, _ctx: &mut WindowCtx<'_>) {
+                if let PointerEvent::Click { id, .. } = event {
+                    self.clicked.set(Some(id));
+                }
+            }
+        }
+
+        let gfx = Graphics::new().expect("Graphics");
+        let pill = Rect::new((480.0 - 128.0) * 0.5, 5.0, 128.0, 28.0);
+        let clicked = Rc::new(Cell::new(None));
+        let cfg = WindowConfig {
+            title: "Margin Island Date Pill Test".into(),
+            mode: WindowMode::Topmost,
+            position_px: POINT { x: 0, y: 0 },
+            logical_size: Size::new(480.0, 200.0),
+            dpi: 96,
+            visible: false,
+        };
+        let Ok(win) = CompositionWindow::create(
+            gfx,
+            cfg,
+            DatePillTestHandler {
+                pill,
+                clicked: clicked.clone(),
+            },
+        ) else {
+            return;
+        };
+        let hwnd = win.hwnd();
+        let pack = |x: i16, y: i16| LPARAM(((y as u16 as usize) << 16 | (x as u16 as usize)) as isize);
+
+        // Center of date pill receives HTCLIENT and dispatches TAB_OPEN on click.
+        let cx = (pill.x + pill.width * 0.5) as i16;
+        let cy = (pill.y + pill.height * 0.5) as i16;
+        unsafe {
+            assert_eq!(SendMessageW(hwnd, WM_NCHITTEST, WPARAM(0), pack(cx, cy)).0, HTCLIENT as isize);
+            // Outer margins and area below pill stay click-through (HTTRANSPARENT).
+            assert_eq!(SendMessageW(hwnd, WM_NCHITTEST, WPARAM(0), pack(10, cy)).0, HTTRANSPARENT as isize);
+            assert_eq!(SendMessageW(hwnd, WM_NCHITTEST, WPARAM(0), pack(470, cy)).0, HTTRANSPARENT as isize);
+            assert_eq!(SendMessageW(hwnd, WM_NCHITTEST, WPARAM(0), pack(cx, 120)).0, HTTRANSPARENT as isize);
+
+            let _ = SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(0), pack(cx, cy));
+            let _ = SendMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), pack(cx, cy));
+        }
+        assert_eq!(clicked.get(), Some(TAB_OPEN));
     }
 }

@@ -12,7 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WindowFromPoint,
 };
 
-use crate::{app, appbar, config, dock, island};
+use crate::{app, appbar, config, dock};
 
 const HOTKEY_IDS: [i32; 2] = [0x44, 0x45];
 pub const TIMER: usize = 0x4e12;
@@ -122,7 +122,6 @@ fn toggle() {
         }
     });
     dock::summon_changed();
-    island::summon_changed();
     crate::rail::dismiss_open_popovers();
     let _ = unsafe { SetTimer(app::dispatcher_window(), TIMER, 50, None) };
 }
@@ -136,11 +135,9 @@ pub fn dismiss() {
     drop(hold);
     let _ = unsafe { KillTimer(app::dispatcher_window(), TIMER) };
     crate::rail::dismiss_open_popovers();
-    island::dismiss_panel();
     appbar::dismiss_summoned_topbar();
     dock::summon_changed();
-    island::summon_changed();
-    for hwnd in [window(island::hwnd()), bar, window(dock::summon_hwnd())] {
+    for hwnd in [bar, window(dock::summon_hwnd())] {
         appbar::restore_overlay_order(hwnd, foreground);
     }
 }
@@ -154,20 +151,19 @@ pub fn poll() {
         .ok()
         .map(|()| unsafe { WindowFromPoint(point) }.0 as isize);
     let popup = dock::menu_open()
-        || island::panel_latched()
         || crate::rail::open_chip().is_some()
         || crate::audio_popup::any_open()
         || crate::systray::any_open()
         || crate::ui::panels::search::is_open();
     // Resolved before STATE is borrowed: `dock::summon_hwnd` reads `target()`, which borrows STATE.
-    let (island_hwnd, dock_hwnd) = (island::hwnd(), dock::summon_hwnd());
+    let dock_hwnd = dock::summon_hwnd();
     let should_dismiss = STATE.with(|slot| {
         let mut state = slot.borrow_mut();
         let Some(hold) = state.hold.as_mut() else {
             return false;
         };
         let over = cursor.is_some_and(|window| {
-            [hold.bar, island_hwnd, dock_hwnd].contains(&window) && window != 0
+            [hold.bar, dock_hwnd].contains(&window) && window != 0
         });
         let switched = foreground.0 as isize != hold.foreground && pid != std::process::id();
         switched || (cursor.is_some() && pointer_left(&mut hold.entered, over, popup))
