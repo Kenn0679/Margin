@@ -1,4 +1,7 @@
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
+use std::path::Path;
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -95,6 +98,77 @@ impl Preset {
     }
 }
 
+const STORE_VERSION: u32 = 1;
+const MAX_PRESETS: usize = 64;
+pub(crate) const MAX_NAME: usize = 80;
+static PRESET_IO: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NamedPreset {
+    pub(crate) name: String,
+    pub(crate) preset: Preset,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PresetFile {
+    version: u32,
+    presets: Vec<NamedPreset>,
+}
+
+fn load_file(path: &Path) -> Result<Vec<NamedPreset>, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err("Could not read saved themes.".into()),
+    };
+    let file: PresetFile = serde_json::from_slice(&bytes)
+        .map_err(|_| "Could not read the saved themes file.".to_owned())?;
+    if file.version != STORE_VERSION {
+        return Err("The saved themes file uses an unsupported version.".into());
+    }
+    if file.presets.len() > MAX_PRESETS {
+        return Err("The saved themes file exceeds the gallery limit.".into());
+    }
+    Ok(file.presets)
+}
+
+pub(crate) fn load() -> Result<Vec<NamedPreset>, String> {
+    load_file(&config::config_dir().join("desktop-themes.json"))
+}
+
+pub(crate) fn save(
+    name: &str,
+    current: &MarginConfig,
+    display: &str,
+) -> Result<Vec<NamedPreset>, String> {
+    let preset = Preset {
+        wallpaper: current.wallpaper_for(display).clone(),
+        layout: Layout::capture(&current.widgets),
+    };
+    save_file(&config::config_dir().join("desktop-themes.json"), name, preset)
+}
+
+fn save_file(path: &Path, name: &str, preset: Preset) -> Result<Vec<NamedPreset>, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
+        return Err("Enter a theme name of up to 80 characters.".into());
+    }
+    let _guard = PRESET_IO.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut presets = load_file(path)?;
+    if name.eq_ignore_ascii_case("Topographic") || presets.iter().any(|saved| saved.name.to_lowercase() == name.to_lowercase()) {
+        return Err("A theme with that name already exists.".into());
+    }
+    if presets.len() == MAX_PRESETS {
+        return Err("Gallery Local can store up to 64 themes.".into());
+    }
+    presets.push(NamedPreset { name: name.into(), preset });
+    let file = PresetFile { version: STORE_VERSION, presets };
+    crate::kept::save(path, &file).map_err(|_| "Could not save the theme.".to_owned())?;
+    Ok(file.presets)
+}
+
 pub(crate) fn apply(
     preset: &Preset,
     scope: Scope,
@@ -122,4 +196,52 @@ pub(crate) fn apply(
         }
     }
     config::apply_desktop_theme(preset, scope, displays, expected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_theme_round_trips_and_invalid_store_is_preserved() {
+        let dir = std::env::temp_dir().join(format!(
+            "margin-themes-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let path = dir.join("desktop-themes.json");
+        let config = MarginConfig::default();
+        let preset = Preset {
+            wallpaper: WallpaperConfig {
+                mode: WallpaperMode::Video, video_path: "C:/Videos/desktop.mp4".into(),
+                ..WallpaperConfig::default()
+            },
+            layout: Layout::capture(&config.widgets),
+        };
+        assert!(load_file(&path).unwrap().is_empty());
+        let saved = save_file(&path, "  Thành phố  ", preset.clone()).unwrap();
+        assert_eq!(saved[0].name, "Thành phố");
+        assert_eq!(saved[0].preset, preset);
+        assert_eq!(load_file(&path).unwrap(), saved);
+        assert!(save_file(&path, "THÀNH PHỐ", preset.clone()).is_err());
+
+        let unsupported = br#"{"version":2,"presets":[]}"#;
+        std::fs::write(&path, unsupported).unwrap();
+        assert!(load_file(&path).is_err());
+        assert!(save_file(&path, "Another theme", preset).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), unsupported);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_local_video_rejects_wallpaper_before_config_io() {
+        let config = MarginConfig::default();
+        let preset = Preset {
+            wallpaper: WallpaperConfig { mode: WallpaperMode::Video, ..WallpaperConfig::default() },
+            layout: Layout::capture(&config.widgets),
+        };
+        let error = apply(&preset, Scope::Wallpaper, &["DISPLAY1".into()], &config).unwrap_err();
+        assert!(error.contains("video file is missing"));
+    }
 }

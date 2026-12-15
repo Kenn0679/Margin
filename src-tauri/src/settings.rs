@@ -162,6 +162,8 @@ pub enum Ctl {
     WallpaperApply,
     WallpaperDiscard,
     WallpaperWindowsSettings,
+    ThemeChoose,
+    ThemeSave,
     ThemeApply(crate::desktop_themes::Scope),
     EditHotkey,
     LauncherHotkey,
@@ -208,6 +210,8 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::Page(Page::Widgets), Page::Widgets.name()),
     (Ctl::Page(Page::Shortcuts), Page::Shortcuts.name()),
     (Ctl::Page(Page::About), Page::About.name()),
+    (Ctl::ThemeChoose, "Preset"),
+    (Ctl::ThemeSave, "Save current desktop…"),
     (Ctl::ThemeApply(crate::desktop_themes::Scope::All), "Apply all"),
     (Ctl::ThemeApply(crate::desktop_themes::Scope::Wallpaper), "Wallpaper only"),
     (Ctl::ThemeApply(crate::desktop_themes::Scope::Layout), "Widget layout only"),
@@ -336,7 +340,7 @@ pub const fn kind(ctl: Ctl) -> Kind {
         Ctl::Layout(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
             Kind::Segment
         }
-        Ctl::Page(_) | Ctl::EditWidgets | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins | Ctl::ThemeApply(_) => Kind::Button,
+        Ctl::Page(_) | Ctl::EditWidgets | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins | Ctl::ThemeChoose | Ctl::ThemeSave | Ctl::ThemeApply(_) => Kind::Button,
         Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey => Kind::Shortcut,
         Ctl::City => Kind::Text,
         Ctl::Rail(_)
@@ -432,7 +436,7 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::WallpaperDaily => (cfg.wallpaper.daily, online_wallpaper(&cfg.wallpaper)),
         Ctl::WallpaperRefresh => (false, online_wallpaper(&cfg.wallpaper)),
         Ctl::WallpaperApply | Ctl::WallpaperDiscard => (false, false),
-        Ctl::WallpaperDisplay | Ctl::WallpaperWindowsSettings | Ctl::ThemeApply(_) => (false, true),
+        Ctl::WallpaperDisplay | Ctl::WallpaperWindowsSettings | Ctl::ThemeChoose | Ctl::ThemeSave | Ctl::ThemeApply(_) => (false, true),
         Ctl::Autostart => (cfg.general.autostart, true),
         Ctl::AutoLocation => (cfg.weather.auto_location, true),
         Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey | Ctl::City => (false, true),
@@ -578,7 +582,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::ClockDigits(ClockDigits::Inter) => edit("modules.clock", "digits", s("inter")),
         Ctl::ClockDigits(ClockDigits::Dot) => edit("modules.clock", "digits", s("dot")),
         Ctl::Section(_) | Ctl::OpenConfig | Ctl::OpenLogs | Ctl::OpenUserCss | Ctl::ReloadConfig => None,
-        Ctl::Page(_) | Ctl::EditWidgets | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey | Ctl::City | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins | Ctl::ThemeApply(_) => None,
+        Ctl::Page(_) | Ctl::EditWidgets | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey | Ctl::City | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins | Ctl::ThemeChoose | Ctl::ThemeSave | Ctl::ThemeApply(_) => None,
     }
 }
 
@@ -747,6 +751,7 @@ pub fn row_label(ctl: Ctl) -> &'static str {
         Ctl::DockSpeed(_) => "Dock speed",
         Ctl::WallpaperMode(_) => "Mode",
         Ctl::WallpaperDisplay => "Apply to display",
+        Ctl::ThemeChoose => "Preset",
         Ctl::WallpaperPreset(_) => "Shader preset",
         Ctl::WallpaperVideo => "Video file",
         Ctl::WallpaperSource(_) => "Source",
@@ -925,13 +930,18 @@ fn layout_with_sections(page: Page, width: f32, height: f32, wallpaper: &Wallpap
         }
         Page::Themes => {
             use crate::desktop_themes::Scope;
-            heading(&mut out, &mut y, "Topographic");
+            heading(&mut out, &mut y, "Gallery Local");
+            row(&mut out, &mut y, &[Ctl::ThemeChoose]);
+            let preview_height = (height - 370.0).clamp(75.0, 164.0);
+            out.preview = Some(Rect::new(left, y, content_w.min(preview_height * 16.0 / 9.0), preview_height));
+            y += preview_height + 8.0;
             row(&mut out, &mut y, &[Ctl::WallpaperDisplay]);
             tiles(&mut out, &mut y, &[
                 Ctl::ThemeApply(Scope::All),
                 Ctl::ThemeApply(Scope::Wallpaper),
                 Ctl::ThemeApply(Scope::Layout),
             ], 1);
+            tiles(&mut out, &mut y, &[Ctl::ThemeSave], 1);
         }
         Page::Dock => {
             heading(&mut out, &mut y, "Placement and visibility");
@@ -1281,9 +1291,13 @@ fn display_label(display: &str) -> String {
 }
 
 fn paint_display_button(p: &Painter<'_>, theme: &Theme, rect: Rect, display: &str, state: CtlState, focused: bool) -> Result<()> {
+    paint_picker_button(p, theme, rect, &display_label(display), state, focused)
+}
+
+fn paint_picker_button(p: &Painter<'_>, theme: &Theme, rect: Rect, label: &str, state: CtlState, focused: bool) -> Result<()> {
     let palette = &theme.palette;
     p.fill_and_stroke_rounded_rect(rect, radii::INPUT, palette.solid_layer(), palette.line)?;
-    p.draw_text(&display_label(display), rect.inset(12.0, 0.0), body(), palette.ink,
+    p.draw_text(label, Rect::new(rect.x + 12.0, rect.y, (rect.width - 40.0).max(1.0), rect.height), body(), palette.ink,
         TextOptions { valign: VertAlign::Center, ..TextOptions::single_line() })?;
     if state.enabled {
         let mid_y = rect.y + rect.height / 2.0;
@@ -1340,6 +1354,26 @@ pub(crate) fn paint_wallpaper_sample(
             if ctl == Ctl::WallpaperDisplay {
                 paint_display_button(p, &theme, rect, "DISPLAY1", state, false)?;
             } else { paint_control(p, &theme, ctl, rect, state, false, false)?; }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn paint_theme_sample(p: &Painter<'_>, cfg: &MarginConfig) -> Result<()> {
+    let mut draft = ThemeGallery::new().preview;
+    draft.image = Some(std::sync::Arc::new(crate::wallpaper::shader_still(draft.next.shader_preset)));
+    let theme = settings_theme(cfg);
+    let layout = layout_page(Page::Themes, WIDTH, HEIGHT, &draft.next, 0.0);
+    p.fill_rect(layout.size, theme.palette.solid)?;
+    paint_backdrop(p, &theme, &layout, "", None)?;
+    paint_wallpaper(p, &theme, &layout, &WallpaperView::from(&draft))?;
+    for &(ctl, rect) in &layout.controls {
+        let state = page_control_state(ctl, cfg, false, Page::Themes);
+        match ctl {
+            Ctl::ThemeChoose => paint_picker_button(p, &theme, rect, "Topographic", state, false)?,
+            Ctl::WallpaperDisplay => paint_display_button(p, &theme, rect, "DISPLAY1", state, false)?,
+            _ => paint_control(p, &theme, ctl, rect, state, false, false)?,
         }
     }
     Ok(())
@@ -1742,6 +1776,7 @@ struct Win {
     wallpaper_display: String,
     all_wallpaper_displays: Option<Vec<(String, WallpaperConfig)>>,
     theme_applying: bool,
+    gallery: ThemeGallery,
     scroll: f32,
     sections: u8,
 }
@@ -1752,12 +1787,38 @@ impl Win {
             return CtlState { enabled: true, on: section.is_open(self.sections) };
         }
         if (self.theme_applying && matches!(ctl, Ctl::ThemeApply(_) | Ctl::WallpaperApply
-            | Ctl::WallpaperDisplay | Ctl::WallpaperRefresh))
+            | Ctl::WallpaperDisplay | Ctl::WallpaperRefresh | Ctl::ThemeChoose | Ctl::ThemeSave))
             || (self.wallpaper.saving && matches!(ctl, Ctl::ThemeApply(_)))
         {
             return CtlState { enabled: false, on: false };
         }
         self.wallpaper.state(ctl, &self.cfg, editing, self.layout.page)
+    }
+}
+
+struct ThemeGallery {
+    presets: Vec<crate::desktop_themes::NamedPreset>,
+    selected: Option<usize>,
+    preview: WallpaperDraft,
+    name_field: Option<crate::ui::edit_host::FieldHost>,
+}
+
+impl ThemeGallery {
+    fn new() -> Self {
+        Self {
+            presets: Vec::new(), selected: None, name_field: None,
+            preview: WallpaperDraft::new(&WallpaperConfig {
+                mode: WallpaperMode::InkShader, ..WallpaperConfig::default()
+            }),
+        }
+    }
+
+    fn selected(&self) -> Option<&crate::desktop_themes::NamedPreset> {
+        self.selected.and_then(|index| self.presets.get(index))
+    }
+
+    fn name(&self) -> &str {
+        self.selected().map_or("Topographic", |saved| saved.name.as_str())
     }
 }
 
@@ -2002,6 +2063,7 @@ fn create(visible: bool) -> Result<()> {
                 wallpaper_display,
                 all_wallpaper_displays: None,
                 theme_applying: false,
+                gallery: ThemeGallery::new(),
                 scroll: 0.0,
                 sections: 0,
             })
@@ -2153,6 +2215,7 @@ fn relayout() {
 }
 
 fn resize_layout(hwnd: HWND) {
+    dismiss_theme_name();
     let mut client = RECT::default();
     if unsafe { GetClientRect(hwnd, &mut client) }.is_err()
         || client.right == 0
@@ -2181,7 +2244,7 @@ fn resize_layout(hwnd: HWND) {
 /// Re-reads state into every control: enabled, accessible name, field text, repaint.
 fn refresh_controls(reload_fields: bool) {
     let editing = crate::edit_mode::is_active();
-    let Some((hwnd, cfg, children, focused, recording, display)) = with_win(|w| {
+    let Some((hwnd, cfg, children, focused, recording, display, preset)) = with_win(|w| {
         (
             w.hwnd,
             w.cfg.clone(),
@@ -2191,6 +2254,7 @@ fn refresh_controls(reload_fields: bool) {
             w.focused_field,
             w.recording,
             if w.all_wallpaper_displays.is_some() { "All displays".into() } else { w.wallpaper_display.clone() },
+            w.gallery.name().to_owned(),
         )
     }) else {
         return;
@@ -2208,6 +2272,8 @@ fn refresh_controls(reload_fields: bool) {
             } else {
                 let name = if ctl == Ctl::WallpaperDisplay {
                     format!("Wallpaper display, {}", display_label(&display))
+                } else if ctl == Ctl::ThemeChoose {
+                    format!("Desktop theme, {preset}")
                 } else if ctl == Ctl::EditWidgets && cfg.widgets.layout_mode == LayoutMode::ZenRail {
                     "Edit on desktop is available in Canvas".into()
                 } else { accessible_name(ctl, st) };
@@ -2556,6 +2622,7 @@ fn on_click(ctl: Ctl) {
     }
     if let Ctl::Page(page) = ctl {
         if with_win(|w| w.layout.page == page) == Some(true) { return; }
+        dismiss_theme_name();
         if let Some((hwnd, button)) = with_win(|w| {
             if w.layout.page != page {
                 w.wallpaper = WallpaperDraft::new(w.cfg.wallpaper_for(&w.wallpaper_display));
@@ -2582,6 +2649,7 @@ fn on_click(ctl: Ctl) {
             resize_layout(hwnd);
             refresh_controls(false);
             if page == Page::Wallpaper { update_wallpaper_page(); }
+            if page == Page::Themes { open_theme_gallery(); }
             if page == Page::Shortcuts {
                 let expected = with_win(|w| w.cfg.general.settings_hotkey.clone());
                 let active = SETTINGS_SHORTCUT.get().map(|(_, mods, key)| (mods, key));
@@ -2597,6 +2665,14 @@ fn on_click(ctl: Ctl) {
     }
     if let Ctl::ThemeApply(scope) = ctl {
         apply_theme_preset(scope);
+        return;
+    }
+    if ctl == Ctl::ThemeChoose {
+        choose_theme_preset();
+        return;
+    }
+    if ctl == Ctl::ThemeSave {
+        prompt_theme_name();
         return;
     }
     if ctl == Ctl::EditWidgets {
@@ -2734,8 +2810,9 @@ fn choose_wallpaper_display() {
         set_status(if discarded { "Unapplied changes discarded".into() } else { String::new() });
         if with_win(|w| w.layout.page == Page::Wallpaper) == Some(true) {
             update_wallpaper_page();
-        } else {
-            refresh_controls(false);
+        } else if let Some(hwnd) = with_win(|w| w.hwnd) {
+            resize_layout(hwnd);
+            update_theme_preview();
         }
     }
 }
@@ -2826,9 +2903,139 @@ fn finish_wallpaper_preview(token: u64, status: VideoStatus, image: Option<Image
     if active == Some(true) { refresh_controls(false); }
 }
 
+fn open_theme_gallery() {
+    match crate::desktop_themes::load() {
+        Ok(presets) => {
+            with_win(|w| {
+                let selected = w.gallery.selected().map(|saved| saved.name.clone());
+                w.gallery.selected = selected.and_then(|name| presets.iter().position(|saved| saved.name == name));
+                w.gallery.presets = presets;
+            });
+        }
+        Err(error) => set_status(error),
+    }
+    update_theme_preview();
+}
+
+fn choose_theme_preset() {
+    use windows::Win32::UI::WindowsAndMessaging::{AppendMenuW, CreatePopupMenu, DestroyMenu,
+        GetWindowRect, TrackPopupMenuEx, MF_CHECKED, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD};
+    let Some(Some((owner, button, selected, names))) = with_win(|w| {
+        let button = w.children.iter().find(|(ctl, _)| *ctl == Ctl::ThemeChoose)?.1;
+        let names = w.gallery.presets.iter().map(|preset| preset.name.clone()).collect::<Vec<_>>();
+        Some((w.hwnd, button, w.gallery.selected, names))
+    }) else { return; };
+    let chosen = unsafe {
+        let mut rect = RECT::default();
+        if GetWindowRect(button, &mut rect).is_err() { return; }
+        let Ok(menu) = CreatePopupMenu() else { return; };
+        let flags = if selected.is_none() { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let _ = AppendMenuW(menu, flags, 1, w!("Topographic"));
+        for (index, name) in names.iter().enumerate() {
+            let flags = if selected == Some(index) { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let name = HSTRING::from(name.replace('&', "&&"));
+            let _ = AppendMenuW(menu, flags, index + 2, PCWSTR(name.as_ptr()));
+        }
+        let result = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_NONOTIFY).0, rect.left, rect.bottom, owner, None).0;
+        let _ = DestroyMenu(menu);
+        result as usize
+    };
+    if chosen == 0 || chosen > names.len() + 1 { return; }
+    let next = chosen.checked_sub(2);
+    if next != selected {
+        with_win(|w| w.gallery.selected = next);
+        set_status(String::new());
+        update_theme_preview();
+    }
+}
+
+fn update_theme_preview() {
+    let token = next_wallpaper_request();
+    let Some((wallpaper, display)) = with_win(|w| {
+        let wallpaper = w.gallery.selected().map(|saved| saved.preset.wallpaper.clone())
+            .unwrap_or_else(|| WallpaperConfig { mode: WallpaperMode::InkShader, ..WallpaperConfig::default() });
+        w.gallery.preview = WallpaperDraft::new(&wallpaper);
+        w.gallery.preview.generation = token;
+        (wallpaper, w.wallpaper_display.clone())
+    }) else { return; };
+    refresh_controls(false);
+    let spawn = std::thread::Builder::new().name("margin-theme-preview".into()).spawn(move || {
+        let (status, image) = crate::wallpaper::settings_preview(&display, &wallpaper);
+        let _ = AppHandle.run_on_main_thread(move || finish_theme_preview(token, status, image));
+    });
+    if spawn.is_err() {
+        finish_theme_preview(token, VideoStatus::Undecodable, None);
+    }
+}
+
+fn finish_theme_preview(token: u64, status: VideoStatus, image: Option<ImageData>) {
+    if with_win(|w| {
+        if w.layout.page != Page::Themes || w.gallery.preview.generation != token { return false; }
+        w.gallery.preview.video = status;
+        w.gallery.preview.image = image.map(std::sync::Arc::new);
+        true
+    }) == Some(true) {
+        refresh_controls(false);
+    }
+}
+
+fn prompt_theme_name() {
+    use crate::ui::edit_host::{FieldHost, KeyAction};
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    let Some(Some((owner, dpi, theme, rect))) = with_win(|w| {
+        if w.gallery.name_field.is_some() || w.theme_applying || w.layout.page != Page::Themes {
+            return None;
+        }
+        let rect = w.layout.rect_of(Ctl::ThemeSave)?;
+        Some((w.hwnd, w.dpi, settings_theme(&w.cfg), rect.inset(4.0, 3.0)))
+    }) else { return; };
+    let mut origin = POINT::default();
+    if !unsafe { ClientToScreen(owner, &mut origin).as_bool() } { return; }
+    let Some(field) = FieldHost::create(owner, &theme, dpi, "Theme name · Enter to save",
+        crate::desktop_themes::MAX_NAME, |key| match key {
+            KeyAction::Launch => save_theme_name(),
+            KeyAction::Close => dismiss_theme_name(),
+            _ => {}
+        }, || {}, dismiss_theme_name)
+    else {
+        set_status("Could not open the theme name field.".into());
+        return;
+    };
+    field.place(origin, dpi, rect);
+    if field.shared.focus() {
+        with_win(|w| w.gallery.name_field = Some(field));
+    }
+}
+
+fn dismiss_theme_name() {
+    let field = with_win(|w| w.gallery.name_field.take()).flatten();
+    drop(field);
+}
+
+fn save_theme_name() {
+    let Some(Some((field, display))) = with_win(|w| {
+        Some((w.gallery.name_field.take()?, w.wallpaper_display.clone()))
+    }) else { return; };
+    let name = field.shared.text();
+    drop(field);
+    let current = config::current_payload().config;
+    match crate::desktop_themes::save(&name, &current, &display) {
+        Ok(presets) => {
+            with_win(|w| {
+                w.gallery.selected = presets.len().checked_sub(1);
+                w.gallery.presets = presets;
+            });
+            set_status("Theme saved".into());
+            update_theme_preview();
+        }
+        Err(error) => set_status(error),
+    }
+}
+
 fn apply_theme_preset(scope: crate::desktop_themes::Scope) {
     let monitors = crate::monitor::enumerate_monitors();
-    let Some(Some((owner, cfg, displays))) = with_win(|w| {
+    let Some(Some((owner, cfg, displays, selected))) = with_win(|w| {
         if w.theme_applying || w.wallpaper.saving {
             return None;
         }
@@ -2839,9 +3046,9 @@ fn apply_theme_preset(scope: crate::desktop_themes::Scope) {
             monitors.iter().filter(|monitor| monitor.name == w.wallpaper_display)
                 .map(|monitor| monitor.name.clone()).collect()
         };
-        Some((w.hwnd.0 as isize, w.cfg.clone(), displays))
+        Some((w.hwnd.0 as isize, w.cfg.clone(), displays, w.gallery.selected().map(|saved| saved.preset.clone())))
     }) else { return; };
-    let preset = crate::desktop_themes::Preset::topographic(&monitors, &cfg.widgets);
+    let preset = selected.unwrap_or_else(|| crate::desktop_themes::Preset::topographic(&monitors, &cfg.widgets));
     set_status("Applying theme…".into());
     refresh_controls(false);
     let spawned = std::thread::Builder::new().name("margin-theme-apply".into()).spawn(move || {
@@ -3010,7 +3217,8 @@ fn scroll_body(delta: f32) {
 
 fn paint_window(hwnd: HWND) {
     let Some((dpi, layout, cfg, status, focused, wallpaper)) =
-        with_win(|w| (w.dpi, w.layout.clone(), w.cfg.clone(), w.status.clone(), w.focused_field, WallpaperView::from(&w.wallpaper)))
+        with_win(|w| (w.dpi, w.layout.clone(), w.cfg.clone(), w.status.clone(), w.focused_field,
+            WallpaperView::from(if w.layout.page == Page::Themes { &w.gallery.preview } else { &w.wallpaper })))
     else {
         return;
     };
@@ -3067,10 +3275,11 @@ fn draw_item(di: &DrawItem) {
     let Some(ctl) = ctl_from_id(di.ctl_id as u16) else {
         return;
     };
-    let Some((dpi, cfg, hovered, recording, mut st, display)) =
+    let Some((dpi, cfg, hovered, recording, mut st, display, preset)) =
         with_win(|w| (w.dpi, w.cfg.clone(), w.hovered, w.recording,
             w.control_state(ctl, crate::edit_mode::is_active()),
-            if w.all_wallpaper_displays.is_some() { "All displays".into() } else { w.wallpaper_display.clone() }))
+            if w.all_wallpaper_displays.is_some() { "All displays".into() } else { w.wallpaper_display.clone() },
+            w.gallery.name().to_owned()))
     else {
         return;
     };
@@ -3090,6 +3299,9 @@ fn draw_item(di: &DrawItem) {
         let ok = surf.render(control_background(&theme, ctl), |p| {
             if ctl == Ctl::WallpaperDisplay {
                 return paint_display_button(p, &theme, visual, &display, st, focused);
+            }
+            if ctl == Ctl::ThemeChoose {
+                return paint_picker_button(p, &theme, visual, &preset, st, focused);
             }
             if kind(ctl) == Kind::Shortcut {
                 return paint_shortcut_pill(

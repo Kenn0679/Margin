@@ -2162,7 +2162,7 @@ fn draw_zen_rail_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
 fn draw_settings_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
     use crate::settings::{
         city_list_rect, city_matches, edit_rect, kind, layout_settings, page_control_state,
-        paint_backdrop, paint_city_row, paint_control, paint_shortcut_pill, paint_wallpaper_sample, settings_theme,
+        paint_backdrop, paint_city_row, paint_control, paint_shortcut_pill, paint_theme_sample, paint_wallpaper_sample, settings_theme,
         text_value, Ctl, Kind, Page, HEIGHT, MIN_WIDTH, WIDTH,
     };
     let out_path = gallery_dir().join(filename);
@@ -2178,7 +2178,8 @@ fn draw_settings_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
     light.widgets.weather.city = Some("Ho Chi Minh City".into());
     light.general.autostart = true;
     let sheet_w = WIDTH * 2.0 + 48.0;
-    let sheet_h = HEIGHT * 3.0 + 64.0;
+    let rows = Page::ALL.len().div_ceil(2);
+    let sheet_h = (HEIGHT + 16.0) * rows as f32 + 16.0;
     DibSurface::render_to_png(
         gfx.clone(),
         sheet_w,
@@ -2207,6 +2208,9 @@ fn draw_settings_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
                 p.with_offset_scale(Point::new(x, y), 1.0, |wp| {
                     if page == Page::Wallpaper {
                         return paint_wallpaper_sample(wp, cfg, cfg.wallpaper.clone(), crate::wallpaper::VideoStatus::Unselected, HEIGHT);
+                    }
+                    if page == Page::Themes {
+                        return paint_theme_sample(wp, cfg);
                     }
                     wp.fill_rect(layout.size, theme.palette.solid)?;
                     paint_backdrop(wp, &theme, &layout, "", field)?;

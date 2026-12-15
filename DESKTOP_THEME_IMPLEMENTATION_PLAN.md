@@ -31,9 +31,9 @@ Giữ wallpaper làm chủ thể. Dùng lại Settings native, Ink, config, prov
 - **Đường ghi:** hiện chưa có hàm nào ghi cùng lúc `[wallpaper]` và `[widgets]`. `save_wallpaper` dùng draft/expected, `save_widget_layout` ghi trực tiếp một vị trí. Mốc 2 thêm **một hàm apply mới** dưới `config_io_lock`, kiểm tra candidate trước, patch các trường trong phạm vi, ghi nguyên tử một lần, dùng watcher hiện có. Nếu wallpaper mở lỗi bất đồng bộ sau commit thì chỉ rollback khi config vẫn khớp bản vừa áp dụng.
 
 - [x] **M2.1** — Thêm Themes và preset Topographic với **Apply all**, **Wallpaper only**, **Widget layout only**.
-  - `desktop_themes.rs` (`Preset::topographic`), `settings.rs` (`layout_with_sections`, `apply_theme_preset`), spec và mirror.
+  - `desktop_themes.rs` (`Preset::topographic`), `settings.rs` (`layout_with_sections`, `apply_theme_preset`), spec và mirror. Commit `b81a85d`.
 - [x] **M2.2** — Áp dụng theo display và layout đã chọn. Kiểm tra asset và config, patch có khóa và ghi nguyên tử, giữ watcher. Từ chối draft cũ và rollback lỗi khởi động wallpaper khi file còn khớp. Viết test patch theo phạm vi.
-  - `config.rs` (`patch_desktop_theme`, `apply_desktop_theme`, `desktop_theme_wallpaper_finished`), `wallpaper.rs` (`Worker::start`, `run`), `desktop_themes.rs` (`apply`).
+  - `config.rs` (`patch_desktop_theme`, `apply_desktop_theme`, `desktop_theme_wallpaper_finished`), `wallpaper.rs` (`Worker::start`, `run`), `desktop_themes.rs` (`apply`). Commit `b81a85d`.
 
 ## Mốc 3 — Gallery Local
 
@@ -41,9 +41,10 @@ Giữ wallpaper làm chủ thể. Dùng lại Settings native, Ink, config, prov
 
 **Lưu trữ:** `MarginConfig` dùng `deny_unknown_fields`. Preset Local lưu ở file riêng trong thư mục dữ liệu của Margin để bản cũ vẫn đọc được `config.toml`.
 
-- [ ] Thêm Gallery Local trong Settings native. Cho phép lưu desktop hiện tại thành preset có tên, liệt kê preset đã lưu, chọn và áp dụng lại qua các lựa chọn của mốc 2. Dùng thumbnail tĩnh từ đường preview hiện có khi có dữ liệu.
-- [ ] Dùng biểu diễn khai báo có phiên bản tối thiểu, tái sử dụng kiểu wallpaper và layout đã có. Lưu tham chiếu asset local. Báo asset bị mất và giữ config hiện tại khi không áp dụng được. Gallery chỉ phục vụ theme trên máy. Import/export gói, Discover và tải catalog nằm trong backlog.
-- [ ] Demo lưu khi đang dùng preset A, đổi sang cấu hình B, mở lại Settings và áp dụng A từ Gallery. Kiểm tra lưu qua lần khởi động lại, trường hợp đường dẫn bị mất và thao tác áp dụng theo từng phạm vi. Phần code dự kiến ở `settings.rs`, lớp lưu preset Local và đường apply của mốc 2.
+- [x] **M3.1** — Thêm Gallery Local trong Settings native, lưu desktop qua popup Win32 EDIT, liệt kê và chọn preset, preview tĩnh và dùng chung ba phạm vi Apply.
+  - `settings.rs` (`open_theme_gallery`, `choose_theme_preset`, `prompt_theme_name`, `save_theme_name`, `update_theme_preview`), `ui/gallery.rs` (`draw_settings_gallery`), spec và mirror.
+- [x] **M3.2** — Lưu preset khai báo phiên bản 1 ở `desktop-themes.json`, dùng kiểu wallpaper/layout hiện có và tham chiếu asset. Asset video mất giữ nguyên config. Viết test lưu/đọc, version và asset mất.
+  - `desktop_themes.rs` (`PresetFile`, `load_file`, `save_file`, `apply` và các test).
 
 ## Xác minh và bàn giao khi ship
 
@@ -51,6 +52,7 @@ Giữ wallpaper làm chủ thể. Dùng lại Settings native, Ink, config, prov
   - IN PROGRESS: Với binary trước Pure, watcher đưa active mask của Canvas từ `0b1001111` về `0b0000` khi tắt master switch. Thông điệp Alt+E không mở Edit Widgets. Config đã được khôi phục từng byte (`927956d`). Còn lại: xác nhận trên binary chứa Pure và kiểm tra popup, provider, capture, Island.
 - [ ] **M1.4** — Demo Pure trên wallpaper hiện tại hoặc Neon Harbor. Xác nhận Canvas, Zen Rail và Visualizer ẩn theo chế độ. Tắt Pure và kiểm tra layout được khôi phục. Đổi master switch qua config và mở lại Settings sau restart để xác nhận trạng thái.
 - [ ] **M2.3** — Demo cả ba phạm vi khi wallpaper và layout đang khác preset. Kiểm tra phần ngoài phạm vi, thao tác lặp, asset bị thiếu và draft cũ.
+- [ ] **M3.3** — Lưu preset A, đổi sang B, mở lại Settings và áp dụng A từ Gallery. Kiểm tra sau khi restart, asset mất và ba phạm vi Apply.
 - Chạy release build, workspace tests và Clippy với `-D warnings`. Dùng `target/verify` nếu exe đang chạy khóa `target/release`. Kiểm tra gallery 100%/125% cho UI thay đổi và demo theo tiêu chí của mốc.
 - Cập nhật frozen spec, `DESIGN.md` và handover theo thay đổi thực tế. Ghi test live chưa chạy và kết quả từng lệnh. Điểm tiếp tục nằm trong mục Bàn giao.
 - **GDI Static — theo dõi riêng.** Lệnh tái hiện trên phiên Windows tương tác là `cargo test --release -p margin-core wallpaper::tests::static_wallpaper_paints_the_bitmap_with_gdi -- --exact`. Dùng target riêng nếu cần. Ghi kết quả tách khỏi xác minh tương tác Pure. Khi suite đỏ, ghi rõ số test và test nào fail. Điều tra lỗi trước khi thay đổi đường vẽ Static. Giá trị đo (235, 16085011) tương ứng `0x0000EB` và `0xF57013`: màu lệch phi tuyến, không phải hoán đổi kênh RGB/BGR, nghi do quản lý màu hoặc resample của DC tương thích màn hình (chưa kiểm chứng). Việc cần làm: so một wallpaper online đã cache với ảnh gốc trên màn hình. Nếu màu lệch thì đây là bug sản phẩm, nếu không thì test mong manh cần sửa. Không chặn Pure.
@@ -79,10 +81,11 @@ Giữ wallpaper làm chủ thể. Dùng lại Settings native, Ink, config, prov
 - **Đã xong:** Rà kho mã, tìm thấy Neon Harbor trong config local, rút lộ trình về ba mốc có demo riêng. Pure dùng master switch hiện tại và có thể thoát bằng thao tác bật lại widget.
 - **Đã xác minh:** Tại `main@d3f1690`, release build và Clippy đạt. Suite core có 351 đạt, 5 bỏ qua và 1 lỗi GDI Static. Guard đạt 7/7. Đã tái hiện lỗi GDI khi chạy riêng trên máy Windows, cùng session 1 với Explorer và UserInteractive=True. Kết quả pixel là (235, 16085011), mong đợi (255, 16711680). Chưa xác định nguyên nhân.
 - **Đánh giá lần 2 (14/12/2026):** đã đưa các phát hiện vào Mốc 1–3, mục Quyết định còn mở và Vệ sinh repo. Chưa build hay test, chỉ sửa tài liệu. `src-tauri/src/dock.rs` đang có thay đổi chưa commit ngoài phạm vi Desktop Themes, giữ nguyên.
-- **Việc kế tiếp:** Kiểm tra live **M1.3**, sau đó demo **M1.4** trước khi đưa Mốc 2 ra duyệt. Xem Handoff log.
+- **Việc kế tiếp:** Chạy cổng xác minh sau khi cả ba mốc đã hoàn tất phần triển khai.
 
 ## Handoff log
 
 - **15/12/2026** — Đã xong: đọc tài liệu và xác định mục đầu tiên của Mốc 1. Mục tiếp theo: nối Pure vào master switch trong Settings native. Còn treo: chờ Ken chọn giữ hay thay công tắc cũ và chốt câu chữ UI. Chưa bắt đầu sửa mã hoặc chạy xác minh.
 - **15/12/2026** — Đã xong: M1.1 và M1.2 (`8a724f7`), chốt phương án B và đồng bộ frozen spec. Mục tiếp theo: kiểm tra live M1.3 rồi demo M1.4. Còn treo: cần binary có Pure cho hai mục này, trong khi lệnh build bị hoãn đến khi cả ba mốc được tick. Unit test đã viết và đang chờ chạy cùng cổng xác minh chung.
 - **15/12/2026** — Đã xác minh một phần M1.3 trên binary sẵn có: watcher tắt các widget Canvas khi master switch tắt và thông điệp Alt+E không mở Edit Widgets. Chưa tick thêm mục nào. Mục tiếp theo: hoàn tất M1.3 trên binary có Pure. Còn treo: cần binary mới cho M1.3–M1.4, chưa được chạy build theo cổng xác minh. Đã khôi phục config gốc.
+- **15/12/2026** — Đã triển khai M2.1–M2.2 và M3.1–M3.2 theo các mặc định đã đề xuất. Mục tiếp theo: chạy cổng xác minh chung, gồm M1.3–M1.4, M2.3 và M3.3. Các mục cần binary đã chuyển đến cổng và vẫn chờ kết quả.
