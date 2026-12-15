@@ -1067,11 +1067,27 @@ impl Default for GeneralConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn default_glass_clarity() -> u8 {
+    50
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AppearanceConfig {
     pub material: Material,
     pub mode: ColorMode,
+    #[serde(default = "default_glass_clarity")]
+    pub glass_clarity: u8,
+}
+
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        Self {
+            material: Material::default(),
+            mode: ColorMode::default(),
+            glass_clarity: default_glass_clarity(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1355,9 +1371,10 @@ pub fn parse_and_validate_with_warnings(
         removed.push("[backdrop]");
     }
 
-    let cfg: MarginConfig = toml::Value::Table(table)
+    let mut cfg: MarginConfig = toml::Value::Table(table)
         .try_into()
         .map_err(|e| format!("TOML parse error: {e}"))?;
+    cfg.appearance.glass_clarity = cfg.appearance.glass_clarity.min(100);
 
     if !(24..=64).contains(&cfg.bar.height) {
         return Err(format!(
@@ -2457,6 +2474,7 @@ mod tests {
         assert!(!cfg.general.autostart);
         assert_eq!(cfg.appearance.material, Material::Glass);
         assert_eq!(cfg.appearance.mode, ColorMode::Dark);
+        assert_eq!(cfg.appearance.glass_clarity, 50);
         assert_eq!(cfg.bar.edge, BarEdge::Top);
         assert_eq!(cfg.bar.height, 38);
         assert_eq!(cfg.bar.modules_left, vec!["launcher", "active_window"]);
@@ -2499,6 +2517,14 @@ mod tests {
         assert_eq!(cfg.appearance.material, Material::Solid);
         assert_eq!(cfg.appearance.mode, ColorMode::Light);
         assert_eq!(cfg.modules.clock.digits, ClockDigits::Dot);
+
+        let parsed = parse_and_validate("[appearance]\nglass_clarity = 140\n")
+            .expect("out-of-range glass_clarity should clamp");
+        assert_eq!(parsed.appearance.glass_clarity, 100);
+
+        let parsed_zero = parse_and_validate("[appearance]\nglass_clarity = 0\n")
+            .expect("zero glass_clarity should parse");
+        assert_eq!(parsed_zero.appearance.glass_clarity, 0);
 
         for bad in [
             "[appearance]\nmaterial = \"acrylic\"\n",
@@ -2551,6 +2577,7 @@ mod tests {
         assert_eq!(cfg.bar.height, 42);
         assert_eq!(cfg.appearance.material, Material::Glass);
         assert_eq!(cfg.appearance.mode, ColorMode::Dark);
+        assert_eq!(cfg.appearance.glass_clarity, 50);
 
         let mut state = ConfigState::new();
         assert_eq!(state.apply_toml(legacy), Ok(true));
@@ -2718,6 +2745,7 @@ mod tests {
         assert_eq!(cfg.modules.clock.digits, ClockDigits::Inter);
         assert_eq!(cfg.appearance.material, Material::Glass);
         assert_eq!(cfg.appearance.mode, ColorMode::Dark);
+        assert_eq!(cfg.appearance.glass_clarity, 50);
         assert!(!cfg.general.autostart);
         assert!(cfg.widgets.enabled);
     }
@@ -2791,6 +2819,14 @@ mod tests {
         assert_eq!(state.current.bar.edge, BarEdge::Left);
         assert!(state.error.is_none());
 
+        let parsed = parse_and_validate("[appearance]\nglass_clarity = 140\n")
+            .expect("out-of-range glass_clarity should clamp");
+        assert_eq!(parsed.appearance.glass_clarity, 100);
+
+        let parsed_zero = parse_and_validate("[appearance]\nglass_clarity = 0\n")
+            .expect("zero glass_clarity should parse");
+        assert_eq!(parsed_zero.appearance.glass_clarity, 0);
+
         for bad in ["\"center\"", "\"TOP\"", "\"\"", "42"] {
             assert!(
                 state.apply_toml(&format!("[bar]\nedge = {bad}\n")).is_err(),
@@ -2861,6 +2897,14 @@ mod tests {
         assert_eq!(cfg.bar.effective_edge("DISPLAY9"), BarEdge::Top);
 
         // Invalid edge values in override are rejected
+        let parsed = parse_and_validate("[appearance]\nglass_clarity = 140\n")
+            .expect("out-of-range glass_clarity should clamp");
+        assert_eq!(parsed.appearance.glass_clarity, 100);
+
+        let parsed_zero = parse_and_validate("[appearance]\nglass_clarity = 0\n")
+            .expect("zero glass_clarity should parse");
+        assert_eq!(parsed_zero.appearance.glass_clarity, 0);
+
         for bad in [
             "[bar.monitor.\"DISPLAY2\"]\nedge = \"center\"\n",
             "[bar.monitor.\"DISPLAY2\"]\nedge = \"LEFT\"\n",
@@ -3143,6 +3187,14 @@ mod tests {
         );
 
         // Invalid values and partial / unknown tables must be rejected.
+        let parsed = parse_and_validate("[appearance]\nglass_clarity = 140\n")
+            .expect("out-of-range glass_clarity should clamp");
+        assert_eq!(parsed.appearance.glass_clarity, 100);
+
+        let parsed_zero = parse_and_validate("[appearance]\nglass_clarity = 0\n")
+            .expect("zero glass_clarity should parse");
+        assert_eq!(parsed_zero.appearance.glass_clarity, 0);
+
         for bad in [
             "[widgets]\nlocked = \"true\"\n",
             "[widgets]\nlocked = 1\n",
@@ -3399,6 +3451,14 @@ mod tests {
         );
 
         // Out-of-range durations, invalid types, partial position, and unknown keys are rejected.
+        let parsed = parse_and_validate("[appearance]\nglass_clarity = 140\n")
+            .expect("out-of-range glass_clarity should clamp");
+        assert_eq!(parsed.appearance.glass_clarity, 100);
+
+        let parsed_zero = parse_and_validate("[appearance]\nglass_clarity = 0\n")
+            .expect("zero glass_clarity should parse");
+        assert_eq!(parsed_zero.appearance.glass_clarity, 0);
+
         for bad in [
             "[widgets.pomodoro]\nfocus_minutes = 0\n",
             "[widgets.pomodoro]\nfocus_minutes = 181\n",
@@ -3468,6 +3528,14 @@ mod tests {
                 y: 298,
             })
         );
+
+        let parsed = parse_and_validate("[appearance]\nglass_clarity = 140\n")
+            .expect("out-of-range glass_clarity should clamp");
+        assert_eq!(parsed.appearance.glass_clarity, 100);
+
+        let parsed_zero = parse_and_validate("[appearance]\nglass_clarity = 0\n")
+            .expect("zero glass_clarity should parse");
+        assert_eq!(parsed_zero.appearance.glass_clarity, 0);
 
         for bad in [
             "[widgets.notes]\nenabled = \"false\"\n",
@@ -3548,6 +3616,14 @@ mod tests {
             "[widgets.weather]\ncity = \"{}\"\n",
             "a".repeat(MAX_WEATHER_CITY_CHARS + 1)
         );
+        let parsed = parse_and_validate("[appearance]\nglass_clarity = 140\n")
+            .expect("out-of-range glass_clarity should clamp");
+        assert_eq!(parsed.appearance.glass_clarity, 100);
+
+        let parsed_zero = parse_and_validate("[appearance]\nglass_clarity = 0\n")
+            .expect("zero glass_clarity should parse");
+        assert_eq!(parsed_zero.appearance.glass_clarity, 0);
+
         for bad in [
             "[widgets.weather]\nunits = \"kelvin\"\n",
             "[widgets.weather]\nunits = \"CELSIUS\"\n",
@@ -3729,6 +3805,14 @@ mod tests {
         assert_eq!(parse_hotkey(" ctrl + shift + 7 "), Ok((0x2 | 0x4, b'7' as u32)));
         assert_eq!(parse_hotkey("Win+F12"), Ok((0x8, 0x7B)));
         assert_eq!(parse_hotkey("Alt+F1"), Ok((0x1, 0x70)));
+        let parsed = parse_and_validate("[appearance]\nglass_clarity = 140\n")
+            .expect("out-of-range glass_clarity should clamp");
+        assert_eq!(parsed.appearance.glass_clarity, 100);
+
+        let parsed_zero = parse_and_validate("[appearance]\nglass_clarity = 0\n")
+            .expect("zero glass_clarity should parse");
+        assert_eq!(parsed_zero.appearance.glass_clarity, 0);
+
         for bad in ["E", "Alt", "Alt+", "Alt+EE", "Alt+E+R", "Alt+F25", "Alt+F0", "Hyper+E", ""] {
             assert!(parse_hotkey(bad).is_err(), "{bad} should be rejected");
         }
@@ -3763,6 +3847,14 @@ mod tests {
             Some(CardSize::Free { width: 520, height: 160 })
         );
         assert_eq!(ok.widgets.card_size("system"), None);
+        let parsed = parse_and_validate("[appearance]\nglass_clarity = 140\n")
+            .expect("out-of-range glass_clarity should clamp");
+        assert_eq!(parsed.appearance.glass_clarity, 100);
+
+        let parsed_zero = parse_and_validate("[appearance]\nglass_clarity = 0\n")
+            .expect("zero glass_clarity should parse");
+        assert_eq!(parsed_zero.appearance.glass_clarity, 0);
+
         for bad in [
             "[widgets.clock]\nscale = 110\n",
             "[widgets.weather]\nscale = 200\n",
@@ -3838,6 +3930,14 @@ mod tests {
         assert!(zen.widgets.rail.weather && !zen.widgets.rail.system && zen.widgets.rail.batteries);
         assert_eq!(parse_hotkey("Ctrl+Space"), Ok((0x2, 0x20)));
 
+        let parsed = parse_and_validate("[appearance]\nglass_clarity = 140\n")
+            .expect("out-of-range glass_clarity should clamp");
+        assert_eq!(parsed.appearance.glass_clarity, 100);
+
+        let parsed_zero = parse_and_validate("[appearance]\nglass_clarity = 0\n")
+            .expect("zero glass_clarity should parse");
+        assert_eq!(parsed_zero.appearance.glass_clarity, 0);
+
         for bad in [
             "[widgets]\nlayout_mode = \"rail\"\n",
             "[widgets]\nlayout_mode = \"ZEN_RAIL\"\n",
@@ -3884,6 +3984,14 @@ mod tests {
         let c = parse_and_validate("[wallpaper]\nsource = \"wallhaven\"\nsection = \"space\"\ndaily = true\n").unwrap();
         assert_eq!((c.wallpaper.source, c.wallpaper.section, c.wallpaper.daily),
             (WallpaperSource::Wallhaven, WallpaperSection::Space, true));
+        let parsed = parse_and_validate("[appearance]\nglass_clarity = 140\n")
+            .expect("out-of-range glass_clarity should clamp");
+        assert_eq!(parsed.appearance.glass_clarity, 100);
+
+        let parsed_zero = parse_and_validate("[appearance]\nglass_clarity = 0\n")
+            .expect("zero glass_clarity should parse");
+        assert_eq!(parsed_zero.appearance.glass_clarity, 0);
+
         for bad in ["[wallpaper]\nsource = \"flickr\"\n", "[wallpaper]\nsection = \"nsfw\"\n"] {
             assert!(parse_and_validate(bad).is_err(), "{bad}");
         }
@@ -3928,6 +4036,14 @@ mod tests {
         assert!(!off.dock.hide_windows_taskbar && !off.dock.show_launcher_button);
         let p = patch_toml_value(DEFAULT_CONFIG_TOML, "dock", "hide_windows_taskbar", false).expect("patch");
         assert!(!parse_and_validate(&p).unwrap().dock.hide_windows_taskbar);
+        let parsed = parse_and_validate("[appearance]\nglass_clarity = 140\n")
+            .expect("out-of-range glass_clarity should clamp");
+        assert_eq!(parsed.appearance.glass_clarity, 100);
+
+        let parsed_zero = parse_and_validate("[appearance]\nglass_clarity = 0\n")
+            .expect("zero glass_clarity should parse");
+        assert_eq!(parsed_zero.appearance.glass_clarity, 0);
+
         for bad in [
             "[dock]\nvisibility = \"smart\"\n",
             "[dock]\nmonitor = \"anywhere\"\n",

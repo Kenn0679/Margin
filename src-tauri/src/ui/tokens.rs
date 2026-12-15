@@ -1,7 +1,7 @@
 //! Ink design tokens mirroring `.claude/DESIGN_FROZEN.md` and `src/styles.css`,
 //! selected directly from `crate::config` types (`AppearanceConfig`, `BarConfig`, `ClockDigits`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use windows::core::w;
 use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -12,6 +12,35 @@ use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use crate::config::{AppearanceConfig, BarConfig, ClockDigits, ColorMode, MarginConfig, Material};
 
 static TRANSPARENCY: AtomicBool = AtomicBool::new(true);
+static GLASS_CLARITY: AtomicU8 = AtomicU8::new(50);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_GLASS_CLARITY: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_clarity<T>(clarity: u8, render: impl FnOnce() -> T) -> T {
+    struct Reset(Option<u8>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_GLASS_CLARITY.set(self.0);
+        }
+    }
+    let _reset = Reset(TEST_GLASS_CLARITY.replace(Some(clarity.min(100))));
+    render()
+}
+
+pub(crate) fn set_glass_clarity(clarity: u8) {
+    GLASS_CLARITY.store(clarity.min(100), Ordering::Relaxed);
+}
+
+pub(crate) fn glass_clarity() -> u8 {
+    let c = GLASS_CLARITY.load(Ordering::Relaxed);
+    #[cfg(test)]
+    let c = TEST_GLASS_CLARITY.get().unwrap_or(c);
+    c.min(100)
+}
 
 thread_local! {
     static IN_COMP_PAINT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -76,7 +105,7 @@ pub(crate) fn transparency_enabled() -> bool {
     enabled
 }
 
-/// Named frosted-glass tint alphas (for visual review; RGB stays locked to Ink Glass).
+/// Named frosted-glass tint alphas (Balanced default at clarity = 50; RGB stays locked to Ink Glass).
 /// Dark defaults are lowered moderately (0.45 / 0.58) so DWM's fixed-radius blur remains clearly
 /// legible over dark wallpapers while keeping #F4F4F6 text well above WCAG AAA contrast.
 pub(crate) const BLUR_SURFACE_DARK_ALPHA: f32 = 0.45;
@@ -85,6 +114,24 @@ pub(crate) const BLUR_PANEL_DARK_ALPHA: f32 = 0.58;
 pub(crate) const BLUR_PANEL_LIGHT_ALPHA: f32 = 0.72;
 pub(crate) const TRANSPARENCY_OFF_DARK_ALPHA: f32 = 0.92;
 pub(crate) const TRANSPARENCY_OFF_LIGHT_ALPHA: f32 = 0.94;
+
+/// Maps `glass_clarity` (`0..=100`, default `50` = Balanced, `85` = Clear) to tint alpha only.
+pub(crate) fn blurred_tint_alpha(mode: ColorMode, panel: bool, clarity: u8) -> f32 {
+    let (a0, a50, a85, a100) = match (mode, panel) {
+        (ColorMode::Dark, false) => (0.68, BLUR_SURFACE_DARK_ALPHA, 0.32, 0.26),
+        (ColorMode::Light, false) => (0.78, BLUR_SURFACE_LIGHT_ALPHA, 0.48, 0.42),
+        (ColorMode::Dark, true) => (0.76, BLUR_PANEL_DARK_ALPHA, 0.45, 0.38),
+        (ColorMode::Light, true) => (0.84, BLUR_PANEL_LIGHT_ALPHA, 0.58, 0.52),
+    };
+    let c = clarity.min(100) as f32;
+    if c <= 50.0 {
+        a0 + (a50 - a0) * (c / 50.0)
+    } else if c <= 85.0 {
+        a50 + (a85 - a50) * ((c - 50.0) / 35.0)
+    } else {
+        a85 + (a100 - a85) * ((c - 85.0) / 15.0)
+    }
+}
 
 /// Constructs a straight-alpha `D2D1_COLOR_F` from sRGB 0..=255 components and alpha 0.0..=1.0.
 pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
@@ -136,6 +183,7 @@ pub struct Palette {
 
 impl Palette {
     pub fn for_appearance(appearance: &AppearanceConfig) -> Self {
+        set_glass_clarity(appearance.glass_clarity);
         Self::new(appearance.mode, appearance.material)
     }
 
@@ -209,11 +257,13 @@ impl Palette {
         if !blurred {
             return self.surface();
         }
-        let alpha = match (self.mode, transparency_enabled()) {
-            (ColorMode::Dark, true) => BLUR_SURFACE_DARK_ALPHA,
-            (ColorMode::Light, true) => BLUR_SURFACE_LIGHT_ALPHA,
-            (ColorMode::Dark, false) => TRANSPARENCY_OFF_DARK_ALPHA,
-            (ColorMode::Light, false) => TRANSPARENCY_OFF_LIGHT_ALPHA,
+        let alpha = if transparency_enabled() {
+            blurred_tint_alpha(self.mode, false, glass_clarity())
+        } else {
+            match self.mode {
+                ColorMode::Dark => TRANSPARENCY_OFF_DARK_ALPHA,
+                ColorMode::Light => TRANSPARENCY_OFF_LIGHT_ALPHA,
+            }
         };
         with_alpha(self.glass, alpha)
     }
@@ -225,11 +275,13 @@ impl Palette {
         if self.material != Material::Glass {
             return self.solid;
         }
-        let alpha = match (self.mode, blurred && transparency_enabled()) {
-            (ColorMode::Dark, true) => BLUR_PANEL_DARK_ALPHA,
-            (ColorMode::Light, true) => BLUR_PANEL_LIGHT_ALPHA,
-            (ColorMode::Dark, false) => TRANSPARENCY_OFF_DARK_ALPHA,
-            (ColorMode::Light, false) => TRANSPARENCY_OFF_LIGHT_ALPHA,
+        let alpha = if blurred && transparency_enabled() {
+            blurred_tint_alpha(self.mode, true, glass_clarity())
+        } else {
+            match self.mode {
+                ColorMode::Dark => TRANSPARENCY_OFF_DARK_ALPHA,
+                ColorMode::Light => TRANSPARENCY_OFF_LIGHT_ALPHA,
+            }
         };
         with_alpha(self.glass, alpha)
     }
@@ -574,13 +626,43 @@ mod tests {
         });
 
         with_test_transparency(false, || {
-            let dark = Palette::new(ColorMode::Dark, Material::Glass);
-            assert_eq!(dark.glass_surface(true), rgba(17, 17, 20, 0.92));
-            assert_eq!(dark.glass_panel_surface(true), rgba(17, 17, 20, 0.92));
+            with_test_clarity(100, || {
+                let dark = Palette::new(ColorMode::Dark, Material::Glass);
+                assert_eq!(dark.glass_surface(true), rgba(17, 17, 20, 0.92));
+                assert_eq!(dark.glass_panel_surface(true), rgba(17, 17, 20, 0.92));
 
+                let light = Palette::new(ColorMode::Light, Material::Glass);
+                assert_eq!(light.glass_surface(true), rgba(248, 248, 250, 0.94));
+                assert_eq!(light.glass_panel_surface(true), rgba(248, 248, 250, 0.94));
+            });
+        });
+
+        // Clarity extremes: 0 (Subtle), 50 (Balanced), 85 (Clear), 100 (Max Clear).
+        with_test_transparency(true, || {
+            let dark = Palette::new(ColorMode::Dark, Material::Glass);
             let light = Palette::new(ColorMode::Light, Material::Glass);
-            assert_eq!(light.glass_surface(true), rgba(248, 248, 250, 0.94));
-            assert_eq!(light.glass_panel_surface(true), rgba(248, 248, 250, 0.94));
+            with_test_clarity(0, || {
+                assert!(approx(dark.glass_surface(true).a, 0.68));
+                assert!(approx(dark.glass_panel_surface(true).a, 0.76));
+                assert!(approx(light.glass_surface(true).a, 0.78));
+                assert!(approx(light.glass_panel_surface(true).a, 0.84));
+            });
+            with_test_clarity(50, || {
+                assert!(approx(dark.glass_surface(true).a, BLUR_SURFACE_DARK_ALPHA));
+                assert!(approx(dark.glass_panel_surface(true).a, BLUR_PANEL_DARK_ALPHA));
+            });
+            with_test_clarity(85, || {
+                assert!(approx(dark.glass_surface(true).a, 0.32));
+                assert!(approx(dark.glass_panel_surface(true).a, 0.45));
+                assert!(approx(light.glass_surface(true).a, 0.48));
+                assert!(approx(light.glass_panel_surface(true).a, 0.58));
+            });
+            with_test_clarity(100, || {
+                assert!(approx(dark.glass_surface(true).a, 0.26));
+                assert!(approx(dark.glass_panel_surface(true).a, 0.38));
+                assert!(approx(light.glass_surface(true).a, 0.42));
+                assert!(approx(light.glass_panel_surface(true).a, 0.52));
+            });
         });
     }
 

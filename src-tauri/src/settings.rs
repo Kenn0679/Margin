@@ -29,16 +29,17 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, RegisterHotKey, SetFocus,
-    TrackMouseEvent, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
+    EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, RegisterHotKey, ReleaseCapture,
+    SetCapture, SetFocus, TrackMouseEvent, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
+    TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
     GetForegroundWindow, GetWindowTextLengthW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK,
-    KBDLLHOOKSTRUCT, SWP_SHOWWINDOW, WH_KEYBOARD_LL, WM_APP, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_SYSKEYDOWN,
+    KBDLLHOOKSTRUCT, SWP_SHOWWINDOW, WH_KEYBOARD_LL, WM_APP, WM_CAPTURECHANGED, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_SYSKEYDOWN,
     GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MoveWindow, PostMessageW,
     RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow,
     BM_CLICK, BN_CLICKED, BS_OWNERDRAW, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, HMENU, HWND_TOP,
@@ -133,6 +134,7 @@ pub enum Ctl {
     AudioVisualizer,
     Widget(&'static str),
     Material(Material),
+    GlassClarity,
     Mode(ColorMode),
     Edge(BarEdge),
     DockVisibility(DockVisibility),
@@ -199,6 +201,8 @@ pub enum Kind {
     Text,
     /// A click-to-record shortcut pill (owner-drawn `BUTTON`).
     Shortcut,
+    /// A live horizontal slider pill (owner-drawn `BUTTON`).
+    Slider,
 }
 
 const PURE_DESCRIPTION: &str = "Hide Canvas widgets, Zen Rail, and the Audio Visualizer.";
@@ -245,6 +249,7 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::Widget("notes"), "Notes"),
     (Ctl::Material(Material::Glass), "Glass"),
     (Ctl::Material(Material::Solid), "Solid"),
+    (Ctl::GlassClarity, "Glass clarity"),
     (Ctl::Mode(ColorMode::Dark), "Dark"),
     (Ctl::Mode(ColorMode::Light), "Light"),
     (Ctl::Edge(BarEdge::Top), "Top"),
@@ -344,6 +349,7 @@ pub const fn kind(ctl: Ctl) -> Kind {
         }
         Ctl::Page(_) | Ctl::EditWidgets | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins | Ctl::ThemeDisplay | Ctl::ThemeChoose | Ctl::ThemeSave | Ctl::ThemeApply(_) => Kind::Button,
         Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey => Kind::Shortcut,
+        Ctl::GlassClarity => Kind::Slider,
         Ctl::City => Kind::Text,
         Ctl::Rail(_)
         | Ctl::Pure
@@ -409,6 +415,7 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::AudioVisualizer => (w.audio_visualizer, w.enabled),
         Ctl::Widget(k) => (w.is_widget_enabled(k), w.enabled),
         Ctl::Material(m) => (cfg.appearance.material == m, true),
+        Ctl::GlassClarity => (false, cfg.appearance.material == Material::Glass),
         Ctl::Mode(m) => (cfg.appearance.mode == m, true),
         Ctl::Edge(e) => (cfg.bar.edge == e, true),
         Ctl::DockVisibility(v) => (cfg.dock.visibility == v, cfg.dock.enabled),
@@ -584,7 +591,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::ClockDigits(ClockDigits::Inter) => edit("modules.clock", "digits", s("inter")),
         Ctl::ClockDigits(ClockDigits::Dot) => edit("modules.clock", "digits", s("dot")),
         Ctl::Section(_) | Ctl::OpenConfig | Ctl::OpenLogs | Ctl::OpenUserCss | Ctl::ReloadConfig => None,
-        Ctl::Page(_) | Ctl::EditWidgets | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey | Ctl::City | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins | Ctl::ThemeDisplay | Ctl::ThemeChoose | Ctl::ThemeSave | Ctl::ThemeApply(_) => None,
+        Ctl::Page(_) | Ctl::EditWidgets | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey | Ctl::GlassClarity | Ctl::City | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins | Ctl::ThemeDisplay | Ctl::ThemeChoose | Ctl::ThemeSave | Ctl::ThemeApply(_) => None,
     }
 }
 
@@ -739,6 +746,7 @@ pub fn row_label(ctl: Ctl) -> &'static str {
     match ctl {
         Ctl::Layout(_) => "Layout mode",
         Ctl::Material(_) => "Material",
+        Ctl::GlassClarity => "Glass clarity",
         Ctl::Mode(_) => "Theme",
         Ctl::ClockDigits(_) => "Clock digits",
         Ctl::Edge(_) => "Bar position",
@@ -861,6 +869,7 @@ fn layout_with_sections(page: Page, width: f32, height: f32, wallpaper: &Wallpap
                     Ctl::Material(Material::Solid),
                 ],
             );
+            row(&mut out, &mut y, &[Ctl::GlassClarity]);
             row(
                 &mut out,
                 &mut y,
@@ -1605,9 +1614,155 @@ pub fn paint_control(
             };
             p.draw_text(text, text_r, style, fade(pal.ink), left)?;
         }
-        Kind::Text | Kind::Shortcut => {}
+        Kind::Text | Kind::Shortcut | Kind::Slider => {}
     }
     if focused {
+        p.draw_focus_ring(visual, radius, pal.accent)?;
+    }
+    Ok(())
+}
+
+fn clarity_label(clarity: u8) -> String {
+    match clarity {
+        50 => "50% · Balanced".to_string(),
+        85 => "85% · Clear".to_string(),
+        v => format!("{v}%"),
+    }
+}
+
+fn slider_track_bounds(visual: Rect) -> (f32, f32) {
+    let left = visual.x + 14.0;
+    let right = (visual.right() - 108.0).max(left + 40.0);
+    (left, right)
+}
+
+fn slider_value_from_x(visual: Rect, x_dip: f32) -> u8 {
+    let (left, right) = slider_track_bounds(visual);
+    let frac = ((x_dip - left) / (right - left).max(1.0)).clamp(0.0, 1.0);
+    (frac * 100.0).round() as u8
+}
+
+fn slider_value_from_client_x(hwnd: HWND, x_px: f32) -> u8 {
+    let dpi = with_win(|w| w.dpi).unwrap_or(96);
+    let scale = DpiScale::from_dpi(dpi);
+    let mut rc = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+    let visual = Rect::new(
+        RING,
+        RING,
+        scale.px_to_dip(rc.right - rc.left) - RING * 2.0,
+        scale.px_to_dip(rc.bottom - rc.top) - RING * 2.0,
+    );
+    slider_value_from_x(visual, x_px / scale.factor())
+}
+
+fn slider_key_step(current: u8, vk: u16) -> Option<u8> {
+    if vk == VK_LEFT.0 || vk == VK_DOWN.0 {
+        Some(current.saturating_sub(5))
+    } else if vk == VK_RIGHT.0 || vk == VK_UP.0 {
+        Some((current + 5).min(100))
+    } else if vk == VK_HOME.0 {
+        Some(0)
+    } else if vk == VK_END.0 {
+        Some(100)
+    } else {
+        None
+    }
+}
+
+fn redraw_glass_surfaces_live() {
+    crate::bar::redraw_all_bars();
+    crate::island::redraw_audio();
+}
+
+fn preview_glass_clarity(hwnd: HWND, value: u8) {
+    let clamped = value.min(100);
+    let changed = with_win(|w| {
+        let prev = w.clarity_drag.replace(clamped);
+        prev != Some(clamped)
+    })
+    .unwrap_or(false);
+    if changed {
+        crate::ui::tokens::set_glass_clarity(clamped);
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, BOOL(0));
+        }
+        redraw_glass_surfaces_live();
+    }
+}
+
+fn commit_glass_clarity(hwnd: HWND, value: u8) {
+    let clamped = value.min(100);
+    crate::ui::tokens::set_glass_clarity(clamped);
+    let current = with_win(|w| w.cfg.appearance.glass_clarity);
+    unsafe {
+        let _ = InvalidateRect(hwnd, None, BOOL(0));
+    }
+    if current != Some(clamped) {
+        if let Some(e) = edit("appearance", "glass_clarity", EditValue::Int(i64::from(clamped))) {
+            write(e);
+        }
+    }
+}
+
+fn paint_clarity_slider(
+    p: &Painter<'_>,
+    theme: &Theme,
+    visual: Rect,
+    clarity: u8,
+    enabled: bool,
+    focused: bool,
+    hovered: bool,
+) -> Result<()> {
+    let pal = &theme.palette;
+    let fade = |c: D2D1_COLOR_F| if enabled { c } else { with_alpha(c, c.a * 0.4) };
+    let radius = 8.0;
+    let fill = with_alpha(pal.ink, if enabled && hovered { 0.11 } else { 0.045 });
+    p.fill_rounded_rect(visual, radius, fill)?;
+    p.stroke_rounded_rect(visual, radius, 1.0, fade(pal.line))?;
+
+    let (left, right) = slider_track_bounds(visual);
+    let track_w = (right - left).max(1.0);
+    let cy = visual.y + visual.height * 0.5;
+    let track = Rect::new(left, cy - 2.0, track_w, 4.0);
+    p.fill_rounded_rect(track, 2.0, fade(pal.line))?;
+
+    let frac = (clarity.min(100) as f32) / 100.0;
+    let fill_w = (track_w * frac).max(0.0);
+    if fill_w > 0.5 {
+        p.fill_rounded_rect(Rect::new(left, cy - 2.0, fill_w, 4.0), 2.0, fade(pal.accent))?;
+    }
+
+    // Subtle tick marks at Balanced (50%) and Clear (85%).
+    for mark in [0.50f32, 0.85] {
+        let mx = left + track_w * mark;
+        p.draw_line(
+            Point::new(mx, cy + 5.0),
+            Point::new(mx, cy + 8.0),
+            1.0,
+            fade(pal.metadata),
+        )?;
+    }
+
+    let thumb_x = left + track_w * frac;
+    p.fill_circle(Point::new(thumb_x, cy), 6.0, fade(pal.ink))?;
+    p.stroke_circle(Point::new(thumb_x, cy), 6.0, 1.0, fade(pal.solid))?;
+
+    let text_rect = Rect::new(right + 10.0, visual.y, (visual.right() - right - 20.0).max(20.0), visual.height);
+    let right_opts = TextOptions {
+        align: TextAlign::End,
+        valign: VertAlign::Center,
+        ..TextOptions::single_line()
+    };
+    p.draw_text(
+        &clarity_label(clarity),
+        text_rect,
+        TypeStyle::mono(11.5, 1.2),
+        fade(pal.muted),
+        right_opts,
+    )?;
+
+    if focused && enabled {
         p.draw_focus_ring(visual, radius, pal.accent)?;
     }
     Ok(())
@@ -1772,6 +1927,8 @@ struct Win {
     hovered: HWND,
     /// The shortcut pill waiting for a key combination.
     recording: Option<Ctl>,
+    /// Live drag value for `Ctl::GlassClarity` while the mouse button is held.
+    clarity_drag: Option<u8>,
     city_list: HWND,
     city_matches: Vec<&'static str>,
     wallpaper: WallpaperDraft,
@@ -2059,6 +2216,7 @@ fn create(visible: bool) -> Result<()> {
                 last_focus: HWND::default(),
                 hovered: HWND::default(),
                 recording: None,
+                clarity_drag: None,
                 city_list: HWND::default(),
                 city_matches: Vec::new(),
                 wallpaper: WallpaperDraft::new(cfg.wallpaper_for(&wallpaper_display)),
@@ -2263,7 +2421,15 @@ fn refresh_controls(reload_fields: bool) {
     };
     for (ctl, c, st) in children {
         unsafe {
-            if kind(ctl) == Kind::Shortcut {
+            if kind(ctl) == Kind::Slider {
+                let name = format!(
+                    "Glass clarity, {}. Use Left and Right arrows to adjust",
+                    clarity_label(cfg.appearance.glass_clarity)
+                );
+                let _ = SetWindowTextW(c, &HSTRING::from(name));
+                let _ = EnableWindow(c, st.enabled);
+                let _ = InvalidateRect(c, None, BOOL(0));
+            } else if kind(ctl) == Kind::Shortcut {
                 let name = shortcut_name(ctl, &text_value(ctl, &cfg), recording == Some(ctl));
                 let _ = SetWindowTextW(c, &HSTRING::from(name));
                 let _ = InvalidateRect(c, None, BOOL(0));
@@ -3305,6 +3471,19 @@ fn draw_item(di: &DrawItem) {
             if ctl == Ctl::ThemeChoose {
                 return paint_picker_button(p, &theme, visual, &preset, st, focused);
             }
+            if kind(ctl) == Kind::Slider {
+                let clarity = with_win(|w| w.clarity_drag.unwrap_or(w.cfg.appearance.glass_clarity))
+                    .unwrap_or(cfg.appearance.glass_clarity);
+                return paint_clarity_slider(
+                    p,
+                    &theme,
+                    visual,
+                    clarity,
+                    st.enabled,
+                    focused,
+                    pressed || hovered == di.hwnd_item,
+                );
+            }
             if kind(ctl) == Kind::Shortcut {
                 return paint_shortcut_pill(
                     p,
@@ -3500,6 +3679,36 @@ unsafe extern "system" fn child_proc(
     _data: usize,
 ) -> LRESULT {
     match msg {
+        WM_LBUTTONDOWN if child_ctl(hwnd) == Some(Ctl::GlassClarity) => {
+            if IsWindowEnabled(hwnd).as_bool() {
+                let _ = SetFocus(hwnd);
+                SetCapture(hwnd);
+                let x = (lparam.0 & 0xFFFF) as i16 as f32;
+                let value = slider_value_from_client_x(hwnd, x);
+                preview_glass_clarity(hwnd, value);
+                return LRESULT(0);
+            }
+        }
+        WM_MOUSEMOVE if child_ctl(hwnd) == Some(Ctl::GlassClarity) => {
+            if with_win(|w| w.clarity_drag.is_some()).unwrap_or(false) {
+                let x = (lparam.0 & 0xFFFF) as i16 as f32;
+                let value = slider_value_from_client_x(hwnd, x);
+                preview_glass_clarity(hwnd, value);
+                return LRESULT(0);
+            }
+        }
+        WM_LBUTTONUP if child_ctl(hwnd) == Some(Ctl::GlassClarity) => {
+            if let Some(value) = with_win(|w| w.clarity_drag.take()).flatten() {
+                let _ = ReleaseCapture();
+                commit_glass_clarity(hwnd, value);
+                return LRESULT(0);
+            }
+        }
+        WM_CAPTURECHANGED if child_ctl(hwnd) == Some(Ctl::GlassClarity) => {
+            if let Some(value) = with_win(|w| w.clarity_drag.take()).flatten() {
+                commit_glass_clarity(hwnd, value);
+            }
+        }
         WM_MOUSEMOVE if child_ctl(hwnd).is_some_and(|ctl| kind(ctl) != Kind::Text) => {
             if with_win(|w| w.hovered != hwnd).unwrap_or(false) {
                 let mut track = TRACKMOUSEEVENT {
@@ -3535,6 +3744,14 @@ unsafe extern "system" fn child_proc(
         }
         WM_KEYDOWN => {
             let ctl = child_ctl(hwnd);
+            if ctl == Some(Ctl::GlassClarity) && IsWindowEnabled(hwnd).as_bool() {
+                let cur = with_win(|w| w.clarity_drag.unwrap_or(w.cfg.appearance.glass_clarity))
+                    .unwrap_or(50);
+                if let Some(next) = slider_key_step(cur, wparam.0 as u16) {
+                    commit_glass_clarity(hwnd, next);
+                    return LRESULT(0);
+                }
+            }
             let is_text = ctl.is_some_and(|c| kind(c) == Kind::Text);
             if ctl == Some(Ctl::City) {
                 if let Some(handled) = city_key(hwnd, wparam.0 as u16) {
@@ -4023,5 +4240,25 @@ mod tests {
             assert!((0.35..=0.75).contains(&alpha), "alpha {alpha} out of range");
         }
         assert_eq!(skeleton_alpha(0.7, false), 0.50);
+    }
+
+    #[test]
+    fn clarity_slider_maps_pointer_and_keys_and_disables_in_solid() {
+        let mut cfg = MarginConfig::default();
+        assert!(ctl_state(Ctl::GlassClarity, &cfg, false).enabled);
+        cfg.appearance.material = Material::Solid;
+        assert!(!ctl_state(Ctl::GlassClarity, &cfg, false).enabled);
+
+        let visual = Rect::new(0.0, 0.0, 320.0, 34.0);
+        let (left, right) = slider_track_bounds(visual);
+        assert_eq!(slider_value_from_x(visual, left), 0);
+        assert_eq!(slider_value_from_x(visual, (left + right) * 0.5), 50);
+        assert_eq!(slider_value_from_x(visual, right), 100);
+        assert_eq!(slider_key_step(50, VK_LEFT.0), Some(45));
+        assert_eq!(slider_key_step(50, VK_RIGHT.0), Some(55));
+        assert_eq!(slider_key_step(50, VK_HOME.0), Some(0));
+        assert_eq!(slider_key_step(50, VK_END.0), Some(100));
+        assert_eq!(clarity_label(50), "50% · Balanced");
+        assert_eq!(clarity_label(85), "85% · Clear");
     }
 }
