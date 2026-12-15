@@ -196,13 +196,7 @@ impl Sections {
 
     pub(crate) fn provider_mask(self, view: View) -> u8 {
         match view {
-            View::Compact(selected) => {
-                if self.contains(selected) {
-                    selected.widget().bit()
-                } else {
-                    0
-                }
-            }
+            View::Compact(selected) => selected.widget().bit(),
             View::Canvas | View::Expanded => Section::ALL
                 .into_iter()
                 .filter(|&section| self.contains(section))
@@ -267,9 +261,7 @@ pub(crate) fn layout(size: Size, view: View, tab: DashboardTab, visible: Section
         body.y += action_h + 4.0;
         body.height = (body.height - action_h - 4.0).max(0.0);
         out.body = body;
-        if visible.contains(section) {
-            out.set(section, body);
-        }
+        out.set(section, body);
         return out;
     }
 
@@ -508,26 +500,17 @@ pub(crate) struct Readings {
 }
 
 impl Readings {
-    fn live(sections: Sections) -> Self {
+    fn live(view: View, sections: Sections) -> Self {
         let now = current_local_time();
+        let want = |s: Section| sections.contains(s) || view == View::Compact(s);
         Self {
             time_text: widgets::format_widget_clock_time(&now),
             date_text: widgets::format_widget_date(&now),
-            weather: sections
-                .contains(Section::Weather)
-                .then(crate::weather::current_payload),
-            media: sections
-                .contains(Section::NowPlaying)
-                .then(crate::media::current_native_snapshot),
-            pomodoro: sections
-                .contains(Section::FocusTimer)
-                .then(crate::pomodoro::current_payload),
-            system: sections
-                .contains(Section::System)
-                .then(crate::system_stats::current_payload),
-            power: sections
-                .contains(Section::Power)
-                .then(crate::batteries::current_payload),
+            weather: want(Section::Weather).then(crate::weather::current_payload),
+            media: want(Section::NowPlaying).then(crate::media::current_native_snapshot),
+            pomodoro: want(Section::FocusTimer).then(crate::pomodoro::current_payload),
+            system: want(Section::System).then(crate::system_stats::current_payload),
+            power: want(Section::Power).then(crate::batteries::current_payload),
         }
     }
 }
@@ -2003,7 +1986,7 @@ impl WindowHandler for Handler {
             ctx.set_region_spec(geometry.frame, 16.0, None);
         }
 
-        let readings = Readings::live(state.sections);
+        let readings = Readings::live(state.view, state.sections);
         paint(
             painter,
             &state.theme,
@@ -2650,7 +2633,10 @@ mod tests {
             enabled.provider_mask(View::Compact(Section::System)),
             WidgetId::System.bit()
         );
-        assert_eq!(enabled.provider_mask(View::Compact(Section::Power)), 0);
+        assert_eq!(
+            enabled.provider_mask(View::Compact(Section::Power)),
+            WidgetId::Batteries.bit()
+        );
         assert_eq!(
             enabled.provider_mask(View::Expanded),
             WidgetId::System.bit() | WidgetId::Weather.bit() | WidgetId::Notes.bit()

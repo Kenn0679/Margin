@@ -1071,10 +1071,9 @@ impl WidgetsConfig {
         self.enabled && self.layout_mode == LayoutMode::Canvas
     }
 
-    /// True when the Zen Rail chip for `key` ("weather", "system", "batteries") is in the bar:
-    /// Zen Rail layout, the chip switched on, and the widget itself enabled.
+    /// True when the Zen Rail chip for `key` ("weather", "system", "batteries") is in the bar.
     pub fn rail_chip_active(&self, key: &str) -> bool {
-        self.layout_mode == LayoutMode::ZenRail && self.rail.chip_on(key) && self.is_widget_active(key)
+        self.mode == DesktopMode::ZenRail && self.rail.chip_on(key)
     }
 
     pub fn position(&self, key: &str) -> Option<WidgetPosition> {
@@ -4442,7 +4441,8 @@ mod tests {
     fn rail_chip_activity_follows_layout_chip_and_widget_switches() {
         let mut w = WidgetsConfig::default();
         assert!(w.cards_shown());
-        assert!(!w.rail_chip_active("weather"), "canvas shows no chips");
+        assert!(!w.rail_chip_active("weather"), "dashboard shows no chips");
+        w.mode = DesktopMode::ZenRail;
         w.layout_mode = LayoutMode::ZenRail;
         assert!(!w.cards_shown());
         for key in ["weather", "system", "batteries"] {
@@ -4451,8 +4451,9 @@ mod tests {
         assert!(!w.rail_chip_active("clock"));
         w.rail.system = false;
         assert!(!w.rail_chip_active("system"));
-        w.weather.enabled = false;
+        w.rail.weather = false;
         assert!(!w.rail_chip_active("weather"));
+        w.mode = DesktopMode::Off;
         w.enabled = false;
         assert!(!w.rail_chip_active("batteries"));
         assert!(!w.cards_shown());

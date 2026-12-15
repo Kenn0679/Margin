@@ -53,6 +53,7 @@ pub const CHIP_ICON: f32 = 14.0;
 pub const CHIP_ICON_GAP: f32 = 6.0;
 /// Line height of one stacked value line on a left/right bar.
 pub const CHIP_SIDE_LINE: f32 = 14.0;
+#[allow(dead_code)]
 const HIT_POPUP_CARD: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -78,6 +79,13 @@ impl RailChip {
             Self::Weather => Section::Weather,
             Self::System => Section::System,
             Self::Batteries => Section::Power,
+        }
+    }
+
+    pub(crate) const fn expanded_tab(self) -> crate::config::DashboardTab {
+        match self {
+            Self::Weather => crate::config::DashboardTab::Overview,
+            Self::System | Self::Batteries => crate::config::DashboardTab::System,
         }
     }
 
@@ -141,21 +149,32 @@ pub fn chip_content(
                 stacked: vec![cpu, ram],
             }
         }
-        RailChip::Batteries => match batteries.devices.first().and_then(|d| d.percent) {
-            Some(p) => {
-                let text = format!("{}%", p.min(100));
-                ChipContent {
-                    icon: Some(Icon::Battery),
-                    stacked: vec![text.clone()],
-                    text,
+        RailChip::Batteries => {
+            let pc = batteries.devices.first();
+            let ac = pc
+                .and_then(|d| d.pc_power)
+                .and_then(|p| p.ac_connected);
+            match (pc.and_then(|d| d.percent), ac) {
+                (Some(p), _) => {
+                    let text = format!("{}%", p.min(100));
+                    ChipContent {
+                        icon: Some(Icon::Battery),
+                        stacked: vec![text.clone()],
+                        text,
+                    }
                 }
+                (None, Some(true)) => ChipContent {
+                    icon: Some(Icon::Plug),
+                    text: String::new(),
+                    stacked: Vec::new(),
+                },
+                (None, _) => ChipContent {
+                    icon: Some(Icon::Battery),
+                    text: "--".to_string(),
+                    stacked: vec!["--".to_string()],
+                },
             }
-            None => ChipContent {
-                icon: Some(Icon::Plug),
-                text: String::new(),
-                stacked: Vec::new(),
-            },
-        },
+        }
     }
 }
 
@@ -244,7 +263,7 @@ pub fn paint_chip(
         let mut y = rect.y + (rect.height - icon - gap - lines) * 0.5;
         if let Some(i) = content.icon {
             let x = rect.x + (rect.width - CHIP_ICON) * 0.5;
-            painter.draw_icon(i, Rect::new(x, y, CHIP_ICON, CHIP_ICON), pal.accent)?;
+            painter.draw_icon(i, Rect::new(x, y, CHIP_ICON, CHIP_ICON), pal.ink)?;
             y += CHIP_ICON + gap;
         }
         for line in &content.stacked {
@@ -261,7 +280,7 @@ pub fn paint_chip(
     }
     if let Some(i) = content.icon {
         let y = rect.y + (rect.height - CHIP_ICON) * 0.5;
-        painter.draw_icon(i, Rect::new(x, y, CHIP_ICON, CHIP_ICON), pal.accent)?;
+        painter.draw_icon(i, Rect::new(x, y, CHIP_ICON, CHIP_ICON), pal.ink)?;
         x += CHIP_ICON + gap;
     }
     if !content.text.is_empty() {
@@ -365,6 +384,7 @@ impl PopupMotion {
     }
 }
 
+#[allow(dead_code)]
 struct PopupHandler {
     chip: RailChip,
     theme: Theme,
@@ -731,60 +751,24 @@ pub(crate) fn toggle_dashboard_expanded(window: usize) {
         let Some(popup) = slot.as_mut().filter(|popup| popup.surface.window.hwnd().0 as usize == window) else {
             return;
         };
-        popup.view = if popup.view == View::Expanded { View::Compact(popup.chip.section()) } else { View::Expanded };
+        popup.view = if popup.view == View::Expanded {
+            View::Compact(popup.chip.section())
+        } else {
+            popup.surface.set_tab(popup.chip.expanded_tab());
+            View::Expanded
+        };
         update_dashboard_popup(popup, Sections::from_config(&config.widgets));
     });
     crate::widgets::sync_dashboard_subscribers_on_main_thread();
 }
 
 /// Opens `chip`'s card beside the chip, or closes it when it is already open.
-fn toggle(chip: RailChip, owner: isize, anchor: ChipAnchor, theme: Theme) {
+fn toggle(chip: RailChip, owner: isize, _anchor: ChipAnchor, theme: Theme) {
     let config = crate::config::current_payload().config;
     if !config.widgets.rail_chip_active(chip.key()) {
         return;
     }
-    if config.widgets.dashboard.enabled {
-        toggle_dashboard(chip, owner, theme, Sections::from_config(&config.widgets));
-        return;
-    }
-    let was_open = OPEN.with(|o| o.borrow().as_ref().map(|op| op.chip));
-    if was_open == Some(chip) {
-        close();
-        return;
-    }
-    dismiss_open_popovers();
-    let Some(gfx) = crate::ui::surface::shared_graphics() else {
-        return;
-    };
-    let (pos, size, rect) = place(chip, &anchor);
-    let cfg = WindowConfig {
-        title: "Margin Zen Rail card".to_string(),
-        mode: WindowMode::Topmost,
-        position_px: pos,
-        logical_size: size,
-        dpi: anchor.dpi,
-        visible: true,
-    };
-    let mut motion = PopupMotion::default();
-    motion.update(chip, &crate::batteries::current_payload());
-    motion.prior_cpu = None;
-    motion.prior_charge = None;
-    let motion = std::rc::Rc::new(RefCell::new(motion));
-    let window = match SurfaceWindow::create_for_material(theme.palette.material, gfx, cfg, || PopupHandler {
-        chip,
-        theme,
-        motion: motion.clone(),
-        cursor: None,
-    }) {
-        Ok(w) => w,
-        Err(e) => {
-            logger::warn(format!("rail: card popup failed: {e}"));
-            return;
-        }
-    };
-    crate::overlay::refresh_z_order(window.hwnd());
-    let dismiss = DismissHooks::new(rect, anchor.chip_rect, close);
-    OPEN.with(|o| *o.borrow_mut() = Some(Open { chip, anchor, window, dismiss, motion }));
+    toggle_dashboard(chip, owner, theme, Sections::from_config(&config.widgets));
 }
 
 /// Closes the open card, if any (main thread).
@@ -851,7 +835,7 @@ pub fn apply_config(config: &crate::config::MarginConfig) {
     crate::widgets::sync_dashboard_subscribers_on_main_thread();
     let Some(chip) = open_chip() else { return; };
     let target = DASHBOARD_OPEN.with(|slot| slot.borrow().as_ref().map(|p| (p.owner, p.view, p.theme)));
-    if !cfg.rail_chip_active(chip.key()) || cfg.dashboard.enabled != target.is_some() {
+    if !cfg.rail_chip_active(chip.key()) || target.is_none() {
         close();
         return;
     }
@@ -1027,6 +1011,7 @@ mod tests {
     fn chips_follow_layout_mode_and_switches_in_fixed_order() {
         let mut cfg = WidgetsConfig::default();
         assert!(active_chips(&cfg).is_empty());
+        cfg.mode = crate::config::DesktopMode::ZenRail;
         cfg.layout_mode = LayoutMode::ZenRail;
         assert_eq!(active_chips(&cfg), RailChip::ALL.to_vec());
         cfg.rail.weather = false;
@@ -1055,9 +1040,9 @@ mod tests {
 
         let b = chip_content(RailChip::Batteries, &weather(None), &stats(None, 0, 0), &batteries(Some(84)));
         assert_eq!((b.icon, b.text.as_str()), (Some(Icon::Battery), "84%"));
-        let plug = chip_content(RailChip::Batteries, &weather(None), &stats(None, 0, 0), &batteries(None));
-        assert_eq!((plug.icon, plug.text.as_str()), (Some(Icon::Plug), ""));
-        assert!(plug.stacked.is_empty());
+        let unknown = chip_content(RailChip::Batteries, &weather(None), &stats(None, 0, 0), &batteries(None));
+        assert_eq!((unknown.icon, unknown.text.as_str()), (Some(Icon::Battery), "--"));
+        assert_eq!(unknown.stacked, vec!["--"]);
     }
 
     #[test]
@@ -1127,6 +1112,42 @@ mod tests {
         assert!(!press_dismisses(POINT { x: 310, y: 10 }, card, chip));
         assert!(press_dismisses(POINT { x: 10, y: 10 }, card, chip));
         assert!(press_dismisses(POINT { x: 420, y: 100 }, card, chip), "right edge is outside");
+    }
+
+    #[test]
+    fn power_chip_distinguishes_battery_desktop_ac_and_unknown() {
+        use crate::batteries::{BatteryDeviceKind, BatteryEntry, PcPowerDetail};
+        let wx = WeatherPayload::default();
+        let sys = SystemStatsPayload::default();
+        let make_bat = |percent: Option<u8>, ac: Option<bool>| BatteriesPayload {
+            devices: vec![BatteryEntry {
+                id: "pc".into(),
+                name: "This PC".into(),
+                kind: BatteryDeviceKind::Pc,
+                percent,
+                charging: ac == Some(true),
+                pc_power: Some(PcPowerDetail {
+                    ac_connected: ac,
+                    remaining_secs: None,
+                }),
+            }],
+        };
+
+        let laptop = chip_content(RailChip::Batteries, &wx, &sys, &make_bat(Some(74), Some(false)));
+        assert_eq!(laptop.icon, Some(Icon::Battery));
+        assert_eq!(laptop.text, "74%");
+
+        let desktop_ac = chip_content(RailChip::Batteries, &wx, &sys, &make_bat(None, Some(true)));
+        assert_eq!(desktop_ac.icon, Some(Icon::Plug));
+        assert!(desktop_ac.text.is_empty(), "desktop AC shows plug icon with no percent");
+
+        let unknown = chip_content(RailChip::Batteries, &wx, &sys, &make_bat(None, None));
+        assert_eq!(unknown.icon, Some(Icon::Battery));
+        assert_eq!(unknown.text, "--");
+
+        assert_eq!(RailChip::Weather.expanded_tab(), crate::config::DashboardTab::Overview);
+        assert_eq!(RailChip::System.expanded_tab(), crate::config::DashboardTab::System);
+        assert_eq!(RailChip::Batteries.expanded_tab(), crate::config::DashboardTab::System);
     }
 
     #[test]

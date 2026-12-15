@@ -3620,7 +3620,7 @@ mod tests {
             WidgetId::System.bit() | WidgetId::Batteries.bit() | WidgetId::Weather.bit()
         );
         cfg.rail.batteries = false;
-        cfg.weather.enabled = false;
+        cfg.rail.weather = false;
         assert_eq!(rail_mask_for_config(&cfg), WidgetId::System.bit());
     }
 
