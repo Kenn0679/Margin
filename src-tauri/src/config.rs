@@ -2780,21 +2780,32 @@ mod tests {
 
     #[test]
     fn widgets_enabled_patch_preserves_comments_and_creates_missing_section() {
-        let patched_off = patch_toml_value(DEFAULT_CONFIG_TOML, "widgets", "enabled", false)
-            .expect("disabling widgets in default config should succeed");
-        assert!(patched_off.contains("# Margin configuration"));
-        assert!(patched_off.contains("# show desktop widgets on the primary monitor"));
+        use crate::settings::{click_edit, Ctl};
+
+        let toggle_pure = |raw: &str| {
+            let cfg = parse_and_validate(raw).expect("valid config before toggling Pure");
+            let edit = click_edit(Ctl::Pure, &cfg).expect("Pure toggle produces a config edit");
+            patch_setting(raw, &edit.section, edit.key, edit.value.into())
+                .expect("Pure edit should patch the config")
+        };
+        let patched_off = toggle_pure(DEFAULT_CONFIG_TOML);
+        assert_eq!(
+            patched_off,
+            DEFAULT_CONFIG_TOML.replacen(
+                "enabled = true            # show desktop widgets on the primary monitor",
+                "enabled = false            # show desktop widgets on the primary monitor",
+                1,
+            )
+        );
         assert!(!parse_and_validate(&patched_off).expect("valid").widgets.enabled);
 
-        let patched_on = patch_toml_value(&patched_off, "widgets", "enabled", true)
-            .expect("re-enabling widgets should succeed");
-        assert!(patched_on.contains("# show desktop widgets on the primary monitor"));
+        let patched_on = toggle_pure(&patched_off);
+        assert_eq!(patched_on, DEFAULT_CONFIG_TOML);
         assert!(parse_and_validate(&patched_on).expect("valid").widgets.enabled);
 
         // Existing user config without [widgets] gets the section added while keeping comments.
         let without_widgets = "# My custom comment\n[appearance]\nmode = \"light\" # keep me\n";
-        let added = patch_toml_value(without_widgets, "widgets", "enabled", false)
-            .expect("patching config without [widgets] should succeed");
+        let added = toggle_pure(without_widgets);
         assert!(added.contains("# My custom comment"));
         assert!(added.contains("# keep me"));
         assert!(added.contains("[widgets]"));

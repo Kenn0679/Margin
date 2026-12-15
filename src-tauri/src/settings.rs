@@ -125,7 +125,7 @@ pub enum Ctl {
     Layout(LayoutMode),
     EditWidgets,
     Rail(&'static str),
-    WidgetsMaster,
+    Pure,
     AudioVisualizer,
     Widget(&'static str),
     Material(Material),
@@ -193,6 +193,8 @@ pub enum Kind {
     Shortcut,
 }
 
+const PURE_DESCRIPTION: &str = "Hide Canvas widgets, Zen Rail, and the Audio Visualizer.";
+
 const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::Page(Page::Appearance), Page::Appearance.name()),
     (Ctl::Page(Page::Wallpaper), Page::Wallpaper.name()),
@@ -217,7 +219,7 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::Rail("weather"), "Weather"),
     (Ctl::Rail("system"), "CPU / RAM"),
     (Ctl::Rail("batteries"), "Battery"),
-    (Ctl::WidgetsMaster, "Show desktop widgets"),
+    (Ctl::Pure, "Pure"),
     (Ctl::AudioVisualizer, "Audio visualizer"),
     (Ctl::Widget("clock"), "Clock"),
     (Ctl::Widget("weather"), "Weather"),
@@ -329,7 +331,7 @@ pub const fn kind(ctl: Ctl) -> Kind {
         Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey => Kind::Shortcut,
         Ctl::City => Kind::Text,
         Ctl::Rail(_)
-        | Ctl::WidgetsMaster
+        | Ctl::Pure
         | Ctl::IslandTab(_)
         | Ctl::IslandLyrics
         | Ctl::CalendarAlerts
@@ -384,7 +386,7 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::Layout(m) => (w.layout_mode == m, true),
         Ctl::EditWidgets => (editing, w.cards_shown()),
         Ctl::Rail(k) => (w.rail.chip_on(k), true),
-        Ctl::WidgetsMaster => (w.enabled, true),
+        Ctl::Pure => (!w.enabled, true),
         Ctl::IslandTab(tab) => (cfg.island.tabs.contains(&tab), true),
         Ctl::IslandLyrics => (cfg.island.lyrics, true),
         Ctl::CalendarAlerts => (cfg.island.calendar_alerts, true),
@@ -451,7 +453,11 @@ pub fn accessible_name(ctl: Ctl, state: CtlState) -> String {
         Ctl::Rail(_) => format!("{l} chip, {}", if state.on { "on" } else { "off" }),
         Ctl::IslandTab(_) => format!("{l} Island tab, {}", if state.on { "on" } else { "off" }),
         Ctl::Widget(_) => format!("{l} widget, {}", if state.on { "on" } else { "off" }),
-        Ctl::WidgetsMaster | Ctl::AudioVisualizer | Ctl::HideTaskbar | Ctl::DockPowerButton | Ctl::DockNumberKeys | Ctl::DockWheel | Ctl::DockReserve | Ctl::DockThisScreen | Ctl::WallpaperDaily | Ctl::Autostart => {
+        Ctl::Pure => {
+            let status = if state.on { "On" } else { "Off" };
+            format!("{l}, {status}. {PURE_DESCRIPTION}")
+        }
+        Ctl::AudioVisualizer | Ctl::HideTaskbar | Ctl::DockPowerButton | Ctl::DockNumberKeys | Ctl::DockWheel | Ctl::DockReserve | Ctl::DockThisScreen | Ctl::WallpaperDaily | Ctl::Autostart => {
             format!("{l}, {}", if state.on { "on" } else { "off" })
         }
         Ctl::AutoLocation => format!(
@@ -504,6 +510,13 @@ fn edit(section: impl Into<String>, key: &'static str, value: EditValue) -> Opti
     })
 }
 
+fn pure_edit(on: bool, cfg: &MarginConfig) -> Option<ConfigEdit> {
+    if on == ctl_state(Ctl::Pure, cfg, false).on {
+        return None;
+    }
+    edit("widgets", "enabled", EditValue::Bool(!on))
+}
+
 /// The config edit a click (or Space/Enter) on `ctl` makes; `None` when nothing changes.
 pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
     let st = ctl_state(ctl, cfg, false);
@@ -535,7 +548,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_)
         | Ctl::WallpaperSection(_) | Ctl::WallpaperDaily => None,
         Ctl::Rail(k) => edit("widgets.rail", k, EditValue::Bool(!st.on)),
-        Ctl::WidgetsMaster => edit("widgets", "enabled", EditValue::Bool(!st.on)),
+        Ctl::Pure => pure_edit(!st.on, cfg),
         Ctl::IslandTab(tab) => {
             let mut tabs = cfg.island.tabs.clone();
             if st.on { tabs.retain(|current| *current != tab); }
@@ -966,7 +979,12 @@ fn layout_with_sections(page: Page, width: f32, height: f32, wallpaper: &Wallpap
         }
         Page::Widgets => {
             heading(&mut out, &mut y, "Desktop widgets");
-            tiles(&mut out, &mut y, &[Ctl::WidgetsMaster, Ctl::EditWidgets], 2);
+            tiles(&mut out, &mut y, &[Ctl::Pure, Ctl::EditWidgets], 2);
+            out.labels.push((
+                PURE_DESCRIPTION,
+                Rect::new(left, y, content_w, 20.0),
+            ));
+            y += 24.0;
             let widget_toggles: Vec<Ctl> = controls()
                 .iter()
                 .map(|(ctl, _)| *ctl)
@@ -1524,7 +1542,12 @@ pub fn paint_control(
             p.fill_circle(Point::new(thumb_x, track.y + 8.0), 5.0, thumb_color)?;
             let text_r = Rect::new(visual.x + 8.0, visual.y, visual.width - track_w - 17.0, visual.height);
             let style = if tight { TypeStyle::inter(FontWeight::Regular, 11.5, 1.2) } else { body() };
-            p.draw_text(label(ctl), text_r, style, fade(pal.ink), left)?;
+            let text = if ctl == Ctl::Pure {
+                if state.on { "Pure · On" } else { "Pure · Off" }
+            } else {
+                label(ctl)
+            };
+            p.draw_text(text, text_r, style, fade(pal.ink), left)?;
         }
         Kind::Text | Kind::Shortcut => {}
     }
@@ -3501,7 +3524,7 @@ mod tests {
         assert!(!ctl_state(Ctl::EditWidgets, &cfg, false).enabled, "Edit widgets is Canvas only");
         cfg.widgets.enabled = false;
         assert!(!ctl_state(Ctl::Widget("clock"), &cfg, false).enabled);
-        assert!(ctl_state(Ctl::WidgetsMaster, &cfg, false).enabled);
+        assert!(ctl_state(Ctl::Pure, &cfg, false).enabled);
         assert_eq!(
             accessible_name(
                 Ctl::Layout(LayoutMode::ZenRail),
@@ -3528,6 +3551,25 @@ mod tests {
                 }
             ),
             "Notes widget, on"
+        );
+    }
+
+    #[test]
+    fn pure_state_and_edits_invert_widgets_enabled() {
+        let mut cfg = MarginConfig::default();
+        assert!(!ctl_state(Ctl::Pure, &cfg, false).on);
+        assert_eq!(pure_edit(false, &cfg), None);
+        assert_eq!(
+            click_edit(Ctl::Pure, &cfg),
+            edit("widgets", "enabled", EditValue::Bool(false))
+        );
+
+        cfg.widgets.enabled = false;
+        assert!(ctl_state(Ctl::Pure, &cfg, false).on);
+        assert_eq!(pure_edit(true, &cfg), None);
+        assert_eq!(
+            click_edit(Ctl::Pure, &cfg),
+            edit("widgets", "enabled", EditValue::Bool(true))
         );
     }
 

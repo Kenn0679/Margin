@@ -16,10 +16,12 @@ Giữ wallpaper làm chủ thể. Dùng lại Settings native, Ink, config, prov
 
 **Giá trị mới:** Người dùng có một mục được đặt tên để chọn desktop chỉ tập trung vào wallpaper. Đây là preset đầu tiên có thể demo. Trạng thái hiển thị lấy từ cùng master switch, kể cả khi người dùng đổi qua đường Settings đã có.
 
-- [ ] Sau khi duyệt, thêm một mục Pure trong Settings native, nối với cùng action ghi master switch và cùng nguồn đọc trạng thái. Phần thay đổi dự kiến ở `settings.rs`, spec và mirror. Không thêm key, snapshot, migration hay cơ chế khôi phục riêng.
-- [ ] Test tự động, chạy khi đã có thay đổi sản phẩm: hàm map trạng thái Pure ⇄ `widgets.enabled` (bật, tắt, lặp lại không đổi gì), và patch qua đường Settings giữ comment cùng các section khác. Tái dùng test patch `enabled` hiện có, chỉ thêm phần gọi từ Settings.
+- [x] **M1.1** — Thay công tắc cũ bằng Pure trong Settings native, đọc và ghi trạng thái đảo qua master switch hiện có. Không thêm key, snapshot, migration hay cơ chế khôi phục riêng.
+  - `settings.rs` (`ctl_state`, `pure_edit`, `click_edit`, `layout_with_sections` và phần vẽ toggle), `.claude/DESIGN_FROZEN.md`, `DESIGN.md`.
+- [x] **M1.2** — Viết unit test cho ánh xạ Pure ⇄ `widgets.enabled` (bật, tắt, lặp cùng trạng thái), và dùng action Settings trong test patch hiện có để kiểm tra comment cùng các section khác. Chờ cổng xác minh chung để chạy.
+  - `settings.rs` (`pure_state_and_edits_invert_widgets_enabled`), `config.rs` (`widgets_enabled_patch_preserves_comments_and_creates_missing_section`).
 - [ ] Live check bổ sung: Alt+E khi đang Pure (xác minh Edit Mode xử lý thế nào khi master switch tắt, hiện chưa kiểm); popup Zen Rail đang mở lúc bật Pure phải đóng; timer/provider của System, Batteries, Weather và visualizer dừng thật (`sync_sampler_activity`); Now Playing và Island vẫn hoạt động.
-- [ ] Demo trên wallpaper hiện tại hoặc Neon Harbor local. Bật Pure, xác nhận cả ba bề mặt bị ẩn theo chế độ tương ứng. Bật lại master switch, xác nhận các widget đã bật quay lại đúng vị trí, kích thước và layout trước đó. Kiểm tra chuyển trạng thái từ nút cũ và mở lại Settings sau khi restart.
+- [ ] Demo trên wallpaper hiện tại hoặc Neon Harbor local. Bật Pure, xác nhận cả ba bề mặt bị ẩn theo chế độ tương ứng. Tắt Pure, xác nhận các widget đã bật quay lại đúng vị trí, kích thước và layout trước đó. Kiểm tra trạng thái Pure sau khi đổi `[widgets].enabled` qua config và khi mở lại Settings sau restart.
 
 ## Mốc 2 — Apply theo phạm vi
 
@@ -52,7 +54,7 @@ Giữ wallpaper làm chủ thể. Dùng lại Settings native, Ink, config, prov
 
 ## Quyết định còn mở
 
-- [ ] **Pure so với master switch trong Settings.** Hai lựa chọn: (a) giữ nút cũ và thêm mục Pure, dễ gây nhầm vì cùng một trạng thái có hai điều khiển; (b) chuyển nút master switch cũ thành mục Pure ở cùng vị trí, một điều khiển, một trạng thái. **Khuyến nghị (b).** Cần Ken chốt câu chữ UI và ghi vào spec Ink.
+- [x] **Pure so với master switch trong Settings.** Ken chốt phương án B ngày 15/12/2026. Pure thay công tắc cũ ở đúng vị trí. Nhãn **Pure**, mô tả “Hide Canvas widgets, Zen Rail, and the Audio Visualizer.”, trạng thái **On / Off**. **On** tương ứng `[widgets].enabled = false`.
 - [ ] Mốc 2: duyệt định nghĩa layout (không gồm master switch) và quy tắc vị trí widget nêu ở trên.
 - [ ] Mốc 3: duyệt vị trí lưu preset (khuyến nghị file riêng, ngoài `config.toml`).
 
