@@ -32,10 +32,11 @@ Nhánh `dashboard-canvas` trong `D:/Margin-glass`, từ `glass-blur-all@b495647`
 - [x] **D3.2** — Trong Edit Mode, di chuyển và resize Dashboard như một khối. Tái sử dụng snap 8 DIP, vùng làm việc và quy tắc tránh Dock/Topbar. Lưu ID hoặc tên màn hình theo quy ước đang dùng, cùng offset và kích thước theo DIP. Viết test DPI hỗn hợp, vùng làm việc thay đổi, màn hình tách/rút và khôi phục đặt chỗ đã lưu.
   - `ui/dashboard.rs::drag_frame/canvas_placement`, `config.rs::save_dashboard_placement`, `app.rs`, `edit_mode.rs`. Commit `debf675`.
 - [x] **D3.3** — Định nghĩa phần Dashboard trong biểu diễn layout của `desktop-themes.json`. Preset cũ thiếu trường mới đọc được qua Serde default. Áp dụng qua transaction hiện có cho **Apply all** và **Widget layout only**. **Wallpaper only** giữ nguyên Dashboard, còn layout Apply giữ Pure/master switch. Ghi rõ quy tắc preset thiếu trường, monitor mất và stale draft. Viết test đọc preset cũ, round trip, cả ba phạm vi và thao tác lặp.
+  - `desktop_themes.rs::Layout`, `config.rs::patch_desktop_theme/set_dashboard_placement`. Commit `6ebd6e8`.
 
 ## Bước 4 — Nối dashboard với Zen Rail
 
-- [ ] **D4.1** — Giữ chip, thứ tự và số liệu gọn của Zen Rail. Khi tính năng Dashboard được áp dụng theo phạm vi đã duyệt, bấm Weather/System/Power mở một popup dùng chung ở đúng phần tương ứng. Bấm chip khác chuyển phần trong cùng popup. **Mở rộng** hiện toàn bộ Dashboard, gồm Notes.
+- [x] **D4.1** — Giữ chip, thứ tự và số liệu gọn của Zen Rail. Khi tính năng Dashboard được áp dụng theo phạm vi đã duyệt, bấm Weather/System/Power mở một popup dùng chung ở đúng phần tương ứng. Bấm chip khác chuyển phần trong cùng popup. **Mở rộng** hiện toàn bộ Dashboard, gồm Notes.
 - [ ] **D4.2** — Đặt popup theo cạnh và màn hình của chip, clamp vào vùng làm việc và reflow khi thiếu chỗ. Bấm lại chip đang mở, Esc, bấm ngoài hoặc trigger biến mất sẽ đóng popup. Edit popup của Notes thuộc vùng tương tác bên trong và được thu hồi khi đóng. Viết unit test anchor bốn cạnh, nhiều màn hình, đổi chip và quy tắc đóng.
 
 ## Bước 5 — Pure, vòng đời provider và chuẩn bị xác minh

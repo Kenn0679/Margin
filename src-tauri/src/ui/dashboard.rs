@@ -30,6 +30,7 @@ const TELEMETRY_HEIGHT: f32 = 80.0;
 const POPUP_ACTION_HEIGHT: f32 = 28.0;
 const HIT_FRAME: u32 = 1;
 const HIT_RESIZE: u32 = 2;
+const HIT_EXPAND: u32 = 3;
 const RESIZE_HANDLE: f32 = 21.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -417,7 +418,7 @@ struct Handler {
 }
 
 impl WindowHandler for Handler {
-    fn paint(&mut self, painter: &Painter<'_>, hits: &mut HitMap, ctx: &mut WindowCtx<'_>) -> Result<()> {
+    fn paint(&mut self, painter: &mut Painter<'_>, hits: &mut HitMap, ctx: &mut WindowCtx<'_>) -> Result<()> {
         let mut state = self.state.borrow_mut();
         state.size = ctx.logical_size;
         let geometry = state.layout();
@@ -430,6 +431,9 @@ impl WindowHandler for Handler {
         if state.view != View::Canvas || state.editing {
             let cursor = if state.editing { CursorKind::Move } else { CursorKind::Arrow };
             hits.push_rounded(HIT_FRAME, geometry.frame, 16.0, cursor);
+        }
+        if let Some(action) = geometry.action {
+            hits.push_rounded(HIT_EXPAND, action, 8.0, CursorKind::Hand);
         }
         if state.editing {
             let rect = Rect::new(
@@ -479,6 +483,10 @@ impl WindowHandler for Handler {
             }
             PointerEvent::HoverLeave { .. } => {
                 if self.state.borrow_mut().hovered.take().is_some() { ctx.request_redraw(); }
+            }
+            PointerEvent::Click { id: HIT_EXPAND, .. } => {
+                let window = ctx.hwnd.0 as usize;
+                let _ = crate::app::AppHandle.run_on_main_thread(move || crate::rail::toggle_dashboard_expanded(window));
             }
             PointerEvent::Click { id, .. } => {
                 let Some(hit) = decode_notes_hit(id) else { return; };

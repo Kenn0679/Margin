@@ -3045,6 +3045,7 @@ pub fn notify_weather_updated(app: &AppHandle, payload: WeatherPayload) {
 pub fn notify_notes_updated(app: &AppHandle, payload: NotesPayload) {
     let _ = app.run_on_main_thread(move || {
         super::dashboard::on_notes_changed(payload.clone());
+        crate::rail::on_notes_changed(payload.clone());
         let (height_change, field) = NATIVE_WIDGETS
             .with(|slot| {
                 let map = slot.borrow();

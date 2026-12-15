@@ -1427,9 +1427,14 @@ impl WindowHandler for BarWindowHandler {
                         monitor_bounds: st.monitor_bounds,
                         dpi: st.dpi.dpi(),
                     };
+                    let triggers = st.last_chip_rects.iter().map(|&(_, r)| st.pill_screen_rect(r))
+                        .fold(anchor.chip_rect, |area, rect| RECT {
+                            left: area.left.min(rect.left), top: area.top.min(rect.top),
+                            right: area.right.max(rect.right), bottom: area.bottom.max(rect.bottom),
+                        });
                     let theme = st.theme;
                     drop(st);
-                    rail::request_toggle(chip, anchor, theme);
+                    rail::request_toggle(chip, anchor, triggers, theme);
                     return;
                 }
                 _ => return,
