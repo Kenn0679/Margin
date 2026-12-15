@@ -75,3 +75,7 @@ Giữ wallpaper làm chủ thể. Dùng lại Settings native, Ink, config, prov
 - **Đã xác minh:** Tại `main@d3f1690`, release build và Clippy đạt. Suite core có 351 đạt, 5 bỏ qua và 1 lỗi GDI Static. Guard đạt 7/7. Đã tái hiện lỗi GDI khi chạy riêng trên máy Windows, cùng session 1 với Explorer và UserInteractive=True. Kết quả pixel là (235, 16085011), mong đợi (255, 16711680). Chưa xác định nguyên nhân.
 - **Đánh giá lần 2 (14/12/2026):** đã đưa các phát hiện vào Mốc 1–3, mục Quyết định còn mở và Vệ sinh repo. Chưa build hay test, chỉ sửa tài liệu. `src-tauri/src/dock.rs` đang có thay đổi chưa commit ngoài phạm vi Desktop Themes, giữ nguyên.
 - **Việc kế tiếp:** Sau khi được duyệt, triển khai **Mốc 1 — Pure**. Demo Pure trước khi đưa Mốc 2 ra duyệt. Chưa sửa mã sản phẩm.
+
+## Handoff log
+
+- **15/12/2026** — Đã xong: đọc tài liệu và xác định mục đầu tiên của Mốc 1. Mục tiếp theo: nối Pure vào master switch trong Settings native. Còn treo: chờ Ken chọn giữ hay thay công tắc cũ và chốt câu chữ UI. Chưa bắt đầu sửa mã hoặc chạy xác minh.
