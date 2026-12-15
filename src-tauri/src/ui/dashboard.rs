@@ -5,7 +5,9 @@ use std::{cell::RefCell, rc::Rc, sync::{Arc, atomic::AtomicBool}};
 use windows::core::Result;
 use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_MENU};
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect, IsWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetWindowRect, IsWindow, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+};
 
 use crate::config::{DashboardPlacement, WidgetPosition};
 use crate::monitor::MonitorInfo;
@@ -402,12 +404,22 @@ impl Surface {
 
     pub(crate) fn set_editing(&self, editing: bool) {
         let mut state = self.state.borrow_mut();
+        let changed = state.editing != editing;
         state.editing = editing;
         if !editing {
             state.drag = None;
         }
         state.sync_notes();
-        self.window.request_redraw();
+        drop(state);
+        if changed {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.window.hwnd(), super::window::pinned_insert_after(editing),
+                    0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            self.window.request_redraw();
+        }
     }
 
     pub(crate) fn update(&self, theme: Theme, view: View, sections: Sections) {
@@ -743,6 +755,10 @@ pub(crate) fn refresh_canvas() {
     let editing = crate::edit_mode::is_active();
     let visible = editing || !crate::appbar::is_monitor_fullscreen(&monitor);
     let theme = Theme::from_config(&cfg);
+    let Some(host) = (unsafe { crate::widgets::find_desktop_shell_host() }) else {
+        close_canvas();
+        return;
+    };
     let pos = POINT { x: rect.left, y: rect.top };
     let reusable = CANVAS.with(|slot| slot.borrow().as_ref().is_some_and(|canvas| {
         canvas.material == theme.palette.material && unsafe { IsWindow(canvas.surface.window.hwnd()).as_bool() }
@@ -750,6 +766,10 @@ pub(crate) fn refresh_canvas() {
     if reusable {
         CANVAS.with(|slot| {
             if let Some(canvas) = slot.borrow().as_ref() {
+                crate::widgets::bind_owner_on_main_thread(canvas.surface.window.hwnd(), host.hwnd);
+                if !visible {
+                    canvas.surface.state.borrow_mut().notes.field = None;
+                }
                 canvas.surface.window.set_visible(visible);
                 canvas.surface.set_bounds(pos, size, dpi);
                 canvas.surface.set_editing(editing);
@@ -759,7 +779,6 @@ pub(crate) fn refresh_canvas() {
         return;
     }
     close_canvas();
-    let Some(host) = (unsafe { crate::widgets::find_desktop_shell_host() }) else { return; };
     let config = WindowConfig {
         title: "Margin Dashboard".into(), mode: WindowMode::DesktopPinned, position_px: pos,
         logical_size: size, dpi, visible,

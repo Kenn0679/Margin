@@ -1772,7 +1772,6 @@ pub fn sync_bar_rect(
 /// timer and dismissing any open tooltip.
 pub fn hide_bar_window(hwnd: HWND) {
     let key = hwnd.0 as isize;
-    rail::close();
     crate::systray::close();
     if crate::audio_popup::is_open(crate::audio_popup::Source::Bar) {
         crate::audio_popup::close();
@@ -1794,6 +1793,7 @@ pub fn hide_bar_window(hwnd: HWND) {
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
+    rail::on_bar_hidden(key);
 }
 
 /// Destroys a single native bar window on the main UI thread (e.g. monitor unplugged/demoted).

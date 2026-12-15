@@ -1546,6 +1546,16 @@ fn sync_sampler_activity() {
 /// fullscreen state changes.
 pub fn on_fullscreen_changed() {
     sync_sampler_activity();
+    request_dashboard_refresh();
+}
+
+fn request_dashboard_refresh() {
+    if let Some(app) = APP_HANDLE.get() {
+        let _ = app.run_on_main_thread(|| {
+            crate::ui::dashboard::refresh_canvas();
+            crate::rail::refresh_dashboard_anchor();
+        });
+    }
 }
 
 fn state_lock() -> &'static Mutex<WidgetsManagerState> {
@@ -1734,6 +1744,7 @@ pub fn request_reposition(target: Option<WidgetId>) {
 }
 
 pub fn on_display_or_workarea_changed() {
+    request_dashboard_refresh();
     if !any_widget_active() {
         return;
     }
@@ -1745,6 +1756,7 @@ pub fn on_display_or_workarea_changed() {
 }
 
 pub fn on_shell_restarted() {
+    request_dashboard_refresh();
     if !any_widget_active() {
         return;
     }

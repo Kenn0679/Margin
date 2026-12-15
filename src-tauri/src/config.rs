@@ -2459,7 +2459,7 @@ fn reload_from_disk(dir: &Path, started_at: Instant, allow_suppress: bool) {
         crate::ui::widgets::apply_config(&payload_for_main);
         crate::ui::dashboard::refresh_canvas();
         crate::edit_mode::apply_config(&payload_for_main.config.widgets);
-        crate::rail::apply_config(&payload_for_main.config.widgets);
+        crate::rail::apply_config(&payload_for_main.config);
         crate::settings::apply_config(&payload_for_main);
         crate::launcher::apply_config(&payload_for_main.config.launcher);
         crate::ui::panels::search::apply_config(&payload_for_main);

@@ -39,10 +39,11 @@ Nhánh `dashboard-canvas` trong `D:/Margin-glass`, từ `glass-blur-all@b495647`
 - [x] **D4.1** — Giữ chip, thứ tự và số liệu gọn của Zen Rail. Khi tính năng Dashboard được áp dụng theo phạm vi đã duyệt, bấm Weather/System/Power mở một popup dùng chung ở đúng phần tương ứng. Bấm chip khác chuyển phần trong cùng popup. **Mở rộng** hiện toàn bộ Dashboard, gồm Notes.
   - `rail.rs::toggle_dashboard/toggle_dashboard_expanded`, `bar.rs`, `ui/dashboard.rs::Handler`. Commit `3bd93ce`.
 - [x] **D4.2** — Đặt popup theo cạnh và màn hình của chip, clamp vào vùng làm việc và reflow khi thiếu chỗ. Bấm lại chip đang mở, Esc, bấm ngoài hoặc trigger biến mất sẽ đóng popup. Edit popup của Notes thuộc vùng tương tác bên trong và được thu hồi khi đóng. Viết unit test anchor bốn cạnh, nhiều màn hình, đổi chip và quy tắc đóng.
+  - `rail.rs::place_dashboard_in/refresh_dashboard_anchor`, `bar.rs::dashboard_anchors`, `ui/notes_card.rs::set_composing`. Commit `bb8c2db`.
 
 ## Bước 5 — Pure, vòng đời provider và chuẩn bị xác minh
 
-- [ ] **D5.1** — Pure ẩn Dashboard và đóng popup cùng ô Notes. Rời Pure khôi phục layout Canvas đã chọn. Cập nhật khi đổi Material, DPI, màn hình và fullscreen theo hành vi hiện có.
+- [x] **D5.1** — Pure ẩn Dashboard và đóng popup cùng ô Notes. Rời Pure khôi phục layout Canvas đã chọn. Cập nhật khi đổi Material, DPI, màn hình và fullscreen theo hành vi hiện có.
 - [ ] **D5.2** — Tổng hợp subscriber theo từng provider và bề mặt từ Canvas, popup và chip. Mỗi provider dùng một đường cập nhật. Đóng, đổi chip hoặc thu popup giải phóng subscriber tương ứng. Chỉ dừng cập nhật khi không còn subscriber cần dữ liệu. Viết test chip còn dùng khi popup đóng, popup cần phần vừa mở, Pure, fullscreen theo màn hình và tránh đăng ký trùng.
 - [ ] **D5.3** — Chuẩn bị ca gallery cho Canvas và popup Zen Rail ở Dark/Light, Glass/Solid, với phần thu gọn và mở rộng. Tập hợp thay đổi và đối chiếu lại frozen spec, mirror, compatibility của Gallery Local và danh sách kiểm tra tay. Chờ cổng xác minh để chạy.
 

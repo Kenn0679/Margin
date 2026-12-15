@@ -657,6 +657,13 @@ fn toggle_dashboard(chip: RailChip, owner: isize, theme: Theme, sections: Sectio
     }
 
     dismiss_open_popovers();
+    create_dashboard_popup(chip, owner, anchor, triggers, theme, view, sections);
+}
+
+fn create_dashboard_popup(
+    chip: RailChip, owner: isize, anchor: ChipAnchor, triggers: Vec<RECT>, theme: Theme,
+    view: View, sections: Sections,
+) {
     let (pos, size, rect) = dashboard_place(view, anchor);
     let cfg = WindowConfig {
         title: "Margin Zen Rail Dashboard".into(), mode: WindowMode::Topmost,
@@ -818,11 +825,41 @@ pub fn on_data_changed() {
 }
 
 /// Config reloaded: close the card when its chip is gone (Canvas, chip or widget off) (main thread).
-pub fn apply_config(cfg: &WidgetsConfig) {
-    if let Some(chip) = open_chip() {
-        if !cfg.rail_chip_active(chip.key()) {
-            close();
-        }
+pub fn apply_config(config: &crate::config::MarginConfig) {
+    let cfg = &config.widgets;
+    let Some(chip) = open_chip() else { return; };
+    let target = DASHBOARD_OPEN.with(|slot| slot.borrow().as_ref().map(|p| (p.owner, p.view, p.theme)));
+    if !cfg.rail_chip_active(chip.key()) || cfg.dashboard.enabled != target.is_some() {
+        close();
+        return;
+    }
+    let Some((owner, view, old_theme)) = target else { return; };
+    let (anchor, triggers) = crate::bar::dashboard_anchors(owner, chip);
+    let Some(anchor) = anchor else { close(); return; };
+    let theme = Theme::from_config(config);
+    let sections = Sections::from_config(cfg);
+    if theme.palette.material != old_theme.palette.material {
+        close();
+        create_dashboard_popup(chip, owner, anchor, triggers, theme, view, sections);
+    } else {
+        DASHBOARD_OPEN.with(|slot| {
+            if let Some(popup) = slot.borrow_mut().as_mut() {
+                popup.theme = theme;
+                popup.anchor = anchor;
+                popup.dismiss.set_triggers(triggers);
+                update_dashboard_popup(popup, sections);
+            }
+        });
+    }
+}
+
+pub(crate) fn on_bar_hidden(owner: isize) {
+    let should_close = DASHBOARD_OPEN.with(|slot| slot.borrow().as_ref().is_some_and(|p| p.owner == owner))
+        || OPEN.with(|slot| slot.borrow().is_some());
+    if should_close {
+        close();
+    } else {
+        refresh_dashboard_anchor();
     }
 }
 
