@@ -39,7 +39,7 @@ Nhánh `dashboard-canvas` trong `D:/Margin-glass`, từ `glass-blur-all@b495647`
 - [x] **D4.1** — Giữ chip, thứ tự và số liệu gọn của Zen Rail. Khi tính năng Dashboard được áp dụng theo phạm vi đã duyệt, bấm Weather/System/Power mở một popup dùng chung ở đúng phần tương ứng. Bấm chip khác chuyển phần trong cùng popup. **Mở rộng** hiện toàn bộ Dashboard, gồm Notes.
   - `rail.rs::toggle_dashboard/toggle_dashboard_expanded`, `bar.rs`, `ui/dashboard.rs::Handler`. Commit `3bd93ce`.
 - [x] **D4.2** — Đặt popup theo cạnh và màn hình của chip, clamp vào vùng làm việc và reflow khi thiếu chỗ. Bấm lại chip đang mở, Esc, bấm ngoài hoặc trigger biến mất sẽ đóng popup. Edit popup của Notes thuộc vùng tương tác bên trong và được thu hồi khi đóng. Viết unit test anchor bốn cạnh, nhiều màn hình, đổi chip và quy tắc đóng.
-  - `rail.rs::place_dashboard_in/refresh_dashboard_anchor`, `bar.rs::dashboard_anchors`, `ui/notes_card.rs::set_composing`. Commit `bb8c2db`.
+  - `rail.rs::place_dashboard_in/refresh_dashboard_anchor`, `bar.rs::dashboard_anchors`, `ui/notes_card.rs::set_composing`. Commit `bb8c2db`; xác minh sửa quyền truy cập helper test trong `fef9935`.
 
 ## Bước 5 — Pure, vòng đời provider và chuẩn bị xác minh
 
@@ -48,6 +48,7 @@ Nhánh `dashboard-canvas` trong `D:/Margin-glass`, từ `glass-blur-all@b495647`
 - [x] **D5.2** — Tổng hợp subscriber theo từng provider và bề mặt từ Canvas, popup và chip. Mỗi provider dùng một đường cập nhật. Đóng, đổi chip hoặc thu popup giải phóng subscriber tương ứng. Chỉ dừng cập nhật khi không còn subscriber cần dữ liệu. Viết test chip còn dùng khi popup đóng, popup cần phần vừa mở, Pure, fullscreen theo màn hình và tránh đăng ký trùng.
   - `widgets.rs::provider_subscribers/sync_sampler_activity`, `ui/dashboard.rs::Sections::provider_mask`, `rail.rs`, `bar.rs`. Commit `bb3b65a`.
 - [x] **D5.3** — Chuẩn bị ca gallery cho Canvas và popup Zen Rail ở Dark/Light, Glass/Solid, với phần thu gọn và mở rộng. Tập hợp thay đổi và đối chiếu lại frozen spec, mirror, compatibility của Gallery Local và danh sách kiểm tra tay. Chờ cổng xác minh để chạy.
+  - `ui/gallery.rs::draw_dashboard_gallery/offscreen_gallery_writes_dashboard_at_100_and_125_dpi`, `ui/dashboard.rs::Readings`. Commit `ff18706`.
 
 ## Quyết định còn mở
 
@@ -61,10 +62,18 @@ Các quyết định của Ken ngày 15/12/2026.
 
 Sau khi mọi mục D1.1–D5.3 được tick, đặt `CARGO_TARGET_DIR=D:\Margin\target-glass-verify` và chạy `cargo build --release --workspace`, `cargo test --release --workspace`, `cargo clippy --release --workspace --all-targets -- -D warnings` và gallery 100%/125% DPI. Ghi kết quả từng lệnh và sửa lỗi phát sinh. Cập nhật `NATIVE_UI_HANDOVER_REPORT.md` với triển khai, kiểm tra và điểm còn treo.
 
-Manual checks on the running Margin instance: Pure hides Dashboard and closes the popup. Verify chip selection, switching and Expand, then Escape and outside-click dismissal. Try UniKey in Notes on Canvas and in the popup. Check Topbar on all four edges, two monitors with disconnect and reconnect, fullscreen, restart and Apply with old and new presets.
+| Kiểm tra | Kết quả 15/12/2026 |
+| --- | --- |
+| `cargo build --release --workspace` | Đạt trong `D:/Margin/target-glass-verify`. |
+| `cargo test --release --workspace` | Margin Core 377 đạt, 5 bỏ qua. Margin Guard 7 đạt. |
+| `cargo clippy --release --workspace --all-targets -- -D warnings` | Đạt. |
+| Gallery Dashboard 100% và 125% DPI | Test chạy riêng đạt. Đã xem [100%](target/ui-gallery/dashboard-100.png) và [125%](target/ui-gallery/dashboard-125.png). |
+| GDI Static | Test chạy riêng đạt 1/1. |
+
+Thử bằng một instance Margin. Kiểm tra Pure ẩn Dashboard và đóng popup. Thử chip mở đúng phần, đổi chip, Mở rộng, Esc và bấm ngoài. Dùng UniKey trong Notes ghim và Notes trong popup. Kiểm tra Topbar ở bốn cạnh, kéo và resize qua hai màn hình, rút/cắm lại màn hình đã lưu, vào và ra fullscreen, restart, rồi Apply preset cũ và mới.
 
 ## Handoff log
 
 - **15/12/2026** — Đã tạo nhánh từ `glass-blur-all@b495647` trong worktree `D:/Margin-glass`, đọc tài liệu bắt buộc và ghi checklist từ kế hoạch 5 bước trong cuộc trao đổi cùng các bổ sung mới. Mục tiếp theo là D1.1. Còn treo hình học, phạm vi bật thử, màn hình đích và quy tắc Apply preset cũ. Chưa sửa mã và chưa chạy cổng xác minh.
 - **15/12/2026** — Đã sửa nguồn nhánh và ghi ba quyết định của Ken. Tiếp theo D1.1, đồng bộ hình học vào spec. Hiện chưa có mục triển khai hoàn tất và chưa chạy xác minh.
-- **15/12/2026** — D1.1–D5.3 complete. Next: release workspace verification and Dashboard gallery at 100% and 125%, followed by manual checks in the existing Margin instance.
+- **15/12/2026** — Đã hoàn tất D1.1–D5.3, build, test, Clippy và xem gallery ở cả hai DPI. Tiếp theo là thử tay trên instance Margin theo danh sách trên. Các thao tác live và UniKey vẫn chờ xác nhận.

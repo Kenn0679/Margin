@@ -473,3 +473,27 @@ Not ported, on purpose: multi-line notes (needs a new notes.json shape), clipboa
 For a desktop acceptance pass, use a Vietnamese name typed via UniKey, a personal video wallpaper and a real media app. Exercise fullscreen transitions and display hot-plugging with the preferred layout. The automated live checks used a disposable profile and a paused media session. The asynchronous renderer failure rollback was reviewed in code, while missing asset and stale draft rejection were verified separately.
 
 See the [Desktop Themes checklist](DESKTOP_THEME_IMPLEMENTATION_PLAN.md) for commit references and the scope of each check.
+
+## Canvas Dashboard (2026-12-15)
+
+Dashboard is opt-in under Settings → Widgets. It groups the enabled Weather, System, Power and Notes sections into a single pinned Canvas surface. Clock, Now Playing and Focus Timer remain separate. Zen Rail uses the same Dashboard surface. A chip chooses the compact section and Expand shows all enabled sections. Glass uses Composition with the existing fallback and Windows Transparency effects. Solid uses a LayeredWindow. Both use the native Win32 EDIT for Notes.
+
+Edit Widgets moves and resizes Canvas Dashboard on the widget grid. Placement records the display name, work-area offset and logical size. A disconnected display temporarily falls back to the primary display and restores the saved placement on reconnection. Gallery Local version 1 presets can capture the opt-in and placement. Apply all and Widget layout only honor that field while preserving Pure. Wallpaper only and older presets keep the current Dashboard settings.
+
+| Check | Result |
+| --- | --- |
+| Release workspace build with `CARGO_TARGET_DIR=D:/Margin/target-glass-verify` | Passed |
+| Release workspace tests | Margin Core 377 passed, 5 ignored. Margin Guard 7 passed. |
+| Release workspace Clippy, all targets, `-D warnings` | Passed |
+| Dashboard offscreen gallery | Passed in the workspace and in isolation. Reviewed [100% DPI](target/ui-gallery/dashboard-100.png) and [125% DPI](target/ui-gallery/dashboard-125.png) in Dark and Light, Glass and Solid. Both sheets show the pinned, expanded and three compact states. |
+| GDI Static | Passed in the workspace and 1/1 in isolation. |
+
+The existing live instance stayed running for all checks. Use one Margin instance for desktop acceptance with the Dashboard build.
+
+1. Turn Pure on with Canvas Dashboard visible and again with a Rail popup open. Confirm the Dashboard hides or closes with the Notes input. Turn Pure off and check the saved Canvas placement.
+2. In Zen Rail, try each chip, switch between chips, expand and collapse, then dismiss with the same chip, Escape and a click outside.
+3. Type Vietnamese with UniKey in pinned and expanded Notes. Check input alignment while moving or resizing the Dashboard and after a DPI change. Confirm entering Edit Widgets closes the editor.
+4. Try the Topbar on all four edges. Move the Dashboard between two monitors, disconnect its saved monitor and reconnect it. Check fullscreen on each monitor separately.
+5. Restart Margin, then apply an older preset and a new Dashboard preset with each of the three Apply scopes.
+
+See the [Canvas Dashboard checklist](DASHBOARD_IMPLEMENTATION_PLAN.md) for implementation commits and verification.
