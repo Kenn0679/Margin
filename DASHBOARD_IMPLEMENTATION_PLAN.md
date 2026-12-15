@@ -14,10 +14,11 @@ Nhánh `dashboard-canvas` trong `D:/Margin-glass`, từ `glass-blur-all@b495647`
 - [x] **D1.1** — Chốt một mặt Ink cho Canvas. Weather là điểm nhìn chính, Notes nằm ở cột phải, System và Power nằm ở dải dưới. Dùng chung viền ngoài, đường chia 1 px, typography Ink và đồ họa chấm cho dữ liệu. Đã ghi kích thước, tỉ lệ và quy tắc kẹp trong frozen spec và mirror.
   - `.claude/DESIGN_FROZEN.md`, `DESIGN.md`. Commit `20145e2`.
 - [x] **D1.2** — Bổ sung hình học thuần cho frame, vùng bấm, đường chia và vùng Notes, dùng chung cho Canvas và popup. Viết test cỡ tối thiểu, vùng làm việc nhỏ, phần bị tắt và mở rộng/thu gọn.
+  - `ui/dashboard.rs` (`View::fit`, `layout`), `ui/mod.rs`. Commit `b4ab2fd`.
 
 ## Bước 2 — Tách nội dung khỏi khung và chọn surface
 
-- [ ] **D2.1** — Tái sử dụng payload, painter nội dung và action hiện có của Weather, System, Power, Notes. Dashboard tự vẽ nền và đường chia; các thẻ widget rời giữ cách vẽ hiện có.
+- [x] **D2.1** — Tách phần vẽ nội dung Weather, System, Power và Notes khỏi viền thẻ. Thêm painter của Dashboard dùng chung các payload, painter nội dung và số liệu hiện có. Đờng routing Notes được nối trong D2.3.
 - [ ] **D2.2** — Dùng đường tạo surface native hiện có. Canvas Dashboard và popup Zen Rail dùng `CompositionWindow` khi Glass và `LayeredWindow` khi Solid. Kế thừa fallback và Windows Transparency effects theo spec Ink. Giữ clip, hit testing, z-order và đóng tài nguyên theo lifecycle của surface.
 - [ ] **D2.3** — Dùng lại popup Win32 EDIT của Notes. Neo ô nhập vào vùng Notes trong tọa độ của cùng layout và cập nhật vị trí khi Dashboard/popup di chuyển, resize, đổi DPI hoặc chuyển màn hình. Đóng hoặc ẩn ô nhập khi Notes rời vùng hiển thị, mặt chứa đóng hoặc bước vào Edit Mode. Viết test routing và tính bounds cho cả Canvas và popup.
 

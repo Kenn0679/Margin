@@ -774,10 +774,23 @@ pub(crate) fn paint_system_meter(
     stats: &SystemStatsPayload,
     motion: Option<(&SystemStatsPayload, f32)>,
 ) -> Result<Size> {
+    paint_system_content(painter, theme, origin, stats, motion, true)
+}
+
+pub(crate) fn paint_system_content(
+    painter: &Painter<'_>,
+    theme: &Theme,
+    origin: Point,
+    stats: &SystemStatsPayload,
+    motion: Option<(&SystemStatsPayload, f32)>,
+    framed: bool,
+) -> Result<Size> {
     let pal = &theme.palette;
     let layout = layout_system_card(origin);
     let live = stats.cpu_percent.is_some() || stats.ram_total_bytes > 0;
-    painter.fill_and_stroke_rounded_rect(layout.card, CARD_RADIUS, pal.surface(), pal.line)?;
+    if framed {
+        painter.fill_and_stroke_rounded_rect(layout.card, CARD_RADIUS, pal.surface(), pal.line)?;
+    }
     paint_widget_header(
         painter,
         theme,
@@ -905,6 +918,17 @@ pub(crate) fn paint_power_meter(
     payload: &BatteriesPayload,
     motion: Option<(u8, f32)>,
 ) -> Result<Size> {
+    paint_power_content(painter, theme, origin, payload, motion, true)
+}
+
+pub(crate) fn paint_power_content(
+    painter: &Painter<'_>,
+    theme: &Theme,
+    origin: Point,
+    payload: &BatteriesPayload,
+    motion: Option<(u8, f32)>,
+    framed: bool,
+) -> Result<Size> {
     let pal = &theme.palette;
     let fallback = BatteriesPayload::default();
     let (pc, peripherals) = payload
@@ -914,7 +938,9 @@ pub(crate) fn paint_power_meter(
     let width = widgets::BATTERIES_LOGICAL_WIDTH as f32;
     let height = batteries_card_height(1 + peripherals.len());
     let card = Rect::new(origin.x, origin.y, width, height);
-    painter.fill_and_stroke_rounded_rect(card, CARD_RADIUS, pal.surface(), pal.line)?;
+    if framed {
+        painter.fill_and_stroke_rounded_rect(card, CARD_RADIUS, pal.surface(), pal.line)?;
+    }
 
     let pct = clamp_battery_percent(pc.percent);
     let ac = pc.pc_power.and_then(|power| power.ac_connected);
@@ -1037,6 +1063,16 @@ pub fn paint_weather_card(
     origin: Point,
     payload: &WeatherPayload,
 ) -> Result<Size> {
+    paint_weather_content(painter, theme, origin, payload, true)
+}
+
+pub(crate) fn paint_weather_content(
+    painter: &Painter<'_>,
+    theme: &Theme,
+    origin: Point,
+    payload: &WeatherPayload,
+    framed: bool,
+) -> Result<Size> {
     let pal = &theme.palette;
     let width = widgets::WEATHER_LOGICAL_WIDTH as f32;
     let height = weather_card_height();
@@ -1054,7 +1090,9 @@ pub fn paint_weather_card(
     } else {
         location.unwrap_or("NO CITY")
     };
-    painter.fill_and_stroke_rounded_rect(card, CARD_RADIUS, pal.surface(), pal.line)?;
+    if framed {
+        painter.fill_and_stroke_rounded_rect(card, CARD_RADIUS, pal.surface(), pal.line)?;
+    }
     paint_widget_header(painter, theme, card_header(card), "WEATHER", status)?;
 
     if let Some(reading) = reading {

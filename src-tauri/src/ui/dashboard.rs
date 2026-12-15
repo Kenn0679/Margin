@@ -1,6 +1,12 @@
 //! Geometry shared by the Canvas dashboard and the Zen Rail dashboard popover.
 
-use super::{Rect, Size};
+use windows::core::Result;
+
+use super::draw::{Icon, Painter};
+use super::fonts::TextOptions;
+use super::notes_card::{paint_notes_content, NotesCardState};
+use super::tokens::{FontWeight, Theme, TypeStyle};
+use super::{widgets, Point, Rect, Size};
 
 pub(crate) const PREFERRED_SIZE: Size = Size::new(848.0, 400.0);
 pub(crate) const MIN_SIZE: Size = Size::new(640.0, 320.0);
@@ -144,6 +150,112 @@ pub(crate) fn layout(size: Size, view: View, visible: Sections) -> Layout {
         }
     }
     out
+}
+
+pub(crate) fn paint(
+    painter: &Painter<'_>,
+    theme: &Theme,
+    geometry: &Layout,
+    view: View,
+    notes: &NotesCardState,
+    hovered: Option<u32>,
+) -> Result<()> {
+    let pal = &theme.palette;
+    let frame = geometry.frame;
+    painter.fill_and_stroke_rounded_rect(frame, 16.0, pal.surface(), pal.line)?;
+    for &rule in &geometry.dividers {
+        painter.fill_rect(rule, pal.line)?;
+    }
+    for section in Section::ALL {
+        let Some(rect) = geometry.section(section).filter(|r| r.width > 0.0 && r.height > 0.0) else {
+            continue;
+        };
+        painter.with_rounded_clip(rect, 0.0, |p| {
+            match section {
+                Section::Weather => {
+                    let data = crate::weather::current_payload();
+                    let base = Size::new(crate::widgets::WEATHER_LOGICAL_WIDTH as f32, widgets::weather_card_height());
+                    let scale = (rect.width / base.width).min(rect.height / base.height).min(1.6);
+                    p.with_offset_scale(Point::new(rect.x, rect.y), scale, |p| {
+                        widgets::paint_weather_content(p, theme, Point::default(), &data, false)?;
+                        Ok(())
+                    })
+                }
+                Section::System => {
+                    let data = crate::system_stats::current_payload();
+                    if matches!(view, View::Compact(_)) {
+                        widgets::paint_system_content(p, theme, Point::new(rect.x, rect.y), &data, None, false)?;
+                    } else {
+                        paint_system_strip(p, theme, rect, &data)?;
+                    }
+                    Ok(())
+                }
+                Section::Power => {
+                    let data = crate::batteries::current_payload();
+                    if matches!(view, View::Compact(_)) {
+                        widgets::paint_power_content(p, theme, Point::new(rect.x, rect.y), &data, None, false)?;
+                    } else {
+                        paint_power_strip(p, theme, rect, &data)?;
+                    }
+                    Ok(())
+                }
+                Section::Notes => {
+                    paint_notes_content(p, theme, Point::new(rect.x, rect.y), &notes.view(hovered), false)?;
+                    Ok(())
+                }
+            }
+        })?;
+    }
+    if let Some(action) = geometry.action {
+        painter.fill_and_stroke_rounded_rect(action, 8.0, pal.solid_layer(), pal.line)?;
+        let label = if view == View::Expanded { "Collapse" } else { "Expand" };
+        painter.draw_text(label, action.inset(8.0, 0.0), theme.text.widget_body, pal.ink, TextOptions::single_line())?;
+    }
+    Ok(())
+}
+
+fn paint_system_strip(
+    painter: &Painter<'_>, theme: &Theme, rect: Rect, stats: &crate::system_stats::SystemStatsPayload,
+) -> Result<()> {
+    let pal = &theme.palette;
+    let width = rect.width * 0.5;
+    let one = TextOptions::single_line();
+    let mono = TypeStyle::mono(13.0, 1.15);
+    let cpu = format!("CPU {}", widgets::format_cpu_percent(stats.cpu_percent));
+    let ram = if stats.ram_total_bytes > 0 { format!("RAM {}%", stats.ram_percent) } else { "RAM —".into() };
+    painter.draw_text(&cpu, Rect::new(rect.x, rect.y, width, 22.0), mono, pal.ink, one)?;
+    painter.draw_text(&ram, Rect::new(rect.x + width, rect.y, width, 22.0), mono, pal.ink, one)?;
+    let graph = Rect::new(rect.x, rect.y + 26.0, (width - 8.0).max(0.0), 15.0);
+    let step = graph.width / (crate::system_stats::CPU_HISTORY_LEN - 1) as f32;
+    for (index, &value) in stats.cpu_history.iter().rev().take(crate::system_stats::CPU_HISTORY_LEN).enumerate() {
+        let point = Point::new(graph.right() - index as f32 * step, graph.bottom() - graph.height * f32::from(value.min(100)) / 100.0);
+        painter.fill_circle(point, 1.0, pal.accent)?;
+    }
+    painter.draw_progress_line(
+        Rect::new(rect.x + width, rect.y + 32.0, (width - 4.0).max(0.0), 4.0),
+        f32::from(stats.ram_percent.min(100)) / 100.0, pal.line, pal.muted,
+    )
+}
+
+fn paint_power_strip(
+    painter: &Painter<'_>, theme: &Theme, rect: Rect, batteries: &crate::batteries::BatteriesPayload,
+) -> Result<()> {
+    let pal = &theme.palette;
+    let pc = batteries.devices.first();
+    let ac = pc.and_then(|device| device.pc_power).and_then(|power| power.ac_connected);
+    let percent = widgets::clamp_battery_percent(pc.and_then(|device| device.percent));
+    let (icon, caption) = match ac {
+        Some(true) => (Icon::Plug, "Plugged in"),
+        Some(false) => (Icon::Battery, "On battery"),
+        None => (Icon::Battery, "Power"),
+    };
+    let one = TextOptions::single_line();
+    painter.draw_icon(icon, Rect::new(rect.x, rect.y + 2.0, 16.0, 16.0), pal.ink)?;
+    let readout = percent.map_or_else(|| "—".into(), |value| format!("{value}%"));
+    painter.draw_text(&readout, Rect::new(rect.x + 22.0, rect.y, (rect.width - 22.0).max(0.0), 22.0),
+        TypeStyle::mono(13.0, 1.15), pal.ink, one)?;
+    painter.draw_text(caption, Rect::new(rect.x, rect.y + 23.0, rect.width, 18.0),
+        TypeStyle::inter(FontWeight::Regular, 11.5, 1.15), pal.muted, one)
 }
 
 #[cfg(test)]
