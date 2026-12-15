@@ -2,6 +2,8 @@
 
 Historical migration record for N12–N17. The [Desktop Themes checklist](DESKTOP_THEME_IMPLEMENTATION_PLAN.md) tracks current product work. The open N17 checkpoint records unfinished migration verification.
 
+Desktop Themes extends the existing native Settings and config reload paths. Pure uses the inverse of `[widgets].enabled`. Scoped Apply writes the selected wallpaper and widget fields atomically. Gallery Local stores version 1 of `desktop-themes.json` beside `config.toml` and uses the native Win32 EDIT popup for naming. The [Desktop Themes handover](NATIVE_UI_HANDOVER_REPORT.md#desktop-themes-2026-12-15) records verification for this feature.
+
 Source of ideas: [PixelPerch](https://github.com/Rover1218/PixelPerch) by Rover1218, MIT licence.
 We port **behaviour and structure**, written natively in Margin's own stack and Ink design.
 Anything adapted from PixelPerch source carries an attribution comment (see rule 4).

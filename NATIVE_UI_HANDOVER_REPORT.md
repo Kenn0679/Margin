@@ -453,3 +453,23 @@ Calendar, Notes & Todo, Clipboard, File Shelf, Quick Controls, Task Manager, Scr
 Checked: clippy `-D warnings`, unit tests, release build, and the gallery sheets `calendar-tab-100.png`, `todo-tab-100.png`, `keep-tabs-100.png`, `system-tabs-100.png` (100% DPI only). Nothing here has been clicked in the running app.
 
 Not ported, on purpose: multi-line notes (needs a new notes.json shape), clipboard image thumbnails and copied files, shelf thumbnails, GPU, disk and network meters and app icons in Task Manager, app icons in Screen Time, per-app volume in Quick Controls, PixelPerch's document converter. Search is unchanged. AI, Notifications and Wallpapers tabs are out of scope.
+
+## Desktop Themes (2026-12-15)
+
+- **Pure** replaces the master switch in Settings → Widgets. Pure On writes `[widgets].enabled = false`. The existing watcher controls Canvas, Zen Rail and the Audio Visualizer. Turning Pure off restores the enabled widgets through their existing layout.
+- **Themes → Topographic** applies an existing Ink Shader wallpaper and a Canvas layout. The demo places a 125% Clock 8% from the left and top of the primary display's usable work area when placement resolves. **Apply all**, **Wallpaper only** and **Widget layout only** share a config transaction. It validates the requested fields, checks the scoped baseline, preserves unrelated settings and uses the existing watcher. An asynchronous startup failure can roll back only if the config file still matches the applied version.
+- **Gallery Local** captures the wallpaper assignment for the selected display and saves widget visibility, layout, positions and sizes in version 1 of `%USERPROFILE%\.margin\desktop-themes.json`. Preset names use the Win32 EDIT popup. Thumbnails use the existing wallpaper preview path. Local video references stay as paths, and missing videos are reported before any config write. The store preserves unreadable files and files with an unsupported version.
+
+| Check | Result |
+|---|---|
+| Release workspace build in `target/verify` | Passed |
+| Release workspace tests | Margin Core 358 passed, 5 ignored. Margin Guard 7 passed. |
+| Release workspace Clippy, all targets, `-D warnings` | Passed |
+| Settings gallery at 100% and 125% DPI | Generated and inspected `target/ui-gallery/settings-100.png` and `settings-125.png`. |
+| GDI Static, exact isolated test | Passed 1/1 in this session, including in the workspace suite. The previous baseline failure remains documented. |
+| Native Settings and config watcher | An isolated profile exercised Pure, Canvas restoration, Zen Rail dismissal, Alt+E, Visualizer visibility with audio, all Apply scopes, repeated Apply, the native name popup, restart persistence and missing video. The existing user instance was relaunched after the tests. |
+| Provider and display live probe | A temporary diagnostic build confirmed that Pure cleared the System, Batteries and Weather timers, released Batteries device notifications and left the Island with the paused media session. Selecting All displays wrote both display assignments and preserved Pure. The release binary was verified byte for byte after the probe. |
+
+For a desktop acceptance pass, use a Vietnamese name typed via UniKey, a personal video wallpaper and a real media app. Exercise fullscreen transitions and display hot-plugging with the preferred layout. The automated live checks used a disposable profile and a paused media session. The asynchronous renderer failure rollback was reviewed in code, while missing asset and stale draft rejection were verified separately.
+
+See the [Desktop Themes checklist](DESKTOP_THEME_IMPLEMENTATION_PLAN.md) for commit references and the scope of each check.
