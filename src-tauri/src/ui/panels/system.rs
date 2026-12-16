@@ -85,6 +85,32 @@ thread_local! {
     static VISIBLE_WIFI: RefCell<Vec<quick::WifiNetwork>> = const { RefCell::new(Vec::new()) };
 }
 
+const PAD_BOTTOM: f32 = 16.0;
+/// Quick Controls tile height; three rows of them set how tall the main view is.
+const TILE_H: f32 = 92.0;
+const PREVIEW_ROW: Rect = Rect::new(16.0, 318.0, 508.0, 40.0);
+const TOOLS_STATUS: Rect = Rect::new(16.0, 368.0, 508.0, 24.0);
+
+fn controls_height(view: ControlsView) -> f32 {
+    match view {
+        ControlsView::Main => 72.0 + 3.0 * TILE_H + 2.0 * 8.0 + PAD_BOTTOM,
+        ControlsView::Wifi | ControlsView::Bluetooth => PanelId::QuickControls.height(),
+    }
+}
+
+fn tools_height(status: bool) -> f32 {
+    if status { TOOLS_STATUS.bottom() + PAD_BOTTOM } else { PREVIEW_ROW.bottom() + PAD_BOTTOM }
+}
+
+/// Island Panel height of a tab painted here.
+pub fn height(tab: PanelId) -> f32 {
+    match tab {
+        PanelId::QuickControls => controls_height(CONTROLS_VIEW.get()),
+        PanelId::Tools => tools_height(STATUS.with(|s| !s.borrow().is_empty())),
+        _ => tab.height(),
+    }
+}
+
 pub fn open(tab: PanelId) {
     STATUS.with(|status| status.borrow_mut().clear());
     match tab {
@@ -283,7 +309,7 @@ pub fn paint_controls(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme, input: 
     let brightness = input.brightness.map(|v| v.min(100) as f32 / 100.0);
     slider_card(p, hits, theme, Rect::new(16.0, 190.0, 216.0, 76.0), BRIGHTNESS_BAR, HIT_BRIGHTNESS, GLYPH_SUN, "Brightness", brightness)?;
 
-    let (w, h) = ((524.0 - 244.0 - 8.0) / 2.0, 92.0);
+    let (w, h) = ((524.0 - 244.0 - 8.0) / 2.0, TILE_H);
     for (i, (glyph, name)) in TILES.into_iter().enumerate() {
         let tile = Rect::new(244.0 + (i % 2) as f32 * (w + 8.0), 72.0 + (i / 2) as f32 * (h + 8.0), w, h);
         // The first three switch something; the rest open Windows settings.
@@ -681,7 +707,7 @@ pub fn paint_tools(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme, input: &To
     p.draw_text("Pick a picture, then where to save the copy.", Rect::new(282.0, 196.0, 228.0, 18.0),
         inter(FontWeight::Regular, 11.0), pal.text_muted, text(TextAlign::Start))?;
 
-    let row = Rect::new(16.0, 318.0, 508.0, 40.0);
+    let row = PREVIEW_ROW;
     p.fill_rounded_rect(row, 12.0, pal.line)?;
     p.draw_text("Press Space in Explorer to preview a file", Rect::new(row.x + 14.0, row.y, 380.0, 40.0),
         inter(FontWeight::Regular, 12.5), pal.ink, text(TextAlign::Start))?;
@@ -691,7 +717,7 @@ pub fn paint_tools(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme, input: &To
     p.fill_circle(Point::new(knob, switch.y + 10.0), 7.0, if input.preview { pal.solid } else { pal.ink })?;
     hits.push_rounded(HIT_PREVIEW, row, 12.0, CursorKind::Hand);
 
-    p.draw_text(&input.status, Rect::new(16.0, 368.0, 508.0, 24.0), inter(FontWeight::Regular, 12.0), pal.text_muted, text(TextAlign::Center))?;
+    p.draw_text(&input.status, TOOLS_STATUS, inter(FontWeight::Regular, 12.0), pal.text_muted, text(TextAlign::Center))?;
     Ok(())
 }
 
@@ -870,6 +896,14 @@ mod tests {
     use crate::ui::surface::{DibSurface, Graphics};
     use crate::ui::tokens::TRANSPARENT;
     use crate::ui::DpiScale;
+
+    #[test]
+    fn short_tabs_end_right_after_their_content() {
+        assert_eq!(controls_height(ControlsView::Main), 380.0);
+        assert_eq!(controls_height(ControlsView::Wifi), 470.0);
+        assert_eq!(tools_height(false), 374.0);
+        assert_eq!(tools_height(true), 408.0);
+    }
 
     #[test]
     fn quick_controls_chevrons_and_subviews_hit_test_cleanly() {

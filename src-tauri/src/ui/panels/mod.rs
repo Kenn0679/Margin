@@ -22,6 +22,15 @@ pub fn close(tab: Option<PanelId>) {
     if tab == Some(PanelId::FileShelf) { crate::file_shelf::close(); }
 }
 
+/// Panel height for what the tab shows right now.
+pub fn height(tab: PanelId) -> f32 {
+    match tab {
+        PanelId::Search => search::height(),
+        PanelId::QuickControls | PanelId::Tools => system::height(tab),
+        tab => tab.height(),
+    }
+}
+
 pub fn open(tab: PanelId) {
     system::open(tab);
     if tab == PanelId::Widgets { tiles::watch(true); }
