@@ -22,8 +22,8 @@
 //! - **Running apps:** taskbar-style top-level windows, one icon per app (same identity as the
 //!   active-app pill and the taskbar: window AUMID, package AUMID or exe path). Kept current by the shell hook
 //!   (`RegisterShellHookWindow`: window created, destroyed, replaced); no polling.
-//! - **Visibility** (`[dock] visibility`): `always_show`, `smart_hide` (hidden while the active
-//!   window overlaps it) or `auto_hide`. Every mode hides while a fullscreen app is on the dock's
+//! - **Visibility** (`[dock] visibility`): `always_show` or `smart_hide` (hidden while the active
+//!   window overlaps it). Every mode hides while a fullscreen app is on the dock's
 //!   monitor. Foreground, move and resize events come from the AppBar hooks
 //!   ([`on_windows_changed`]). The only timer is a 100ms cursor check (50ms during a dwell) that
 //!   runs while the dock is hidden waiting for the bottom-edge push, or shown only because the
@@ -478,10 +478,7 @@ impl AutoHide {
         } else {
             self.in_strip_since = None;
         }
-        let covered = match s.mode {
-            DockVisibility::SmartHide => s.overlapped,
-            _ => true,
-        };
+        let covered = s.overlapped;
         let poll_ms = match (covered, self.in_strip_since.is_some()) {
             (false, _) => None,
             (true, true) => Some(POLL_DWELL_MS),
@@ -4342,7 +4339,7 @@ mod tests {
             primary: true,
         }];
         let placement = place_on(&monitors, 0, 200.0, &Metrics::default(), &[]);
-        for mode in [DockVisibility::AlwaysShow, DockVisibility::SmartHide, DockVisibility::AutoHide] {
+        for mode in [DockVisibility::AlwaysShow, DockVisibility::SmartHide] {
             let mut state = AutoHide::default();
             let mut sample = sample(mode, &placement);
             sample.fullscreen = true;
@@ -4368,13 +4365,8 @@ mod tests {
         s.overlapped = true;
         assert_eq!(a.update(&s, t), Decision { shown: false, poll_ms: Some(POLL_MS) });
         s.fullscreen = true;
-        assert_eq!(a.update(&s, t), Decision { shown: false, poll_ms: None }, "fullscreen: no cursor timer");
-
-        let mut s = sample(DockVisibility::AutoHide, &p);
-        assert_eq!(a.update(&s, t), Decision { shown: false, poll_ms: Some(POLL_MS) });
-        s.fullscreen = true;
         s.cursor = Some(POINT { x: 900, y: 1079 });
-        assert!(!a.update(&s, t).shown, "the edge does nothing over a fullscreen app");
+        assert_eq!(a.update(&s, t), Decision { shown: false, poll_ms: None }, "fullscreen: no cursor timer, edge does nothing");
 
         // Fullscreen is per monitor: the caller passes the dock monitor's state only, so a
         // fullscreen video on the other monitor leaves the dock alone.
@@ -4426,7 +4418,8 @@ mod tests {
         let t0 = Instant::now();
         let ms = |n: u64| t0 + Duration::from_millis(n);
         let mut a = AutoHide::default();
-        let mut s = sample(DockVisibility::AutoHide, &p);
+        let mut s = sample(DockVisibility::SmartHide, &p);
+        s.overlapped = true;
         let edge = POINT { x: 900, y: 1076 };
 
         // Passing through to the lower monitor: seen once in the strip, then gone.

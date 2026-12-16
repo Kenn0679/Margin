@@ -245,7 +245,6 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::Edge(BarEdge::Right), "Right"),
     (Ctl::DockVisibility(DockVisibility::AlwaysShow), "Always show"),
     (Ctl::DockVisibility(DockVisibility::SmartHide), "Smart hide"),
-    (Ctl::DockVisibility(DockVisibility::AutoHide), "Auto hide"),
     (Ctl::DockMonitor(DockMonitor::Primary), "Primary"),
     (Ctl::DockMonitor(DockMonitor::Secondary), "Secondary"),
     (Ctl::DockMonitor(DockMonitor::BottomMost), "Bottom-most"),
@@ -418,7 +417,7 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::GlassClarity => (false, cfg.appearance.material == Material::Glass),
         Ctl::Mode(m) => (cfg.appearance.mode == m, true),
         Ctl::Edge(e) => (cfg.bar.edge == e, true),
-        Ctl::DockVisibility(v) => (cfg.dock.visibility == v, cfg.dock.enabled),
+        Ctl::DockVisibility(v) => (cfg.dock.visibility == v, true),
         Ctl::DockMonitor(m) => (cfg.dock.monitor == m, cfg.dock.enabled),
         Ctl::BarMonitors(mode) => (cfg.bar.monitors == mode, true),
         Ctl::DockEdge(e) => (cfg.dock.edge == e, cfg.dock.enabled),
@@ -459,7 +458,7 @@ pub fn accessible_name(ctl: Ctl, state: CtlState) -> String {
     match ctl {
         Ctl::DesktopMode(_) | Ctl::DashboardTab(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
             let group = match ctl {
-                Ctl::DockVisibility(_) => "Dock visibility",
+                Ctl::DockVisibility(_) => "Topbar and Dock visibility",
                 Ctl::DockMonitor(_) => "Dock monitor",
                 Ctl::BarMonitors(_) => "Topbar display",
                 Ctl::DockEdge(_) => "Dock position",
@@ -741,7 +740,7 @@ pub fn row_label(ctl: Ctl) -> &'static str {
         Ctl::Mode(_) => "Theme",
         Ctl::ClockDigits(_) => "Clock digits",
         Ctl::Edge(_) => "Bar position",
-        Ctl::DockVisibility(_) => "Dock visibility",
+        Ctl::DockVisibility(_) => "Topbar and Dock visibility",
         Ctl::DockMonitor(_) => "Dock monitor",
         Ctl::BarMonitors(_) => "Topbar display",
         Ctl::DockEdge(_) => "Position",
@@ -784,7 +783,8 @@ fn layout_with_sections(
     let content_w = (width - left - PAD).max(1.0);
     let label_w = match page {
         Page::Shortcuts => 144.0,
-        Page::Dock if width < 700.0 => 92.0,
+        Page::Dock if width < 700.0 => 112.0,
+        Page::Dock => 156.0,
         _ => LABEL_W,
     };
     let field_x = left + label_w;
@@ -937,7 +937,6 @@ fn layout_with_sections(
                 &[
                     Ctl::DockVisibility(DockVisibility::AlwaysShow),
                     Ctl::DockVisibility(DockVisibility::SmartHide),
-                    Ctl::DockVisibility(DockVisibility::AutoHide),
                 ],
             );
             heading(&mut out, &mut y, "Display");
@@ -4092,8 +4091,8 @@ mod tests {
         assert_eq!(click_edit(Ctl::Autostart, &cfg), edit("general", "autostart", EditValue::Bool(true)));
         assert_eq!(click_edit(Ctl::DockVisibility(DockVisibility::SmartHide), &cfg), None, "default");
         assert_eq!(
-            click_edit(Ctl::DockVisibility(DockVisibility::AutoHide), &cfg),
-            edit("dock", "visibility", EditValue::Str("auto_hide".into()))
+            click_edit(Ctl::DockVisibility(DockVisibility::AlwaysShow), &cfg),
+            edit("dock", "visibility", EditValue::Str("always_show".into()))
         );
         assert_eq!(
             click_edit(Ctl::DockMonitor(DockMonitor::BottomMost), &cfg),
@@ -4112,7 +4111,7 @@ mod tests {
         assert_eq!(click_edit(Ctl::DockMonitor(DockMonitor::BottomMost), &off), None, "dock off: greyed");
         assert_eq!(
             accessible_name(Ctl::DockVisibility(DockVisibility::SmartHide), ctl_state(Ctl::DockVisibility(DockVisibility::SmartHide), &cfg, false)),
-            "Dock visibility: Smart hide, selected"
+            "Topbar and Dock visibility: Smart hide, selected"
         );
         assert_eq!(click_edit(Ctl::EditWidgets, &cfg), None);
         cfg.widgets.mode = DesktopMode::Off;

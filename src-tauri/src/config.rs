@@ -77,10 +77,10 @@ wheel_volume = false        # mouse wheel over the dock changes the volume
 speed = "normal"           # calm | normal | quick (slide time)
 reserve_space = false       # keep windows clear of the dock (only with visibility = "always_show")
 current_monitor_only = false # list only apps whose windows are on the dock's monitor
-# always_show: stays visible (hidden only by a fullscreen app on its monitor).
-# smart_hide: hides while the active window covers it; push the pointer to the bottom edge.
-# auto_hide: hidden until you push the pointer to the bottom edge.
-visibility = "smart_hide" # always_show | smart_hide | auto_hide
+# always_show: Topbar and Dock stay visible (hidden only by a fullscreen app on their monitor).
+# smart_hide: hides Topbar and Dock while a window covers them or is maximised against their edge;
+#             push the pointer to the screen edge or press Alt+B to reveal.
+visibility = "smart_hide" # always_show | smart_hide
 monitor = "primary"       # primary | secondary | bottom_most | active | all
 edge = "bottom"           # bottom | top | left | right
 height = 52               # logical px, 32..=72 (dock thickness; width on left/right)
@@ -216,8 +216,8 @@ impl Default for LauncherConfig {
 pub enum DockVisibility {
     AlwaysShow,
     #[default]
+    #[serde(alias = "auto_hide")]
     SmartHide,
-    AutoHide,
 }
 
 impl DockVisibility {
@@ -225,7 +225,6 @@ impl DockVisibility {
         match self {
             Self::AlwaysShow => "always_show",
             Self::SmartHide => "smart_hide",
-            Self::AutoHide => "auto_hide",
         }
     }
 }
@@ -3555,7 +3554,7 @@ mod tests {
         )
         .expect("dock config");
         assert!(!c.dock.enabled);
-        assert_eq!((c.dock.visibility, c.dock.monitor), (DockVisibility::AutoHide, DockMonitor::BottomMost));
+        assert_eq!((c.dock.visibility, c.dock.monitor), (DockVisibility::SmartHide, DockMonitor::BottomMost));
         assert_eq!(c.dock.pinned, Some(vec![]));
         assert!(c.dock.hide_windows_taskbar && c.dock.show_launcher_button, "absent keys default to on");
         assert!(c.dock.show_power_button && !c.dock.number_hotkeys, "power button on, number keys opt-in");
@@ -3587,6 +3586,7 @@ mod tests {
 
         for bad in [
             "[dock]\nvisibility = \"smart\"\n",
+            "[dock]\ndock_visibility = \"smart_hide\"\n",
             "[dock]\nmonitor = \"anywhere\"\n",
             "[dock]\nwidth = \"wide\"\n",
             "[dock]\nheight = 31\n",
@@ -3611,12 +3611,33 @@ mod tests {
         let p = patch_toml_value(&p, "dock", "width", "full").expect("patch width");
         let list: toml_edit::Array = ["Firefox", "Tiếng Việt"].into_iter().collect();
         let p = patch_toml_value(&p, "dock", "pinned", list).expect("patch list");
-        assert!(p.contains("# always_show | smart_hide | auto_hide"));
+        assert!(p.contains("# always_show | smart_hide"));
         let back = parse_and_validate(&p).expect("round trip");
         assert_eq!(back.dock.visibility, DockVisibility::AlwaysShow);
         assert_eq!(back.dock.monitor, DockMonitor::BottomMost);
         assert_eq!((back.dock.height, back.dock.icons, back.dock.gap, back.dock.width), (60, 125, 0, DockWidth::Full));
         assert_eq!(back.dock.pinned, Some(vec!["Firefox".to_string(), "Tiếng Việt".to_string()]));
+    }
+
+    #[test]
+    fn visibility_legacy_auto_hide_migrates_silently_to_smart_hide() {
+        let legacy = parse_and_validate("[dock]\nvisibility = \"auto_hide\"\n").expect("legacy auto_hide");
+        assert_eq!(legacy.dock.visibility, DockVisibility::SmartHide);
+
+        let omitted_key = parse_and_validate("[dock]\nenabled = true\n").expect("omitted visibility");
+        assert_eq!(omitted_key.dock.visibility, DockVisibility::SmartHide);
+
+        let omitted_table = parse_and_validate("[bar]\nedge = \"top\"\n").expect("omitted dock table");
+        assert_eq!(omitted_table.dock.visibility, DockVisibility::SmartHide);
+
+        let always = parse_and_validate("[dock]\nvisibility = \"always_show\"\n").expect("always_show");
+        assert_eq!(always.dock.visibility, DockVisibility::AlwaysShow);
+
+        let smart = parse_and_validate("[dock]\nvisibility = \"smart_hide\"\n").expect("smart_hide");
+        assert_eq!(smart.dock.visibility, DockVisibility::SmartHide);
+
+        assert!(parse_and_validate("[dock]\ndock_visibility = \"smart_hide\"\n").is_err());
+        assert!(parse_and_validate("[dock]\nvisibility = \"auto\"\n").is_err());
     }
 
     #[test]
