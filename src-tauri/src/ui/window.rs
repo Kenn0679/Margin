@@ -417,6 +417,7 @@ pub struct WindowConfig {
 pub(crate) struct BackdropShape {
     pub(crate) pill: Rect,
     pub(crate) radius: f32,
+    pub(crate) flat_top: bool,
 }
 
 /// Logical click-through region geometry for `CompositionWindow`'s hybrid `SetWindowRgn`.
@@ -451,14 +452,21 @@ impl<'a> WindowCtx<'a> {
     #[allow(dead_code)]
     pub(crate) fn push_backdrop_shape(&mut self, pill: Rect, radius: f32) {
         if let Some(list) = self.backdrop_shapes.as_deref_mut() {
-            list.push(BackdropShape { pill, radius });
+            list.push(BackdropShape { pill, radius, flat_top: false });
         }
     }
 
     pub(crate) fn set_backdrop_shape(&mut self, pill: Rect, radius: f32) {
         if let Some(list) = self.backdrop_shapes.as_deref_mut() {
             list.clear();
-            list.push(BackdropShape { pill, radius });
+            list.push(BackdropShape { pill, radius, flat_top: false });
+        }
+    }
+
+    pub(crate) fn set_backdrop_shape_flat_top(&mut self, pill: Rect, radius: f32) {
+        if let Some(list) = self.backdrop_shapes.as_deref_mut() {
+            list.clear();
+            list.push(BackdropShape { pill, radius, flat_top: true });
         }
     }
 

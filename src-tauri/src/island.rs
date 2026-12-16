@@ -54,6 +54,7 @@ pub const MAX_BAR_HEIGHT: f64 = 64.0;
 pub const ISLAND_IDLE_WIDTH: f64 = 64.0;
 pub const ISLAND_IDLE_HEIGHT: f64 = 18.0;
 pub const ISLAND_IDLE_RADIUS: f64 = 9.0;
+pub const ISLAND_DATE_WIDTH: f64 = 128.0;
 pub const ISLAND_COMPACT_WIDTH: f64 = 190.0;
 pub const ISLAND_MAX_RADIUS: f64 = 10.0;
 
@@ -117,15 +118,30 @@ pub struct PillRect {
     pub radius: f64,
 }
 
-/// Visible Hover card rect (360x160, radius 22 on all corners, opening downward from y = 5px).
-pub const fn open_visible_rect() -> PillRect {
+/// Logical top offset of the Island inside its window: `0.0` (flush top notch) when the Topbar is
+/// on the top edge, `5.0` on non-top edges.
+pub const fn island_top_offset(flat_top: bool) -> f64 {
+    if flat_top {
+        0.0
+    } else {
+        ISLAND_TOP_OFFSET_LOGICAL
+    }
+}
+
+/// Visible Hover card rect (360x160, radius 22; flush to y = 0 when `flat_top`, y = 5 otherwise).
+pub const fn open_visible_rect_for(flat_top: bool) -> PillRect {
     PillRect {
         x: (ISLAND_LOGICAL_WIDTH - OPEN_LOGICAL_WIDTH) / 2.0,
-        y: ISLAND_TOP_OFFSET_LOGICAL,
+        y: island_top_offset(flat_top),
         width: OPEN_LOGICAL_WIDTH,
         height: OPEN_LOGICAL_HEIGHT,
         radius: OPEN_LOGICAL_RADIUS,
     }
+}
+
+/// Visible Hover card rect (360x160, radius 22 on all corners, opening downward from y = 5px).
+pub const fn open_visible_rect() -> PillRect {
+    open_visible_rect_for(false)
 }
 
 /// Top-edge hover bridge above Hover's flat top span (y = 0..6, overlapping 1 logical px into
@@ -277,6 +293,8 @@ pub fn compute_island_rect(mon: &monitor::MonitorInfo) -> RECT {
 pub enum IslandViewKind {
     Hidden,
     Date,
+    /// Idle capsule hovered: grows via damped spring into the compact date pill.
+    DateExpanded,
     Compact,
     Pill,
     Open,
@@ -502,7 +520,11 @@ pub fn derive_island_view_state(
         }
         return IslandViewState {
             kind: if primary_bar_on_top {
-                IslandViewKind::Date
+                if hovered {
+                    IslandViewKind::DateExpanded
+                } else {
+                    IslandViewKind::Date
+                }
             } else {
                 IslandViewKind::Hidden
             },
@@ -911,10 +933,19 @@ pub fn compute_hit_rect_for_view(
         },
         IslandViewKind::Date => IslandHitRect {
             x: ((w - ISLAND_IDLE_WIDTH) / 2.0).max(0.0),
-            y: ISLAND_TOP_OFFSET_LOGICAL,
+            y: 0.0,
             width: ISLAND_IDLE_WIDTH,
             height: ISLAND_IDLE_HEIGHT,
             radius: ISLAND_IDLE_RADIUS,
+            expands_to_open: false,
+            is_open: false,
+        },
+        IslandViewKind::DateExpanded => IslandHitRect {
+            x: ((w - ISLAND_DATE_WIDTH) / 2.0).max(0.0),
+            y: 0.0,
+            width: ISLAND_DATE_WIDTH,
+            height,
+            radius,
             expands_to_open: false,
             is_open: false,
         },
@@ -1066,6 +1097,11 @@ impl PillGeometry {
                 height: ISLAND_IDLE_HEIGHT as f32,
                 radius: ISLAND_IDLE_RADIUS as f32,
             },
+            IslandViewKind::DateExpanded => Self {
+                width: ISLAND_DATE_WIDTH as f32,
+                height: h as f32,
+                radius: r as f32,
+            },
             IslandViewKind::Compact | IslandViewKind::Timer => Self {
                 width: ISLAND_COMPACT_WIDTH as f32,
                 height: h as f32,
@@ -1207,6 +1243,7 @@ pub fn equaliser_bar_fractions(status: PlaybackState, elapsed_secs: Option<f32>)
 pub struct IslandPaintInput<'a> {
     pub view: IslandViewState,
     pub pill_geom: PillGeometry,
+    pub flat_top: bool,
     pub is_animating_size: bool,
     pub hover_backing_open: bool,
     pub short_date: &'a str,
@@ -1245,35 +1282,44 @@ fn paint_island_scene_inner(
 
     let pal = &theme.palette;
     let g = input.pill_geom;
+    let top_y = island_top_offset(input.flat_top) as f32;
     let pill = Rect::new(
         (stage_size.width - g.width) * 0.5,
-        ISLAND_TOP_OFFSET_LOGICAL as f32,
+        top_y,
         g.width,
         g.height,
     );
 
-    // 1. Live window hit-capture backing (alpha=1/255 in the 5px top-edge hover bridge and
-    //    across the full open Hover region during spring expansion).
+    // 1. Live window hit-capture backing (alpha=1/255 in the top-edge bridge and across the full
+    //    open Hover region during spring expansion).
     //    Skipped on CompositionWindow where SetWindowRgn provides the hit region directly.
     if let Some(hit_map) = hits.as_deref_mut() {
         if input.hover_backing_open {
-            let open_r = open_visible_rect();
+            let open_r = open_visible_rect_for(input.flat_top);
             let open_rect = Rect::new(
                 open_r.x as f32,
                 open_r.y as f32,
                 open_r.width as f32,
                 open_r.height as f32,
             );
-            let bridge_r = open_top_bridge_rect();
-            let bridge_rect = Rect::new(
-                bridge_r.x as f32,
-                bridge_r.y as f32,
-                bridge_r.width as f32,
-                bridge_r.height as f32,
-            );
+            let bridge_rect = if input.flat_top {
+                Rect::new(open_rect.x, 0.0, open_rect.width, open_r.radius as f32)
+            } else {
+                let bridge_r = open_top_bridge_rect();
+                Rect::new(
+                    bridge_r.x as f32,
+                    bridge_r.y as f32,
+                    bridge_r.width as f32,
+                    bridge_r.height as f32,
+                )
+            };
             if !comp_blur {
                 painter.fill_rect(bridge_rect, HIT_BACKING_COLOR)?;
-                painter.fill_rounded_rect(open_rect, open_r.radius as f32, HIT_BACKING_COLOR)?;
+                if input.flat_top {
+                    painter.fill_bottom_rounded_rect(open_rect, open_r.radius as f32, HIT_BACKING_COLOR)?;
+                } else {
+                    painter.fill_rounded_rect(open_rect, open_r.radius as f32, HIT_BACKING_COLOR)?;
+                }
             }
             hit_map.push_rect(HIT_HOVER_CARD, bridge_rect, CursorKind::Arrow);
             hit_map.push_rounded(
@@ -1292,7 +1338,7 @@ fn paint_island_scene_inner(
                 pill.width,
                 (pill.y + g.radius).min(pill.bottom()),
             );
-            if !comp_blur {
+            if !comp_blur && !input.flat_top {
                 painter.fill_rect(
                     Rect::new(pill.x, 0.0, pill.width, pill.y + 1.0),
                     HIT_BACKING_COLOR,
@@ -1302,16 +1348,17 @@ fn paint_island_scene_inner(
             hit_map.push_rounded(HIT_COLLAPSED, pill, g.radius, CursorKind::Arrow);
         } else if matches!(
             input.view.kind,
-            IslandViewKind::Date | IslandViewKind::Timer
+            IslandViewKind::Date | IslandViewKind::DateExpanded | IslandViewKind::Timer
         ) && !comp_blur
+            && !input.flat_top
         {
-            // Keep the 5px top-edge bridge hit-testable in Solid/layered mode too.
+            // Keep the 5px top-edge bridge hit-testable in Solid/layered mode on non-top edges.
             painter.fill_rect(
                 Rect::new(pill.x, 0.0, pill.width, pill.y + 1.0),
                 HIT_BACKING_COLOR,
             )?;
         }
-        // Date and Timer never push HIT_COLLAPSED, so pointing never opens Hover.
+        // Date, DateExpanded and Timer never push HIT_COLLAPSED, so pointing never opens Music Hover.
     }
 
     // 2. Pill surface fill
@@ -1320,13 +1367,18 @@ fn paint_island_scene_inner(
     } else {
         pal.surface()
     };
-    painter.fill_rounded_rect(pill, g.radius, fill)?;
+    if input.flat_top {
+        painter.fill_bottom_rounded_rect(pill, g.radius, fill)?;
+    } else {
+        painter.fill_rounded_rect(pill, g.radius, fill)?;
+    }
 
-    // 3. Pill interior content (strictly clipped to animated rounded rect during spring motion)
+    // 3. Pill interior content (strictly clipped to animated shape during spring motion)
     let mut draw_interior = |p: &Painter<'_>| -> Result<()> {
         match input.view.kind {
             IslandViewKind::Hidden => Ok(()),
-            IslandViewKind::Date => paint_date_content(p, theme, pill, input.short_date),
+            IslandViewKind::Date => paint_date_content(p, theme, pill, input.short_date, false),
+            IslandViewKind::DateExpanded => paint_date_content(p, theme, pill, input.short_date, true),
             IslandViewKind::Timer => paint_timer_content(p, theme, pill, input.pomodoro),
             IslandViewKind::Compact => paint_compact_content(p, theme, pill, input),
             IslandViewKind::Pill => paint_eq_pill_content(p, theme, pill, input),
@@ -1339,13 +1391,21 @@ fn paint_island_scene_inner(
     };
 
     if input.is_animating_size {
-        painter.with_rounded_clip(pill, g.radius, draw_interior)?;
+        if input.flat_top {
+            painter.with_bottom_rounded_clip(pill, g.radius, draw_interior)?;
+        } else {
+            painter.with_rounded_clip(pill, g.radius, draw_interior)?;
+        }
     } else {
         draw_interior(painter)?;
     }
 
-    // 4. Crisp 1px inside border over content
-    painter.stroke_rounded_rect(pill, g.radius, 1.0, pal.line)?;
+    // 4. Crisp 1px inside border over content (three visible sides for top-edge notch)
+    if input.flat_top {
+        painter.stroke_bottom_rounded_rect(pill, g.radius, 1.0, pal.line)?;
+    } else {
+        painter.stroke_rounded_rect(pill, g.radius, 1.0, pal.line)?;
+    }
 
     Ok(())
 }
@@ -1355,11 +1415,12 @@ fn paint_date_content(
     theme: &Theme,
     pill: Rect,
     short_date: &str,
+    show_text: bool,
 ) -> Result<()> {
     let pal = &theme.palette;
     let dot_d = spacing::ISLAND_DOT_SIZE;
-    // Idle capsule (64x18): centered Ink Red dot, no text. Toast messages (wider pill) show text.
-    if short_date.is_empty() || pill.width <= 80.0 {
+    // Idle capsule (64x18): centered Ink Red dot, no text. DateExpanded or wider toast shows text.
+    if short_date.is_empty() || (!show_text && pill.width <= 80.0) {
         return painter.fill_circle(
             Point::new(pill.x + pill.width * 0.5, pill.y + pill.height * 0.5),
             dot_d * 0.5,
@@ -2273,12 +2334,14 @@ impl WindowHandler for IslandWindowHandler {
             ctx.animations.set_loop(PROGRESS_ANIM_ID, false, now_inst);
         }
 
+        let flat_top = st.primary_edge == BarEdge::Top;
         let input = IslandPaintInput {
             view,
             pill_geom,
+            flat_top,
             is_animating_size: st.size_ease.is_transitioning(),
             hover_backing_open: st.controller.hover_open_locked,
-            short_date: toast.as_deref().unwrap_or(""),
+            short_date: toast.as_deref().unwrap_or(&st.short_date),
             media: &st.controller.display_media,
             cover_art: st.controller.display_cover_art.as_deref(),
             display_position_ms: display_pos,
@@ -2292,9 +2355,9 @@ impl WindowHandler for IslandWindowHandler {
             return result;
         }
         paint_island_scene_inner(painter, &st.theme, ctx.logical_size, &input, Some(hits), comp_blur)?;
-        if matches!(view.kind, IslandViewKind::Date | IslandViewKind::Timer) {
+        let top_y = island_top_offset(flat_top) as f32;
+        if matches!(view.kind, IslandViewKind::Date | IslandViewKind::DateExpanded | IslandViewKind::Timer) {
             let x = (ctx.logical_size.width - pill_geom.width) * 0.5;
-            let top_y = ISLAND_TOP_OFFSET_LOGICAL as f32;
             let top_strip = Rect::new(
                 x,
                 0.0,
@@ -2312,16 +2375,30 @@ impl WindowHandler for IslandWindowHandler {
         if comp_blur && view.kind != IslandViewKind::Hidden {
             let pill = Rect::new(
                 (ctx.logical_size.width - pill_geom.width) * 0.5,
-                ISLAND_TOP_OFFSET_LOGICAL as f32,
+                top_y,
                 pill_geom.width,
                 pill_geom.height,
             );
             if st.theme.palette.material == Material::Glass {
-                ctx.set_backdrop_shape(pill, pill_geom.radius);
+                if flat_top {
+                    ctx.set_backdrop_shape_flat_top(pill, pill_geom.radius);
+                } else {
+                    ctx.set_backdrop_shape(pill, pill_geom.radius);
+                }
             }
-            if input.hover_backing_open || input.is_animating_size {
-                let open_r = open_visible_rect();
-                let bridge_r = open_top_bridge_rect();
+            if input.hover_backing_open || (input.is_animating_size && view.kind == IslandViewKind::Open) {
+                let open_r = open_visible_rect_for(flat_top);
+                let bridge_rect = if flat_top {
+                    Rect::new(open_r.x as f32, 0.0, open_r.width as f32, open_r.radius as f32)
+                } else {
+                    let bridge_r = open_top_bridge_rect();
+                    Rect::new(
+                        bridge_r.x as f32,
+                        bridge_r.y as f32,
+                        bridge_r.width as f32,
+                        bridge_r.height as f32,
+                    )
+                };
                 ctx.set_region_spec(
                     Rect::new(
                         open_r.x as f32,
@@ -2330,24 +2407,23 @@ impl WindowHandler for IslandWindowHandler {
                         open_r.height as f32,
                     ),
                     open_r.radius as f32,
-                    Some(Rect::new(
-                        bridge_r.x as f32,
-                        bridge_r.y as f32,
-                        bridge_r.width as f32,
-                        bridge_r.height as f32,
-                    )),
+                    Some(bridge_rect),
                 );
             } else {
-                let bridge = matches!(
-                    view.kind,
-                    IslandViewKind::Compact | IslandViewKind::Pill | IslandViewKind::Date | IslandViewKind::Timer
-                )
-                .then_some(Rect::new(
-                    pill.x,
-                    0.0,
-                    pill.width,
-                    ISLAND_TOP_OFFSET_LOGICAL as f32 + 1.0,
-                ));
+                let bridge = if flat_top {
+                    Some(Rect::new(pill.x, 0.0, pill.width, pill_geom.radius.min(pill.height)))
+                } else {
+                    matches!(
+                        view.kind,
+                        IslandViewKind::Compact | IslandViewKind::Pill | IslandViewKind::Date | IslandViewKind::DateExpanded | IslandViewKind::Timer
+                    )
+                    .then_some(Rect::new(
+                        pill.x,
+                        0.0,
+                        pill.width,
+                        ISLAND_TOP_OFFSET_LOGICAL as f32 + 1.0,
+                    ))
+                };
                 ctx.set_region_spec(pill, pill_geom.radius, bridge);
             }
         }
@@ -2418,7 +2494,9 @@ impl WindowHandler for IslandWindowHandler {
                     return;
                 }
 
-                if !st.config.island.tabs.contains(&crate::ui::panel::PanelId::Music) {
+                if st.controller.display_media.status != PlaybackState::Idle
+                    && !st.config.island.tabs.contains(&crate::ui::panel::PanelId::Music)
+                {
                     return;
                 }
                 let prev_view = st.current_view(now_ms);
@@ -2453,6 +2531,24 @@ impl WindowHandler for IslandWindowHandler {
                 }
                 if st.controller.hover_open_locked {
                     st.arm_close_timer(ctx.hwnd);
+                } else if st.controller.hovered {
+                    let prev_view = st.current_view(now_ms);
+                    st.controller = reduce_hover_change(st.controller.clone(), false, now_ms);
+                    let next_view = st.current_view(now_ms);
+                    if next_view.kind != prev_view.kind {
+                        let target =
+                            PillGeometry::for_view(next_view.kind, st.config.bar.height as f64);
+                        let cur_eased = ctx.animations.progress(SIZE_ANIM_ID, now_inst);
+                        if st
+                            .size_ease
+                            .set_target(target, ctx.animations.animations_enabled(), cur_eased)
+                        {
+                            ctx.animations
+                                .start_transition(SIZE_ANIM_ID, SIZE_SPRING_DURATION, now_inst);
+                        }
+                        self.sync_animations_in_ctx(&mut st, ctx, now_ms, now_inst);
+                        ctx.request_redraw();
+                    }
                 }
                 if matches!(id, HIT_BTN_PREV | HIT_BTN_PLAY_PAUSE | HIT_BTN_NEXT) {
                     ctx.request_redraw();
@@ -2614,7 +2710,7 @@ impl WindowHandler for IslandWindowHandler {
                 st.date_timer_armed = false;
                 let changed = st.refresh_short_date();
                 let view = st.current_view(now_ms);
-                if st.visible && view.kind == IslandViewKind::Date {
+                if st.visible && matches!(view.kind, IslandViewKind::Date | IslandViewKind::DateExpanded) {
                     let delay = ms_until_next_midnight(&current_local_time());
                     if unsafe { SetTimer(ctx.hwnd, DATE_TIMER_ID, delay, None) } != 0 {
                         st.date_timer_armed = true;
@@ -2639,7 +2735,7 @@ impl WindowHandler for IslandWindowHandler {
             st.date_timer_armed = false;
         }
         let view = st.current_view(now_ms);
-        if st.visible && view.kind == IslandViewKind::Date {
+        if st.visible && matches!(view.kind, IslandViewKind::Date | IslandViewKind::DateExpanded) {
             let delay = ms_until_next_midnight(&current_local_time());
             if unsafe { SetTimer(ctx.hwnd, DATE_TIMER_ID, delay, None) } != 0 {
                 st.date_timer_armed = true;
@@ -2729,7 +2825,7 @@ fn sync_island_state_on_main_thread() {
             );
         }
 
-        if view.kind == IslandViewKind::Date {
+        if matches!(view.kind, IslandViewKind::Date | IslandViewKind::DateExpanded) {
             st.refresh_short_date();
         }
 
@@ -2768,7 +2864,7 @@ fn sync_island_state_on_main_thread() {
         let grace_timer_delay = next_island_deadline_ms(&st.controller, now_ms)
             .map(|dl| dl.saturating_sub(now_ms).saturating_add(16).max(16) as u32);
 
-        let date_timer_delay = if view.kind == IslandViewKind::Date {
+        let date_timer_delay = if matches!(view.kind, IslandViewKind::Date | IslandViewKind::DateExpanded) {
             Some(ms_until_next_midnight(&current_local_time()))
         } else {
             None
@@ -3879,7 +3975,7 @@ mod tests {
     fn derive_island_view_state_priority_idle_edges_and_open_lock() {
         const { assert!(ISLAND_SHOW_TITLE) };
 
-        // Idle on top bar: date pill, pointing does nothing.
+        // Idle on top bar: idle capsule; hovering grows into compact date pill.
         assert_eq!(
             derive_island_view_state(PlaybackState::Idle, false, false, true, false, true),
             IslandViewState {
@@ -3890,7 +3986,7 @@ mod tests {
         assert_eq!(
             derive_island_view_state(PlaybackState::Idle, true, false, true, false, true),
             IslandViewState {
-                kind: IslandViewKind::Date,
+                kind: IslandViewKind::DateExpanded,
                 status: PlaybackState::Idle,
             }
         );
@@ -4385,6 +4481,7 @@ mod tests {
                         status: PlaybackState::Playing,
                     },
                     pill_geom: PillGeometry::for_view(IslandViewKind::Compact, 38.0),
+                    flat_top: false,
                     is_animating_size: false,
                     hover_backing_open: false,
                     short_date: "Fri 11 Dec",
@@ -4430,6 +4527,7 @@ mod tests {
                         status: PlaybackState::Idle,
                     },
                     pill_geom: PillGeometry::for_view(IslandViewKind::Date, 38.0),
+                    flat_top: false,
                     is_animating_size: false,
                     hover_backing_open: false,
                     short_date: "",
@@ -4467,6 +4565,7 @@ mod tests {
                         status: PlaybackState::Playing,
                     },
                     pill_geom: PillGeometry::for_view(IslandViewKind::Open, 38.0),
+                    flat_top: false,
                     is_animating_size: false,
                     hover_backing_open: true,
                     short_date: "Fri 11 Dec",
@@ -4684,43 +4783,106 @@ mod tests {
 
     #[test]
     fn idle_capsule_notch_geometry_hit_box_morph_and_non_top_edge_rules() {
-        // 1. Idle capsule on top edge is 64x18 with radius 9, centered, non-expanding on hover.
+        use crate::ui::surface::{DibSurface, Graphics};
+        use crate::ui::tokens::{Theme, TRANSPARENT};
+
+        // 1. Top-edge idle capsule is 64x18 with bottom radius 9, flush at y = 0.
         let idle = PillGeometry::for_view(IslandViewKind::Date, 38.0);
+        let date_expanded = PillGeometry::for_view(IslandViewKind::DateExpanded, 38.0);
         assert_eq!(idle, PillGeometry { width: 64.0, height: 18.0, radius: 9.0 });
+        assert_eq!(date_expanded, PillGeometry { width: 128.0, height: 28.0, radius: 10.0 });
+        assert_eq!(island_top_offset(true), 0.0, "top-edge notch touches y = 0");
+        assert_eq!(island_top_offset(false), 5.0, "non-top bar keeps 5px offset");
+        assert_eq!(open_visible_rect_for(true).y, 0.0, "top-edge card touches y = 0");
+
         let hit = compute_hit_rect_for_view(IslandViewKind::Date, ISLAND_LOGICAL_WIDTH, 38.0);
-        assert_eq!((hit.width, hit.height, hit.radius), (64.0, 18.0, 9.0));
+        assert_eq!((hit.y, hit.width, hit.height, hit.radius), (0.0, 64.0, 18.0, 9.0));
         assert!(!hit.expands_to_open && !hit.is_open);
 
-        // 2. Hit-box reaches top screen edge (y = 0) through bottom of capsule (y = 23).
+        // 2. Hit-box reaches top screen edge (y = 0) through bottom of 64x18 capsule (y = 17).
         let wr = RECT { left: 720, top: 0, right: 1200, bottom: 200 };
         let pr = PillRect { x: hit.x, y: hit.y, width: hit.width, height: hit.height, radius: hit.radius };
         let cx = 720 + (hit.x + hit.width * 0.5) as i32;
         assert!(point_in_pill_hover_box(POINT { x: cx, y: 0 }, wr, pr, 1.0), "top edge counts");
         assert!(point_in_pill_hover_box(POINT { x: cx, y: 14 }, wr, pr, 1.0), "capsule interior counts");
-        assert!(!point_in_pill_hover_box(POINT { x: cx, y: 24 }, wr, pr, 1.0), "below capsule is outside");
+        assert!(!point_in_pill_hover_box(POINT { x: cx, y: 19 }, wr, pr, 1.0), "below capsule is outside");
         assert!(!point_in_pill_hover_box(POINT { x: 720 + (hit.x as i32) - 2, y: 0 }, wr, pr, 1.0), "outside span");
 
-        // 3. Grow/shrink damped spring morph: idle capsule -> Compact -> Open -> idle capsule.
+        // 3. Offscreen flat-top pixel check: square top corners at y = 0, no 5px gap, transparent outside.
+        let gfx = Graphics::new().expect("Graphics");
+        let theme = Theme::new(ColorMode::Dark, Material::Solid, 38);
+        let stage = Size::new(480.0, 48.0);
+        let pom = PomodoroPayload {
+            phase: PomodoroPhase::Focus,
+            round: 1,
+            total_rounds: 4,
+            status: PomodoroStatus::Idle,
+            remaining_ms: 0,
+            phase_duration_ms: 0,
+            show_in_island: false,
+            island_visible: false,
+        };
+        let mut surf = DibSurface::new(gfx, stage.width, stage.height, 96).expect("DibSurface");
+        surf.render(TRANSPARENT, |p| {
+            paint_island_scene(
+                p,
+                &theme,
+                stage,
+                &IslandPaintInput {
+                    view: IslandViewState { kind: IslandViewKind::Date, status: PlaybackState::Idle },
+                    pill_geom: idle,
+                    flat_top: true,
+                    is_animating_size: false,
+                    hover_backing_open: false,
+                    short_date: "Wed 16 Dec",
+                    media: &idle_media_payload(),
+                    cover_art: None,
+                    display_position_ms: 0,
+                    pomodoro: &pom,
+                    eq_elapsed_secs: None,
+                    hovered_button: None,
+                },
+                None,
+            )
+        })
+        .expect("render notch");
+        let px_alpha = |x: usize, y: usize| surf.pixels_pbgra()[(y * 480 + x) * 4 + 3];
+        // Notch spans x = 208..272, y = 0..18: square top corners at y = 0 must be opaque!
+        assert_eq!(px_alpha(208, 0), 255, "square top-left corner at y = 0");
+        assert_eq!(px_alpha(240, 0), 255, "top-center flush at y = 0");
+        assert_eq!(px_alpha(271, 0), 255, "square top-right corner at y = 0");
+        assert_eq!(px_alpha(200, 0), 0, "left of notch is transparent");
+        assert_eq!(px_alpha(280, 0), 0, "right of notch is transparent");
+        assert_eq!(px_alpha(208, 17), 0, "bottom-left corner is rounded");
+        assert_eq!(px_alpha(271, 17), 0, "bottom-right corner is rounded");
+
+        // 4. Hover on idle capsule grows via damped spring into DateExpanded (128x28) and shrinks back.
         let compact = PillGeometry::for_view(IslandViewKind::Compact, 38.0);
         let open = PillGeometry::for_view(IslandViewKind::Open, 38.0);
         let mut ease = SizeEaseState::new(idle);
         assert!(!ease.set_target(idle, true, 0.0));
+        assert!(ease.set_target(date_expanded, true, 0.0), "hover grows idle capsule to DateExpanded");
+        let mid_date = ease.current(true, 0.4);
+        assert!(mid_date.width > idle.width && mid_date.height > idle.height);
+        assert_eq!(ease.current(false, 0.1), date_expanded, "animations off snaps to DateExpanded");
+        assert!(ease.set_target(idle, true, 1.0), "leave shrinks DateExpanded back to idle capsule");
+        assert_eq!(ease.current(false, 0.0), idle, "animations off snaps back to idle capsule");
+
+        // 5. Media / Hover card morph from idle capsule -> Compact -> Open -> idle capsule.
         assert!(ease.set_target(compact, true, 0.0), "growing to Compact starts spring");
-        let mid_grow = ease.current(true, 0.4);
-        assert!(mid_grow.width > idle.width && mid_grow.width < compact.width + 10.0);
-        assert!(mid_grow.height > idle.height);
-        // Animations off snaps immediately to target.
         assert_eq!(ease.current(false, 0.1), compact);
         assert!(ease.set_target(open, true, 1.0), "growing to Music card starts spring");
         assert_eq!(ease.current(false, 0.0), open);
         assert!(ease.set_target(idle, true, 1.0), "collapsing back to idle capsule starts spring");
-        let mid_shrink = ease.current(true, 0.5);
-        assert!(mid_shrink.width < open.width);
         assert_eq!(ease.current(false, 0.0), idle);
 
-        // 4. Non-top edge keeps hidden idle (no notch invented there).
+        // 6. Non-top edge keeps hidden idle (no notch invented there).
         assert_eq!(
             derive_island_view_state(PlaybackState::Idle, false, false, true, false, false),
+            IslandViewState { kind: IslandViewKind::Hidden, status: PlaybackState::Idle }
+        );
+        assert_eq!(
+            derive_island_view_state(PlaybackState::Idle, true, false, true, false, false),
             IslandViewState { kind: IslandViewKind::Hidden, status: PlaybackState::Idle }
         );
     }

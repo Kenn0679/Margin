@@ -529,11 +529,19 @@ impl CompWindowInner {
                 let y = (s.pill.y * f).round();
                 let w = (s.pill.width * f).round().max(1.0);
                 let h = (s.pill.height * f).round().max(1.0);
-                let r = (s.radius * f).min(w * 0.5).min(h * 0.5).max(0.0);
                 slot.visual.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
                 slot.visual.SetSize(Vector2 { X: w, Y: h })?;
-                slot.geom.SetSize(Vector2 { X: w, Y: h })?;
-                slot.geom.SetCornerRadius(Vector2 { X: r, Y: r })?;
+                if s.flat_top {
+                    let r = (s.radius * f).min(w * 0.5).min(h).max(0.0);
+                    slot.geom.SetOffset(Vector2 { X: 0.0, Y: -r })?;
+                    slot.geom.SetSize(Vector2 { X: w, Y: h + r })?;
+                    slot.geom.SetCornerRadius(Vector2 { X: r, Y: r })?;
+                } else {
+                    let r = (s.radius * f).min(w * 0.5).min(h * 0.5).max(0.0);
+                    slot.geom.SetOffset(Vector2 { X: 0.0, Y: 0.0 })?;
+                    slot.geom.SetSize(Vector2 { X: w, Y: h })?;
+                    slot.geom.SetCornerRadius(Vector2 { X: r, Y: r })?;
+                }
                 slot.visual.SetIsVisible(true)?;
             } else {
                 slot.visual.SetIsVisible(false)?;

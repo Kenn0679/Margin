@@ -962,6 +962,7 @@ fn draw_island_states_gallery(
                                 status: PlaybackState::Idle,
                             },
                             pill_geom: PillGeometry::for_view(IslandViewKind::Date, 38.0),
+                            flat_top: true,
                             is_animating_size: false,
                             hover_backing_open: false,
                             short_date: "",
@@ -982,6 +983,7 @@ fn draw_island_states_gallery(
                                 status: PlaybackState::Playing,
                             },
                             pill_geom: PillGeometry::for_view(IslandViewKind::Compact, 38.0),
+                            flat_top: true,
                             is_animating_size: false,
                             hover_backing_open: false,
                             short_date: "Fri 11 Dec",
@@ -1002,6 +1004,7 @@ fn draw_island_states_gallery(
                                 status: PlaybackState::Paused,
                             },
                             pill_geom: PillGeometry::for_view(IslandViewKind::Compact, 38.0),
+                            flat_top: true,
                             is_animating_size: false,
                             hover_backing_open: false,
                             short_date: "Fri 11 Dec",
@@ -1022,6 +1025,7 @@ fn draw_island_states_gallery(
                                 status: PlaybackState::Idle,
                             },
                             pill_geom: PillGeometry::for_view(IslandViewKind::Timer, 38.0),
+                            flat_top: true,
                             is_animating_size: false,
                             hover_backing_open: false,
                             short_date: "Fri 11 Dec",
@@ -1050,6 +1054,7 @@ fn draw_island_states_gallery(
                                 },
                             },
                             pill_geom: PillGeometry::for_view(IslandViewKind::Pill, 38.0),
+                            flat_top: true,
                             is_animating_size: false,
                             hover_backing_open: false,
                             short_date: "Fri 11 Dec",
@@ -1066,6 +1071,8 @@ fn draw_island_states_gallery(
                 let mut cx = 24.0;
                 for (cap, tile_w, input) in &collapsed_specs {
                     let tile = render_island_tile(theme, *tile_w, 38.0, input)?;
+                    // Draw flush to the top edge of the sample cell (y0 + 24.0).
+                    p.draw_line(Point::new(cx, y0 + 24.0), Point::new(cx + *tile_w, y0 + 24.0), 1.0, theme.palette.line)?;
                     p.draw_image(&tile, Rect::new(cx, y0 + 24.0, *tile_w, 38.0), 0.0)?;
                     p.draw_text(
                         cap,
@@ -1109,6 +1116,7 @@ fn draw_island_states_gallery(
                             status: PlaybackState::Playing,
                         },
                         pill_geom: PillGeometry::for_view(IslandViewKind::Open, 38.0),
+                        flat_top: true,
                         is_animating_size: false,
                         hover_backing_open: false,
                         short_date: "Fri 11 Dec",
@@ -1142,6 +1150,7 @@ fn draw_island_states_gallery(
                         status: PlaybackState::Paused,
                     },
                     pill_geom: PillGeometry::for_view(IslandViewKind::Open, 38.0),
+                    flat_top: true,
                     is_animating_size: false,
                     hover_backing_open: false,
                     short_date: "Fri 11 Dec",
@@ -1173,6 +1182,7 @@ fn draw_island_states_gallery(
                         status: PlaybackState::Idle,
                     },
                     pill_geom: PillGeometry::for_view(IslandViewKind::Open, 38.0),
+                    flat_top: true,
                     is_animating_size: false,
                     hover_backing_open: false,
                     short_date: "Fri 11 Dec",
@@ -1207,6 +1217,7 @@ fn draw_island_states_gallery(
                         status: PlaybackState::Playing,
                     },
                     pill_geom: mid_geom,
+                    flat_top: true,
                     is_animating_size: true,
                     hover_backing_open: false,
                     short_date: "Fri 11 Dec",
@@ -1307,18 +1318,41 @@ fn draw_island_notch_gallery(
 
             for (title, theme, bg, cap_col, x0, y0) in &quads {
                 p.fill_rounded_rect(Rect::new(*x0, *y0, 416.0, 264.0), 12.0, *bg)?;
-                p.draw_text(title, Rect::new(x0 + 16.0, y0 + 10.0, 380.0, 14.0), label_style, *cap_col, TextOptions::default())?;
+                p.draw_text(title, Rect::new(x0 + 16.0, y0 + 8.0, 380.0, 14.0), label_style, *cap_col, TextOptions::default())?;
 
+                // Top-edge notch strip (flush to y0 + 26.0): idle capsule (64x18), hovered date pill (128x28), Music pill (190x28).
+                let row1_y = y0 + 26.0;
+                p.draw_line(Point::new(x0 + 12.0, row1_y), Point::new(x0 + 404.0, row1_y), 1.0, theme.palette.line)?;
                 let idle_tile = render_tile(
                     theme,
-                    120.0,
-                    38.0,
+                    72.0,
+                    32.0,
                     &IslandPaintInput {
                         view: IslandViewState { kind: IslandViewKind::Date, status: PlaybackState::Idle },
                         pill_geom: PillGeometry::for_view(IslandViewKind::Date, 38.0),
+                        flat_top: true,
                         is_animating_size: false,
                         hover_backing_open: false,
-                        short_date: "",
+                        short_date: "Wed 16 Dec",
+                        media: &idle_track,
+                        cover_art: None,
+                        display_position_ms: 0,
+                        pomodoro: &focus_pom,
+                        eq_elapsed_secs: None,
+                        hovered_button: None,
+                    },
+                )?;
+                let date_hover_tile = render_tile(
+                    theme,
+                    132.0,
+                    32.0,
+                    &IslandPaintInput {
+                        view: IslandViewState { kind: IslandViewKind::DateExpanded, status: PlaybackState::Idle },
+                        pill_geom: PillGeometry::for_view(IslandViewKind::DateExpanded, 38.0),
+                        flat_top: true,
+                        is_animating_size: false,
+                        hover_backing_open: false,
+                        short_date: "Wed 16 Dec",
                         media: &idle_track,
                         cover_art: None,
                         display_position_ms: 0,
@@ -1329,14 +1363,15 @@ fn draw_island_notch_gallery(
                 )?;
                 let music_tile = render_tile(
                     theme,
-                    220.0,
-                    38.0,
+                    196.0,
+                    32.0,
                     &IslandPaintInput {
                         view: IslandViewState { kind: IslandViewKind::Compact, status: PlaybackState::Playing },
                         pill_geom: PillGeometry::for_view(IslandViewKind::Compact, 38.0),
+                        flat_top: true,
                         is_animating_size: false,
                         hover_backing_open: false,
-                        short_date: "",
+                        short_date: "Wed 16 Dec",
                         media: &playing_track,
                         cover_art: Some(&cover),
                         display_position_ms: 84_000,
@@ -1345,6 +1380,9 @@ fn draw_island_notch_gallery(
                         hovered_button: None,
                     },
                 )?;
+                // Music card flush to top edge of its cell (y0 + 72.0).
+                let row2_y = y0 + 72.0;
+                p.draw_line(Point::new(x0 + 18.0, row2_y), Point::new(x0 + 398.0, row2_y), 1.0, theme.palette.line)?;
                 let panel_tile = render_tile(
                     theme,
                     380.0,
@@ -1352,9 +1390,10 @@ fn draw_island_notch_gallery(
                     &IslandPaintInput {
                         view: IslandViewState { kind: IslandViewKind::Open, status: PlaybackState::Playing },
                         pill_geom: PillGeometry::for_view(IslandViewKind::Open, 38.0),
+                        flat_top: true,
                         is_animating_size: false,
                         hover_backing_open: false,
-                        short_date: "",
+                        short_date: "Wed 16 Dec",
                         media: &playing_track,
                         cover_art: Some(&cover),
                         display_position_ms: 84_000,
@@ -1363,9 +1402,10 @@ fn draw_island_notch_gallery(
                         hovered_button: Some(MediaAction::PlayPause),
                     },
                 )?;
-                p.draw_image(&idle_tile, Rect::new(x0 + 24.0, y0 + 28.0, 120.0, 38.0), 0.0)?;
-                p.draw_image(&music_tile, Rect::new(x0 + 160.0, y0 + 28.0, 220.0, 38.0), 0.0)?;
-                p.draw_image(&panel_tile, Rect::new(x0 + 18.0, y0 + 76.0, 380.0, 176.0), 0.0)?;
+                p.draw_image(&idle_tile, Rect::new(x0 + 8.0, row1_y, 72.0, 32.0), 0.0)?;
+                p.draw_image(&date_hover_tile, Rect::new(x0 + 82.0, row1_y, 132.0, 32.0), 0.0)?;
+                p.draw_image(&music_tile, Rect::new(x0 + 216.0, row1_y, 196.0, 32.0), 0.0)?;
+                p.draw_image(&panel_tile, Rect::new(x0 + 18.0, row2_y, 380.0, 176.0), 0.0)?;
             }
             Ok(())
         },

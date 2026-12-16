@@ -134,6 +134,101 @@ impl<'a> Painter<'a> {
         Ok(())
     }
 
+    fn build_bottom_rounded_fill_path(&self, r: D2D_RECT_F, radius: f32) -> Result<ID2D1PathGeometry> {
+        let w = (r.right - r.left).max(0.0);
+        let h = (r.bottom - r.top).max(0.0);
+        let rad = radius.clamp(0.0, (w * 0.5).min(h));
+        let path = unsafe { self.gfx.d2d.CreatePathGeometry()? };
+        let sink = unsafe { path.Open()? };
+        unsafe {
+            sink.BeginFigure(D2D_POINT_2F { x: r.left, y: r.top }, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(D2D_POINT_2F { x: r.right, y: r.top });
+            if rad > 0.0 {
+                sink.AddLine(D2D_POINT_2F { x: r.right, y: r.bottom - rad });
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: D2D_POINT_2F { x: r.right - rad, y: r.bottom },
+                    size: D2D_SIZE_F { width: rad, height: rad },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+                sink.AddLine(D2D_POINT_2F { x: r.left + rad, y: r.bottom });
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: D2D_POINT_2F { x: r.left, y: r.bottom - rad },
+                    size: D2D_SIZE_F { width: rad, height: rad },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+            } else {
+                sink.AddLine(D2D_POINT_2F { x: r.right, y: r.bottom });
+                sink.AddLine(D2D_POINT_2F { x: r.left, y: r.bottom });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+        }
+        Ok(path)
+    }
+
+    /// Fills a notch rectangle with square top corners and bottom corners rounded by `radius`.
+    pub fn fill_bottom_rounded_rect(&self, rect: Rect, radius: f32, color: D2D1_COLOR_F) -> Result<()> {
+        let b = self.brush(color)?;
+        let r = self.scale.snap_fill_rect(rect);
+        let path = self.build_bottom_rounded_fill_path(r, radius)?;
+        unsafe {
+            self.rt.FillGeometry(&path, &b, None);
+        }
+        Ok(())
+    }
+
+    /// Strokes a crisp 1px inside border on the three visible sides (left, bottom with rounded
+    /// corners, right) of a top-edge notch, leaving the top edge (`rect.y`) open.
+    pub fn stroke_bottom_rounded_rect(
+        &self,
+        rect: Rect,
+        radius: f32,
+        border_dip: f32,
+        color: D2D1_COLOR_F,
+    ) -> Result<()> {
+        let b = self.brush(color)?;
+        let (r, stroke) = self.scale.snap_border_rect(rect, border_dip);
+        let top_y = self.scale.snap_fill_rect(rect).top;
+        let w = (r.right - r.left).max(0.0);
+        let h = (r.bottom - top_y).max(0.0);
+        let inner_r = (radius - stroke * 0.5).clamp(0.0, (w * 0.5).min(h));
+        let path = unsafe { self.gfx.d2d.CreatePathGeometry()? };
+        let sink = unsafe { path.Open()? };
+        unsafe {
+            sink.BeginFigure(D2D_POINT_2F { x: r.left, y: top_y }, D2D1_FIGURE_BEGIN_HOLLOW);
+            if inner_r > 0.0 {
+                sink.AddLine(D2D_POINT_2F { x: r.left, y: r.bottom - inner_r });
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: D2D_POINT_2F { x: r.left + inner_r, y: r.bottom },
+                    size: D2D_SIZE_F { width: inner_r, height: inner_r },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+                sink.AddLine(D2D_POINT_2F { x: r.right - inner_r, y: r.bottom });
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: D2D_POINT_2F { x: r.right, y: r.bottom - inner_r },
+                    size: D2D_SIZE_F { width: inner_r, height: inner_r },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+            } else {
+                sink.AddLine(D2D_POINT_2F { x: r.left, y: r.bottom });
+                sink.AddLine(D2D_POINT_2F { x: r.right, y: r.bottom });
+            }
+            sink.AddLine(D2D_POINT_2F { x: r.right, y: top_y });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            sink.Close()?;
+            self.rt.DrawGeometry(&path, &b, stroke, None);
+        }
+        Ok(())
+    }
+
     /// Strokes a crisp device-pixel-snapped inside border (default 1px crisp at 100% and 125%).
     pub fn stroke_rounded_rect(
         &self,
@@ -377,6 +472,37 @@ impl<'a> Painter<'a> {
             self.rt.SetTransform(&prev);
         }
         res
+    }
+
+    /// Clips drawing inside `draw` strictly to the flat-top, bottom-rounded notch rectangle.
+    pub fn with_bottom_rounded_clip<F>(&self, clip_rect: Rect, clip_radius: f32, draw: F) -> Result<()>
+    where
+        F: FnOnce(&Painter<'_>) -> Result<()>,
+    {
+        if clip_rect.width <= 0.0 || clip_rect.height <= 0.0 {
+            return Ok(());
+        }
+        let snapped = self.scale.snap_fill_rect(clip_rect);
+        let clip_geom = self.build_bottom_rounded_fill_path(snapped, clip_radius.max(0.0))?;
+        unsafe {
+            let mask: ID2D1Geometry = windows::core::Interface::cast(&clip_geom)?;
+            let layer = self.rt.CreateLayer(None)?;
+            let params = D2D1_LAYER_PARAMETERS {
+                contentBounds: snapped,
+                geometricMask: std::mem::ManuallyDrop::new(Some(mask)),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+            };
+            self.rt.PushLayer(&params, &layer);
+            let res = draw(self);
+            self.rt.PopLayer();
+            let _ = std::mem::ManuallyDrop::into_inner(params.geometricMask);
+            let _ = std::mem::ManuallyDrop::into_inner(params.opacityBrush);
+            res
+        }
     }
 
     /// Clips drawing inside `draw` strictly to the rounded rectangle `(clip_rect, clip_radius)`
