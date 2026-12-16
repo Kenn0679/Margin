@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Shell::{
     DefSubclassProc, RemoveWindowSubclass, SHAppBarMessage, SetWindowSubclass, ABE_BOTTOM,
     ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABN_FULLSCREENAPP,
@@ -26,12 +27,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
     EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
     EVENT_SYSTEM_MOVESIZEEND, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_BOTTOM, HWND_NOTOPMOST,
-    HWND_TOP, HWND_TOPMOST, OBJID_WINDOW, SET_WINDOW_POS_FLAGS, SPI_SETWORKAREA, SWP_HIDEWINDOW,
+    HWND_TOP, HWND_TOPMOST, OBJID_WINDOW, SET_WINDOW_POS_FLAGS, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
+    SM_CYSIZEFRAME, SPI_SETWORKAREA, SWP_HIDEWINDOW,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WINDOWPOS,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCDESTROY,
     WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WS_CAPTION,
     WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_MAXIMIZE,
+    WS_EX_TRANSPARENT, WS_MAXIMIZE, WS_THICKFRAME,
 };
 
 use crate::config::{BarConfig, BarEdge, DockVisibility};
@@ -149,6 +151,7 @@ struct TopWindowWatchers {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TrackedMonitorFullscreen {
     bounds: RECT,
+    dpi: u32,
     fullscreen: bool,
     deciding_hwnd: isize,
 }
@@ -182,9 +185,13 @@ fn sync_tracked_monitors(
     for mon in monitors {
         tracked
             .entry(mon.name.clone())
-            .and_modify(|e| e.bounds = mon.bounds)
+            .and_modify(|e| {
+                e.bounds = mon.bounds;
+                e.dpi = mon.dpi;
+            })
             .or_insert(TrackedMonitorFullscreen {
                 bounds: mon.bounds,
+                dpi: mon.dpi,
                 fullscreen: false,
                 deciding_hwnd: 0,
             });
@@ -1673,7 +1680,7 @@ fn reposition_bar_inner(hwnd: HWND, force: bool) -> Result<(), String> {
 
 fn set_bar_fullscreen(hwnd: HWND, entering: bool, via: &'static str, subject: HWND) {
     let key = hwnd.0 as isize;
-    let Some((monitor_name, is_primary, mon_rc, work_rc)) = ({
+    let Some((monitor_name, is_primary, mon_rc, work_rc, dpi)) = ({
         let mut map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
         map.get_mut(&key).map(|entry| {
             entry.fullscreen = entering;
@@ -1682,6 +1689,7 @@ fn set_bar_fullscreen(hwnd: HWND, entering: bool, via: &'static str, subject: HW
                 entry.is_primary,
                 entry.bounds,
                 entry.work,
+                entry.dpi,
             )
         })
     }) else {
@@ -1694,10 +1702,12 @@ fn set_bar_fullscreen(hwnd: HWND, entering: bool, via: &'static str, subject: HW
             .unwrap_or_else(|p| p.into_inner());
         let state = tracked.entry(monitor_name.clone()).or_insert(TrackedMonitorFullscreen {
             bounds: mon_rc,
+            dpi,
             fullscreen: false,
             deciding_hwnd: 0,
         });
         state.bounds = mon_rc;
+        state.dpi = dpi;
         state.fullscreen = entering;
         if entering {
             state.deciding_hwnd = subject.0 as isize;
@@ -2453,12 +2463,44 @@ fn window_on_monitor(win: &WindowCandidate, bounds: RECT) -> bool {
     rect_covers_bounds(win.rect, bounds) || rect_center_in_bounds(win.rect, bounds)
 }
 
+/// A captioned window can use maximized geometry without setting WS_MAXIMIZE.
+/// Its outer rectangle extends beyond each edge by up to the invisible resize frame.
+fn has_maximized_frame(win: &WindowCandidate, bounds: RECT, dpi: u32) -> bool {
+    let framed_caption = WS_CAPTION.0 | WS_THICKFRAME.0;
+    let r = win.rect;
+    if win.style & framed_caption != framed_caption
+        || r.left >= bounds.left
+        || r.top >= bounds.top
+        || r.right <= bounds.right
+        || r.bottom <= bounds.bottom
+    {
+        return false;
+    }
+
+    let (frame_x, frame_y) = unsafe {
+        let padding = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+        (
+            GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + padding,
+            GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + padding,
+        )
+    };
+    r.left >= bounds.left - frame_x
+        && r.top >= bounds.top - frame_y
+        && r.right <= bounds.right + frame_x
+        && r.bottom <= bounds.bottom + frame_y
+}
+
 /// A borderless fullscreen popup can be translated by the reserved AppBar band while retaining
 /// the display's width and height. Also allow one physical pixel of rounding on its edges.
 /// An ordinary maximized window (`WS_MAXIMIZE | WS_CAPTION`) is never fullscreen, even when
 /// `work == bounds` (taskbar hidden and no AppBar) causes its outer frame overhang to cover `bounds`.
-fn window_covers_monitor(win: &WindowCandidate, bounds: RECT, bar: Option<(BarEdge, RECT)>) -> bool {
-    if is_ordinary_maximized(win.style) {
+fn window_covers_monitor(
+    win: &WindowCandidate,
+    bounds: RECT,
+    dpi: u32,
+    bar: Option<(BarEdge, RECT)>,
+) -> bool {
+    if is_ordinary_maximized(win.style) || has_maximized_frame(win, bounds, dpi) {
         return false;
     }
     if rect_covers_bounds(win.rect, bounds) {
@@ -2495,6 +2537,7 @@ fn window_covers_monitor(win: &WindowCandidate, bounds: RECT, bar: Option<(BarEd
 /// on this monitor in top-to-bottom `z_order` decides.
 fn decide_monitor_fullscreen(
     bounds: RECT,
+    dpi: u32,
     bar: Option<(BarEdge, RECT)>,
     fg: Option<&WindowCandidate>,
     z_order: &[WindowCandidate],
@@ -2503,7 +2546,7 @@ fn decide_monitor_fullscreen(
         if is_real_app_window(fg_win) && window_on_monitor(fg_win, bounds) {
             return FullscreenDecision {
                 deciding_hwnd: fg_win.hwnd,
-                fullscreen: window_covers_monitor(fg_win, bounds, bar),
+                fullscreen: window_covers_monitor(fg_win, bounds, dpi, bar),
             };
         }
     }
@@ -2512,7 +2555,7 @@ fn decide_monitor_fullscreen(
         if is_real_app_window(win) && window_on_monitor(win, bounds) {
             return FullscreenDecision {
                 deciding_hwnd: win.hwnd,
-                fullscreen: window_covers_monitor(win, bounds, bar),
+                fullscreen: window_covers_monitor(win, bounds, dpi, bar),
             };
         }
     }
@@ -2708,6 +2751,7 @@ struct MonitorFullscreenSnapshot {
     monitor_name: String,
     bounds: RECT,
     work: RECT,
+    dpi: u32,
     fullscreen: bool,
 }
 
@@ -2745,6 +2789,7 @@ fn snapshot_monitors_for_fullscreen() -> (Vec<MonitorFullscreenSnapshot>, HashSe
                     monitor_name: e.monitor_name.clone(),
                     bounds: e.bounds,
                     work: e.work,
+                    dpi: e.dpi,
                     fullscreen: e.fullscreen,
                 }
             })
@@ -2763,6 +2808,7 @@ fn snapshot_monitors_for_fullscreen() -> (Vec<MonitorFullscreenSnapshot>, HashSe
                     monitor_name: name.clone(),
                     bounds: entry.bounds,
                     work: entry.bounds,
+                    dpi: entry.dpi,
                     fullscreen: entry.fullscreen,
                 });
             }
@@ -2876,19 +2922,23 @@ fn evaluate_foreground_bars(hint: HWND, via: &'static str) {
     let mut wallpaper_covered = Vec::new();
     let mut barless_fullscreen_changed = false;
     for mon in monitors {
-        let decision = decide_monitor_fullscreen(mon.bounds, mon.bar, fg_candidate.as_ref(), &z_order);
+        let decision = decide_monitor_fullscreen(
+            mon.bounds, mon.dpi, mon.bar, fg_candidate.as_ref(), &z_order,
+        );
         let decided_by_fg = decision.deciding_hwnd != 0
             && fg_candidate
                 .as_ref()
                 .is_some_and(|w| w.hwnd == decision.deciding_hwnd);
         let deciding_window = if decided_by_fg { fg_candidate.as_ref() }
             else { z_order.iter().find(|window| window.hwnd == decision.deciding_hwnd) };
-        if deciding_window.is_some_and(|window| window.style & WS_MAXIMIZE.0 != 0) {
+        let maximized_frame = deciding_window
+            .is_some_and(|window| has_maximized_frame(window, mon.bounds, mon.dpi));
+        if maximized_frame || deciding_window.is_some_and(|window| window.style & WS_MAXIMIZE.0 != 0) {
             wallpaper_covered.push(mon.monitor_name.clone());
         }
 
         if let Some(bar_hwnd) = mon.bar_hwnd {
-            if !decision.fullscreen && decided_by_fg {
+            if !decision.fullscreen && decided_by_fg && !maximized_frame {
                 log_near_fullscreen_once(target, mon.work, &own_hwnds);
             }
 
@@ -2906,11 +2956,13 @@ fn evaluate_foreground_bars(hint: HWND, via: &'static str) {
                     .entry(mon.monitor_name.clone())
                     .and_modify(|e| {
                         e.bounds = mon.bounds;
+                        e.dpi = mon.dpi;
                         e.deciding_hwnd = decision.deciding_hwnd;
                         e.fullscreen = decision.fullscreen;
                     })
                     .or_insert(TrackedMonitorFullscreen {
                         bounds: mon.bounds,
+                        dpi: mon.dpi,
                         fullscreen: decision.fullscreen,
                         deciding_hwnd: decision.deciding_hwnd,
                     });
@@ -3285,8 +3337,16 @@ unsafe extern "system" fn bar_subclass_proc(
                 let own_pid = GetCurrentProcessId();
                 let fg_cand = inspect_window_candidate(fg, &own_hwnds, own_pid);
                 let fg_real = fg_cand.as_ref().filter(|w| is_real_app_window(w));
-                let fg_covers_this =
-                    fg_real.is_some_and(|w| window_covers_monitor(w, this_bar.bounds, this_bar.bar));
+                // Explorer's entering notification can otherwise override the geometry decision.
+                if entering
+                    && fg_real.is_some_and(|w| has_maximized_frame(w, this_bar.bounds, this_bar.dpi))
+                {
+                    schedule_fullscreen_recheck();
+                    return LRESULT(0);
+                }
+                let fg_covers_this = fg_real.is_some_and(|w| {
+                    window_covers_monitor(w, this_bar.bounds, this_bar.dpi, this_bar.bar)
+                });
                 let fg_on_this =
                     fg_real.is_some_and(|w| window_on_monitor(w, this_bar.bounds));
                 // Check all connected monitors (not only those hosting a bar) so a fullscreen app
@@ -3324,8 +3384,9 @@ unsafe extern "system" fn bar_subclass_proc(
                     } else {
                         enumerate_top_windows_for_bounds(&[this_bar.bounds], &own_hwnds, own_pid)
                     };
-                    let decision =
-                        decide_monitor_fullscreen(this_bar.bounds, this_bar.bar, fg_cand.as_ref(), &z_order);
+                    let decision = decide_monitor_fullscreen(
+                        this_bar.bounds, this_bar.dpi, this_bar.bar, fg_cand.as_ref(), &z_order,
+                    );
                     let still_covered = decision.fullscreen;
                     {
                         let mut map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
@@ -3573,40 +3634,82 @@ mod tests {
         let bar = Some((BarEdge::Top, rect(0, 0, 1920, 38)));
         let mut popup = app_win(1, rect(0, 38, 1920, 1117), "GameWindow", "game");
         popup.style = WS_POPUP.0;
-        assert!(decide_monitor_fullscreen(bounds, bar, Some(&popup), &[]).fullscreen);
-        assert!(decide_monitor_fullscreen(bounds, bar, None, std::slice::from_ref(&popup)).fullscreen);
-        assert!(!decide_monitor_fullscreen(bounds, None, Some(&popup), &[]).fullscreen);
+        assert!(decide_monitor_fullscreen(bounds, 96, bar, Some(&popup), &[]).fullscreen);
+        assert!(decide_monitor_fullscreen(bounds, 96, bar, None, std::slice::from_ref(&popup)).fullscreen);
+        assert!(!decide_monitor_fullscreen(bounds, 96, None, Some(&popup), &[]).fullscreen);
         popup.rect = rect(0, 0, 1920, 1079);
-        assert!(decide_monitor_fullscreen(bounds, bar, Some(&popup), &[]).fullscreen);
+        assert!(decide_monitor_fullscreen(bounds, 96, bar, Some(&popup), &[]).fullscreen);
         popup.rect = rect(0, 38, 1920, 1080);
-        assert!(!decide_monitor_fullscreen(bounds, bar, Some(&popup), &[]).fullscreen);
+        assert!(!decide_monitor_fullscreen(bounds, 96, bar, Some(&popup), &[]).fullscreen);
         popup.rect = rect(0, 38, 1920, 1117);
         popup.style |= WS_MAXIMIZE.0;
-        assert!(!decide_monitor_fullscreen(bounds, bar, Some(&popup), &[]).fullscreen);
+        assert!(!decide_monitor_fullscreen(bounds, 96, bar, Some(&popup), &[]).fullscreen);
     }
 
     #[test]
-    fn maximized_window_with_frame_overhang_on_secondary_monitor_is_never_fullscreen() {
-        // Reproduces live DISPLAY2 (0, 1080)-(1920, 2160) at 125% DPI with taskbar hidden and no
-        // AppBar (work == bounds): maximized Claude (WS_MAXIMIZE | WS_CAPTION, style=0x15c70000)
-        // extends 8px past all four monitor edges via its invisible resize frame.
+    fn secondary_monitor_resize_frame_overhang_is_maximized_with_or_without_flag() {
         let display2 = rect(0, 1080, 1920, 2160);
-        let mut maximized_claude = app_win(0x20702, rect(-8, 1072, 1928, 2168), "Chrome_WidgetWin_1", "claude");
-        maximized_claude.style = 0x15c7_0000; // WS_VISIBLE | WS_CLIPSIBLINGS | WS_MAXIMIZE | WS_CAPTION | ...
-        assert!(is_ordinary_maximized(maximized_claude.style));
+        let mut claude = app_win(
+            0x20702, rect(-8, 1072, 1928, 2168), "Chrome_WidgetWin_1", "claude",
+        );
 
-        // Must NOT be treated as fullscreen either as foreground or via z-order, with or without Topbar.
-        assert!(!decide_monitor_fullscreen(display2, None, Some(&maximized_claude), &[]).fullscreen);
-        assert!(!decide_monitor_fullscreen(display2, None, None, std::slice::from_ref(&maximized_claude)).fullscreen);
-        let bar2 = Some((BarEdge::Top, rect(0, 1080, 1920, 1128)));
-        assert!(!decide_monitor_fullscreen(display2, bar2, Some(&maximized_claude), &[]).fullscreen);
+        for dpi in [96, 120] {
+            for style in [0x14c7_0000, 0x15c7_0000] {
+                claude.style = style;
+                let bar = Some((BarEdge::Top, rect(0, 1080, 1920, 1128)));
+                assert!(!decide_monitor_fullscreen(display2, dpi, bar, Some(&claude), &[]).fullscreen);
+                assert!(!decide_monitor_fullscreen(
+                    display2, dpi, None, None, std::slice::from_ref(&claude),
+                ).fullscreen);
+            }
+        }
+    }
 
-        // A true borderless fullscreen window (no WS_CAPTION) on DISPLAY2 still triggers fullscreen.
-        let mut borderless = app_win(0x20703, display2, "Chrome_WidgetWin_1", "chrome");
-        borderless.style = 0x9400_0000; // WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS (no WS_CAPTION)
-        assert!(!is_ordinary_maximized(borderless.style));
-        assert!(decide_monitor_fullscreen(display2, None, Some(&borderless), &[]).fullscreen);
-        assert!(decide_monitor_fullscreen(display2, bar2, Some(&borderless), &[]).fullscreen);
+    #[test]
+    fn secondary_monitor_fullscreen_preserves_borderless_and_captioned_cases() {
+        let display2 = rect(0, 1080, 1920, 2160);
+        let mut window = app_win(0x20703, display2, "Chrome_WidgetWin_1", "chrome");
+
+        for (dpi, caption_height) in [(96, 23), (120, 29)] {
+            let cases = [
+                (0x9400_0000, display2, true), // Borderless popup.
+                (0x9400_0000, rect(-8, 1072, 1928, 2168), true), // Borderless overhang.
+                (0x14c7_0000, rect(-8, 1072 - caption_height, 1928, 2168), true),
+                (0x14c7_0000, display2, true),
+                (0x15c7_0000, display2, false),
+                (0x14c7_0000, rect(0, 1072, 1928, 2168), true), // Only three edges overhang.
+                (0x14c3_0000, rect(-8, 1072, 1928, 2168), true), // No WS_THICKFRAME.
+            ];
+            for (style, rect, expected) in cases {
+                window.style = style;
+                window.rect = rect;
+                assert_eq!(
+                    decide_monitor_fullscreen(display2, dpi, None, Some(&window), &[]).fullscreen,
+                    expected,
+                    "dpi={dpi}, style={style:#x}, rect={rect:?}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn secondary_monitor_top_overhang_uses_the_resize_frame_at_each_dpi() {
+        use super::{GetSystemMetricsForDpi, SM_CXPADDEDBORDER, SM_CYSIZEFRAME};
+
+        let display2 = rect(0, 1080, 1920, 2160);
+        let mut claude = app_win(0x20702, display2, "Chrome_WidgetWin_1", "claude");
+        claude.style = 0x14c7_0000;
+
+        for dpi in [96, 120] {
+            let frame_y = unsafe {
+                GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi)
+                    + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
+            };
+            claude.rect = rect(-8, display2.top - frame_y, 1928, 2168);
+            assert!(!decide_monitor_fullscreen(display2, dpi, None, Some(&claude), &[]).fullscreen);
+            claude.rect.top -= 1;
+            assert!(decide_monitor_fullscreen(display2, dpi, None, Some(&claude), &[]).fullscreen);
+        }
     }
 
     #[test]
@@ -3648,7 +3751,7 @@ mod tests {
             browser_fs.clone(),
         ];
         assert_eq!(
-            decide_monitor_fullscreen(primary, None, Some(&browser_fs), &z1),
+            decide_monitor_fullscreen(primary, 96, None, Some(&browser_fs), &z1),
             FullscreenDecision {
                 deciding_hwnd: browser_fs.hwnd,
                 fullscreen: true,
@@ -3665,7 +3768,7 @@ mod tests {
             browser_fs.clone(),
         ];
         assert_eq!(
-            decide_monitor_fullscreen(primary, None, Some(&terminal), &z2),
+            decide_monitor_fullscreen(primary, 96, None, Some(&terminal), &z2),
             FullscreenDecision {
                 deciding_hwnd: terminal.hwnd,
                 fullscreen: false,
@@ -3683,14 +3786,14 @@ mod tests {
             browser_fs.clone(),
         ];
         assert_eq!(
-            decide_monitor_fullscreen(primary, None, Some(&secondary_app), &z3a),
+            decide_monitor_fullscreen(primary, 96, None, Some(&secondary_app), &z3a),
             FullscreenDecision {
                 deciding_hwnd: terminal.hwnd,
                 fullscreen: false,
             }
         );
         assert_eq!(
-            decide_monitor_fullscreen(secondary, None, Some(&secondary_app), &z3a),
+            decide_monitor_fullscreen(secondary, 96, None, Some(&secondary_app), &z3a),
             FullscreenDecision {
                 deciding_hwnd: secondary_app.hwnd,
                 fullscreen: false,
@@ -3707,7 +3810,7 @@ mod tests {
             browser_fs.clone(),
         ];
         assert_eq!(
-            decide_monitor_fullscreen(primary, None, Some(&secondary_app), &z3b),
+            decide_monitor_fullscreen(primary, 96, None, Some(&secondary_app), &z3b),
             FullscreenDecision {
                 deciding_hwnd: browser_fs.hwnd,
                 fullscreen: true,
@@ -3728,7 +3831,7 @@ mod tests {
             browser_fs.clone(),
         ];
         assert_eq!(
-            decide_monitor_fullscreen(primary, None, Some(&secondary_app), &z3c),
+            decide_monitor_fullscreen(primary, 96, None, Some(&secondary_app), &z3c),
             FullscreenDecision {
                 deciding_hwnd: browser_fs.hwnd,
                 fullscreen: true,
@@ -3749,7 +3852,7 @@ mod tests {
             browser_fs.clone(),
         ];
         assert_eq!(
-            decide_monitor_fullscreen(primary, None, Some(&secondary_app), &z3d),
+            decide_monitor_fullscreen(primary, 96, None, Some(&secondary_app), &z3d),
             FullscreenDecision {
                 deciding_hwnd: browser_fs.hwnd,
                 fullscreen: true,
@@ -3769,7 +3872,7 @@ mod tests {
             browser_windowed.clone(),
         ];
         assert_eq!(
-            decide_monitor_fullscreen(primary, None, Some(&secondary_app), &z4),
+            decide_monitor_fullscreen(primary, 96, None, Some(&secondary_app), &z4),
             FullscreenDecision {
                 deciding_hwnd: browser_windowed.hwnd,
                 fullscreen: false,
@@ -3837,7 +3940,7 @@ mod tests {
 
         // Fullscreen-sized overlays over empty desktop -> NOT fullscreen.
         assert_eq!(
-            decide_monitor_fullscreen(primary, None, None, &overlays_full),
+            decide_monitor_fullscreen(primary, 96, None, None, &overlays_full),
             FullscreenDecision {
                 deciding_hwnd: 0,
                 fullscreen: false,
@@ -3848,7 +3951,7 @@ mod tests {
         let mut with_term = overlays_full.clone();
         with_term.push(normal_term.clone());
         assert_eq!(
-            decide_monitor_fullscreen(primary, None, Some(&overlays_full[0]), &with_term),
+            decide_monitor_fullscreen(primary, 96, None, Some(&overlays_full[0]), &with_term),
             FullscreenDecision {
                 deciding_hwnd: normal_term.hwnd,
                 fullscreen: false,
@@ -3866,7 +3969,7 @@ mod tests {
         small_overlays_over_fs.push(video_fs.clone());
         assert_eq!(
             decide_monitor_fullscreen(
-                primary, None,
+                primary, 96, None,
                 Some(&small_overlays_over_fs[3]),
                 &small_overlays_over_fs,
             ),
@@ -3888,7 +3991,7 @@ mod tests {
             ..app_win(0x401, primary, "UnityWndClass", "game")
         };
         assert_eq!(
-            decide_monitor_fullscreen(primary, None, None, std::slice::from_ref(&topmost_fs)),
+            decide_monitor_fullscreen(primary, 96, None, None, std::slice::from_ref(&topmost_fs)),
             FullscreenDecision {
                 deciding_hwnd: topmost_fs.hwnd,
                 fullscreen: true,
@@ -3901,7 +4004,7 @@ mod tests {
             ..app_win(0x402, rect(100, 100, 900, 700), "CASCADIA_HOSTING_WINDOW_CLASS", "WindowsTerminal")
         };
         assert_eq!(
-            decide_monitor_fullscreen(primary, None, None, &[ontop_term.clone(), topmost_fs.clone()]),
+            decide_monitor_fullscreen(primary, 96, None, None, &[ontop_term.clone(), topmost_fs.clone()]),
             FullscreenDecision {
                 deciding_hwnd: ontop_term.hwnd,
                 fullscreen: false,
@@ -3911,7 +4014,7 @@ mod tests {
         // Ordinary maximized window fits inside work area (below top AppBar) -> real app, not fullscreen.
         let maximized = app_win(0x403, rect(-8, 30, 1928, 1040), "Chrome_WidgetWin_1", "chrome");
         assert_eq!(
-            decide_monitor_fullscreen(primary, None, Some(&maximized), &[maximized.clone(), topmost_fs.clone()]),
+            decide_monitor_fullscreen(primary, 96, None, Some(&maximized), &[maximized.clone(), topmost_fs.clone()]),
             FullscreenDecision {
                 deciding_hwnd: maximized.hwnd,
                 fullscreen: false,
@@ -3921,7 +4024,7 @@ mod tests {
         // Real UWP app (ApplicationFrameWindow) counts.
         let uwp = app_win(0x404, primary, "ApplicationFrameWindow", "ApplicationFrameHost");
         assert_eq!(
-            decide_monitor_fullscreen(primary, None, Some(&uwp), std::slice::from_ref(&uwp)),
+            decide_monitor_fullscreen(primary, 96, None, Some(&uwp), std::slice::from_ref(&uwp)),
             FullscreenDecision {
                 deciding_hwnd: uwp.hwnd,
                 fullscreen: true,
@@ -3930,14 +4033,14 @@ mod tests {
 
         // Multi-monitor spanning fullscreen covers both monitors.
         let spanning = app_win(0x405, rect(0, 0, 3840, 1080), "SDL_app", "sim");
-        assert!(decide_monitor_fullscreen(primary, None, Some(&spanning), std::slice::from_ref(&spanning)).fullscreen);
-        assert!(decide_monitor_fullscreen(secondary, None, Some(&spanning), std::slice::from_ref(&spanning)).fullscreen);
+        assert!(decide_monitor_fullscreen(primary, 96, None, Some(&spanning), std::slice::from_ref(&spanning)).fullscreen);
+        assert!(decide_monitor_fullscreen(secondary, 96, None, Some(&spanning), std::slice::from_ref(&spanning)).fullscreen);
 
         // Maximized window on secondary whose 8px DWM frame bleeds into primary does NOT affect primary.
         let sec_max_bleed = app_win(0x406, rect(1912, -8, 3848, 1040), "Chrome_WidgetWin_1", "chrome");
         assert_eq!(
             decide_monitor_fullscreen(
-                primary, None,
+                primary, 96, None,
                 Some(&sec_max_bleed),
                 &[sec_max_bleed.clone(), topmost_fs.clone()],
             ),
@@ -4046,6 +4149,7 @@ mod tests {
             &[m1_resized.clone(), m2.clone(), m3.clone()]
         ));
         assert_eq!(tracked["DISPLAY1"].bounds, m1_resized.bounds);
+        assert_eq!(tracked["DISPLAY1"].dpi, m1_resized.dpi);
         assert_eq!(lookup_monitor_fullscreen(&tracked, "DISPLAY2"), Some(true));
         assert_eq!(tracked["DISPLAY2"].deciding_hwnd, 0x5555);
         assert_eq!(lookup_monitor_fullscreen(&tracked, "DISPLAY3"), Some(false));
