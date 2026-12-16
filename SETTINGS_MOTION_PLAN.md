@@ -12,9 +12,9 @@ Cập nhật 2026-12-16. Base đã kiểm tra là `main@33a134d` tại `D:/Margi
 
 ## Mốc 0 — Hai bug cần xử lý trước Settings
 
-- [ ] **M0.1 Island — crash khi chuyển DPI giữa hai màn hình.** Báo cáo ghi `RefCell already mutably borrowed` tại `src-tauri/src/island.rs:2485` trong `on_pointer()`, khi Island chuyển giữa DISPLAY2 (120 DPI) và DISPLAY1 (96 DPI). Điểm panic là chỗ đọc state trong handler, còn nơi giữ mutable borrow cần xác minh từ stack và đường gọi. Rà toàn bộ `island.rs`, kể cả cập nhật geometry, DPI, bề mặt và redraw. Chốt state rồi kết thúc borrow trước `SetWindowPos`, `UpdateLayeredWindow` hoặc wrapper có thể gọi ngược vào window procedure.
+- [x] **M0.1 Island — crash khi chuyển DPI giữa hai màn hình.** Báo cáo ghi `RefCell already mutably borrowed` tại `src-tauri/src/island.rs:2485` trong `on_pointer()`, khi Island chuyển giữa DISPLAY2 (120 DPI) và DISPLAY1 (96 DPI). Điểm panic là chỗ đọc state trong handler, còn nơi giữ mutable borrow cần xác minh từ stack và đường gọi. Rà toàn bộ `island.rs`, kể cả cập nhật geometry, DPI, bề mặt và redraw. Chốt state rồi kết thúc borrow trước `SetWindowPos`, `UpdateLayeredWindow` hoặc wrapper có thể gọi ngược vào window procedure.
 - [ ] **M0.1 hồi quy.** Thêm test tái hiện callback đồng bộ quay vào pointer handler khi đổi DPI, với assertion cho luồng có thể mượn lại state và cập nhật geometry đúng. Kiểm tra live cả hai chiều DISPLAY1 ↔ DISPLAY2, hover và mở Island Panel trong lúc chuyển. Ghi kết quả thực tế vào handover.
-- [ ] **M0.2 fullscreen — cửa sổ maximize không caption. IN PROGRESS.** `33a134d` đã xử lý cửa sổ có caption và resize frame tràn khung, kể cả khi thiếu cờ maximize. Ca còn mở nằm ở `src-tauri/src/appbar.rs`, `is_ordinary_maximized()` và `window_covers_monitor()`. ChatGPT, class `Chrome_WidgetWin_1`, style `0x15070000`, có `WS_MAXIMIZE | WS_THICKFRAME` và thiếu `WS_CAPTION`, với `rect == bounds == work area`. Phân loại tổ hợp maximize + thick frame là maximized trước nhánh kiểm kích thước. Duy trì phân loại fullscreen với popup borderless thật phủ màn hình và thiếu `WS_THICKFRAME`.
+- [x] **M0.2 fullscreen — cửa sổ maximize không caption.** `33a134d` đã xử lý cửa sổ có caption và resize frame tràn khung, kể cả khi thiếu cờ maximize. Ca còn mở nằm ở `src-tauri/src/appbar.rs`, `is_ordinary_maximized()` và `window_covers_monitor()`. ChatGPT, class `Chrome_WidgetWin_1`, style `0x15070000`, có `WS_MAXIMIZE | WS_THICKFRAME` và thiếu `WS_CAPTION`, với `rect == bounds == work area`. Phân loại tổ hợp maximize + thick frame là maximized trước nhánh kiểm kích thước. Duy trì phân loại fullscreen với popup borderless thật phủ màn hình và thiếu `WS_THICKFRAME`.
 - [ ] **M0.2 hồi quy.** Test geometry và style đúng của ChatGPT, popup fullscreen borderless và ca captioned đã có ở `33a134d`. Live trên cả hai màn hình, cửa sổ maximize cho phép hover mép để hiện các bề mặt, còn fullscreen thật giữ quy tắc ẩn. Ghi riêng kết quả DISPLAY2.
 
 ## Mốc 1 — Appearance, Smart hide và Settings animations
@@ -47,10 +47,12 @@ Cập nhật 2026-12-16. Base đã kiểm tra là `main@33a134d` tại `D:/Margi
 
 ## Quyết định còn mở
 
-- [ ] **Tên key trước khi code S1.** Ken xác nhận `[settings] animations = true` hoặc chọn tên/thư mục TOML khác. Phạm vi Settings, kiểu boolean và mặc định On đã chốt.
-- [ ] **Duyệt Mốc 0 + Mốc 1.** Chờ Ken cho phép bắt đầu triển khai.
+- [x] **Tên key duyệt ngày 2026-12-16.** Ken xác nhận `[settings] animations = true`, mặc định On, chỉ cửa sổ Settings. Đặc tả tại `SETTINGS_MOTION_PLAN.md` (bản gốc `e3491ef`).
+- [x] **Duyệt Mốc 0 + Mốc 1.** Ken duyệt ngày 2026-12-16. Phạm vi trong `SETTINGS_MOTION_PLAN.md` (`e3491ef`).
 - [ ] **Duyệt Mốc 2** sau demo Mốc 1.
 
 ## Bàn giao hiện tại
+
+M0.1 đã kết thúc borrow trạng thái trước khi gọi `cancel_hover()` và các thao tác ẩn cửa sổ trong `island.rs` (`set_smart_hide_shown()`, `hide_island_if_slid_out()`). M0.2 mở rộng `appbar.rs` → `is_ordinary_maximized()` cho cửa sổ maximize có resize frame. Hai lỗi được kiểm tra trong commit Mốc 0. Clippy release với warnings denied đạt. Workspace release có 381 test core và 7 test guard đạt, 5 test được bỏ qua. Test GDI Static đạt trong lượt này. Đã xem PNG Island ở 100% và 125%. Hai mục hồi quy vẫn mở cho xác minh live.
 
 Base `33a134d`. Đã kiểm tra trực tiếp Git, spec và các đường mã tham chiếu. Bước kế tiếp sau khi được duyệt là M0.1 và M0.2. Chưa triển khai code hoặc chạy build, test, Clippy và gallery trong lượt soạn plan.

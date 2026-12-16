@@ -2492,7 +2492,7 @@ fn has_maximized_frame(win: &WindowCandidate, bounds: RECT, dpi: u32) -> bool {
 
 /// A borderless fullscreen popup can be translated by the reserved AppBar band while retaining
 /// the display's width and height. Also allow one physical pixel of rounding on its edges.
-/// An ordinary maximized window (`WS_MAXIMIZE | WS_CAPTION`) is never fullscreen, even when
+/// A maximized app with a caption or resize frame is never fullscreen, even when
 /// `work == bounds` (taskbar hidden and no AppBar) causes its outer frame overhang to cover `bounds`.
 fn window_covers_monitor(
     win: &WindowCandidate,
@@ -2697,9 +2697,10 @@ fn abn_should_show(entering: bool, still_covered: bool) -> bool {
     !entering && !still_covered
 }
 
-/// Maximized with a title bar. A maximized borderless window is still worth logging.
+/// A maximized app may draw its own title bar while keeping the native resize frame.
 fn is_ordinary_maximized(style: u32) -> bool {
-    style & WS_MAXIMIZE.0 != 0 && style & WS_CAPTION.0 == WS_CAPTION.0
+    style & WS_MAXIMIZE.0 != 0
+        && (style & WS_CAPTION.0 == WS_CAPTION.0 || style & WS_THICKFRAME.0 != 0)
 }
 
 fn log_near_fullscreen_once(target: HWND, work: RECT, own_hwnds: &HashSet<isize>) {
@@ -3672,7 +3673,8 @@ mod tests {
 
         for (dpi, caption_height) in [(96, 23), (120, 29)] {
             let cases = [
-                (0x9400_0000, display2, true), // Borderless popup.
+                (0x1507_0000, display2, false), // ChatGPT: maximized, resizable, no caption.
+                (0x9400_0000, display2, true), // Non-resizable borderless popup.
                 (0x9400_0000, rect(-8, 1072, 1928, 2168), true), // Borderless overhang.
                 (0x14c7_0000, rect(-8, 1072 - caption_height, 1928, 2168), true),
                 (0x14c7_0000, display2, true),
@@ -4104,8 +4106,9 @@ mod tests {
     }
 
     #[test]
-    fn only_captioned_maximized_windows_are_ordinary() {
+    fn captioned_and_resizable_maximized_windows_are_ordinary() {
         assert!(is_ordinary_maximized(0x15CF0000));
+        assert!(is_ordinary_maximized(0x15070000));
         assert!(!is_ordinary_maximized(0x95000000));
         assert!(!is_ordinary_maximized(0x14CF0000));
     }

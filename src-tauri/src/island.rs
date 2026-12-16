@@ -3138,13 +3138,10 @@ pub fn destroy() {
     close_tab();
     ISLAND_HWND.store(0, Ordering::SeqCst);
     EXPECTED_RECT.with(|r| r.set(RECT::default()));
-    ISLAND_HOST.with(|slot| {
-        if let Some(host) = slot.borrow_mut().take() {
-            let hwnd = host.window.hwnd();
-            host.state.borrow_mut().kill_all_timers(hwnd);
-            drop(host);
-        }
-    });
+    if let Some(host) = ISLAND_HOST.with(|slot| slot.borrow_mut().take()) {
+        let hwnd = host.window.hwnd();
+        host.state.borrow_mut().kill_all_timers(hwnd);
+    }
 }
 
 pub fn reposition() {
@@ -3295,14 +3292,18 @@ pub fn set_smart_hide_shown(shown: bool, slide_ms: u64) {
             st.music_panel.close();
         }
         let animate = slide_ms > 0 && host.window.is_animations_enabled();
+        if !shown && !animate {
+            st.slide_from = 1.0;
+            return (false, true);
+        }
+        let was_visible = st.visible;
+        // cancel_hover synchronously dispatches HoverLeave to IslandWindowHandler.
+        drop(st);
         if shown {
             host.window
                 .start_transition(SLIDE_ANIM_ID, Duration::from_millis(slide_ms), now);
             host.window.request_redraw();
-            (!st.visible, false)
-        } else if !animate {
-            st.slide_from = 1.0;
-            (false, true)
+            (!was_visible, false)
         } else {
             host.window.cancel_hover();
             host.window
@@ -3325,16 +3326,19 @@ fn hide_island_if_slid_out() {
         let Some(host) = borrow.as_ref() else {
             return;
         };
-        let mut st = host.state.borrow_mut();
-        let done = !st.smart_hide_shown
-            && tab_active().is_none()
-            && (host.window.eased_progress(SLIDE_ANIM_ID, now) >= 1.0 || st.slide_from >= 1.0);
-        if done && st.visible {
+        {
+            let mut st = host.state.borrow_mut();
+            let done = !st.smart_hide_shown
+                && tab_active().is_none()
+                && (host.window.eased_progress(SLIDE_ANIM_ID, now) >= 1.0 || st.slide_from >= 1.0);
+            if !done || !st.visible {
+                return;
+            }
             st.visible = false;
             st.hovered_region = None;
-            host.window.cancel_hover();
-            host.window.set_visible(false);
         }
+        host.window.cancel_hover();
+        host.window.set_visible(false);
     });
 }
 
@@ -4841,6 +4845,73 @@ mod tests {
         );
         // No configured override falls back cleanly to None (primary monitor).
         assert_eq!(choose_island_monitor_name(None, None), None);
+    }
+
+    #[test]
+    fn smart_hide_cancels_native_hover_after_releasing_state_at_each_dpi() {
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_MOUSEMOVE};
+
+        struct HoverFixture(IslandWindowHandler);
+
+        impl WindowHandler for HoverFixture {
+            fn paint(
+                &mut self,
+                _painter: &mut Painter<'_>,
+                hits: &mut HitMap,
+                _ctx: &mut WindowCtx<'_>,
+            ) -> Result<()> {
+                hits.push_rounded(HIT_BTN_NEXT, Rect::new(0.0, 0.0, 48.0, 28.0), 0.0, CursorKind::Hand);
+                Ok(())
+            }
+
+            fn on_pointer(&mut self, event: PointerEvent, ctx: &mut WindowCtx<'_>) {
+                self.0.on_pointer(event, ctx);
+            }
+        }
+
+        let state = Rc::new(RefCell::new(IslandRuntimeState::new(
+            &crate::config::current_payload(), monotonic_now_ms(),
+        )));
+        let window = SurfaceWindow::create_layered(
+            Graphics::new().expect("Graphics"),
+            WindowConfig {
+                title: "Margin Island Smart Hide Test".into(),
+                mode: WindowMode::Topmost,
+                position_px: POINT { x: 0, y: 0 },
+                logical_size: Size::new(48.0, 28.0),
+                dpi: 96,
+                visible: false,
+            },
+            HoverFixture(IslandWindowHandler { state: state.clone() }),
+        ).expect("native hover fixture");
+        let hwnd = window.hwnd();
+        ISLAND_HOST.with(|slot| {
+            assert!(slot.replace(Some(NativeIslandHost { window, state: state.clone() })).is_none());
+        });
+
+        for (dpi, slide_ms) in [(120, 160), (96, 0)] {
+            let scale = DpiScale::from_dpi(dpi);
+            let rect = RECT { left: 0, top: 0, right: scale.dip_to_px(48.0), bottom: scale.dip_to_px(28.0) };
+            {
+                let mut st = state.borrow_mut();
+                st.dpi = dpi;
+                st.window_rect = rect;
+                st.visible = true;
+                st.smart_hide_shown = true;
+            }
+            ISLAND_HOST.with(|slot| {
+                slot.borrow().as_ref().unwrap().window.set_bounds_px(rect, dpi);
+            });
+            unsafe { SendMessageW(hwnd, WM_MOUSEMOVE, WPARAM(0), LPARAM((10 << 16) | 10)); }
+            assert_eq!(state.borrow().hovered_region, Some(HIT_BTN_NEXT));
+            set_smart_hide_shown(false, slide_ms);
+            assert!(!state.borrow().smart_hide_shown);
+            assert!(state.borrow().hovered_region.is_none());
+        }
+
+        let host = ISLAND_HOST.with(|slot| slot.borrow_mut().take());
+        state.borrow_mut().kill_all_timers(hwnd);
+        drop(host);
     }
 
     #[test]

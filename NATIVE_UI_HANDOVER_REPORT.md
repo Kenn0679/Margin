@@ -503,3 +503,9 @@ The existing live instance stayed running for all checks. Use one Margin instanc
 5. Restart Margin, then apply an older preset and a new Dashboard preset with each of the three Apply scopes.
 
 See the [Canvas Dashboard checklist](DASHBOARD_IMPLEMENTATION_PLAN.md) for implementation commits and verification.
+
+## Settings motion M0 — mixed-DPI Island and fullscreen detection
+
+Island smart-hide publishes state and releases the mutable borrow before native hover cancellation or window hiding. A layered-window regression drives the pointer callback at 120 and 96 DPI. A maximized app with a native resize frame, including the captionless ChatGPT window, follows maximized-window behavior. Non-resizable borderless fullscreen still hides the shell.
+
+Verified with release Clippy with warnings denied, 381 core and 7 guard release tests, and the Island gallery at 100% and 125%. Five tests were ignored. Static GDI passed on this run. Physical dual-monitor checks remain open.
