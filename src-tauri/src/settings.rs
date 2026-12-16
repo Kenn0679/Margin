@@ -1905,6 +1905,9 @@ fn commit_wallpaper_volume(hwnd: HWND, value: u8) {
             w.last_wallpaper_volume = clamped;
         }
         let cur = w.cfg.wallpaper.video_volume.min(100) as u8;
+        // Update in-memory config immediately so releasing the slider never snaps back to the
+        // old value while config.toml is writing and hot-reloading.
+        w.cfg.wallpaper.video_volume = u32::from(clamped);
         let audio_btn = w.children.iter().find(|(c, _)| *c == Ctl::WallpaperAudio).map(|(_, h)| *h);
         (cur, audio_btn)
     })

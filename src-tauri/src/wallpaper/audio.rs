@@ -16,7 +16,8 @@ use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL, CLSCTX_INPROC_SE
 use crate::config::WallpaperMode;
 
 pub(crate) const FADE_DURATION: Duration = Duration::from_millis(300);
-const SYNC_DRIFT_SECS: f64 = 0.35;
+const SYNC_DRIFT_SECS: f64 = 1.5;
+const OTHER_AUDIO_HOLD: Duration = Duration::from_millis(1200);
 
 /// Only the primary display in Video mode with non-zero volume creates an audio engine.
 pub(crate) fn should_play_audio_on_display(is_primary: bool, mode: WallpaperMode, volume: u32) -> bool {
@@ -133,6 +134,7 @@ pub(crate) struct WallpaperAudio {
     playing: bool,
     last_gain: f32,
     last_sync: Instant,
+    last_video_pos: Option<f64>,
     _foundation: Foundation,
 }
 
@@ -176,6 +178,7 @@ impl WallpaperAudio {
             playing: false,
             last_gain: 0.0,
             last_sync: Instant::now() - Duration::from_secs(10),
+            last_video_pos: None,
             _foundation: foundation,
         })
     }
@@ -211,13 +214,17 @@ impl WallpaperAudio {
             return;
         }
         if let Some(pos) = video_pos_secs {
-            if now.saturating_duration_since(self.last_sync) >= Duration::from_secs(1) {
+            let video_looped = self.last_video_pos.is_some_and(|prev| pos + 1.0 < prev);
+            self.last_video_pos = Some(pos);
+            if video_looped || now.saturating_duration_since(self.last_sync) >= Duration::from_secs(2) {
                 self.last_sync = now;
                 let cur = unsafe { self.engine.GetCurrentTime() };
-                if cur.is_finite() && (cur - pos).abs() > SYNC_DRIFT_SECS {
+                if cur.is_finite() && (video_looped || (cur - pos).abs() > SYNC_DRIFT_SECS) {
                     let _ = unsafe { self.engine.SetCurrentTime(pos.max(0.0)) };
                 }
             }
+        } else {
+            self.last_video_pos = None;
         }
     }
 }
@@ -232,12 +239,38 @@ impl Drop for WallpaperAudio {
     }
 }
 
+/// Debounces other-app audio detection so brief silences between words/tracks never cause
+/// rapid duck/unduck stuttering.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct AudioHold {
+    last_active: Option<Instant>,
+}
+
+impl AudioHold {
+    pub(crate) fn update(&mut self, active_now: bool, now: Instant) -> bool {
+        if active_now {
+            self.last_active = Some(now);
+            true
+        } else if let Some(since) = self.last_active {
+            if now.saturating_duration_since(since) < OTHER_AUDIO_HOLD {
+                true
+            } else {
+                self.last_active = None;
+                false
+            }
+        } else {
+            false
+        }
+    }
+}
+
 /// Checks Core Audio sessions on the worker thread to detect if another app (not Margin) is
-/// actively playing audio.
+/// actively playing audio, with a short release hold to avoid stutter.
 pub(crate) struct OtherAudioProbe {
     enumerator: Option<IMMDeviceEnumerator>,
     own_pid: u32,
     last_check: Instant,
+    hold: AudioHold,
     last_result: bool,
 }
 
@@ -247,6 +280,7 @@ impl Default for OtherAudioProbe {
             enumerator: None,
             own_pid: std::process::id(),
             last_check: Instant::now() - Duration::from_secs(10),
+            hold: AudioHold::default(),
             last_result: false,
         }
     }
@@ -261,10 +295,11 @@ impl OtherAudioProbe {
         if self.enumerator.is_none() {
             self.enumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() };
         }
-        self.last_result = self
+        let active_now = self
             .enumerator
             .as_ref()
             .is_some_and(|e| crate::app_volume::other_app_playing(e, self.own_pid));
+        self.last_result = self.hold.update(active_now, now);
         self.last_result
     }
 }
@@ -309,5 +344,18 @@ mod tests {
         let end = fade.sample(t0 + Duration::from_millis(300));
         assert_eq!(end, 0.0);
         assert!(!fade.is_fading());
+    }
+
+    #[test]
+    fn audio_hold_prevents_rapid_duck_unduck_during_brief_silences() {
+        let t0 = Instant::now();
+        let mut hold = AudioHold::default();
+        assert!(!hold.update(false, t0));
+        assert!(hold.update(true, t0));
+        // Brief silence (< 1200 ms) keeps muted to prevent stutter.
+        assert!(hold.update(false, t0 + Duration::from_millis(500)));
+        assert!(hold.update(false, t0 + Duration::from_millis(1100)));
+        // After 1200 ms of silence, release cleanly.
+        assert!(!hold.update(false, t0 + Duration::from_millis(1250)));
     }
 }

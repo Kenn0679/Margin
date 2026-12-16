@@ -4,6 +4,7 @@
 
 use windows::core::{Interface, Result, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, S_OK};
+use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::CLSCTX_ALL;
 use windows::Win32::System::Threading::{
@@ -130,6 +131,11 @@ pub fn other_app_playing(enumerator: &IMMDeviceEnumerator, own_pid: u32) -> bool
                         continue;
                     }
                     if vol.GetMasterVolume().is_ok_and(|v| v <= 0.001) {
+                        continue;
+                    }
+                }
+                if let Ok(meter) = ctrl.cast::<IAudioMeterInformation>() {
+                    if meter.GetPeakValue().is_ok_and(|peak| peak <= 0.0005) {
                         continue;
                     }
                 }

@@ -568,7 +568,11 @@ fn run(display: &str, request: &Request, signal: &Signal) -> Result<()> {
                 }
                 let gain = audio_fade.sample(now);
                 let should_run = !visibility.paused_by_system;
-                engine.apply(gain, should_run, surface.video_position_secs(), now);
+                // Only sync audio position to video while video is actively rendering (not occluded).
+                let sync_pos = (!visibility.occluded && should_run)
+                    .then(|| surface.video_position_secs())
+                    .flatten();
+                engine.apply(gain, should_run, sync_pos, now);
             }
         }
         last_vol_seen = vol;
