@@ -424,7 +424,7 @@ impl BarMetrics {
             module_radius: mod_r,
             module_pad_x: (mod_t * 0.4).clamp(6.0, 11.0),
             module_pad_y: (mod_t * 0.35).clamp(5.0, 9.0),
-            island_idle_width: 128.0,
+            island_idle_width: 64.0,
             island_width: 190.0,
             island_gap: 12.0,
             title_max_width: 360.0,

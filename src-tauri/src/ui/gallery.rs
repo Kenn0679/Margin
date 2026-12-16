@@ -954,7 +954,7 @@ fn draw_island_states_gallery(
 
                 let collapsed_specs: [(&str, f32, IslandPaintInput<'_>); 5] = [
                     (
-                        "idle date",
+                        "idle capsule",
                         140.0,
                         IslandPaintInput {
                             view: IslandViewState {
@@ -964,7 +964,7 @@ fn draw_island_states_gallery(
                             pill_geom: PillGeometry::for_view(IslandViewKind::Date, 38.0),
                             is_animating_size: false,
                             hover_backing_open: false,
-                            short_date: "Fri 11 Dec",
+                            short_date: "",
                             media: &idle_track,
                             cover_art: None,
                             display_position_ms: 0,
@@ -1220,6 +1220,153 @@ fn draw_island_states_gallery(
             )?;
             p.draw_image(&mid_tile, Rect::new(250.0, 696.0, 380.0, 176.0), 0.0)?;
 
+            Ok(())
+        },
+    )?;
+
+    Ok(out_path)
+}
+
+/// Renders the S3 Island notch gallery across all four Ink theme combinations
+/// (Dark Glass, Light Glass, Dark Solid, Light Solid): idle capsule (64x18), Music pill (190x28),
+/// and Music panel (360x160).
+fn draw_island_notch_gallery(
+    gfx: &std::rc::Rc<Graphics>,
+    dpi: u32,
+    filename: &str,
+) -> Result<PathBuf> {
+    let sheet_w = 880.0;
+    let sheet_h = 592.0;
+    let out_path = gallery_dir().join(filename);
+    let cover = sample_cover_art();
+    let idle_track = idle_media_payload();
+    let playing_track = MediaPayload {
+        status: PlaybackState::Playing,
+        title: "Chiều Hôm Ấy — Acoustic Live".to_string(),
+        artist: "JayKii".to_string(),
+        app_name: "YouTube Music".to_string(),
+        source_app_id: "MSEdge".to_string(),
+        position_ms: 84_000,
+        duration_ms: 225_000,
+        playback_rate: 1.0,
+        controls: MediaControls {
+            can_previous: true,
+            can_play_pause: true,
+            can_next: true,
+            can_seek: false,
+        },
+        art_revision: 1,
+        cover_art: None,
+    };
+    let focus_pom = PomodoroPayload {
+        phase: PomodoroPhase::Focus,
+        round: 2,
+        total_rounds: 4,
+        status: PomodoroStatus::Running,
+        remaining_ms: (24 * 60 + 18) * 1000,
+        phase_duration_ms: 25 * 60 * 1000,
+        show_in_island: true,
+        island_visible: true,
+    };
+
+    let render_tile = |theme: &Theme, stage_w: f32, stage_h: f32, input: &IslandPaintInput<'_>| -> Result<ImageData> {
+        let mut surf = DibSurface::new(gfx.clone(), stage_w, stage_h, dpi)?;
+        surf.render(crate::ui::tokens::TRANSPARENT, |bp| {
+            paint_island_scene(bp, theme, Size::new(stage_w, stage_h), input, None)
+        })?;
+        Ok(ImageData {
+            width: surf.width_px() as u32,
+            height: surf.height_px() as u32,
+            pbgra: surf.pixels_pbgra().to_vec(),
+        })
+    };
+
+    let quads = [
+        ("DARK · GLASS", Theme::new(ColorMode::Dark, Material::Glass, 38), rgb(0x2A, 0x2C, 0x30), rgb(0xD4, 0xD4, 0xCE), 16.0f32, 38.0f32),
+        ("LIGHT · GLASS", Theme::new(ColorMode::Light, Material::Glass, 38), rgb(0xCE, 0xD1, 0xD6), rgb(0x2B, 0x2B, 0x29), 448.0f32, 38.0f32),
+        ("DARK · SOLID", Theme::new(ColorMode::Dark, Material::Solid, 38), rgb(0x2A, 0x2C, 0x30), rgb(0xD4, 0xD4, 0xCE), 16.0f32, 314.0f32),
+        ("LIGHT · SOLID", Theme::new(ColorMode::Light, Material::Solid, 38), rgb(0xCE, 0xD1, 0xD6), rgb(0x2B, 0x2B, 0x29), 448.0f32, 314.0f32),
+    ];
+
+    DibSurface::render_to_png(
+        gfx.clone(),
+        sheet_w,
+        sheet_h,
+        dpi,
+        rgb(0x1E, 0x20, 0x24),
+        &out_path,
+        |p| {
+            let label_style = quads[0].1.text.widget_mono_detail;
+            p.draw_text(
+                &format!("ISLAND NOTCH GALLERY (IDLE CAPSULE · MUSIC · PANEL) · {}% ({dpi} DPI)", dpi * 100 / 96),
+                Rect::new(16.0, 12.0, 848.0, 18.0),
+                label_style,
+                rgb(0xD4, 0xD4, 0xCE),
+                TextOptions::default(),
+            )?;
+
+            for (title, theme, bg, cap_col, x0, y0) in &quads {
+                p.fill_rounded_rect(Rect::new(*x0, *y0, 416.0, 264.0), 12.0, *bg)?;
+                p.draw_text(title, Rect::new(x0 + 16.0, y0 + 10.0, 380.0, 14.0), label_style, *cap_col, TextOptions::default())?;
+
+                let idle_tile = render_tile(
+                    theme,
+                    120.0,
+                    38.0,
+                    &IslandPaintInput {
+                        view: IslandViewState { kind: IslandViewKind::Date, status: PlaybackState::Idle },
+                        pill_geom: PillGeometry::for_view(IslandViewKind::Date, 38.0),
+                        is_animating_size: false,
+                        hover_backing_open: false,
+                        short_date: "",
+                        media: &idle_track,
+                        cover_art: None,
+                        display_position_ms: 0,
+                        pomodoro: &focus_pom,
+                        eq_elapsed_secs: None,
+                        hovered_button: None,
+                    },
+                )?;
+                let music_tile = render_tile(
+                    theme,
+                    220.0,
+                    38.0,
+                    &IslandPaintInput {
+                        view: IslandViewState { kind: IslandViewKind::Compact, status: PlaybackState::Playing },
+                        pill_geom: PillGeometry::for_view(IslandViewKind::Compact, 38.0),
+                        is_animating_size: false,
+                        hover_backing_open: false,
+                        short_date: "",
+                        media: &playing_track,
+                        cover_art: Some(&cover),
+                        display_position_ms: 84_000,
+                        pomodoro: &focus_pom,
+                        eq_elapsed_secs: Some(0.35),
+                        hovered_button: None,
+                    },
+                )?;
+                let panel_tile = render_tile(
+                    theme,
+                    380.0,
+                    176.0,
+                    &IslandPaintInput {
+                        view: IslandViewState { kind: IslandViewKind::Open, status: PlaybackState::Playing },
+                        pill_geom: PillGeometry::for_view(IslandViewKind::Open, 38.0),
+                        is_animating_size: false,
+                        hover_backing_open: false,
+                        short_date: "",
+                        media: &playing_track,
+                        cover_art: Some(&cover),
+                        display_position_ms: 84_000,
+                        pomodoro: &focus_pom,
+                        eq_elapsed_secs: None,
+                        hovered_button: Some(MediaAction::PlayPause),
+                    },
+                )?;
+                p.draw_image(&idle_tile, Rect::new(x0 + 24.0, y0 + 28.0, 120.0, 38.0), 0.0)?;
+                p.draw_image(&music_tile, Rect::new(x0 + 160.0, y0 + 28.0, 220.0, 38.0), 0.0)?;
+                p.draw_image(&panel_tile, Rect::new(x0 + 18.0, y0 + 76.0, 380.0, 176.0), 0.0)?;
+            }
             Ok(())
         },
     )?;
@@ -2891,6 +3038,10 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
     draw_widgets_tab_gallery(&gfx, 120, "widgets-tab-125.png").expect("125% widgets tab PNG failed");
     let island_125 = draw_island_states_gallery(&gfx, 120, "island-states-125.png")
         .expect("125% island PNG failed");
+    let island_notch_100 = draw_island_notch_gallery(&gfx, 96, "island-notch-100.png")
+        .expect("100% island notch PNG failed");
+    let island_notch_125 = draw_island_notch_gallery(&gfx, 120, "island-notch-125.png")
+        .expect("125% island notch PNG failed");
     crate::ui::tokens::with_test_transparency(false, || {
         draw_island_states_gallery(&gfx, 96, "island-dense-glass-100.png").expect("100% denser Glass PNG");
         draw_island_states_gallery(&gfx, 120, "island-dense-glass-125.png").expect("125% denser Glass PNG");
@@ -2945,6 +3096,8 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
         (&bar_tray_125, 780u32, 275u32),
         (&island_100, 880u32, 896u32),
         (&island_125, 1100u32, 1120u32),
+        (&island_notch_100, 880u32, 592u32),
+        (&island_notch_125, 1100u32, 740u32),
         (&widgets_100, 1068u32, 1300u32),
         (&widgets_125, 1335u32, 1625u32),
         (&widgets2_100, 736u32, 872u32),
