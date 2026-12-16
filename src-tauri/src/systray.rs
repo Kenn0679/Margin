@@ -437,6 +437,7 @@ struct Open {
     dismiss: DismissHooks,
     /// The bar monitor whose chevron shows the open state.
     monitor_bounds: RECT,
+    material: crate::config::Material,
 }
 
 thread_local! {
@@ -446,6 +447,24 @@ thread_local! {
 
 pub(crate) fn any_open() -> bool {
     OPEN.with(|slot| slot.borrow().is_some())
+}
+
+/// Requests a coalesced repaint for an open System Tray drawer when using Glass (main thread).
+pub(crate) fn redraw_glass() -> bool {
+    OPEN.with(|slot| {
+        let Ok(guard) = slot.try_borrow() else {
+            return false;
+        };
+        let Some(open) = guard.as_ref() else {
+            return false;
+        };
+        if open.material == crate::config::Material::Glass {
+            open.window.request_redraw();
+            true
+        } else {
+            false
+        }
+    })
 }
 
 pub(crate) fn close() {
@@ -531,6 +550,7 @@ pub(crate) fn toggle(anchor: ChipAnchor, theme: Theme) {
             view,
             dismiss,
             monitor_bounds: anchor.monitor_bounds,
+            material: theme.palette.material,
         })
     });
     bar::redraw_all_bars();
@@ -1270,6 +1290,7 @@ mod tests {
                     view,
                     dismiss,
                     monitor_bounds: bounds,
+                    material: theme.palette.material,
                 })
             });
             (hwnd, rx)

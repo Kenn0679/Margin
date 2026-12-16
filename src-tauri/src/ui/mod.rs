@@ -219,6 +219,60 @@ pub fn system_animations_enabled() -> bool {
     }
 }
 
+/// Summary of visible Glass surfaces that received a coalesced repaint request.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GlassRedrawReport {
+    pub bars: usize,
+    pub bar_tooltip: bool,
+    pub island: bool,
+    pub dashboard: bool,
+    pub rail_popup: bool,
+    pub docks: usize,
+    pub dock_menu: bool,
+    pub dock_preview: bool,
+    pub systray: bool,
+    pub explorer_preview: bool,
+    pub audio_popup: bool,
+}
+
+#[cfg(test)]
+impl GlassRedrawReport {
+    pub fn total(self) -> usize {
+        self.bars
+            + usize::from(self.bar_tooltip)
+            + usize::from(self.island)
+            + usize::from(self.dashboard)
+            + usize::from(self.rail_popup)
+            + self.docks
+            + usize::from(self.dock_menu)
+            + usize::from(self.dock_preview)
+            + usize::from(self.systray)
+            + usize::from(self.explorer_preview)
+            + usize::from(self.audio_popup)
+    }
+}
+
+/// Requests a coalesced repaint on every currently visible Glass surface without creating or
+/// showing hidden surfaces. No-op when Windows Transparency effects are disabled.
+pub(crate) fn redraw_all_glass_surfaces() -> GlassRedrawReport {
+    if !tokens::transparency_enabled() {
+        return GlassRedrawReport::default();
+    }
+    GlassRedrawReport {
+        bars: crate::bar::redraw_glass_bars(),
+        bar_tooltip: crate::bar::redraw_glass_tooltip(),
+        island: crate::island::redraw_glass(),
+        dashboard: dashboard::redraw_glass(),
+        rail_popup: crate::rail::redraw_glass(),
+        docks: crate::dock::redraw_glass(),
+        dock_menu: crate::dock_menu::redraw_glass(),
+        dock_preview: crate::dock_preview::redraw_glass(),
+        systray: crate::systray::redraw_glass(),
+        explorer_preview: crate::explorer_preview::redraw_glass(),
+        audio_popup: crate::audio_popup::redraw_glass(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,6 +303,104 @@ mod tests {
         // Specifically at 125% (120 DPI), 1 DIP rounds to 1 physical pixel (0.8 DIP) rather than blurring across 2px.
         let s125 = DpiScale::from_dpi(120);
         assert!((s125.crisp_stroke_width(1.0) * 1.25 - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn redraw_all_glass_surfaces_repaints_visible_glass_only_and_respects_solid_hidden_and_transparency_off() {
+        use crate::config::{BarEdge, ColorMode, ConfigPayload, MarginConfig, Material};
+        use crate::monitor::MonitorInfo;
+        use crate::ui::tokens::{glass_clarity, with_test_clarity, with_test_transparency, Palette};
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+
+        // 1. With no surfaces registered, redraw_all_glass_surfaces is a no-op and creates nothing.
+        let empty = with_test_transparency(true, || {
+            with_test_clarity(72, || {
+                assert_eq!(glass_clarity(), 72);
+                redraw_all_glass_surfaces()
+            })
+        });
+        assert_eq!(empty, GlassRedrawReport::default());
+
+        // 2. Register two visible Glass Topbars (DISPLAY1 & DISPLAY2 off-screen fixtures),
+        //    one hidden Glass Topbar, and one visible Solid Topbar.
+        let make_mon = |name: &str, x: i32| MonitorInfo {
+            name: name.to_string(),
+            bounds: RECT { left: x, top: -32000, right: x + 1920, bottom: -30920 },
+            work: RECT { left: x, top: -32000, right: x + 1920, bottom: -30960 },
+            dpi: 96,
+            is_primary: x == -32000,
+        };
+        let mut glass_cfg = MarginConfig::default();
+        glass_cfg.appearance.material = Material::Glass;
+        let glass_payload = ConfigPayload {
+            config: glass_cfg,
+            user_css: String::new(),
+            error: None,
+            revision: 1,
+            primary_edge: BarEdge::Top,
+        };
+        let mut solid_cfg = MarginConfig::default();
+        solid_cfg.appearance.material = Material::Solid;
+        let solid_payload = ConfigPayload {
+            config: solid_cfg,
+            user_css: String::new(),
+            error: None,
+            revision: 2,
+            primary_edge: BarEdge::Top,
+        };
+
+        let bar1 = crate::bar::create_bar_window(&make_mon("GLASS_D1", -32000), BarEdge::Top, &glass_payload)
+            .expect("create glass bar 1");
+        let bar2 = crate::bar::create_bar_window(&make_mon("GLASS_D2", -30080), BarEdge::Top, &glass_payload)
+            .expect("create glass bar 2");
+        let bar_hidden = crate::bar::create_bar_window(&make_mon("GLASS_HIDDEN", -28160), BarEdge::Top, &glass_payload)
+            .expect("create hidden glass bar");
+        let bar_solid = crate::bar::create_bar_window(&make_mon("SOLID_D1", -26240), BarEdge::Top, &solid_payload)
+            .expect("create solid bar");
+
+        crate::bar::set_bar_shown(bar1, true, 0);
+        crate::bar::set_bar_shown(bar2, true, 0);
+        crate::bar::hide_bar_window(bar_hidden);
+        crate::bar::set_bar_shown(bar_solid, true, 0);
+
+        // Visible Glass bars (2) receive repaint requests; hidden and Solid bars are skipped.
+        let report = with_test_transparency(true, || {
+            with_test_clarity(85, redraw_all_glass_surfaces)
+        });
+        assert_eq!(report.bars, 2, "only the 2 visible Glass bars should repaint");
+        assert_eq!(report.total(), 2, "no other unopened surface should repaint");
+        assert!(
+            !unsafe { IsWindowVisible(bar_hidden).as_bool() },
+            "hidden bar must never be shown by redraw_all_glass_surfaces"
+        );
+        // Verify dynamic tint alpha reflects the new clarity on Glass while Solid stays opaque.
+        with_test_transparency(true, || {
+            let dark_glass = Palette::new(ColorMode::Dark, Material::Glass);
+            let dark_solid = Palette::new(ColorMode::Dark, Material::Solid);
+            let a85 = with_test_clarity(85, || dark_glass.glass_surface(true).a);
+            let a15 = with_test_clarity(15, || dark_glass.glass_surface(true).a);
+            assert!(a15 > a85, "higher clarity must lower Glass tint alpha ({a85} < {a15})");
+            assert_eq!(dark_solid.glass_surface(true), dark_solid.solid);
+        });
+
+        // 3. When Windows Transparency effects are off, redraw_all_glass_surfaces is a no-op
+        //    and Glass fallback alpha is unaffected by clarity changes.
+        let off_report = with_test_transparency(false, || {
+            with_test_clarity(90, || {
+                let r = redraw_all_glass_surfaces();
+                let dark_glass = Palette::new(ColorMode::Dark, Material::Glass);
+                assert!((dark_glass.glass_surface(true).a - 0.92).abs() < 1e-4);
+                r
+            })
+        });
+        assert_eq!(off_report, GlassRedrawReport::default());
+
+        // Clean up native test windows.
+        crate::bar::destroy_bar_window(bar1);
+        crate::bar::destroy_bar_window(bar2);
+        crate::bar::destroy_bar_window(bar_hidden);
+        crate::bar::destroy_bar_window(bar_solid);
     }
 }
 

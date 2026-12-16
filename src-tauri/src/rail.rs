@@ -674,6 +674,24 @@ pub fn open_on_bar(bar_hwnd: isize) -> bool {
     bar_hwnd != 0 && DASHBOARD_OPEN.with(|o| o.borrow().as_ref().is_some_and(|op| op.owner == bar_hwnd))
 }
 
+/// Requests a coalesced repaint for an open Zen Rail popover when using Glass (main thread).
+pub(crate) fn redraw_glass() -> bool {
+    DASHBOARD_OPEN.with(|slot| {
+        let Ok(guard) = slot.try_borrow() else {
+            return false;
+        };
+        let Some(popup) = guard.as_ref() else {
+            return false;
+        };
+        if popup.theme.palette.material == crate::config::Material::Glass {
+            popup.surface.window.request_redraw();
+            true
+        } else {
+            false
+        }
+    })
+}
+
 pub(crate) fn on_notes_changed(payload: crate::notes::NotesPayload) {
     DASHBOARD_OPEN.with(|slot| {
         if let Some(popup) = slot.borrow().as_ref().filter(|popup| popup.surface.provider_mask() & WidgetId::Notes.bit() != 0) {

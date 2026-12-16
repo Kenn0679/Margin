@@ -15,7 +15,7 @@ pub const TIMER: usize = 0x4e1b;
 thread_local! {
     static HOOK: Cell<HHOOK> = const { Cell::new(HHOOK(std::ptr::null_mut())) };
     static SELECTED: RefCell<Option<(isize, isize, PathBuf)>> = const { RefCell::new(None) };
-    static PREVIEW: RefCell<Option<(SurfaceWindow, PathBuf)>> = const { RefCell::new(None) };
+    static PREVIEW: RefCell<Option<(SurfaceWindow, PathBuf, crate::config::Material)>> = const { RefCell::new(None) };
     static SWALLOWED: Cell<Option<u32>> = const { Cell::new(None) };
 }
 
@@ -130,7 +130,7 @@ unsafe extern "system" fn on_key(code: i32, msg: WPARAM, data: LPARAM) -> LRESUL
 }
 
 fn action(key: u32) {
-    let current = PREVIEW.with(|s| s.borrow().as_ref().map(|(_, path)| path.clone()));
+    let current = PREVIEW.with(|s| s.borrow().as_ref().map(|(_, path, _)| path.clone()));
     match (key, current) {
         (0x1b | 0x20, Some(_)) => close(),
         (0x20, None) => {
@@ -207,8 +207,26 @@ fn show(path: PathBuf) {
         text: text.clone(),
         image: image.clone(),
     }) {
-        PREVIEW.with(|s| *s.borrow_mut() = Some((window, path)));
+        PREVIEW.with(|s| *s.borrow_mut() = Some((window, path, theme.palette.material)));
     }
+}
+
+/// Requests a coalesced repaint for an open Explorer preview when using Glass (main thread).
+pub(crate) fn redraw_glass() -> bool {
+    PREVIEW.with(|slot| {
+        let Ok(guard) = slot.try_borrow() else {
+            return false;
+        };
+        let Some((window, _, material)) = guard.as_ref() else {
+            return false;
+        };
+        if *material == crate::config::Material::Glass {
+            window.request_redraw();
+            true
+        } else {
+            false
+        }
+    })
 }
 
 fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {

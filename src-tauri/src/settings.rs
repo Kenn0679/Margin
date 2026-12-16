@@ -1761,8 +1761,7 @@ fn slider_key_step(current: u8, vk: u16) -> Option<u8> {
 }
 
 fn redraw_glass_surfaces_live() {
-    crate::bar::redraw_all_bars();
-    crate::island::redraw_audio();
+    let _ = crate::ui::redraw_all_glass_surfaces();
 }
 
 fn preview_glass_clarity(hwnd: HWND, value: u8) {

@@ -2085,6 +2085,50 @@ pub fn redraw_all_bars() {
     });
 }
 
+/// Requests a coalesced repaint for every visible Glass Topbar (main thread).
+pub(crate) fn redraw_glass_bars() -> usize {
+    let mut count = 0;
+    NATIVE_BARS.with(|bars| {
+        let Ok(bars) = bars.try_borrow() else {
+            return;
+        };
+        for handle in bars.values() {
+            if handle
+                .state
+                .try_borrow()
+                .is_ok_and(|st| !st.hidden && st.theme.palette.material == crate::config::Material::Glass)
+            {
+                handle.window.request_redraw();
+                count += 1;
+            }
+        }
+    });
+    count
+}
+
+/// Requests a coalesced repaint for the floating bar tooltip when visible and using Glass (main thread).
+pub(crate) fn redraw_glass_tooltip() -> bool {
+    TOOLTIP_HOST.with(|slot| {
+        let Ok(guard) = slot.try_borrow() else {
+            return false;
+        };
+        let Some(host) = guard.as_ref() else {
+            return false;
+        };
+        if host.visible
+            && host
+                .state
+                .try_borrow()
+                .is_ok_and(|st| st.theme.palette.material == crate::config::Material::Glass)
+        {
+            host.window.request_redraw();
+            true
+        } else {
+            false
+        }
+    })
+}
+
 /// Anchor of an open Dashboard's chip and the screen rectangles of all available rail triggers.
 pub(crate) fn dashboard_anchors(owner: isize, chip: RailChip) -> (Option<ChipAnchor>, Vec<RECT>) {
     NATIVE_BARS.with(|bars| {

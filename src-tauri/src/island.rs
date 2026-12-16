@@ -3102,6 +3102,27 @@ pub fn redraw_audio() {
     });
 }
 
+/// Requests a coalesced repaint for the Island (idle notch, pill, card, or open Island Panel)
+/// when visible and using Glass (main thread).
+pub(crate) fn redraw_glass() -> bool {
+    ISLAND_HOST.with(|slot| {
+        let Ok(guard) = slot.try_borrow() else {
+            return false;
+        };
+        let Some(host) = guard.as_ref() else {
+            return false;
+        };
+        if host.state.try_borrow().is_ok_and(|st| {
+            st.visible && st.config.appearance.material == crate::config::Material::Glass
+        }) {
+            host.window.request_redraw();
+            true
+        } else {
+            false
+        }
+    })
+}
+
 pub fn audio_popup_closed() {
     ISLAND_HOST.with(|slot| {
         if let Some(host) = slot.borrow().as_ref() {

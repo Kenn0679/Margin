@@ -2566,6 +2566,31 @@ pub(crate) fn on_data_changed(id: WidgetId) {
     });
 }
 
+/// Requests a coalesced repaint for the pinned Dashboard when visible and using Glass (main thread).
+pub(crate) fn redraw_glass() -> bool {
+    CANVAS.with(|slot| {
+        let Ok(guard) = slot.try_borrow() else {
+            return false;
+        };
+        let Some(canvas) = guard.as_ref() else {
+            return false;
+        };
+        if canvas.material == crate::config::Material::Glass
+            && unsafe {
+                windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(
+                    canvas.surface.window.hwnd(),
+                )
+                .as_bool()
+            }
+        {
+            canvas.surface.window.request_redraw();
+            true
+        } else {
+            false
+        }
+    })
+}
+
 pub(crate) fn on_notes_changed(payload: crate::notes::NotesPayload) {
     CANVAS.with(|slot| {
         if let Some(canvas) = slot

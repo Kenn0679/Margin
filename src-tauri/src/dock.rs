@@ -4176,6 +4176,28 @@ fn track_flash(code: usize, hwnd: isize) -> bool {
     }
 }
 
+/// Requests a coalesced repaint for every visible Glass Dock (main thread).
+pub(crate) fn redraw_glass() -> usize {
+    let mut count = 0;
+    DOCKS.with(|docks| {
+        let Ok(docks) = docks.try_borrow() else {
+            return;
+        };
+        for dock in docks.iter() {
+            if dock.visible
+                && dock
+                    .model
+                    .try_borrow()
+                    .is_ok_and(|m| m.theme.palette.material == crate::config::Material::Glass)
+            {
+                dock.window.request_redraw();
+                count += 1;
+            }
+        }
+    });
+    count
+}
+
 unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let shell = SHELLHOOK_MSG.load(Ordering::Relaxed);
     if shell != 0 && msg == shell {

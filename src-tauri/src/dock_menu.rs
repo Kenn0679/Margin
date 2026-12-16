@@ -332,6 +332,28 @@ pub fn is_open() -> bool {
     OPEN_FLAG.load(Ordering::SeqCst)
 }
 
+/// Requests a coalesced repaint for an open Dock flyout menu when using Glass (main thread).
+pub(crate) fn redraw_glass() -> bool {
+    OPEN.with(|slot| {
+        let Ok(guard) = slot.try_borrow() else {
+            return false;
+        };
+        let Some(open) = guard.as_ref() else {
+            return false;
+        };
+        if open
+            .state
+            .try_borrow()
+            .is_ok_and(|s| s.theme.palette.material == crate::config::Material::Glass)
+        {
+            open.window.request_redraw();
+            true
+        } else {
+            false
+        }
+    })
+}
+
 /// Closes any open Dock flyout menu (main thread).
 pub fn dismiss() {
     let prior = OPEN.with(|slot| slot.borrow_mut().take());

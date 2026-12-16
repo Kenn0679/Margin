@@ -390,6 +390,7 @@ struct Open {
     window: SurfaceWindow,
     dismiss: DismissHooks,
     bounds: RECT,
+    material: crate::config::Material,
 }
 
 thread_local! {
@@ -398,6 +399,24 @@ thread_local! {
 
 pub(crate) fn any_open() -> bool {
     OPEN.with(|slot| slot.borrow().is_some())
+}
+
+/// Requests a coalesced repaint for an open Audio popover when using Glass (main thread).
+pub(crate) fn redraw_glass() -> bool {
+    OPEN.with(|slot| {
+        let Ok(guard) = slot.try_borrow() else {
+            return false;
+        };
+        let Some(open) = guard.as_ref() else {
+            return false;
+        };
+        if open.material == crate::config::Material::Glass {
+            open.window.request_redraw();
+            true
+        } else {
+            false
+        }
+    })
 }
 
 pub fn is_open(source: Source) -> bool {
@@ -456,6 +475,7 @@ pub fn toggle(source: Source, anchor: ChipAnchor, theme: Theme) {
                     window,
                     dismiss,
                     bounds: rect,
+                    material: theme.palette.material,
                 })
             });
             crate::appbar::evaluate_bar_smart_hide();
@@ -585,6 +605,7 @@ mod tests {
                 window,
                 dismiss,
                 bounds,
+                material: theme.palette.material,
             })
         });
         crate::rail::click_test_popover(hwnd, 60, 109);

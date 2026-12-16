@@ -161,6 +161,26 @@ pub fn showing() -> Option<Vec<isize>> {
     PREVIEW.with(|p| p.borrow().as_ref().map(|s| s.windows.clone()))
 }
 
+/// Requests a coalesced repaint for an open Acrylic Glass Dock preview (main thread).
+pub(crate) fn redraw_glass() -> bool {
+    PREVIEW.with(|slot| {
+        let Ok(guard) = slot.try_borrow() else {
+            return false;
+        };
+        let Some(st) = guard.as_ref() else {
+            return false;
+        };
+        if st.acrylic && st.theme.palette.material == crate::config::Material::Glass {
+            unsafe {
+                let _ = InvalidateRect(st.hwnd, None, false);
+            }
+            true
+        } else {
+            false
+        }
+    })
+}
+
 /// Opens the preview for `windows` above `anchor` (screen px), replacing any open one.
 #[allow(clippy::too_many_arguments)]
 pub fn show(
