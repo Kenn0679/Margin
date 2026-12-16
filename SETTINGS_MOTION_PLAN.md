@@ -1,0 +1,56 @@
+# Margin — Checklist cải thiện Settings và Motion
+
+Cập nhật 2026-12-16. Base đã kiểm tra là `main@33a134d` tại `D:/Margin`. Phạm vi trình duyệt là **Mốc 0 + Mốc 1**. Mốc 2 cần duyệt riêng sau demo Mốc 1.
+
+## Cách tiếp tục
+
+1. Đọc `AGENTS.md`, `CLAUDE.md`, `.claude/DESIGN_FROZEN.md`, `DESIGN.md` và phần bàn giao cuối checklist. Xác minh branch, HEAD và cây làm việc bằng `git log -1`, `git status --short --branch` và `git worktree list`.
+2. Lấy checklist từ nhánh `docs/settings-motion-plan` nếu main chưa có bản commit. Làm mỗi mốc trên nhánh và worktree riêng. Sau khi merge, xác minh commit đã nằm trên nhánh đích và worktree sạch rồi mới dọn checkout tạm.
+3. Đợi Ken duyệt triển khai. Làm Mốc 0 trước các thay đổi Settings. Nếu gặp mục **Quyết định còn mở**, dừng phần phụ thuộc và hỏi Ken. Tiếp tục phần độc lập đã được duyệt.
+4. `[x]` cần có file, hàm hoặc nội dung liên quan, commit hash và kết quả xác minh phù hợp. Ghi **IN PROGRESS** bên cạnh mục đã làm một phần, kèm việc còn lại. Bản plan này được đối chiếu với mã nguồn bằng đọc tĩnh.
+5. Giữ sáu trang Settings, phong cách Ink, control Win32 native và ô nhập Win32 EDIT hỗ trợ UniKey. Với thay đổi UI hoặc config, cập nhật `.claude/DESIGN_FROZEN.md` và `DESIGN.md` cùng commit. Mọi push cần Ken yêu cầu riêng.
+
+## Mốc 0 — Hai bug cần xử lý trước Settings
+
+- [ ] **M0.1 Island — crash khi chuyển DPI giữa hai màn hình.** Báo cáo ghi `RefCell already mutably borrowed` tại `src-tauri/src/island.rs:2485` trong `on_pointer()`, khi Island chuyển giữa DISPLAY2 (120 DPI) và DISPLAY1 (96 DPI). Điểm panic là chỗ đọc state trong handler, còn nơi giữ mutable borrow cần xác minh từ stack và đường gọi. Rà toàn bộ `island.rs`, kể cả cập nhật geometry, DPI, bề mặt và redraw. Chốt state rồi kết thúc borrow trước `SetWindowPos`, `UpdateLayeredWindow` hoặc wrapper có thể gọi ngược vào window procedure.
+- [ ] **M0.1 hồi quy.** Thêm test tái hiện callback đồng bộ quay vào pointer handler khi đổi DPI, với assertion cho luồng có thể mượn lại state và cập nhật geometry đúng. Kiểm tra live cả hai chiều DISPLAY1 ↔ DISPLAY2, hover và mở Island Panel trong lúc chuyển. Ghi kết quả thực tế vào handover.
+- [ ] **M0.2 fullscreen — cửa sổ maximize không caption. IN PROGRESS.** `33a134d` đã xử lý cửa sổ có caption và resize frame tràn khung, kể cả khi thiếu cờ maximize. Ca còn mở nằm ở `src-tauri/src/appbar.rs`, `is_ordinary_maximized()` và `window_covers_monitor()`. ChatGPT, class `Chrome_WidgetWin_1`, style `0x15070000`, có `WS_MAXIMIZE | WS_THICKFRAME` và thiếu `WS_CAPTION`, với `rect == bounds == work area`. Phân loại tổ hợp maximize + thick frame là maximized trước nhánh kiểm kích thước. Duy trì phân loại fullscreen với popup borderless thật phủ màn hình và thiếu `WS_THICKFRAME`.
+- [ ] **M0.2 hồi quy.** Test geometry và style đúng của ChatGPT, popup fullscreen borderless và ca captioned đã có ở `33a134d`. Live trên cả hai màn hình, cửa sổ maximize cho phép hover mép để hiện các bề mặt, còn fullscreen thật giữ quy tắc ẩn. Ghi riêng kết quả DISPLAY2.
+
+## Mốc 1 — Appearance, Smart hide và Settings animations
+
+**Điều kiện:** Mốc 0 đạt tiêu chí và mục tên key đã được Ken xác nhận.
+
+- [x] **ĐÃ CÓ nền tảng reduced motion của Windows.** `src-tauri/src/ui/mod.rs` → `system_animations_enabled()` (`e15f391`). `src-tauri/src/settings.rs` → `sync_wallpaper_loader_timer()` áp dụng vào loader Wallpaper (`a561a08`).
+- [ ] **S1.1 Appearance.** Trong `settings.rs` → `layout_with_sections()`, nhóm **Look** (Theme, Material, Glass clarity, Clock digits), **Topbar** (Display, Position) và **Motion**. Giữ Glass clarity đọc được ở chiều rộng tối thiểu và hiển thị trạng thái disabled khi Material là Solid.
+- [ ] **S1.2 Smart hide.** Trong Dock → Placement and visibility, dành đủ chiều rộng ở kích thước tối thiểu cho nhãn **Topbar, Dock & Island visibility** và hai lựa chọn **Always show / Smart hide**. Mô tả đề xuất của Ken là *Topbar, Dock & Island hide when a window covers or is maximized. Move the pointer to the edge to reveal.* Giải thích thêm khi cần rằng đưa chuột vào mép để hiện và giữ. `[dock] visibility` điều khiển Topbar, Dock và Island theo màn hình. Smart hide ẩn khi cửa sổ che hoặc phóng to sát mép. Đây là cập nhật câu chữ và layout dựa trên hành vi đã xác minh sau Mốc 0.
+- [ ] **S1.3 Switch.** Thêm **Settings animations** trong Appearance → Motion. Mô tả UI là `Animate controls only in the Settings window.` Ghi trong spec rằng phạm vi là Settings, còn Dock, Topbar và Island tiếp tục theo quy tắc hiệu ứng riêng. Mặc định On. Trạng thái hiệu lực là switch On và Windows Animation effects On. Khi Windows tắt hiệu ứng, hiển thị `Animation effects are off in Windows.`
+- [ ] **S1.4 Config.** Sau khi Ken xác nhận tên key, khai báo boolean optional theo pattern defaults của `MarginConfig` trong `config.rs`. Đề xuất `[settings] animations = true`. Config cũ thiếu cả bảng hoặc thiếu key phải parse sạch và dùng true. Dùng đường ghi hiện tại của Settings và `update_config_key()`; thay đổi có hiệu lực ngay. Test mặc định và lưu On/Off mà vẫn giữ các mục config khác.
+- [ ] **S1.5 Motion.** Bắt đầu với núm switch và đổi màu track trong khoảng 100–120 ms, chevron xoay khoảng 120 ms và nội dung nhóm xuất hiện ngay. Tách trạng thái tương tác khỏi nội suy vẽ. Focus và bàn phím phản hồi ngay. Khi một trong hai cờ Off, snap tới trạng thái cuối, giữ chỉ báo tĩnh ở Wallpaper khi đang xử lý và hủy timer. Khi đóng Settings hoặc hoàn tất animation, thu hồi timer. Theo dõi thay đổi hệ thống trong phiên mở.
+- [ ] **Demo S1.** Kiểm tra nhãn Dock ở kích thước tối thiểu, Dark/Light, Settings On/Off với Windows On/Off, bật/tắt giữa animation, keyboard focus, Narrator và UniKey. Chuyển Settings giữa hai màn hình. Xác nhận switch Settings chỉ thay đổi hiệu ứng trong cửa sổ này.
+
+## Mốc 2 — Bản nháp Wallpaper và chuyển trang
+
+**Điều kiện:** Demo Mốc 1 xong và Ken duyệt riêng Mốc 2.
+
+- [x] **ĐÃ CÓ Desktop mode và preview ở đầu trang.** `src-tauri/src/settings.rs` → `layout_with_sections()`, `paint_desktop_preview()` (`f361259`). Ba mode Dashboard / Zen Rail / Off và nhóm điều khiển theo từng mode đã có.
+- [x] **ĐÃ CÓ fix rò control video giữa Wallpaper và Desktop.** `src-tauri/src/settings.rs` → `native_page_walk_hides_other_pages_controls_and_isolates_previews()` (`9bdc1fd`). Giữ coverage khi chỉnh luồng trang.
+- [ ] **S2.1 Bản nháp giữa các trang. IN PROGRESS.** `settings.rs` đã có `WallpaperDraft`, `apply_wallpaper()` và `wallpaper_applied()`. `on_click()` cho `Ctl::Page` vẫn reset draft khi đổi trang. Giữ draft gắn với target hiện tại khi ghé trang khác rồi quay lại Wallpaper. Kiểm tra Apply / Discard và preview vẫn theo đúng màn hình.
+- [ ] **S2.2 Đổi màn hình đích hoặc đóng cửa sổ.** Dùng cùng một hộp xác nhận native **Apply / Discard / Cancel** khi còn draft. Gắn vào `choose_wallpaper_display()` và nhánh `WM_CLOSE` trong `settings.rs`. **Apply** dùng đường hiện tại, lưu cho target cũ và chỉ tiếp tục đổi màn hình hoặc đóng sau khi thành công. Nếu Apply lỗi hoặc draft chưa sẵn sàng, giữ draft và target để người dùng xử lý. **Discard** bỏ draft rồi tiếp tục. **Cancel** và Esc giữ cửa sổ, draft và target. Khi draft sạch, thao tác tiếp tục trực tiếp.
+- [ ] **S2.3 Chuyển trang.** Thử fade-in nội dung khoảng 120 ms với sidebar đứng yên. Dùng điều kiện motion của S1. Focus, hit testing và Tab theo trang mới ngay khi đổi. Kiểm tra rapid navigation và page-walk.
+- [ ] **Demo S2.** Tạo draft trên DISPLAY2, ghé trang khác, quay lại rồi Apply đúng DISPLAY2. Lặp lại với All displays, ba lựa chọn trong hộp xác nhận, lỗi Apply và lần mở tiếp theo.
+
+## Cổng xác minh và bàn giao
+
+- [ ] Khi từng mốc đã có thay đổi sản phẩm, chạy test hồi quy liên quan, `cargo build --release --workspace`, `cargo test --release --workspace` và `cargo clippy --release --workspace --all-targets -- -D warnings`. Tái tạo và xem UI gallery ở DPI 100% và 125%. Ghi riêng kết quả test GDI Static đã lỗi từ trước.
+- [ ] Chạy live cả DISPLAY1 (96 DPI) và DISPLAY2 (120 DPI). Ghi commit, kết quả từng lệnh và từng ca live trong checklist và `NATIVE_UI_HANDOVER_REPORT.md`. Với thay đổi hành vi UI hoặc config, cập nhật hai spec Ink trong cùng commit sản phẩm.
+
+## Quyết định còn mở
+
+- [ ] **Tên key trước khi code S1.** Ken xác nhận `[settings] animations = true` hoặc chọn tên/thư mục TOML khác. Phạm vi Settings, kiểu boolean và mặc định On đã chốt.
+- [ ] **Duyệt Mốc 0 + Mốc 1.** Chờ Ken cho phép bắt đầu triển khai.
+- [ ] **Duyệt Mốc 2** sau demo Mốc 1.
+
+## Bàn giao hiện tại
+
+Base `33a134d`. Đã kiểm tra trực tiếp Git, spec và các đường mã tham chiếu. Bước kế tiếp sau khi được duyệt là M0.1 và M0.2. Chưa triển khai code hoặc chạy build, test, Clippy và gallery trong lượt soạn plan.
