@@ -2769,6 +2769,53 @@ fn draw_system_tabs_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &st
     Ok(out_path)
 }
 
+/// Quick Controls inline sub-views: Wi-Fi list (connected/saved/failed/unsaved), Wi-Fi Location
+/// permission prompt, and Bluetooth paired devices list in Dark and Light.
+fn draw_quick_controls_subviews_gallery(
+    gfx: &std::rc::Rc<Graphics>,
+    dpi: u32,
+    filename: &str,
+) -> Result<PathBuf> {
+    use crate::batteries::{BatteryDeviceKind, PairedBluetoothDevice};
+    use crate::quick_controls::{BtListState, WifiListState, WifiNetwork};
+    use crate::ui::panels::system;
+    let out_path = gallery_dir().join(filename);
+    let wifi_ready = WifiListState::Ready {
+        networks: vec![
+            WifiNetwork { ssid: "Home-5G".into(), profile_name: Some("Home-5G".into()), signal: 92, connected: true, secured: true },
+            WifiNetwork { ssid: "Office-Corp".into(), profile_name: Some("Office-Profile".into()), signal: 74, connected: false, secured: true },
+            WifiNetwork { ssid: "Studio-Guest".into(), profile_name: Some("Studio-Guest".into()), signal: 58, connected: false, secured: true },
+            WifiNetwork { ssid: "CoffeeShop".into(), profile_name: None, signal: 44, connected: false, secured: false },
+        ],
+        scanning: true,
+        connecting_profile: None,
+        failed_profile: Some("Studio-Guest".into()),
+    };
+    let bt_ready = BtListState::Ready(vec![
+        PairedBluetoothDevice { id: "bt:1".into(), name: "WF-1000XM5".into(), kind: BatteryDeviceKind::Headphones, connected: true, battery_percent: Some(85) },
+        PairedBluetoothDevice { id: "bt:2".into(), name: "MX Master 3S".into(), kind: BatteryDeviceKind::Mouse, connected: true, battery_percent: Some(15) },
+        PairedBluetoothDevice { id: "bt:3".into(), name: "HHKB Hybrid".into(), kind: BatteryDeviceKind::Keyboard, connected: false, battery_percent: None },
+    ]);
+    DibSurface::render_to_png(gfx.clone(), 1100.0, 1438.0, dpi, rgb(0x1E, 0x20, 0x24), &out_path, |p| {
+        for (column, mode) in [ColorMode::Dark, ColorMode::Light].into_iter().enumerate() {
+            let theme = Theme::new(mode, Material::Solid, 38);
+            for row in 0..3 {
+                p.with_offset_scale(Point::new(5.0 + 550.0 * column as f32, 5.0 + 478.0 * row as f32), 1.0, |p| {
+                    p.fill_rounded_rect(Rect::new(0.0, 0.0, 540.0, 470.0), 14.0, theme.palette.solid)?;
+                    let mut hits = crate::ui::window::HitMap::default();
+                    match row {
+                        0 => system::paint_wifi_subview(p, &mut hits, &theme, Some(true), &wifi_ready, 0),
+                        1 => system::paint_wifi_subview(p, &mut hits, &theme, Some(true), &WifiListState::LocationDenied, 0),
+                        _ => system::paint_bt_subview(p, &mut hits, &theme, Some(true), &bt_ready, 0),
+                    }
+                })?;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(out_path)
+}
+
 /// Widgets tab: forecast with an idle timer, and no city with a running one.
 fn draw_widgets_tab_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
     use crate::ui::panels::tiles;
@@ -3079,6 +3126,10 @@ fn offscreen_gallery_writes_100_and_125_sample_sheets_and_verifies_fonts() {
     draw_keep_tabs_gallery(&gfx, 120, "keep-tabs-125.png").expect("125% keep tabs PNG failed");
     draw_system_tabs_gallery(&gfx, 96, "system-tabs-100.png").expect("100% system tabs PNG failed");
     draw_system_tabs_gallery(&gfx, 120, "system-tabs-125.png").expect("125% system tabs PNG failed");
+    draw_quick_controls_subviews_gallery(&gfx, 96, "quick-controls-subviews-100.png")
+        .expect("100% quick controls subviews PNG failed");
+    draw_quick_controls_subviews_gallery(&gfx, 120, "quick-controls-subviews-125.png")
+        .expect("125% quick controls subviews PNG failed");
     draw_widgets_tab_gallery(&gfx, 96, "widgets-tab-100.png").expect("100% widgets tab PNG failed");
     draw_widgets_tab_gallery(&gfx, 120, "widgets-tab-125.png").expect("125% widgets tab PNG failed");
     let island_125 = draw_island_states_gallery(&gfx, 120, "island-states-125.png")
