@@ -34,13 +34,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT, WS_MAXIMIZE,
 };
 
-use crate::config::{BarConfig, BarEdge};
+use crate::config::{BarConfig, BarEdge, DockVisibility};
 use crate::monitor::MonitorInfo;
 use crate::{guard, logger, monitor};
 
 const APPBAR_SUBCLASS_ID: usize = 1001;
 const APPBAR_HOST_SUBCLASS_ID: usize = 1002;
 const FULLSCREEN_RECHECK_TIMER_ID: usize = 4001;
+const SMART_HIDE_POLL_TIMER_ID: usize = 4002;
 const FULLSCREEN_RECHECK_MS: u32 = 100;
 const DISPLAY_CHANGE_COALESCE_MS: u64 = 60;
 
@@ -69,6 +70,8 @@ struct BarEntry {
     fullscreen_reveal: bool,
     fullscreen: bool,
     deciding_hwnd: isize,
+    smart_hide: crate::dock::AutoHide,
+    smart_shown: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +122,7 @@ static CLOAK_HOOK: AtomicIsize = AtomicIsize::new(0);
 static LOCATION_HOOK: AtomicIsize = AtomicIsize::new(0);
 static LOCATION_PID: AtomicU32 = AtomicU32::new(0);
 static LOCATION_RECHECK_PENDING: AtomicBool = AtomicBool::new(false);
+static SMART_HIDE_POLL_MS: AtomicU32 = AtomicU32::new(0);
 static TOP_WATCHERS: OnceLock<Mutex<TopWindowWatchers>> = OnceLock::new();
 static NEAR_FULLSCREEN_LOGGED: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
 static RECONCILE_TX: OnceLock<mpsc::Sender<ReconcileReason>> = OnceLock::new();
@@ -547,9 +551,102 @@ fn snapshot_existing_bars() -> Vec<ExistingBar> {
         .collect()
 }
 
+/// Whether the Topbar should reserve Windows AppBar work area under `mode`.
+///
+/// Under `smart_hide`, the Topbar never reserves work area: while hidden it is released, and when
+/// shown over a window (hover-hold or Alt+B) it overlays cleanly without pushing windows down or
+/// causing a work-area shuffle.
+pub fn should_reserve_appbar(mode: DockVisibility) -> bool {
+    mode == DockVisibility::AlwaysShow
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BarSmartHideZones {
+    pub bar: RECT,
+    pub strip: RECT,
+    pub hot: RECT,
+    pub needs_dwell: bool,
+}
+
+/// Computes the Topbar's edge trigger strip, hover-hold hot zone, and stacked-monitor dwell guard
+/// reusing the Dock's canonical edge-rotation and shared-edge math.
+pub fn bar_smart_hide_zones(
+    monitors: &[MonitorInfo],
+    idx: usize,
+    bar: RECT,
+    edge: BarEdge,
+) -> BarSmartHideZones {
+    let m = &monitors[idx];
+    let slots: Vec<crate::dock::MonitorSlot> = monitors
+        .iter()
+        .map(|mon| crate::dock::MonitorSlot {
+            name: mon.name.clone(),
+            bounds: crate::dock::to_bottom(edge, mon.bounds),
+            work: crate::dock::to_bottom(edge, mon.work),
+            dpi: mon.dpi,
+            primary: mon.is_primary,
+        })
+        .collect();
+    let canon_bounds = slots[idx].bounds;
+    let canon_bar = crate::dock::to_bottom(edge, bar);
+    let scale = crate::ui::DpiScale::from_dpi(m.dpi);
+    let needs_dwell = crate::dock::has_monitor_below(&slots, idx, canon_bar.left, canon_bar.right);
+    let strip_h = scale.dip_to_px(if needs_dwell {
+        crate::dock::STRIP_SHARED_DIP
+    } else {
+        crate::dock::STRIP_EDGE_DIP
+    });
+    let canon_strip = RECT {
+        left: canon_bar.left,
+        top: canon_bounds.bottom - strip_h,
+        right: canon_bar.right,
+        bottom: canon_bounds.bottom,
+    };
+    let margin = scale.dip_to_px(crate::dock::HOT_MARGIN_DIP);
+    let canon_hot = RECT {
+        left: canon_bar.left,
+        top: canon_bar.top - margin,
+        right: canon_bar.right,
+        bottom: canon_bounds.bottom,
+    };
+    BarSmartHideZones {
+        bar,
+        strip: crate::dock::from_bottom(edge, canon_strip),
+        hot: crate::dock::from_bottom(edge, canon_hot),
+        needs_dwell,
+    }
+}
+
+/// Pure Topbar visibility decision reusing `dock::AutoHide`, with Alt+B summon and open-popover
+/// overrides.
+pub fn decide_bar_visibility(
+    autohide: &mut crate::dock::AutoHide,
+    sample: &crate::dock::Sample,
+    now: Instant,
+    summoned: bool,
+    popup_open: bool,
+) -> crate::dock::Decision {
+    if summoned {
+        *autohide = crate::dock::AutoHide::default();
+        return crate::dock::Decision {
+            shown: true,
+            poll_ms: None,
+        };
+    }
+    let mut decision = autohide.update(sample, now);
+    if popup_open && !sample.fullscreen {
+        decision.shown = true;
+    }
+    decision
+}
+
 fn active_bar_hwnds_with_extra(extra: Option<isize>) -> Vec<isize> {
     let guard = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
-    let mut hwnds: Vec<isize> = guard.keys().copied().filter(|&h| h != 0).collect();
+    let mut hwnds: Vec<isize> = guard
+        .values()
+        .filter(|e| e.registered && e.hwnd != 0)
+        .map(|e| e.hwnd)
+        .collect();
     if let Some(h) = extra {
         if h != 0 && !hwnds.contains(&h) {
             hwnds.push(h);
@@ -681,9 +778,12 @@ fn reconcile_bars(app: &AppHandle, reason: ReconcileReason) {
                 continue;
             }
 
-            // Persist the new HWND to margin-guard's state file BEFORE ABM_NEW so even an immediate
-            // crash after registration will be cleaned up.
-            sync_guard_state(Some(raw_hwnd));
+            let reserve = should_reserve_appbar(initial_payload.config.dock.visibility);
+            if reserve {
+                // Persist the new HWND to margin-guard's state file BEFORE ABM_NEW so even an
+                // immediate crash after registration will be cleaned up.
+                sync_guard_state(Some(raw_hwnd));
+            }
 
             let mon = add.monitor.clone();
             let edge = add.edge;
@@ -729,11 +829,15 @@ fn reconcile_bars(app: &AppHandle, reason: ReconcileReason) {
                             fullscreen_reveal: false,
                             fullscreen: false,
                             deciding_hwnd: 0,
+                            smart_hide: crate::dock::AutoHide::default(),
+                            smart_shown: true,
                         },
                     );
                 }
 
-                register_abm_new(hwnd, edge);
+                if reserve {
+                    register_abm_new(hwnd, edge);
+                }
                 reposition_bar(hwnd, true);
             });
 
@@ -882,6 +986,7 @@ pub(crate) fn summon_topbar(mon: &MonitorInfo) -> HWND {
     };
     crate::bar::sync_bar_rect(hwnd, rect, mon.bounds, mon.dpi, edge, mon.is_primary, false);
     raise_overlay(hwnd);
+    evaluate_bar_smart_hide();
     hwnd
 }
 
@@ -904,6 +1009,7 @@ pub(crate) fn dismiss_summoned_topbar() {
             reposition_bar(hwnd, true);
         }
     }
+    evaluate_bar_smart_hide();
 }
 
 pub(crate) fn raise_overlay(hwnd: HWND) {
@@ -1177,6 +1283,45 @@ pub fn ensure_bars_below_island() {
     }
 }
 
+fn ensure_appbar_registered(hwnd: HWND, edge: BarEdge) {
+    let already = {
+        let map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
+        map.get(&(hwnd.0 as isize)).is_some_and(|e| e.registered)
+    };
+    if already {
+        return;
+    }
+    // Recorded-first pattern: persist HWND in margin-guard state before ABM_NEW.
+    sync_guard_state(Some(hwnd.0 as isize));
+    register_abm_new(hwnd, edge);
+}
+
+fn release_appbar_reservation(hwnd: HWND) {
+    let key = hwnd.0 as isize;
+    let release_edge = {
+        let mut map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
+        map.get_mut(&key).and_then(|entry| {
+            if entry.registered {
+                entry.registered = false;
+                Some((entry.registered_edge.unwrap_or(BarEdge::Top), entry.monitor_name.clone()))
+            } else {
+                None
+            }
+        })
+    };
+    if let Some((edge, mon_name)) = release_edge {
+        let mut abd = make_abd(hwnd, edge);
+        unsafe {
+            SHAppBarMessage(ABM_REMOVE, &mut abd);
+        }
+        sync_guard_state(None);
+        logger::info(format!(
+            "AppBar reservation released for {} HWND {:#x} (smart_hide)",
+            mon_name, key as usize
+        ));
+    }
+}
+
 fn register_abm_new(hwnd: HWND, edge: BarEdge) {
     let mut abd = make_abd(hwnd, edge);
     let ok = unsafe { SHAppBarMessage(ABM_NEW, &mut abd) } != 0;
@@ -1275,7 +1420,62 @@ fn reposition_bar_inner(hwnd: HWND, force: bool) -> Result<(), String> {
     };
 
     let edge = crate::config::effective_edge(&mon.name);
+    let visibility = crate::config::current_payload().config.dock.visibility;
+    let reserve = should_reserve_appbar(visibility);
     let edge_changed = prev_edge.is_some() && prev_edge != Some(edge);
+    let thickness_px = mon.bar_height_px();
+
+    if !reserve {
+        if prev_registered {
+            release_appbar_reservation(hwnd);
+        }
+        let bar_rc = propose_bar_rect(mon.bounds, edge, thickness_px);
+        let is_primary = mon.is_primary;
+        let (hidden, reveal) = {
+            let mut map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = map.get_mut(&key) {
+                entry.registered_edge = Some(edge);
+                entry.last_rect = Some(bar_rc);
+                entry.bounds = mon.bounds;
+                entry.work = mon.work;
+                entry.dpi = mon.dpi;
+                entry.is_primary = is_primary;
+                entry.logical_height = monitor::bar_logical_height() as u32;
+                let h = (entry.fullscreen || !entry.smart_shown) && !entry.fullscreen_reveal;
+                (h, entry.fullscreen_reveal)
+            } else {
+                (false, false)
+            }
+        };
+        let width = (bar_rc.right - bar_rc.left).max(1);
+        let height = (bar_rc.bottom - bar_rc.top).max(1);
+        if !hidden {
+            crate::bar::sync_bar_rect(hwnd, bar_rc, mon.bounds, mon.dpi, edge, is_primary, false);
+        }
+        if let Err(e) = unsafe {
+            SetWindowPos(
+                hwnd,
+                if reveal { topmost_raise_target(hwnd) } else { HWND_TOPMOST },
+                bar_rc.left,
+                bar_rc.top,
+                width,
+                height,
+                show_flags_for(hidden),
+            )
+        } {
+            return Err(format!("SetWindowPos failed for {}: {e}", mon.name));
+        }
+        if hidden {
+            crate::bar::sync_bar_rect(hwnd, bar_rc, mon.bounds, mon.dpi, edge, is_primary, true);
+        }
+        if island_monitor_name().as_deref() == Some(mon.name.as_str()) {
+            crate::island::reposition();
+        }
+        crate::widgets::on_display_or_workarea_changed();
+        crate::dock::on_display_changed();
+        evaluate_bar_smart_hide();
+        return Ok(());
+    }
 
     if edge_changed && prev_registered {
         let old_edge = prev_edge.unwrap_or(edge);
@@ -1297,10 +1497,11 @@ fn reposition_bar_inner(hwnd: HWND, force: bool) -> Result<(), String> {
             old_edge.as_str(),
             edge.as_str()
         ));
-        register_abm_new(hwnd, edge);
+        ensure_appbar_registered(hwnd, edge);
+    } else if !prev_registered {
+        ensure_appbar_registered(hwnd, edge);
     }
 
-    let thickness_px = mon.bar_height_px();
     let mut abd = make_abd(hwnd, edge);
     abd.rc = propose_bar_rect(mon.bounds, edge, thickness_px);
 
@@ -1520,6 +1721,7 @@ fn set_bar_fullscreen(hwnd: HWND, entering: bool, via: &'static str, subject: HW
             crate::island::reposition_if_moved();
         }
     }
+    evaluate_bar_smart_hide();
     crate::widgets::on_fullscreen_changed();
 }
 
@@ -2732,6 +2934,109 @@ fn evaluate_foreground_bars(hint: HWND, via: &'static str) {
     if barless_fullscreen_changed {
         crate::widgets::on_fullscreen_changed();
     }
+    crate::dock::invalidate_covers_cache();
+    evaluate_bar_smart_hide();
+}
+
+/// Evaluates Topbar `smart_hide` visibility across all active bars on the main UI thread.
+pub fn evaluate_bar_smart_hide() {
+    if SHUTTING_DOWN.load(Ordering::SeqCst) {
+        return;
+    }
+    let payload = crate::config::current_payload();
+    let mode = payload.config.dock.visibility;
+    let slide_ms = payload.config.dock.speed.slide_ms();
+    let monitors = monitor::enumerate_monitors();
+    let fg_rect = foreground_app_rect();
+    let cursor = crate::dock::cursor_position();
+    let summoned = crate::overlay::target();
+    let now = Instant::now();
+
+    let mut min_poll: Option<u32> = None;
+    let mut actions: Vec<(HWND, bool, bool)> = Vec::new();
+    {
+        let mut map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
+        for entry in map.values_mut() {
+            let Some(idx) = monitors.iter().position(|m| m.name == entry.monitor_name) else {
+                continue;
+            };
+            let mon = &monitors[idx];
+            let edge = entry
+                .registered_edge
+                .unwrap_or_else(|| payload.config.bar.effective_edge(&mon.name));
+            let bar_rect = entry
+                .last_rect
+                .unwrap_or_else(|| propose_bar_rect(mon.bounds, edge, mon.bar_height_px()));
+            let zones = bar_smart_hide_zones(&monitors, idx, bar_rect, edge);
+            let smart = mode == DockVisibility::SmartHide;
+            let overlapped = fg_rect.is_some_and(|r| crate::dock::rects_overlap(r, bar_rect))
+                || (smart && crate::dock::any_window_covers_edge(mon.work, bar_rect, edge));
+            let summoned_this = entry.fullscreen_reveal
+                || summoned.as_deref() == Some(entry.monitor_name.as_str());
+            let popup_open = crate::bar::bar_has_open_popover(mon.bounds);
+            let sample = crate::dock::Sample {
+                mode,
+                fullscreen: entry.fullscreen,
+                overlapped,
+                cursor,
+                strip: zones.strip,
+                hot: zones.hot,
+                needs_dwell: zones.needs_dwell,
+                was_shown: entry.smart_shown,
+            };
+            let decision = decide_bar_visibility(
+                &mut entry.smart_hide,
+                &sample,
+                now,
+                summoned_this,
+                popup_open,
+            );
+            entry.smart_shown = decision.shown;
+            if let Some(ms) = decision.poll_ms {
+                min_poll = Some(min_poll.map_or(ms, |cur| cur.min(ms)));
+            }
+            actions.push((
+                HWND(entry.hwnd as *mut c_void),
+                decision.shown,
+                entry.fullscreen && !summoned_this,
+            ));
+        }
+    }
+
+    for (hwnd, shown, instant_fullscreen_hide) in actions {
+        if instant_fullscreen_hide {
+            crate::bar::hide_bar_window(hwnd);
+        } else {
+            crate::bar::set_bar_shown(hwnd, shown, slide_ms);
+        }
+    }
+
+    if let Some(host) = timer_host_hwnd() {
+        let want = min_poll.unwrap_or(0);
+        let prev = SMART_HIDE_POLL_MS.swap(want, Ordering::SeqCst);
+        if want != prev {
+            unsafe {
+                if want > 0 {
+                    let _ = SetTimer(host, SMART_HIDE_POLL_TIMER_ID, want, None);
+                } else {
+                    let _ = KillTimer(host, SMART_HIDE_POLL_TIMER_ID);
+                }
+            }
+        }
+    }
+}
+
+/// Applies `[dock] visibility` changes immediately: releases or re-registers AppBar reservations
+/// and re-evaluates Topbar `smart_hide`.
+pub fn apply_visibility_config(_visibility: DockVisibility) {
+    let hwnds: Vec<isize> = {
+        let map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
+        map.keys().copied().collect()
+    };
+    for raw in hwnds {
+        reposition_bar(HWND(raw as *mut c_void), true);
+    }
+    evaluate_bar_smart_hide();
 }
 
 unsafe extern "system" fn foreground_event_proc(
@@ -2800,10 +3105,13 @@ fn handle_taskbar_created() {
     };
 
     let fg = unsafe { GetForegroundWindow() };
-    for (raw_hwnd, mon_name) in &bars_to_restore {
-        let hwnd = HWND(*raw_hwnd as *mut c_void);
-        let edge = crate::config::effective_edge(mon_name);
-        register_abm_new(hwnd, edge);
+    let reserve = should_reserve_appbar(crate::config::current_payload().config.dock.visibility);
+    if reserve {
+        for (raw_hwnd, mon_name) in &bars_to_restore {
+            let hwnd = HWND(*raw_hwnd as *mut c_void);
+            let edge = crate::config::effective_edge(mon_name);
+            ensure_appbar_registered(hwnd, edge);
+        }
     }
     for (raw_hwnd, _) in &bars_to_restore {
         let hwnd = HWND(*raw_hwnd as *mut c_void);
@@ -2861,6 +3169,10 @@ unsafe extern "system" fn host_subclass_proc(
             evaluate_foreground(HWND::default(), "location");
             return LRESULT(0);
         }
+        WM_TIMER if wparam.0 == SMART_HIDE_POLL_TIMER_ID => {
+            evaluate_bar_smart_hide();
+            return LRESULT(0);
+        }
         WM_DISPLAYCHANGE => {
             let res = DefSubclassProc(hwnd, msg, wparam, lparam);
             logger::info("WM_DISPLAYCHANGE received; scheduling monitor reconciliation");
@@ -2877,7 +3189,9 @@ unsafe extern "system" fn host_subclass_proc(
         }
         WM_NCDESTROY => {
             let _ = KillTimer(hwnd, FULLSCREEN_RECHECK_TIMER_ID);
+            let _ = KillTimer(hwnd, SMART_HIDE_POLL_TIMER_ID);
             LOCATION_RECHECK_PENDING.store(false, Ordering::SeqCst);
+            SMART_HIDE_POLL_MS.store(0, Ordering::SeqCst);
             let _ = RemoveWindowSubclass(hwnd, Some(host_subclass_proc), uidsubclass);
         }
         _ => {}
@@ -3697,6 +4011,8 @@ mod tests {
                     fullscreen_reveal: false,
                     fullscreen: false,
                     deciding_hwnd: 0,
+                    smart_hide: crate::dock::AutoHide::default(),
+                    smart_shown: true,
                 },
             );
         }
@@ -4131,6 +4447,8 @@ mod tests {
                         fullscreen_reveal: false,
                         fullscreen: false,
                         deciding_hwnd: 0,
+                        smart_hide: crate::dock::AutoHide::default(),
+                        smart_shown: true,
                     },
                 );
             }
@@ -4320,5 +4638,159 @@ mod tests {
             fg_before.0 as usize,
             "z-order enforcement must never activate or steal focus"
         );
+    }
+
+    #[test]
+    fn topbar_smart_hide_decision_covers_desktop_hover_dwell_alt_b_fullscreen_and_multi_monitor() {
+        use std::time::{Duration, Instant};
+        use windows::Win32::Foundation::POINT;
+        use crate::config::DockVisibility;
+        use crate::dock::{covers_dock, rects_overlap, AutoHide, Decision, Sample};
+
+        let d1 = mon("DISPLAY1", 0, 0, 1920, 1080, 96, true);
+        let d2 = mon("DISPLAY2", 0, -1080, 1920, 0, 96, false); // stacked above DISPLAY1
+        let mons = [d1.clone(), d2.clone()];
+
+        let bar1 = propose_bar_rect(d1.bounds, BarEdge::Top, 38);
+        let bar2 = propose_bar_rect(d2.bounds, BarEdge::Top, 38);
+        let z1 = super::bar_smart_hide_zones(&mons, 0, bar1, BarEdge::Top);
+        let z2 = super::bar_smart_hide_zones(&mons, 1, bar2, BarEdge::Top);
+        assert!(z1.needs_dwell, "DISPLAY1 shares its top edge with DISPLAY2 above it");
+        assert!(!z2.needs_dwell, "DISPLAY2 has a free top edge");
+
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+
+        // 1. Desktop / Win+D (no covering window): shown, no polling.
+        let mut ah1 = AutoHide::default();
+        let mut s1 = Sample {
+            mode: DockVisibility::SmartHide,
+            fullscreen: false,
+            overlapped: false,
+            cursor: None,
+            strip: z1.strip,
+            hot: z1.hot,
+            needs_dwell: z1.needs_dwell,
+            was_shown: true,
+        };
+        assert_eq!(
+            super::decide_bar_visibility(&mut ah1, &s1, ms(0), false, false),
+            Decision { shown: true, poll_ms: None }
+        );
+
+        // 2. Coverage detection reusing Dock logic: maximized / top-snapped / overlapping foreground.
+        let maximized = rect(0, 0, 1920, 1080);
+        let top_snapped = rect(0, 0, 960, 540);
+        let floating_clear = rect(400, 200, 1200, 800);
+        let floating_overlap = rect(200, 10, 1000, 600);
+        assert!(covers_dock(maximized, true, d1.work, bar1, BarEdge::Top));
+        assert!(covers_dock(top_snapped, false, d1.work, bar1, BarEdge::Top));
+        assert!(!covers_dock(floating_clear, false, d1.work, bar1, BarEdge::Top));
+        assert!(!covers_dock(floating_overlap, false, d1.work, bar1, BarEdge::Top));
+        assert!(rects_overlap(floating_overlap, bar1));
+
+        // Covered on DISPLAY1 hides bar1; DISPLAY2 remains independent and shown.
+        s1.overlapped = true;
+        s1.was_shown = false;
+        assert!(!super::decide_bar_visibility(&mut ah1, &s1, ms(0), false, false).shown);
+        let mut ah2 = AutoHide::default();
+        let mut s2 = Sample {
+            mode: DockVisibility::SmartHide,
+            fullscreen: false,
+            overlapped: false,
+            cursor: None,
+            strip: z2.strip,
+            hot: z2.hot,
+            needs_dwell: z2.needs_dwell,
+            was_shown: true,
+        };
+        assert!(super::decide_bar_visibility(&mut ah2, &s2, ms(0), false, false).shown);
+
+        // 3. Stacked top edge dwell (~150ms) on DISPLAY1 vs instant reveal on free top edge DISPLAY2.
+        s1.cursor = Some(POINT { x: 960, y: 2 });
+        assert!(!super::decide_bar_visibility(&mut ah1, &s1, ms(0), false, false).shown);
+        assert!(!super::decide_bar_visibility(&mut ah1, &s1, ms(100), false, false).shown);
+        assert!(super::decide_bar_visibility(&mut ah1, &s1, ms(150), false, false).shown);
+        // Hover-hold: moving into the bar hot zone keeps it shown; leaving hides it.
+        s1.was_shown = true;
+        s1.cursor = Some(POINT { x: 960, y: 30 });
+        assert!(super::decide_bar_visibility(&mut ah1, &s1, ms(200), false, false).shown);
+        s1.cursor = Some(POINT { x: 960, y: 200 });
+        assert!(!super::decide_bar_visibility(&mut ah1, &s1, ms(250), false, false).shown);
+
+        // Free top edge on DISPLAY2 reveals immediately.
+        s2.overlapped = true;
+        s2.was_shown = false;
+        s2.cursor = Some(POINT { x: 960, y: -1080 });
+        assert!(super::decide_bar_visibility(&mut ah2, &s2, ms(0), false, false).shown);
+
+        // 4. Fullscreen hides even when cursor is at top edge; Alt+B overrides both smart_hide & fullscreen.
+        s2.fullscreen = true;
+        assert_eq!(
+            super::decide_bar_visibility(&mut ah2, &s2, ms(10), false, false),
+            Decision { shown: false, poll_ms: None }
+        );
+        assert_eq!(
+            super::decide_bar_visibility(&mut ah2, &s2, ms(20), true, false),
+            Decision { shown: true, poll_ms: None }
+        );
+
+        // 5. Open popover keeps bar shown under smart_hide (unless fullscreen).
+        s1.fullscreen = false;
+        s1.cursor = Some(POINT { x: 960, y: 300 });
+        assert!(super::decide_bar_visibility(&mut ah1, &s1, ms(300), false, true).shown);
+
+        // 6. always_show vs smart_hide AppBar reservation rule.
+        assert!(super::should_reserve_appbar(DockVisibility::AlwaysShow));
+        assert!(!super::should_reserve_appbar(DockVisibility::SmartHide));
+    }
+
+    #[test]
+    fn bar_slide_motion_math_covers_all_edges_and_clamps() {
+        use crate::bar::{bar_slide_translation, slide_offset};
+        use crate::ui::{Point, Size};
+
+        assert_eq!(slide_offset(0.0, false, 0.0), 0.0);
+        assert_eq!(slide_offset(0.0, false, 0.5), 0.5);
+        assert_eq!(slide_offset(0.0, false, 1.0), 1.0);
+        assert_eq!(slide_offset(1.0, true, 1.0), 0.0);
+
+        let sz = Size::new(1920.0, 38.0);
+        assert_eq!(bar_slide_translation(BarEdge::Top, sz, 1.0), Point::new(0.0, -38.0));
+        assert_eq!(bar_slide_translation(BarEdge::Bottom, sz, 1.0), Point::new(0.0, 38.0));
+        let vert = Size::new(38.0, 1080.0);
+        assert_eq!(bar_slide_translation(BarEdge::Left, vert, 1.0), Point::new(-38.0, 0.0));
+        assert_eq!(bar_slide_translation(BarEdge::Right, vert, 1.0), Point::new(38.0, 0.0));
+    }
+
+    #[test]
+    fn native_fixture_smart_hide_bar_shows_and_hides_without_stealing_focus() {
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowLongPtrW, IsWindowVisible, GWL_EXSTYLE};
+
+        let mon_info = mon("DISPLAY_FIXTURE", -32000, -32000, -30080, -30920, 96, false);
+        let payload = crate::config::ConfigPayload {
+            config: crate::config::MarginConfig::default(),
+            user_css: String::new(),
+            error: None,
+            revision: 1,
+            primary_edge: BarEdge::Top,
+        };
+        let fg_before = unsafe { GetForegroundWindow() };
+        let hwnd = crate::bar::create_bar_window(&mon_info, BarEdge::Top, &payload)
+            .expect("create native bar fixture");
+        let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        assert_ne!(ex & WS_EX_NOACTIVATE.0, 0, "Topbar must keep WS_EX_NOACTIVATE");
+
+        crate::bar::set_bar_shown(hwnd, true, 0);
+        assert!(unsafe { IsWindowVisible(hwnd).as_bool() }, "bar shown after set_bar_shown(true)");
+        assert_eq!(
+            unsafe { GetForegroundWindow() }.0 as usize,
+            fg_before.0 as usize,
+            "showing Topbar must not steal focus"
+        );
+
+        crate::bar::hide_bar_window(hwnd);
+        assert!(!unsafe { IsWindowVisible(hwnd).as_bool() }, "bar hidden after hide_bar_window");
+        crate::bar::destroy_bar_window(hwnd);
     }
 }

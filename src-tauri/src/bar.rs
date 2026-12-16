@@ -32,6 +32,7 @@ use crate::ui::window::{
 use crate::ui::{DpiScale, Point, Rect, Size};
 
 pub const APP_SWITCH_ANIM_ID: u32 = 1;
+pub const BAR_SLIDE_ANIM_ID: u32 = 2;
 pub const APP_SWITCH_DURATION: Duration = Duration::from_millis(120);
 pub const APP_SCALE_IN_START: f32 = 0.85;
 pub const TOOLTIP_HOVER_DELAY_MS: u32 = 250;
@@ -1169,6 +1170,23 @@ impl TooltipHoverState {
 // Live bar window state & WindowHandler (main thread only)
 // ---------------------------------------------------------------------------
 
+/// Linear interpolation of a bar's slide offset (`0.0` = shown, `1.0` = tucked off-edge).
+pub fn slide_offset(from: f32, shown: bool, progress: f32) -> f32 {
+    let to = if shown { 0.0 } else { 1.0 };
+    from + (to - from) * progress.clamp(0.0, 1.0)
+}
+
+/// Logical translation to slide the bar off `edge` by `offset` (`0.0..=1.0`).
+pub fn bar_slide_translation(edge: BarEdge, size: Size, offset: f32) -> Point {
+    let t = offset.clamp(0.0, 1.0);
+    match edge {
+        BarEdge::Top => Point::new(0.0, -t * size.height),
+        BarEdge::Bottom => Point::new(0.0, t * size.height),
+        BarEdge::Left => Point::new(-t * size.width, 0.0),
+        BarEdge::Right => Point::new(t * size.width, 0.0),
+    }
+}
+
 struct BarState {
     monitor_name: String,
     edge: BarEdge,
@@ -1176,6 +1194,8 @@ struct BarState {
     bar_rect_px: RECT,
     dpi: DpiScale,
     hidden: bool,
+    slide_shown: bool,
+    slide_from: f32,
     config: MarginConfig,
     config_error: Option<String>,
     theme: Theme,
@@ -1328,6 +1348,17 @@ impl WindowHandler for BarWindowHandler {
         st.dpi = ctx.dpi;
         st.crossfade.finish_if_done(ctx.animations, now);
 
+        let slide_progress = ctx.animations.eased_progress(BAR_SLIDE_ANIM_ID, now);
+        let offset = slide_offset(st.slide_from, st.slide_shown, slide_progress);
+        if !st.slide_shown && slide_progress >= 1.0 {
+            let raw = ctx.hwnd.0 as isize;
+            let _ = crate::app::AppHandle.run_on_main_thread(move || {
+                hide_bar_if_slid_out(HWND(raw as *mut std::ffi::c_void))
+            });
+            return Ok(());
+        }
+        let slide = bar_slide_translation(st.edge, ctx.logical_size, offset);
+
         let app_frame = if st.crossfade.is_visible() {
             Some(st.crossfade.frame(ctx.animations, now))
         } else {
@@ -1335,27 +1366,38 @@ impl WindowHandler for BarWindowHandler {
         };
 
         let chips = rail::live_chip_contents(&st.config.widgets);
-        let layout = paint_bar_scene_with_chips(
-            painter,
-            &st.theme,
-            &st.config,
-            st.edge,
-            ctx.logical_size,
-            &st.clock_text,
-            app_frame.as_ref(),
-            st.config_error.is_some(),
-            &chips,
-            crate::systray::open_on(st.monitor_bounds),
-            Some(hits),
-        )?;
+        let mut layout = None;
+        painter.with_offset_scale(slide, 1.0, |p| {
+            layout = Some(paint_bar_scene_with_chips(
+                p,
+                &st.theme,
+                &st.config,
+                st.edge,
+                ctx.logical_size,
+                &st.clock_text,
+                app_frame.as_ref(),
+                st.config_error.is_some(),
+                &chips,
+                crate::systray::open_on(st.monitor_bounds),
+                if st.slide_shown && offset < 0.5 { Some(hits) } else { None },
+            )?);
+            Ok(())
+        })?;
+        let layout = layout.expect("bar scene painted");
 
         if ctx.has_composition_backdrop() {
             let glass = st.theme.palette.material == crate::config::Material::Glass;
             for item in &layout.items {
+                let shifted = Rect::new(
+                    item.rect.x + slide.x,
+                    item.rect.y + slide.y,
+                    item.rect.width,
+                    item.rect.height,
+                );
                 if glass {
-                    ctx.push_backdrop_shape(item.rect, item.radius);
+                    ctx.push_backdrop_shape(shifted, item.radius);
                 }
-                ctx.push_region_spec(item.rect, item.radius, None);
+                ctx.push_region_spec(shifted, item.radius, None);
             }
         }
 
@@ -1651,6 +1693,8 @@ pub fn create_bar_window(
         bar_rect_px: monitor.bounds,
         dpi,
         hidden: true,
+        slide_shown: false,
+        slide_from: 1.0,
         config: payload.config.clone(),
         config_error: payload.error.clone(),
         theme,
@@ -1740,6 +1784,8 @@ pub fn sync_bar_rect(
             st.bar_rect_px = rect;
             st.dpi = DpiScale::from_dpi(dpi);
             st.hidden = hidden;
+            st.slide_shown = !hidden;
+            st.slide_from = if hidden { 1.0 } else { 0.0 };
             if !hidden {
                 st.refresh_clock_text();
             }
@@ -1783,6 +1829,8 @@ pub fn hide_bar_window(hwnd: HWND) {
             {
                 let mut st = handle.state.borrow_mut();
                 st.hidden = true;
+                st.slide_shown = false;
+                st.slide_from = 1.0;
                 st.tooltip_hover.reset();
                 st.sync_clock_timer(hwnd);
             }
@@ -1795,6 +1843,89 @@ pub fn hide_bar_window(hwnd: HWND) {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
     rail::on_bar_hidden(key);
+}
+
+/// Returns true if any popover anchored to a bar on `monitor_bounds` is open (keeps the bar
+/// revealed under `smart_hide` while the user interacts with it).
+pub fn bar_has_open_popover(monitor_bounds: RECT) -> bool {
+    crate::systray::open_on(monitor_bounds)
+        || crate::audio_popup::is_open(crate::audio_popup::Source::Bar)
+        || crate::rail::open_chip().is_some()
+}
+
+/// Slides a native bar window smoothly toward `shown` over `slide_ms` (instant when Windows
+/// animations are disabled), preserving `WS_EX_NOACTIVATE`.
+pub fn set_bar_shown(hwnd: HWND, shown: bool, slide_ms: u64) {
+    let key = hwnd.0 as isize;
+    if !shown {
+        crate::systray::close();
+        if crate::audio_popup::is_open(crate::audio_popup::Source::Bar) {
+            crate::audio_popup::close();
+        }
+        hide_tooltip_for_bar(key);
+        rail::on_bar_hidden(key);
+    }
+    NATIVE_BARS.with(|bars| {
+        let map = bars.borrow();
+        let Some(handle) = map.get(&key) else {
+            return;
+        };
+        let now = Instant::now();
+        let current = {
+            let st = handle.state.borrow();
+            if st.slide_shown == shown && st.hidden == !shown {
+                return;
+            }
+            let progress = handle.window.eased_progress(BAR_SLIDE_ANIM_ID, now);
+            slide_offset(st.slide_from, st.slide_shown, progress)
+        };
+        {
+            let mut st = handle.state.borrow_mut();
+            st.slide_from = current;
+            st.slide_shown = shown;
+            if shown {
+                st.hidden = false;
+                st.refresh_clock_text();
+                st.sync_clock_timer(hwnd);
+            } else {
+                st.tooltip_hover.reset();
+            }
+        }
+        if shown {
+            handle.window.set_visible(true);
+        } else {
+            cancel_tooltip_delay_timer(hwnd);
+        }
+        handle.window.cancel_hover();
+        handle.window.start_transition(BAR_SLIDE_ANIM_ID, Duration::from_millis(slide_ms), now);
+        handle.window.request_redraw();
+    });
+}
+
+/// Once the slide-out animation finishes, hide the native bar window so it has zero hit area.
+fn hide_bar_if_slid_out(hwnd: HWND) {
+    let key = hwnd.0 as isize;
+    NATIVE_BARS.with(|bars| {
+        let map = bars.borrow();
+        let Some(handle) = map.get(&key) else {
+            return;
+        };
+        let now = Instant::now();
+        let should_hide = {
+            let st = handle.state.borrow();
+            !st.slide_shown && !st.hidden && handle.window.eased_progress(BAR_SLIDE_ANIM_ID, now) >= 1.0
+        };
+        if should_hide {
+            {
+                let mut st = handle.state.borrow_mut();
+                st.hidden = true;
+                st.tooltip_hover.reset();
+                st.sync_clock_timer(hwnd);
+            }
+            handle.window.cancel_hover();
+            handle.window.set_visible(false);
+        }
+    });
 }
 
 /// Destroys a single native bar window on the main UI thread (e.g. monitor unplugged/demoted).

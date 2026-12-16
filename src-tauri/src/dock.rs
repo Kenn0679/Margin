@@ -104,10 +104,10 @@ const MAX_DOTS: usize = 3;
 const RISE: f32 = 2.0;
 pub const DWELL: Duration = Duration::from_millis(150);
 /// Trigger strip height without a monitor below (the pointer stops at the edge).
-const STRIP_EDGE_DIP: f32 = 2.0;
+pub(crate) const STRIP_EDGE_DIP: f32 = 2.0;
 /// Trigger strip height above a shared edge (the pointer has to rest there for [`DWELL`]).
-const STRIP_SHARED_DIP: f32 = 8.0;
-const HOT_MARGIN_DIP: f32 = 4.0;
+pub(crate) const STRIP_SHARED_DIP: f32 = 8.0;
+pub(crate) const HOT_MARGIN_DIP: f32 = 4.0;
 /// Minimum width of the reveal strip (and hot area), centred on the dock.
 const REVEAL_MIN_DIP: f32 = 480.0;
 /// A taskbar showing at most this much at the monitor bottom is hidden (auto-hide).
@@ -441,7 +441,7 @@ pub struct Decision {
     pub poll_ms: Option<u32>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct AutoHide {
     in_strip_since: Option<Instant>,
     revealed: bool,
@@ -2993,7 +2993,7 @@ pub(crate) fn menu_open() -> bool {
     dock_menu::is_open()
 }
 
-fn cursor_position() -> Option<POINT> {
+pub(crate) fn cursor_position() -> Option<POINT> {
     let mut position = POINT::default();
     unsafe { GetCursorPos(&mut position) }.ok().map(|_| position)
 }
@@ -3149,14 +3149,23 @@ fn app_window_frames() -> Vec<(RECT, bool)> {
     out
 }
 
-/// Some window maximised or snapped under the pill (cached until the next window event).
-fn covered_by_any(p: &Placement) -> bool {
+pub(crate) fn invalidate_covers_cache() {
+    COVERS.with(|c| *c.borrow_mut() = None);
+}
+
+/// Some window maximised or snapped under `target` on `edge` (reuses the Dock's coverage rule).
+pub(crate) fn any_window_covers_edge(work: RECT, target: RECT, edge: BarEdge) -> bool {
     COVERS.with(|c| {
         let mut c = c.borrow_mut();
         c.get_or_insert_with(app_window_frames)
             .iter()
-            .any(|&(r, zoomed)| covers_dock(r, zoomed, p.work, p.pill, p.edge))
+            .any(|&(r, zoomed)| covers_dock(r, zoomed, work, target, edge))
     })
+}
+
+/// Some window maximised or snapped under the pill (cached until the next window event).
+fn covered_by_any(p: &Placement) -> bool {
+    any_window_covers_edge(p.work, p.pill, p.edge)
 }
 
 /// Active-monitor docks that hide must watch the pointer for another monitor's edge.

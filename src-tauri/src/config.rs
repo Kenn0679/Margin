@@ -2167,6 +2167,7 @@ fn reload_from_disk(dir: &Path, started_at: Instant, allow_suppress: bool) {
     if let Err(e) = crate::app::AppHandle.run_on_main_thread(move || {
         tray::sync_with_config(&payload_for_main.config);
         crate::bar::apply_config_to_all_bars(&payload_for_main);
+        crate::appbar::apply_visibility_config(payload_for_main.config.dock.visibility);
         crate::island::apply_config(&payload_for_main);
         crate::clipboard::configure();
         crate::reminders::configure();
