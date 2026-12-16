@@ -3345,6 +3345,7 @@ pub fn set_smart_hide_shown(shown: bool, slide_ms: u64) {
             return (false, true);
         }
         let was_visible = st.visible;
+        crate::ui::comp_window::trace_glass_reveal(host.window.hwnd(), "Island", shown);
         // cancel_hover synchronously dispatches HoverLeave to IslandWindowHandler.
         drop(st);
         if shown {

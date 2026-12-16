@@ -87,6 +87,54 @@ const COMP_WINDOW_CLASS: PCWSTR = w!("MarginNativeUiCompWindow");
 const DWMWA_USE_HOSTBACKDROPBRUSH: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(17);
 const MIN_HOSTBACKDROP_BUILD: u32 = 18362; // Windows 10 1903
 
+struct RevealSample {
+    started: Instant,
+    surface: &'static str,
+    effect: &'static str,
+}
+
+thread_local! {
+    static REVEALS: RefCell<std::collections::HashMap<usize, RevealSample>> = RefCell::default();
+}
+
+fn trace_reveals() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("MARGIN_GLASS_TIMING").is_some())
+}
+
+pub(crate) fn trace_glass_reveal(hwnd: HWND, surface: &'static str, shown: bool) {
+    if !trace_reveals() {
+        return;
+    }
+    REVEALS.with_borrow_mut(|samples| {
+        if shown {
+            let effect = if crate::config::liquid_glass_selected() { "liquid" } else { "frosted" };
+            samples.insert(hwnd.0 as usize, RevealSample { started: Instant::now(), surface, effect });
+            logger::info(format!("glass-timing start surface={surface} hwnd={:p} effect={effect}", hwnd.0));
+        } else {
+            samples.remove(&(hwnd.0 as usize));
+        }
+    });
+}
+
+fn trace_glass_frame(hwnd: HWND, shapes: &[BackdropShape], size: Size) {
+    if !trace_reveals() || !unsafe { IsWindowVisible(hwnd) }.as_bool()
+        || !shapes.iter().any(|shape| {
+            shape.pill.width > 0.0 && shape.pill.height > 0.0
+                && shape.pill.x < size.width && shape.pill.right() > 0.0
+                && shape.pill.y < size.height && shape.pill.bottom() > 0.0
+        })
+    {
+        return;
+    }
+    if let Some(sample) = REVEALS.with_borrow_mut(|samples| samples.remove(&(hwnd.0 as usize))) {
+        let elapsed_ms = sample.started.elapsed().as_secs_f64() * 1_000.0;
+        logger::info(format!(
+            "glass-timing submitted surface={} hwnd={:p} effect={} elapsed_ms={elapsed_ms:.3}",
+            sample.surface, hwnd.0, sample.effect,
+        ));
+    }
+}
 static REGISTER_COMP_CLASS_ONCE: Once = Once::new();
 static LOG_FALLBACK_ONCE: Once = Once::new();
 
@@ -849,6 +897,7 @@ impl CompWindowInner {
         }
 
         self.animations.sync_timer(hwnd);
+        trace_glass_frame(hwnd, &backdrop_shapes, self.logical_size);
         self.request_liquid(hwnd);
         if dirty_during_paint {
             self.schedule_redraw(hwnd);
@@ -1686,6 +1735,7 @@ unsafe extern "system" fn comp_wnd_proc(
             return LRESULT(0);
         }
         WM_NCDESTROY => {
+            trace_glass_reveal(hwnd, "", false);
             let _ = KillTimer(hwnd, LIQUID_TIMER);
             let _ = KillTimer(hwnd, ANIM_TIMER_ID);
             let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut CompWindowInner;

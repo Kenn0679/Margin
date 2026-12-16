@@ -3364,6 +3364,7 @@ fn set_shown(id: u32, shown: bool) {
                 m.point_from = 0.0;
             }
         }
+        crate::ui::comp_window::trace_glass_reveal(dock.window.hwnd(), "Dock", shown);
         if shown && !dock.visible {
             dock.visible = true;
             dock.window.set_visible(true);

@@ -35,6 +35,10 @@ static WORKER: OnceLock<Option<mpsc::Sender<bool>>> = OnceLock::new();
 const TASK_DESCRIPTION: &str = "Starts Margin in the desktop session at sign-in.";
 
 pub fn apply(enabled: bool) {
+    // Validation runs use a disposable profile and must leave the installed logon task alone.
+    if std::env::var_os("MARGIN_GLASS_VALIDATION_PROFILE").is_some() {
+        return;
+    }
     if cfg!(debug_assertions) {
         if !DEBUG_SKIP_LOGGED.swap(true, Ordering::SeqCst) {
             logger::info("autostart skipped in debug build");
