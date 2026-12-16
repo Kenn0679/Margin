@@ -5,7 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::{Error, Result};
-use windows::Win32::Foundation::{E_FAIL, HANDLE, POINT, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{E_FAIL, HANDLE, HWND, POINT, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TRANSPARENT,
+};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -27,10 +30,49 @@ const HEIGHT: f32 = 24.0;
 const WIDTH: f32 = 132.0;
 const REVEAL: u32 = 1;
 const FADE: u32 = 2;
+const DROP: u32 = 3;
+/// Strip height at the screen edge while the dock is hidden.
+const COMPACT: f32 = 8.0;
 const TRANSITION: Duration = Duration::from_millis(160);
 const RESTART_AFTER: Duration = Duration::from_secs(30);
 const FRAME: Duration = Duration::from_millis(32);
 type Levels = [f32; BANDS];
+
+#[derive(Clone, Copy, PartialEq)]
+struct Anchor {
+    rect: RECT,
+    dpi: u32,
+    /// Where the window ends: 6px over `rect`, or the screen edge under `follow_dock`.
+    floor: i32,
+    /// The dock is hidden, so the strip sits at the floor.
+    low: bool,
+}
+
+impl Anchor {
+    fn new(rect: RECT, dpi: u32, drop: Option<(i32, bool)>) -> Self {
+        let rest = rect.top - DpiScale::from_dpi(dpi).dip_to_px(6.0);
+        let (floor, low) = drop.unwrap_or((rest, false));
+        Self { rect, dpi, floor, low }
+    }
+
+    fn position(self) -> POINT {
+        let dpi = DpiScale::from_dpi(self.dpi);
+        POINT {
+            x: (self.rect.left + self.rect.right - dpi.dip_to_px(WIDTH)) / 2,
+            y: self.rect.top - dpi.dip_to_px(HEIGHT + 6.0),
+        }
+    }
+
+    fn size(self) -> Size {
+        let height = DpiScale::from_dpi(self.dpi).px_to_dip(self.floor - self.position().y);
+        Size::new(WIDTH, height.max(HEIGHT))
+    }
+}
+
+/// The strip's bottom and height inside a `window`-tall window, `t` of the way to the floor.
+fn strip_box(t: f32, window: f32) -> (f32, f32) {
+    (HEIGHT + (window - HEIGHT) * t, HEIGHT + (COMPACT - HEIGHT) * t)
+}
 
 struct Frame {
     phase: Option<Levels>,
@@ -56,6 +98,16 @@ struct Strip {
     levels: Levels,
     peaks: Levels,
     sounding: bool,
+    /// Drop towards the floor: `0.0` over the dock, `1.0` compact at the screen edge.
+    from: f32,
+    to: f32,
+    window: f32,
+}
+
+impl Strip {
+    fn drop_at(&self, eased: f32) -> f32 {
+        self.from + (self.to - self.from) * eased
+    }
 }
 
 impl WindowHandler for Arc<Mutex<Strip>> {
@@ -73,7 +125,8 @@ impl WindowHandler for Arc<Mutex<Strip>> {
             1.0 - ctx.animations.eased_progress(FADE, now)
         };
         if scale > 0.0 {
-            paint_strip(painter, strip.theme, &strip.levels, &strip.peaks, scale)?;
+            let t = strip.drop_at(ctx.animations.eased_progress(DROP, now));
+            paint_strip(painter, strip.theme, &strip.levels, &strip.peaks, scale, strip_box(t, strip.window))?;
         }
         Ok(())
     }
@@ -92,6 +145,7 @@ fn paint_strip(
     levels: &Levels,
     peaks: &Levels,
     scale: f32,
+    (bottom, full): (f32, f32),
 ) -> Result<()> {
     let step = WIDTH / BANDS as f32;
     let mut ink = theme.palette.ink;
@@ -100,11 +154,11 @@ fn paint_strip(
     accent.a *= scale;
     for (i, (&level, &peak)) in levels.iter().zip(peaks).enumerate() {
         let x = (i as f32 + 0.5) * step - 1.0;
-        let height = (2.0 + level * (HEIGHT - 3.0)) * scale;
-        p.fill_rect(Rect::new(x, HEIGHT - height, 2.0, height), ink)?;
-        let cap = (2.0 + peak * (HEIGHT - 3.0)) * scale;
+        let height = (2.0 + level * (full - 3.0)) * scale;
+        p.fill_rect(Rect::new(x, bottom - height, 2.0, height), ink)?;
+        let cap = (2.0 + peak * (full - 3.0)) * scale;
         p.fill_rect(
-            Rect::new(x, (HEIGHT - cap - 1.0).max(0.0), 2.0, 1.0),
+            Rect::new(x, (bottom - cap - 1.0).max(bottom - full), 2.0, 1.0),
             accent,
         )?;
     }
@@ -114,7 +168,7 @@ fn paint_strip(
 struct Visualizer {
     enabled: bool,
     theme: Theme,
-    anchor: Option<(RECT, u32)>,
+    anchor: Option<Anchor>,
     capture: Option<Capture>,
     visual: Option<(LayeredWindow, Arc<Mutex<Strip>>)>,
 }
@@ -152,7 +206,8 @@ pub fn refresh() {
     STATE.with(|slot| {
         let mut slot = slot.borrow_mut();
         let Some(viz) = &mut *slot else { return };
-        let anchor = viz.enabled.then(crate::dock::visualizer_anchor).flatten();
+        let anchor = viz.enabled.then(crate::dock::visualizer_anchor).flatten()
+            .map(|(rect, dpi, drop)| Anchor::new(rect, dpi, drop));
         let anchor = anchor.or_else(|| {
             if viz.enabled && !crate::config::current_payload().config.dock.enabled {
                 let m = crate::monitor::resolve_primary_monitor(Default::default())?;
@@ -163,16 +218,32 @@ pub fn refresh() {
                         top: work.bottom - dpi.dip_to_px(60.0),
                         ..work
                     };
-                    return Some((rect, m.dpi));
+                    return Some(Anchor::new(rect, m.dpi, None));
                 }
             }
             None
         });
         if anchor != viz.anchor {
             viz.anchor = anchor;
-            if let Some((window, _)) = &viz.visual {
-                if let Some((rect, dpi)) = anchor {
-                    window.set_bounds_dip(position(rect, dpi), Size::new(WIDTH, HEIGHT), dpi);
+            if let Some((window, strip)) = &viz.visual {
+                if let Some(anchor) = anchor {
+                    let now = Instant::now();
+                    let to = if anchor.low { 1.0 } else { 0.0 };
+                    let slide = {
+                        let mut strip = strip.lock().unwrap_or_else(|p| p.into_inner());
+                        strip.window = anchor.size().height;
+                        let changed = strip.to != to;
+                        if changed {
+                            strip.from = strip.drop_at(window.eased_progress(DROP, now));
+                            strip.to = to;
+                        }
+                        changed
+                    };
+                    if slide {
+                        let speed = crate::config::current_payload().config.dock.speed;
+                        window.start_transition(DROP, Duration::from_millis(speed.slide_ms()), now);
+                    }
+                    window.set_bounds_dip(anchor.position(), anchor.size(), anchor.dpi);
                 } else {
                     viz.visual = None;
                 }
@@ -213,14 +284,6 @@ pub fn shutdown() {
     }
 }
 
-fn position(rect: RECT, dpi: u32) -> POINT {
-    let dpi = DpiScale::from_dpi(dpi);
-    POINT {
-        x: (rect.left + rect.right - dpi.dip_to_px(WIDTH)) / 2,
-        y: rect.top - dpi.dip_to_px(HEIGHT + 6.0),
-    }
-}
-
 fn hide_if_silent() {
     STATE.with(|slot| {
         if let Some((window, strip)) = slot.borrow().as_ref().and_then(|viz| viz.visual.as_ref()) {
@@ -229,6 +292,14 @@ fn hide_if_silent() {
             }
         }
     });
+}
+
+/// The strip takes no input, so clicks reach whatever it is drawn over.
+fn click_through(hwnd: HWND) {
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_TRANSPARENT.0 as isize);
+    }
 }
 
 fn render(frames: &Arc<Mutex<Frame>>) {
@@ -247,7 +318,7 @@ fn render(frames: &Arc<Mutex<Frame>>) {
         {
             return;
         }
-        if let Some((rect, dpi)) = viz.anchor {
+        if let Some(anchor) = viz.anchor {
             if viz.visual.is_none() && phase.is_some() {
                 let Some(gfx) = crate::ui::surface::shared_graphics() else {
                     return;
@@ -255,9 +326,9 @@ fn render(frames: &Arc<Mutex<Frame>>) {
                 let cfg = WindowConfig {
                     title: "Margin Audio Visualizer".into(),
                     mode: WindowMode::Topmost,
-                    position_px: position(rect, dpi),
-                    logical_size: Size::new(WIDTH, HEIGHT),
-                    dpi,
+                    position_px: anchor.position(),
+                    logical_size: anchor.size(),
+                    dpi: anchor.dpi,
                     visible: false,
                 };
                 let strip = Arc::new(Mutex::new(Strip {
@@ -265,9 +336,15 @@ fn render(frames: &Arc<Mutex<Frame>>) {
                     levels: [0.0; BANDS],
                     peaks: [0.0; BANDS],
                     sounding: false,
+                    from: if anchor.low { 1.0 } else { 0.0 },
+                    to: if anchor.low { 1.0 } else { 0.0 },
+                    window: anchor.size().height,
                 }));
                 match LayeredWindow::create(gfx, cfg, strip.clone()) {
-                    Ok(window) => viz.visual = Some((window, strip)),
+                    Ok(window) => {
+                        click_through(window.hwnd());
+                        viz.visual = Some((window, strip));
+                    }
                     Err(error) => crate::logger::warn(format!("audio visualizer window: {error}")),
                 }
             }
@@ -545,12 +622,23 @@ pub fn paint_preview(painter: &Painter<'_>, theme: Theme) -> Result<()> {
         0.32, 0.39, 0.23, 0.28, 0.11,
     ];
     let peaks = levels.map(|level: f32| (level + 0.08).min(1.0));
-    paint_strip(painter, theme, &levels, &peaks, 1.0)
+    paint_strip(painter, theme, &levels, &peaks, 1.0, strip_box(0.0, HEIGHT))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follow_dock_strip_ends_compact_on_the_floor() {
+        let rect = RECT { left: 0, top: 1000, right: 400, bottom: 1052 };
+        let rest = Anchor::new(rect, 96, None);
+        assert_eq!(rest.size().height, HEIGHT);
+        let follow = Anchor::new(rect, 96, Some((1080, true)));
+        assert_eq!(follow.position().y + follow.size().height as i32, 1080);
+        assert_eq!(strip_box(0.0, follow.size().height), (HEIGHT, HEIGHT));
+        assert_eq!(strip_box(1.0, follow.size().height), (follow.size().height, COMPACT));
+    }
 
     #[test]
     fn silence_has_no_levels_and_tone_has_a_peak() {
