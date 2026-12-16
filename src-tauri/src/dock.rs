@@ -411,13 +411,21 @@ pub fn rects_overlap(a: RECT, b: RECT) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
+/// `win` covers more than a sliver of `pill`. A borderless game on the monitor above reaches a
+/// pixel past its own edge, which must not hide the bar of the monitor below.
+pub fn overlaps_visibly(win: RECT, pill: RECT) -> bool {
+    const BLEED: i32 = 2;
+    let inner = RECT { left: pill.left + BLEED, top: pill.top + BLEED, right: pill.right - BLEED, bottom: pill.bottom - BLEED };
+    rects_overlap(win, inner)
+}
+
 /// Smart hide: a window (visible frame `win`) hides the dock when it is maximised or snapped
 /// under it, i.e. it overlaps the pill and is maximised or reaches the work-area edge the dock
 /// sits on. A floating window that merely overlaps does not, unless it is the active one.
 pub fn covers_dock(win: RECT, zoomed: bool, work: RECT, pill: RECT, edge: BarEdge) -> bool {
     const SLACK: i32 = 2;
     let (w, k) = (to_bottom(edge, win), to_bottom(edge, work));
-    rects_overlap(win, pill) && (zoomed || w.bottom >= k.bottom - SLACK)
+    overlaps_visibly(win, pill) && (zoomed || w.bottom >= k.bottom - SLACK)
 }
 
 // ---------------------------------------------------------------------------
@@ -3277,7 +3285,7 @@ fn evaluate() {
             let sample = Sample {
                 mode: dock.cfg.visibility,
                 fullscreen: crate::appbar::is_monitor_fullscreen(&p.monitor_name),
-                overlapped: overlap_rect.is_some_and(|r| rects_overlap(r, p.pill)) || (smart && covered_by_any(&p)),
+                overlapped: overlap_rect.is_some_and(|r| overlaps_visibly(r, p.pill)) || (smart && covered_by_any(&p)),
                 cursor: if menu_open { None } else { cursor },
                 strip: p.strip,
                 hot: p.hot,
@@ -5314,6 +5322,12 @@ mod tests {
         assert!(!covers_dock(r(0, 0, 960, 540), false, work, pill, e), "top quarter: clear of the dock");
         assert!(!covers_dock(r(700, 600, 1200, 1050), false, work, pill, e), "a floating window that only overlaps");
         assert!(!covers_dock(r(1920, 0, 3840, 1080), true, work, pill, e), "maximised on another monitor");
+        // Stacked monitors: a game on the upper one, [-1,-31,1921,1081], bleeds 1px into the lower.
+        let (lower, bar) = (r(0, 1080, 1920, 2160), r(0, 1080, 1920, 1108));
+        let game = r(-1, -31, 1921, 1081);
+        assert!(!covers_dock(game, false, lower, bar, BarEdge::Top), "bleed from the monitor above");
+        assert!(!overlaps_visibly(game, bar), "nor as the active window");
+        assert!(covers_dock(lower, true, lower, bar, BarEdge::Top), "maximised on the lower monitor");
         let side = r(8, 390, 60, 690);
         assert!(covers_dock(r(0, 0, 960, 1080), false, work, side, BarEdge::Left), "snapped to the left under a left dock");
         assert!(!covers_dock(r(200, 0, 960, 1080), false, work, side, BarEdge::Left));

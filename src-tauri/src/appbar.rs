@@ -3060,7 +3060,7 @@ pub fn evaluate_bar_smart_hide() {
                 .unwrap_or_else(|| propose_bar_rect(mon.bounds, edge, mon.bar_height_px()));
             let zones = bar_smart_hide_zones(&monitors, idx, bar_rect, edge);
             let smart = mode == DockVisibility::SmartHide;
-            let overlapped = fg_rect.is_some_and(|r| crate::dock::rects_overlap(r, bar_rect))
+            let overlapped = fg_rect.is_some_and(|r| crate::dock::overlaps_visibly(r, bar_rect))
                 || (smart && crate::dock::any_window_covers_edge(mon.work, bar_rect, edge));
             let summoned_this = entry.fullscreen_reveal
                 || summoned.as_deref() == Some(entry.monitor_name.as_str());
