@@ -15,7 +15,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::{Once, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::app::AppHandle;
 use windows::core::{w, Result, HSTRING, PCWSTR};
@@ -46,7 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_ARROW, MINMAXINFO, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWNA,
     WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_COMMAND,
     WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
+    WM_KEYDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
     WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
     WS_TABSTOP, WS_THICKFRAME,
 };
@@ -133,6 +133,7 @@ pub enum Ctl {
     AudioVisualizer,
     Material(Material),
     GlassClarity,
+    SettingsAnimations,
     Mode(ColorMode),
     Edge(BarEdge),
     DockVisibility(DockVisibility),
@@ -237,6 +238,7 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::Material(Material::Glass), "Glass"),
     (Ctl::Material(Material::Solid), "Solid"),
     (Ctl::GlassClarity, "Glass clarity"),
+    (Ctl::SettingsAnimations, "Settings animations"),
     (Ctl::Mode(ColorMode::Dark), "Dark"),
     (Ctl::Mode(ColorMode::Light), "Light"),
     (Ctl::Edge(BarEdge::Top), "Top"),
@@ -344,6 +346,7 @@ pub const fn kind(ctl: Ctl) -> Kind {
         | Ctl::CalendarAlerts
         | Ctl::IslandOsd
         | Ctl::AudioVisualizer
+        | Ctl::SettingsAnimations
         | Ctl::HideTaskbar
         | Ctl::DockPowerButton
         | Ctl::DockNumberKeys
@@ -415,6 +418,7 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::AudioVisualizer => (w.audio_visualizer, w.mode != DesktopMode::Off),
         Ctl::Material(m) => (cfg.appearance.material == m, true),
         Ctl::GlassClarity => (false, cfg.appearance.material == Material::Glass),
+        Ctl::SettingsAnimations => (cfg.settings.animations, true),
         Ctl::Mode(m) => (cfg.appearance.mode == m, true),
         Ctl::Edge(e) => (cfg.bar.edge == e, true),
         Ctl::DockVisibility(v) => (cfg.dock.visibility == v, true),
@@ -458,7 +462,7 @@ pub fn accessible_name(ctl: Ctl, state: CtlState) -> String {
     match ctl {
         Ctl::DesktopMode(_) | Ctl::DashboardTab(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
             let group = match ctl {
-                Ctl::DockVisibility(_) => "Topbar and Dock visibility",
+                Ctl::DockVisibility(_) => "Topbar, Dock & Island visibility",
                 Ctl::DockMonitor(_) => "Dock monitor",
                 Ctl::BarMonitors(_) => "Topbar display",
                 Ctl::DockEdge(_) => "Dock position",
@@ -474,7 +478,7 @@ pub fn accessible_name(ctl: Ctl, state: CtlState) -> String {
         Ctl::Rail(_) => format!("{l} chip, {}", if state.on { "on" } else { "off" }),
         Ctl::DashboardSection(_) => format!("{l} section, {}", if state.on { "on" } else { "off" }),
         Ctl::IslandTab(_) => format!("{l} Island tab, {}", if state.on { "on" } else { "off" }),
-        Ctl::AudioVisualizer | Ctl::HideTaskbar | Ctl::DockPowerButton | Ctl::DockNumberKeys | Ctl::DockWheel | Ctl::DockReserve | Ctl::DockThisScreen | Ctl::WallpaperDaily | Ctl::Autostart => {
+        Ctl::SettingsAnimations | Ctl::AudioVisualizer | Ctl::HideTaskbar | Ctl::DockPowerButton | Ctl::DockNumberKeys | Ctl::DockWheel | Ctl::DockReserve | Ctl::DockThisScreen | Ctl::WallpaperDaily | Ctl::Autostart => {
             format!("{l}, {}", if state.on { "on" } else { "off" })
         }
         Ctl::AutoLocation => format!(
@@ -570,6 +574,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::CalendarAlerts => edit("island", "calendar_alerts", EditValue::Bool(!st.on)),
         Ctl::IslandOsd => edit("island", "osd", EditValue::Bool(!st.on)),
         Ctl::AudioVisualizer => edit("widgets", "audio_visualizer", EditValue::Bool(!st.on)),
+        Ctl::SettingsAnimations => edit("settings", "animations", EditValue::Bool(!st.on)),
         Ctl::HideTaskbar => edit("dock", "hide_windows_taskbar", EditValue::Bool(!st.on)),
         Ctl::DockPowerButton => edit("dock", "show_power_button", EditValue::Bool(!st.on)),
         Ctl::DockNumberKeys => edit("dock", "number_hotkeys", EditValue::Bool(!st.on)),
@@ -710,6 +715,7 @@ pub struct SettingsLayout {
     pub controls: Vec<(Ctl, Rect)>,
     headings: Vec<(&'static str, Rect)>,
     labels: Vec<(&'static str, Rect)>,
+    descriptions: Vec<(&'static str, Rect)>,
     preview: Option<Rect>,
     footer: Option<Rect>,
     scroll_max: f32,
@@ -740,7 +746,7 @@ pub fn row_label(ctl: Ctl) -> &'static str {
         Ctl::Mode(_) => "Theme",
         Ctl::ClockDigits(_) => "Clock digits",
         Ctl::Edge(_) => "Bar position",
-        Ctl::DockVisibility(_) => "Topbar and Dock visibility",
+        Ctl::DockVisibility(_) => "Topbar, Dock & Island visibility",
         Ctl::DockMonitor(_) => "Dock monitor",
         Ctl::BarMonitors(_) => "Topbar display",
         Ctl::DockEdge(_) => "Position",
@@ -805,6 +811,7 @@ fn layout_with_sections(
             .collect(),
         headings: Vec::new(),
         labels: Vec::new(),
+        descriptions: Vec::new(),
         preview: None,
         footer: None,
         scroll_max: 0.0,
@@ -851,6 +858,7 @@ fn layout_with_sections(
 
     match page {
         Page::Appearance => {
+            heading(&mut out, &mut y, "Look");
             row(
                 &mut out,
                 &mut y,
@@ -865,6 +873,9 @@ fn layout_with_sections(
                 &mut y,
                 &[Ctl::Mode(ColorMode::Dark), Ctl::Mode(ColorMode::Light)],
             );
+            row(&mut out, &mut y, &[Ctl::ClockDigits(ClockDigits::Inter), Ctl::ClockDigits(ClockDigits::Dot)]);
+            y += 10.0;
+            heading(&mut out, &mut y, "Topbar");
             row(&mut out, &mut y, &[
                 Ctl::BarMonitors(BarMonitorsMode::Primary), Ctl::BarMonitors(BarMonitorsMode::Secondary),
                 Ctl::BarMonitors(BarMonitorsMode::Both),
@@ -879,7 +890,12 @@ fn layout_with_sections(
                     Ctl::Edge(BarEdge::Right),
                 ],
             );
-            row(&mut out, &mut y, &[Ctl::ClockDigits(ClockDigits::Inter), Ctl::ClockDigits(ClockDigits::Dot)]);
+            y += 10.0;
+            heading(&mut out, &mut y, "Motion");
+            tiles(&mut out, &mut y, &[Ctl::SettingsAnimations], 1);
+            out.descriptions.push(("Animate controls only in the Settings window.",
+                Rect::new(left, y, content_w, 18.0)));
+            y += 40.0;
         }
         Page::Wallpaper => {
             row(&mut out, &mut y, &[Ctl::WallpaperDisplay]);
@@ -931,14 +947,16 @@ fn layout_with_sections(
         }
         Page::Dock => {
             heading(&mut out, &mut y, "Placement and visibility");
-            row(
-                &mut out,
-                &mut y,
-                &[
-                    Ctl::DockVisibility(DockVisibility::AlwaysShow),
-                    Ctl::DockVisibility(DockVisibility::SmartHide),
-                ],
-            );
+            heading(&mut out, &mut y, "Topbar, Dock & Island visibility");
+            tiles(&mut out, &mut y, &[
+                Ctl::DockVisibility(DockVisibility::AlwaysShow),
+                Ctl::DockVisibility(DockVisibility::SmartHide),
+            ], 2);
+            out.descriptions.push((
+                "Topbar, Dock & Island hide when a window covers or is maximized. Move the pointer to the edge to reveal.",
+                Rect::new(left, y, content_w, 38.0),
+            ));
+            y += 42.0;
             heading(&mut out, &mut y, "Display");
             tiles(&mut out, &mut y, &[
                 Ctl::DockMonitor(DockMonitor::Primary),
@@ -1091,7 +1109,9 @@ fn layout_with_sections(
     for (ctl, r) in &mut out.controls {
         if !fixed(*ctl) { r.y -= offset; }
     }
-    for (_, r) in out.headings.iter_mut().chain(out.labels.iter_mut()) { r.y -= offset; }
+    for (_, r) in out.headings.iter_mut().chain(&mut out.labels).chain(&mut out.descriptions) {
+        r.y -= offset;
+    }
     if let Some(preview) = &mut out.preview { preview.y -= offset; }
     out
 }
@@ -1193,6 +1213,9 @@ pub fn paint_backdrop(
     for (text, r) in layout.labels.iter().filter(|(_, r)| layout.body_fits(*r)) {
         p.draw_text(text, *r, body(), pal.muted, one)?;
     }
+    for (text, r) in layout.descriptions.iter().filter(|(_, r)| layout.body_fits(*r)) {
+        p.draw_text(text, *r, body(), pal.muted, TextOptions { wrap: true, ..TextOptions::default() })?;
+    }
     for (ctl, r) in &layout.controls {
         if kind(*ctl) == Kind::Text && layout.body_fits(*r) {
             p.fill_and_stroke_rounded_rect(*r, radii::INPUT, pal.solid_layer(), pal.line)?;
@@ -1210,6 +1233,11 @@ pub fn paint_backdrop(
     }
     Ok(())
 }
+
+const CONTROL_MOTION_TIMER: usize = 0x5751;
+const CONTROL_MOTION_FRAME_MS: u32 = 16;
+const CONTROL_MOTION_DURATION: Duration = Duration::from_millis(120);
+const WINDOWS_MOTION_OFF: &str = "Animation effects are off in Windows.";
 
 const WALLPAPER_LOADER_TIMER: usize = 0x5750;
 const WALLPAPER_LOADER_MS: u32 = 33;
@@ -1313,7 +1341,7 @@ fn paint_wallpaper(
     Ok(())
 }
 
-fn paint_desktop_preview(
+pub(crate) fn paint_desktop_preview(
     p: &Painter<'_>,
     theme: &Theme,
     layout: &SettingsLayout,
@@ -1522,6 +1550,7 @@ pub fn page_control_state(ctl: Ctl, cfg: &MarginConfig, editing: bool, page: Pag
     }
 }
 
+#[cfg(test)]
 pub fn paint_control(
     p: &Painter<'_>,
     theme: &Theme,
@@ -1531,6 +1560,19 @@ pub fn paint_control(
     focused: bool,
     pressed_or_hovered: bool,
 ) -> Result<()> {
+    paint_control_motion(p, theme, ctl, visual, state, (focused, pressed_or_hovered), None)
+}
+
+fn paint_control_motion(
+    p: &Painter<'_>,
+    theme: &Theme,
+    ctl: Ctl,
+    visual: Rect,
+    state: CtlState,
+    (focused, pressed_or_hovered): (bool, bool),
+    motion: Option<f32>,
+) -> Result<()> {
+    let position = motion.unwrap_or(u8::from(state.on) as f32);
     let pal = &theme.palette;
     let fade = |c: D2D1_COLOR_F| {
         if state.enabled {
@@ -1560,9 +1602,11 @@ pub fn paint_control(
             TypeStyle::inter(FontWeight::SemiBold, 13.0, 1.2), pal.ink, left)?;
         let x = visual.right() - 16.0;
         let y = visual.y + visual.height / 2.0;
-        let angle = if state.on { -1.0 } else { 1.0 };
-        p.draw_line(Point::new(x - 4.0, y - 2.0 * angle), Point::new(x, y + 2.0 * angle), 1.0, pal.muted)?;
-        p.draw_line(Point::new(x, y + 2.0 * angle), Point::new(x + 4.0, y - 2.0 * angle), 1.0, pal.muted)?;
+        let (sin, cos) = (std::f32::consts::PI * position).sin_cos();
+        let rotate = |dx: f32, dy: f32| Point::new(x + dx * cos - dy * sin, y + dx * sin + dy * cos);
+        let tip = rotate(0.0, 2.0);
+        p.draw_line(rotate(-4.0, -2.0), tip, 1.0, pal.muted)?;
+        p.draw_line(tip, rotate(4.0, -2.0), 1.0, pal.muted)?;
         if focused { p.draw_focus_ring(visual, radius, pal.accent)?; }
         return Ok(());
     }
@@ -1683,22 +1727,20 @@ pub fn paint_control(
                 track_w,
                 16.0,
             );
-            let track_color = fade(if state.on {
-                pal.accent
-            } else {
-                with_alpha(pal.ink, 0.35)
-            });
-            if state.on {
-                p.fill_rounded_rect(track, 8.0, track_color)?;
-            } else {
-                p.stroke_rounded_rect(track, 8.0, 1.0, track_color)?;
+            if position > 0.0 {
+                p.fill_rounded_rect(track, 8.0, fade(with_alpha(pal.accent, position)))?;
             }
-            let thumb_x = if state.on {
-                track.right() - 8.0
-            } else {
-                track.x + 8.0
-            };
-            let thumb_color = fade(if state.on { pal.on_accent } else { pal.muted });
+            if position < 1.0 {
+                p.stroke_rounded_rect(track, 8.0, 1.0, fade(with_alpha(pal.ink, 0.35 * (1.0 - position))))?;
+            }
+            let thumb_x = track.x + 8.0 + position * (track.width - 16.0);
+            let blend = |from: f32, to: f32| from + (to - from) * position;
+            let thumb_color = fade(D2D1_COLOR_F {
+                r: blend(pal.muted.r, pal.on_accent.r),
+                g: blend(pal.muted.g, pal.on_accent.g),
+                b: blend(pal.muted.b, pal.on_accent.b),
+                a: blend(pal.muted.a, pal.on_accent.a),
+            });
             p.fill_circle(Point::new(thumb_x, track.y + 8.0), 5.0, thumb_color)?;
             let text_r = Rect::new(visual.x + 8.0, visual.y, visual.width - track_w - 17.0, visual.height);
             let style = if tight { TypeStyle::inter(FontWeight::Regular, 11.5, 1.2) } else { body() };
@@ -1722,7 +1764,7 @@ fn clarity_label(clarity: u8) -> String {
 
 fn slider_track_bounds(visual: Rect) -> (f32, f32) {
     let left = visual.x + 14.0;
-    let right = (visual.right() - 108.0).max(left + 40.0);
+    let right = (visual.right() - 124.0).max(left + 40.0);
     (left, right)
 }
 
@@ -1794,7 +1836,7 @@ fn commit_glass_clarity(hwnd: HWND, value: u8) {
     }
 }
 
-fn paint_clarity_slider(
+pub(crate) fn paint_clarity_slider(
     p: &Painter<'_>,
     theme: &Theme,
     visual: Rect,
@@ -2002,6 +2044,25 @@ pub(crate) struct DrawItem {
     pub(crate) item_data: usize,
 }
 
+struct ControlMotion {
+    ctl: Ctl,
+    target: bool,
+    from: f32,
+    started: Option<Instant>,
+}
+
+impl ControlMotion {
+    fn position(&self, now: Instant) -> f32 {
+        let target = u8::from(self.target) as f32;
+        self.started.map_or(target, |started| {
+            let elapsed = now.saturating_duration_since(started).as_secs_f32();
+            let fraction = (elapsed / CONTROL_MOTION_DURATION.as_secs_f32()).min(1.0);
+            let eased = 1.0 - (1.0 - fraction).powi(3);
+            self.from + (target - self.from) * eased
+        })
+    }
+}
+
 struct Win {
     hwnd: HWND,
     dpi: u32,
@@ -2025,6 +2086,8 @@ struct Win {
     all_wallpaper_displays: Option<Vec<(String, WallpaperConfig)>>,
     scroll: f32,
     sections: u8,
+    windows_motion: bool,
+    control_motion: Vec<ControlMotion>,
 }
 
 impl Win {
@@ -2279,6 +2342,8 @@ fn create(visible: bool) -> Result<()> {
                 all_wallpaper_displays: None,
                 scroll: 0.0,
                 sections: 0,
+                windows_motion: crate::ui::system_animations_enabled(),
+                control_motion: Vec::new(),
             })
         });
         let mut children = Vec::new();
@@ -2454,10 +2519,71 @@ fn resize_layout(hwnd: HWND) {
     }
 }
 
+/// Updates animation targets before the native controls receive their new state.
+fn sync_control_motion() {
+    let editing = crate::edit_mode::is_active();
+    let now = Instant::now();
+    let Some((hwnd, active)) = with_win(|w| {
+        let animate = w.cfg.settings.animations && w.windows_motion;
+        w.control_motion.retain(|motion| w.layout.rect_of(motion.ctl).is_some_and(|r| w.layout.body_fits(r)));
+        for &(ctl, rect) in &w.layout.controls {
+            if !(matches!(ctl, Ctl::Section(_)) || kind(ctl) == Kind::Toggle) || !w.layout.body_fits(rect) {
+                continue;
+            }
+            let state = w.control_state(ctl, editing);
+            if let Some(motion) = w.control_motion.iter_mut().find(|motion| motion.ctl == ctl) {
+                if animate && state.enabled && motion.target != state.on {
+                    motion.from = motion.position(now);
+                    motion.started = Some(now);
+                } else if !animate || !state.enabled {
+                    motion.started = None;
+                }
+                motion.target = state.on;
+            } else {
+                w.control_motion.push(ControlMotion {
+                    ctl, target: state.on, from: u8::from(state.on) as f32, started: None,
+                });
+            }
+        }
+        (w.hwnd, w.control_motion.iter().any(|motion| motion.started.is_some()))
+    }) else { return; };
+    unsafe {
+        if active {
+            if SetTimer(hwnd, CONTROL_MOTION_TIMER, CONTROL_MOTION_FRAME_MS, None) == 0 {
+                with_win(|w| w.control_motion.iter_mut().for_each(|motion| motion.started = None));
+            }
+        } else {
+            let _ = KillTimer(hwnd, CONTROL_MOTION_TIMER);
+        }
+    }
+}
+
+fn tick_control_motion(hwnd: HWND) {
+    let now = Instant::now();
+    let Some((dirty, active)) = with_win(|w| {
+        let mut dirty = Vec::new();
+        for motion in &mut w.control_motion {
+            let Some(started) = motion.started else { continue; };
+            if let Some((_, child)) = w.children.iter().find(|(ctl, _)| *ctl == motion.ctl) {
+                dirty.push(*child);
+            }
+            if now.saturating_duration_since(started) >= CONTROL_MOTION_DURATION {
+                motion.started = None;
+            }
+        }
+        (dirty, w.control_motion.iter().any(|motion| motion.started.is_some()))
+    }) else { return; };
+    unsafe {
+        if !active { let _ = KillTimer(hwnd, CONTROL_MOTION_TIMER); }
+        for child in dirty { let _ = InvalidateRect(child, None, BOOL(0)); }
+    }
+}
+
 /// Re-reads state into every control: enabled, accessible name, field text, repaint.
 fn refresh_controls(reload_fields: bool) {
+    sync_control_motion();
     let editing = crate::edit_mode::is_active();
-    let Some((hwnd, cfg, children, focused, recording, display)) = with_win(|w| {
+    let Some((hwnd, cfg, children, focused, recording, display, windows_motion)) = with_win(|w| {
         (
             w.hwnd,
             w.cfg.clone(),
@@ -2467,6 +2593,7 @@ fn refresh_controls(reload_fields: bool) {
             w.focused_field,
             w.recording,
             if w.all_wallpaper_displays.is_some() { "All displays".into() } else { w.wallpaper_display.clone() },
+            w.windows_motion,
         )
     }) else {
         return;
@@ -2496,6 +2623,8 @@ fn refresh_controls(reload_fields: bool) {
                     format!("Dashboard display, {}", dashboard_display_label(&cfg))
                 } else if ctl == Ctl::EditWidgets && cfg.widgets.mode != DesktopMode::Dashboard {
                     "Edit Dashboard is available in Dashboard mode".into()
+                } else if ctl == Ctl::SettingsAnimations && !windows_motion {
+                    format!("{}. {WINDOWS_MOTION_OFF}", accessible_name(ctl, st))
                 } else { accessible_name(ctl, st) };
                 let _ = SetWindowTextW(c, &HSTRING::from(name));
                 let _ = EnableWindow(c, st.enabled);
@@ -2512,9 +2641,9 @@ fn refresh_controls(reload_fields: bool) {
 /// Runs the 30 fps loader timer only while Settings is on Wallpaper and checking/applying
 /// with Windows animations enabled (zero idle cost).
 fn sync_wallpaper_loader_timer(hwnd: HWND) {
-    let animate = crate::ui::system_animations_enabled();
     let action = with_win(|w| {
-        let want = w.layout.page == Page::Wallpaper && (w.wallpaper.checking || w.wallpaper.saving) && animate;
+        let want = w.layout.page == Page::Wallpaper && (w.wallpaper.checking || w.wallpaper.saving)
+            && w.cfg.settings.animations && w.windows_motion;
         match (want, w.wallpaper.loader_started.is_some()) {
             (true, false) => {
                 w.wallpaper.loader_started = Some(Instant::now());
@@ -2833,6 +2962,7 @@ fn on_click(ctl: Ctl) {
             w.sections ^= 1 << section as u8;
             (w.hwnd, section.is_open(w.sections))
         }) {
+            sync_control_motion();
             resize_layout(hwnd);
             if opened {
                 let extra = with_win(|w| w.layout.rect_of(ctl)
@@ -3366,9 +3496,9 @@ fn scroll_body(delta: f32) {
 }
 
 fn paint_window(hwnd: HWND) {
-    let Some((dpi, layout, cfg, status, focused, wallpaper)) =
+    let Some((dpi, layout, cfg, status, focused, wallpaper, windows_motion)) =
         with_win(|w| (w.dpi, w.layout.clone(), w.cfg.clone(), w.status.clone(), w.focused_field,
-            WallpaperView::from(&w.wallpaper)))
+            WallpaperView::from(&w.wallpaper), w.windows_motion))
     else {
         return;
     };
@@ -3382,6 +3512,15 @@ fn paint_window(hwnd: HWND) {
             if let Ok(mut surf) = DibSurface::new_px(gfx, rc.right.max(1), rc.bottom.max(1), dpi) {
                 let ok = surf.render(theme.palette.solid, |p| {
                     paint_backdrop(p, &theme, &layout, &status, focused)?;
+                    if !windows_motion {
+                        if let Some(toggle) = layout.rect_of(Ctl::SettingsAnimations) {
+                            let note = Rect::new(toggle.x, toggle.bottom() + 26.0, toggle.width, 18.0);
+                            if layout.body_fits(note) {
+                                p.draw_text(WINDOWS_MOTION_OFF, note, body(), theme.palette.muted,
+                                    TextOptions::single_line())?;
+                            }
+                        }
+                    }
                     paint_desktop_preview(p, &theme, &layout, &cfg)?;
                     paint_wallpaper(p, &theme, &layout, &wallpaper)
                 });
@@ -3426,10 +3565,12 @@ fn draw_item(di: &DrawItem) {
     let Some(ctl) = ctl_from_id(di.ctl_id as u16) else {
         return;
     };
-    let Some((dpi, cfg, hovered, recording, mut st, display)) =
+    let Some((dpi, cfg, hovered, recording, mut st, display, motion)) =
         with_win(|w| (w.dpi, w.cfg.clone(), w.hovered, w.recording,
             w.control_state(ctl, crate::edit_mode::is_active()),
-            if w.all_wallpaper_displays.is_some() { "All displays".into() } else { w.wallpaper_display.clone() }))
+            if w.all_wallpaper_displays.is_some() { "All displays".into() } else { w.wallpaper_display.clone() },
+            w.control_motion.iter().find(|motion| motion.ctl == ctl && motion.started.is_some())
+                .map(|motion| motion.position(Instant::now()))))
     else {
         return;
     };
@@ -3477,15 +3618,8 @@ fn draw_item(di: &DrawItem) {
                     pressed || hovered == di.hwnd_item,
                 );
             }
-            paint_control(
-                p,
-                &theme,
-                ctl,
-                visual,
-                st,
-                focused,
-                pressed || hovered == di.hwnd_item,
-            )
+            paint_control_motion(p, &theme, ctl, visual, st,
+                (focused, pressed || hovered == di.hwnd_item), motion)
         });
         if ok.is_ok() {
             let _ = surf.blit_to(di.hdc, di.rc_item.left, di.rc_item.top);
@@ -3497,6 +3631,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     match msg {
         WM_PAINT => {
             paint_window(hwnd);
+            return LRESULT(0);
+        }
+        WM_SETTINGCHANGE => {
+            with_win(|w| w.windows_motion = crate::ui::system_animations_enabled());
+            refresh_controls(false);
+        }
+        WM_TIMER if wparam.0 == CONTROL_MOTION_TIMER => {
+            tick_control_motion(hwnd);
             return LRESULT(0);
         }
         WM_TIMER if wparam.0 == WALLPAPER_LOADER_TIMER => {
@@ -3634,6 +3776,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_DESTROY => {
             let _ = KillTimer(hwnd, WALLPAPER_LOADER_TIMER);
+            let _ = KillTimer(hwnd, CONTROL_MOTION_TIMER);
             stop_recording();
             let old = WIN.with(|w| w.borrow_mut().take());
             if let Some(win) = old {
@@ -4167,6 +4310,34 @@ mod tests {
     }
 
     #[test]
+    fn settings_animation_switch_writes_only_its_setting() {
+        let ctl = Ctl::SettingsAnimations;
+        let mut cfg = MarginConfig::default();
+        assert_eq!(click_edit(ctl, &cfg), edit("settings", "animations", EditValue::Bool(false)));
+        cfg.settings.animations = false;
+        assert_eq!(click_edit(ctl, &cfg), edit("settings", "animations", EditValue::Bool(true)));
+        assert_eq!(accessible_name(ctl, ctl_state(ctl, &cfg, false)), "Settings animations, off");
+    }
+
+    #[test]
+    fn control_motion_reaches_its_target_and_can_reverse_in_place() {
+        let now = Instant::now();
+        let half = now + CONTROL_MOTION_DURATION / 2;
+        let mut motion = ControlMotion {
+            ctl: Ctl::SettingsAnimations, target: true, from: 0.0, started: Some(now),
+        };
+        assert_eq!(motion.position(now), 0.0);
+        assert_eq!(motion.position(now + CONTROL_MOTION_DURATION), 1.0);
+        let middle = motion.position(half);
+        assert!(middle > 0.0 && middle < 1.0);
+        motion.from = middle;
+        motion.target = false;
+        motion.started = Some(half);
+        assert_eq!(motion.position(half), middle);
+        assert_eq!(motion.position(half + CONTROL_MOTION_DURATION), 0.0);
+    }
+
+    #[test]
     fn clicks_and_text_fields_map_to_exact_config_edits() {
         let mut cfg = MarginConfig::default();
         assert_eq!(click_edit(Ctl::DesktopMode(DesktopMode::Dashboard), &cfg), None, "already selected");
@@ -4201,7 +4372,7 @@ mod tests {
         assert_eq!(click_edit(Ctl::DockMonitor(DockMonitor::BottomMost), &off), None, "dock off: greyed");
         assert_eq!(
             accessible_name(Ctl::DockVisibility(DockVisibility::SmartHide), ctl_state(Ctl::DockVisibility(DockVisibility::SmartHide), &cfg, false)),
-            "Topbar and Dock visibility: Smart hide, selected"
+            "Topbar, Dock & Island visibility: Smart hide, selected"
         );
         assert_eq!(click_edit(Ctl::EditWidgets, &cfg), None);
         cfg.widgets.mode = DesktopMode::Off;

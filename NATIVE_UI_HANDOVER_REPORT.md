@@ -509,3 +509,9 @@ See the [Canvas Dashboard checklist](DASHBOARD_IMPLEMENTATION_PLAN.md) for imple
 Island smart-hide publishes state and releases the mutable borrow before native hover cancellation or window hiding. A layered-window regression drives the pointer callback at 120 and 96 DPI. A maximized app with a native resize frame, including the captionless ChatGPT window, follows maximized-window behavior. Non-resizable borderless fullscreen still hides the shell.
 
 Verified with release Clippy with warnings denied, 381 core and 7 guard release tests, and the Island gallery at 100% and 125%. Five tests were ignored. Static GDI passed on this run. Physical dual-monitor checks remain open.
+
+## Settings motion M1 — Settings-only animations
+
+Appearance groups Look, Topbar and Motion. The Dock visibility row identifies Topbar, Dock and Island and keeps the full label at compact widths. Settings animations is stored as `[settings] animations`, defaults on for old configs, and observes the Windows Animation effects preference. Settings switch tracks and section chevrons settle in 120 ms. The Wallpaper loader has a static fallback. Shell surfaces keep their own animation policy.
+
+Release build and Clippy with warnings denied passed. The release workspace suite passed 384 core and 7 guard tests, including Static GDI; five tests were ignored. Settings galleries were checked at 100% and 125%. Live automation moved Settings across DISPLAY1 (96 DPI) and DISPLAY2 (120 DPI) and verified the native switch state and persisted values on both. On both displays, the M0 live fixtures confirmed maximized edge reveal, borderless fullscreen hiding, and Island Search geometry without panic. Narrator speech, real UniKey input and changing the Windows motion preference while watching the transition remain manual checks.

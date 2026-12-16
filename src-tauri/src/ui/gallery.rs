@@ -2349,7 +2349,8 @@ fn draw_zen_rail_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
 fn draw_settings_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
     use crate::settings::{
         city_list_rect, city_matches, edit_rect, kind, layout_settings, page_control_state,
-        paint_backdrop, paint_city_row, paint_control, paint_shortcut_pill, paint_wallpaper_sample, settings_theme,
+        paint_backdrop, paint_city_row, paint_clarity_slider, paint_control, paint_desktop_preview,
+        paint_shortcut_pill, paint_wallpaper_sample, settings_theme,
         text_value, Ctl, Kind, Page, HEIGHT, MIN_WIDTH, WIDTH,
     };
     let out_path = gallery_dir().join(filename);
@@ -2398,6 +2399,7 @@ fn draw_settings_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
                     }
                     wp.fill_rect(layout.size, theme.palette.solid)?;
                     paint_backdrop(wp, &theme, &layout, "", field)?;
+                    paint_desktop_preview(wp, &theme, &layout, cfg)?;
                     for &(ctl, r) in &layout.controls {
                         if kind(ctl) == Kind::Shortcut {
                             paint_shortcut_pill(
@@ -2409,6 +2411,9 @@ fn draw_settings_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
                                 false,
                                 ctl == Ctl::DockHotkey,
                             )?;
+                        } else if kind(ctl) == Kind::Slider {
+                            paint_clarity_slider(wp, &theme, r, cfg.appearance.glass_clarity,
+                                page_control_state(ctl, cfg, false, page).enabled, false, false)?;
                         } else if kind(ctl) == Kind::Text {
                             wp.draw_text(
                                 &text_value(ctl, cfg),

@@ -18,6 +18,9 @@ pub const DEFAULT_CONFIG_TOML: &str = r##"# Margin configuration
 autostart = false         # start Margin when you sign in to Windows
 settings_hotkey = "Ctrl+Alt+F10"
 
+[settings]
+animations = true        # animate controls in the Settings window
+
 [appearance]
 material = "glass"        # glass | solid
 mode = "dark"             # dark | light
@@ -404,6 +407,7 @@ impl Default for ToolsConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct MarginConfig {
     pub general: GeneralConfig,
+    pub settings: SettingsConfig,
     pub appearance: AppearanceConfig,
     pub bar: BarConfig,
     pub modules: ModulesConfig,
@@ -981,6 +985,18 @@ pub struct GeneralConfig {
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self { autostart: false, settings_hotkey: "Ctrl+Alt+F10".into() }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SettingsConfig {
+    pub animations: bool,
+}
+
+impl Default for SettingsConfig {
+    fn default() -> Self {
+        Self { animations: true }
     }
 }
 
@@ -2272,6 +2288,19 @@ pub fn start_watcher() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_animations_defaults_on_and_round_trips_without_touching_other_settings() {
+        assert!(parse_and_validate("").unwrap().settings.animations);
+        assert!(parse_and_validate("[settings]").unwrap().settings.animations);
+        let raw = "[appearance]\nmode = 'light'\n";
+        let off = patch_toml_value(raw, "settings", "animations", false).unwrap();
+        let parsed = parse_and_validate(&off).unwrap();
+        assert!(!parsed.settings.animations);
+        assert_eq!(parsed.appearance.mode, ColorMode::Light);
+        let on = patch_toml_value(&off, "settings", "animations", true).unwrap();
+        assert!(parse_and_validate(&on).unwrap().settings.animations);
+    }
 
     #[test]
     fn auto_location_defaults_off_round_trips_and_keeps_the_saved_city() {
