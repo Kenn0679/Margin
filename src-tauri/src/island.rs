@@ -89,6 +89,7 @@ const SLIDE_ANIM_ID: u32 = 13;
 
 const HIT_COLLAPSED: u32 = 1;
 const HIT_HOVER_CARD: u32 = 2;
+const HIT_HOVER_INERT: u32 = 3;
 pub(crate) const HIT_BTN_PREV: u32 = 10;
 pub(crate) const HIT_BTN_PLAY_PAUSE: u32 = 11;
 pub(crate) const HIT_BTN_NEXT: u32 = 12;
@@ -1322,12 +1323,17 @@ fn paint_island_scene_inner(
                     painter.fill_rounded_rect(open_rect, open_r.radius as f32, HIT_BACKING_COLOR)?;
                 }
             }
-            hit_map.push_rect(HIT_HOVER_CARD, bridge_rect, CursorKind::Arrow);
+            let (bridge_id, bridge_cursor) = if input.flat_top {
+                (HIT_HOVER_CARD, CursorKind::Hand)
+            } else {
+                (HIT_HOVER_INERT, CursorKind::Arrow)
+            };
+            hit_map.push_rect(bridge_id, bridge_rect, bridge_cursor);
             hit_map.push_rounded(
                 HIT_HOVER_CARD,
                 open_rect,
                 open_r.radius as f32,
-                CursorKind::Arrow,
+                CursorKind::Hand,
             );
         } else if matches!(
             input.view.kind,
@@ -1655,7 +1661,7 @@ impl Panel for MusicPanel {
                 painter.fill_rounded_rect(Rect::new(cell.x + cell.width / 2.0 - 2.0, cell.bottom() - 4.0, 4.0, 4.0), 2.0, pal.accent)?;
             }
         }
-        let controls = paint_open_content(painter, scene.theme, scene.pill, scene.input)?;
+        let open_hits = paint_open_content(painter, scene.theme, scene.pill, scene.input)?;
         if let Some(hits) = hits {
             let visible = |rect: Rect| rect.x >= scene.pill.x
                 && rect.right() <= scene.pill.right() && rect.bottom() <= scene.pill.bottom();
@@ -1665,9 +1671,17 @@ impl Panel for MusicPanel {
                     hits.push_rect(TAB_ID + index as u32, *cell, CursorKind::Hand);
                 }
             }
-            for (id, rect, enabled) in controls {
-                if enabled && visible(rect) {
+            if visible(open_hits.progress) {
+                hits.push_rect(HIT_HOVER_INERT, open_hits.progress, CursorKind::Arrow);
+            }
+            for (id, rect, enabled) in open_hits.controls {
+                if !visible(rect) {
+                    continue;
+                }
+                if enabled {
                     hits.push_rounded(id, rect, radii::CONTROL_BTN, CursorKind::Hand);
+                } else if id != HIT_AUDIO {
+                    hits.push_rounded(HIT_HOVER_INERT, rect, radii::CONTROL_BTN, CursorKind::Arrow);
                 }
             }
         }
@@ -1716,12 +1730,17 @@ pub(crate) fn dismiss_panel() {
     sync_island_state_on_main_thread();
 }
 
+struct OpenContentHits {
+    controls: [(u32, Rect, bool); 4],
+    progress: Rect,
+}
+
 fn paint_open_content(
     painter: &Painter<'_>,
     theme: &Theme,
     pill: Rect,
     input: &IslandPaintInput<'_>,
-) -> Result<[(u32, Rect, bool); 4]> {
+) -> Result<OpenContentHits> {
     let pal = &theme.palette;
     let is_idle = input.view.status == PlaybackState::Idle;
     let is_playing = input.view.status == PlaybackState::Playing;
@@ -1911,12 +1930,15 @@ fn paint_open_content(
         let audio = crate::audio_popup::preview();
         crate::audio_popup::pill(painter, theme, audio_rect, false, &audio)?;
     }
-    Ok([
-        (specs[0].0, specs[0].3, specs[0].4),
-        (specs[1].0, specs[1].3, specs[1].4),
-        (specs[2].0, specs[2].3, specs[2].4),
-        (HIT_AUDIO, audio_rect, is_playing && !input.is_animating_size),
-    ])
+    Ok(OpenContentHits {
+        controls: [
+            (specs[0].0, specs[0].3, specs[0].4),
+            (specs[1].0, specs[1].3, specs[1].4),
+            (specs[2].0, specs[2].3, specs[2].4),
+            (HIT_AUDIO, audio_rect, is_playing && !input.is_animating_size),
+        ],
+        progress: Rect::new(inner_x, bar_y, inner_w, bar_h),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2476,8 +2498,7 @@ impl WindowHandler for IslandWindowHandler {
 
     fn on_pointer(&mut self, event: PointerEvent, ctx: &mut WindowCtx<'_>) {
         if let PointerEvent::Click { id, .. } = event {
-            if id >= TAB_ID || id == HIT_MUSIC_TAB {
-                let target = if id == HIT_MUSIC_TAB { TAB_ID } else { id };
+            if let Some(target) = tab_target_for_click(id) {
                 let _ = AppHandle.run_on_main_thread(move || activate_tab(target));
                 return;
             }
@@ -3355,6 +3376,16 @@ fn choose_island_monitor_name<'a>(
     configured_island_monitor: Option<&'a str>,
 ) -> Option<&'a str> {
     tab_session_monitor.or(configured_island_monitor)
+}
+
+fn tab_target_for_click(id: u32) -> Option<u32> {
+    if id >= TAB_ID {
+        Some(id)
+    } else if matches!(id, HIT_MUSIC_TAB | HIT_HOVER_CARD) {
+        Some(TAB_ID)
+    } else {
+        None
+    }
 }
 
 fn activate_tab(id: u32) {
@@ -4724,25 +4755,113 @@ mod tests {
             )
         })
         .unwrap();
-        // Top bridge at y=0 stays inside Hover.
-        assert_eq!(
-            open_hits
-                .hit_test_dip(Point::new(240.0, 0.0), DpiScale::STANDARD)
-                .map(|r| r.id),
-            Some(HIT_HOVER_CARD)
-        );
+        // Top bridge at y=0 (non-top bar) stays inside Hover without opening the panel.
+        let bridge = open_hits
+            .hit_test_dip(Point::new(240.0, 0.0), DpiScale::STANDARD)
+            .expect("top bridge stays inside hover");
+        assert_eq!(bridge.id, HIT_HOVER_INERT);
+        assert_eq!(bridge.cursor, CursorKind::Arrow);
+        assert_eq!(tab_target_for_click(bridge.id), None);
+        // Card background (cover/title area) opens the Music tab with Hand cursor.
+        let bg = open_hits
+            .hit_test_dip(Point::new(140.0, 70.0), DpiScale::STANDARD)
+            .expect("card background hit");
+        assert_eq!(bg.id, HIT_HOVER_CARD);
+        assert_eq!(bg.cursor, CursorKind::Hand);
+        assert_eq!(tab_target_for_click(bg.id), Some(TAB_ID));
+        // Progress/seek row stays inert so clicking to seek never opens the panel.
+        let seek = open_hits
+            .hit_test_dip(Point::new(240.0, 108.0), DpiScale::STANDARD)
+            .expect("progress row stays inside hover");
+        assert_eq!(seek.id, HIT_HOVER_INERT);
+        assert_eq!(seek.cursor, CursorKind::Arrow);
+        assert_eq!(tab_target_for_click(seek.id), None);
         // Play/Pause button (centre x=240, y=137) is enabled -> HIT_BTN_PLAY_PAUSE with Hand cursor.
         let pp = open_hits
             .hit_test_dip(Point::new(240.0, 137.0), DpiScale::STANDARD)
             .expect("play/pause hit");
         assert_eq!(pp.id, HIT_BTN_PLAY_PAUSE);
         assert_eq!(pp.cursor, CursorKind::Hand);
-        // Previous button (x=188, y=137) is disabled -> falls through to HIT_HOVER_CARD (Arrow).
+        assert_eq!(tab_target_for_click(pp.id), None);
+        // Previous button (x=188, y=137) is disabled -> blocked as HIT_HOVER_INERT (Arrow), never opens panel.
         let prev = open_hits
             .hit_test_dip(Point::new(188.0, 137.0), DpiScale::STANDARD)
             .expect("disabled prev stays inside hover card");
-        assert_eq!(prev.id, HIT_HOVER_CARD);
+        assert_eq!(prev.id, HIT_HOVER_INERT);
         assert_eq!(prev.cursor, CursorKind::Arrow);
+        assert_eq!(tab_target_for_click(prev.id), None);
+    }
+
+    #[test]
+    fn hover_card_background_click_opens_music_and_blocks_disabled_controls() {
+        let gfx = Graphics::new().expect("d2d graphics");
+        let theme = Theme::new(ColorMode::Dark, Material::Solid, 38);
+        let stage = Size::new(ISLAND_LOGICAL_WIDTH as f32, ISLAND_LOGICAL_HEIGHT as f32);
+        let mut surf = DibSurface::new(gfx, stage.width, stage.height, 96).expect("dib");
+        let pom = default_pomodoro();
+        let mut paused_track = make_track_payload(PlaybackState::Paused, "Night Owl", "Artist", "Spotify", "N", 1);
+        paused_track.controls = MediaControls {
+            can_play_pause: true,
+            can_next: false,
+            can_previous: false,
+            can_seek: true,
+        };
+
+        let mut hits = HitMap::default();
+        surf.render(TRANSPARENT, |p| {
+            paint_island_scene(
+                p,
+                &theme,
+                stage,
+                &IslandPaintInput {
+                    view: IslandViewState {
+                        kind: IslandViewKind::Open,
+                        status: PlaybackState::Paused,
+                    },
+                    pill_geom: PillGeometry::for_view(IslandViewKind::Open, 38.0),
+                    flat_top: true,
+                    is_animating_size: false,
+                    hover_backing_open: true,
+                    short_date: "Wed 16 Dec",
+                    media: &paused_track,
+                    cover_art: None,
+                    display_position_ms: 15_000,
+                    pomodoro: &pom,
+                    eq_elapsed_secs: None,
+                    hovered_button: None,
+                },
+                Some(&mut hits),
+            )
+        })
+        .unwrap();
+
+        // Card background (cover/title, empty padding, and hidden audio slot while paused) opens Music tab.
+        for pt in [Point::new(110.0, 64.0), Point::new(260.0, 64.0), Point::new(370.0, 132.0)] {
+            let hit = hits.hit_test_dip(pt, DpiScale::STANDARD).expect("card background hit");
+            assert_eq!(hit.id, HIT_HOVER_CARD, "point {pt:?} should hit card background");
+            assert_eq!(hit.cursor, CursorKind::Hand);
+            assert_eq!(tab_target_for_click(hit.id), Some(TAB_ID));
+        }
+
+        // Disabled Previous (x=188) and Next (x=292) buttons stay inert (Arrow, no panel open).
+        for pt in [Point::new(188.0, 132.0), Point::new(292.0, 132.0)] {
+            let hit = hits.hit_test_dip(pt, DpiScale::STANDARD).expect("disabled button hit");
+            assert_eq!(hit.id, HIT_HOVER_INERT, "disabled button at {pt:?} must not open panel");
+            assert_eq!(hit.cursor, CursorKind::Arrow);
+            assert_eq!(tab_target_for_click(hit.id), None);
+        }
+
+        // Progress/seek row stays inert.
+        let seek = hits.hit_test_dip(Point::new(240.0, 104.0), DpiScale::STANDARD).expect("seek row hit");
+        assert_eq!(seek.id, HIT_HOVER_INERT);
+        assert_eq!(seek.cursor, CursorKind::Arrow);
+        assert_eq!(tab_target_for_click(seek.id), None);
+
+        // Enabled Play/Pause button still dispatches media control, not tab activation.
+        let play = hits.hit_test_dip(Point::new(240.0, 132.0), DpiScale::STANDARD).expect("play hit");
+        assert_eq!(play.id, HIT_BTN_PLAY_PAUSE);
+        assert_eq!(play.cursor, CursorKind::Hand);
+        assert_eq!(tab_target_for_click(play.id), None);
     }
 
     #[test]
