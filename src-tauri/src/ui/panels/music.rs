@@ -6,9 +6,10 @@ use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use windows::core::Result;
+use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
 use crate::island::{HIT_AUDIO, HIT_BTN_NEXT, HIT_BTN_PLAY_PAUSE, HIT_BTN_PREV};
-use crate::lyrics::Lyric;
+use crate::lyrics::{Lyric, LyricWindow};
 use crate::media::{format_media_time, MediaAction, MediaPayload, PlaybackState};
 use crate::ui::draw::{Icon, Painter};
 use crate::ui::surface::ImageData;
@@ -20,15 +21,18 @@ use crate::ui::{Point, Rect};
 const HIT_VOLUME: u32 = 506;
 const HIT_MUTE: u32 = 507;
 const HIT_LYRICS: u32 = 508;
-const LYRIC_H: f32 = 44.0;
+const LYRIC_H: f32 = 74.0;
+const LYRIC_GAP: f32 = 4.0;
+pub const LYRIC_SCROLL_MS: u64 = 280;
+const LYRIC_SEEK_JUMP_MS: u64 = 1500;
 const HIT_SEEK: u32 = 510;
 const HIT_PLACE: u32 = 520;
 
 const LEFT: f32 = 16.0;
 const WIDTH: f32 = 508.0;
-/// The content area under the tab strip.
+/// The content area under the tab strip (290px panel height).
 const AREA_TOP: f32 = 42.0;
-const AREA_H: f32 = 210.0;
+const AREA_H: f32 = 240.0;
 const ART: f32 = 88.0;
 const SEEK_GAP: f32 = 24.0;
 const CONTROLS_X: f32 = LEFT + WIDTH - 156.0;
@@ -63,6 +67,97 @@ pub struct Input<'a> {
     pub places: &'a [String],
     pub now_ms: u64,
     pub animate: bool,
+    /// Optional fixed transition progress (`0.0..=1.0`) for deterministic gallery snapshots.
+    pub lyric_progress_override: Option<f32>,
+}
+
+/// Ease-out cubic (`1 - (1 - t)^3`) for smooth line-by-line lyric scrolling.
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+/// Pure motion state for line-by-line lyric scrolling.
+/// Scrolls smoothly (`280 ms`, ease-out cubic) on a natural 1-line advance and snaps
+/// immediately on track change, seek/scrub, multi-line skip, or when animations are off.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LyricMotionState {
+    track_id: Option<u64>,
+    last_index: Option<usize>,
+    initialized: bool,
+    last_position_ms: u64,
+    scroll_from_px: f32,
+    started_at_ms: Option<u64>,
+}
+
+impl LyricMotionState {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn is_animating(&self, now_ms: u64) -> bool {
+        self.started_at_ms
+            .is_some_and(|start| now_ms.saturating_sub(start) < LYRIC_SCROLL_MS)
+    }
+
+    /// Advances motion state and returns `(offset_y_px, eased_progress)` where
+    /// `(0.0, 1.0)` means settled/snapped.
+    pub fn update(
+        &mut self,
+        track_id: u64,
+        index: Option<usize>,
+        position_ms: u64,
+        step_px: f32,
+        now_ms: u64,
+        animate: bool,
+    ) -> (f32, f32) {
+        if !animate || !self.initialized || self.track_id != Some(track_id) {
+            self.track_id = Some(track_id);
+            self.last_index = index;
+            self.initialized = true;
+            self.last_position_ms = position_ms;
+            self.scroll_from_px = 0.0;
+            self.started_at_ms = None;
+            return (0.0, 1.0);
+        }
+
+        if index != self.last_index {
+            let is_next_line = match (self.last_index, index) {
+                (None, Some(0)) => true,
+                (Some(prev), Some(next)) => next == prev.saturating_add(1),
+                _ => false,
+            };
+            let forward_within_window = position_ms >= self.last_position_ms
+                && position_ms.saturating_sub(self.last_position_ms) <= LYRIC_SEEK_JUMP_MS;
+            if is_next_line && forward_within_window && step_px > 0.0 {
+                self.scroll_from_px = step_px;
+                self.started_at_ms = Some(now_ms);
+            } else {
+                self.scroll_from_px = 0.0;
+                self.started_at_ms = None;
+            }
+            self.last_index = index;
+        } else if position_ms.abs_diff(self.last_position_ms) > LYRIC_SEEK_JUMP_MS {
+            self.scroll_from_px = 0.0;
+            self.started_at_ms = None;
+        }
+
+        self.last_position_ms = position_ms;
+
+        if let Some(start) = self.started_at_ms {
+            let elapsed = now_ms.saturating_sub(start);
+            if elapsed >= LYRIC_SCROLL_MS {
+                self.started_at_ms = None;
+                self.scroll_from_px = 0.0;
+                (0.0, 1.0)
+            } else {
+                let eased = ease_out_cubic(elapsed as f32 / LYRIC_SCROLL_MS as f32);
+                (self.scroll_from_px * (1.0 - eased), eased)
+            }
+        } else {
+            (0.0, 1.0)
+        }
+    }
 }
 
 /// What played last, for the idle record.
@@ -84,6 +179,11 @@ thread_local! {
     static PRESSED: Cell<Option<(u32, u64)>> = const { Cell::new(None) };
     static OUTPUT_CHIP: Cell<Rect> = const { Cell::new(Rect::new(0.0, 0.0, 0.0, 0.0)) };
     static LAST: RefCell<Option<Last>> = const { RefCell::new(None) };
+    static LYRIC_MOTION: RefCell<LyricMotionState> = RefCell::new(LyricMotionState::default());
+}
+
+pub fn reset_motion() {
+    LYRIC_MOTION.with(|m| m.borrow_mut().reset());
 }
 
 pub fn remember(media: &MediaPayload, art: Option<Arc<ImageData>>) {
@@ -151,7 +251,10 @@ fn wave(x0: f32, x1: f32, y: f32, amp: f32, phase: f32) -> Vec<Point> {
 pub fn frame_ms(input: &Input<'_>) -> Option<u32> {
     let playing = input.media.status == PlaybackState::Playing;
     let fading = PRESSED.get().is_some_and(|(_, at)| input.now_ms.saturating_sub(at) <= PRESS_MS);
-    if input.animate && (fading || (playing && input.media.duration_ms > 0)) {
+    let lyric_scrolling = input.animate
+        && matches!(input.lyric, Lyric::Lines(_))
+        && LYRIC_MOTION.with(|m| m.borrow().is_animating(input.now_ms));
+    if input.animate && (fading || lyric_scrolling || (playing && input.media.duration_ms > 0)) {
         Some(33)
     } else {
         playing.then_some(1000)
@@ -287,26 +390,126 @@ pub fn paint(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme, input: &Input<'_
     }
 
     let y = times.y + 24.0;
+    let lyric_rect = Rect::new(LEFT, y, WIDTH, LYRIC_H);
     match &input.lyric {
-        Lyric::Lines(current, next) => {
-            p.draw_text(current, Rect::new(LEFT, y, WIDTH, 20.0), inter(FontWeight::Bold, 14.0), pal.ink, centered())?;
-            p.draw_text(next, Rect::new(LEFT, y + 20.0, WIDTH, 18.0), inter(FontWeight::Regular, 12.0), pal.text_muted, centered())?;
+        Lyric::Lines(win) => paint_synced_lyrics(p, theme, lyric_rect, win, input)?,
+        Lyric::Missing => {
+            reset_motion();
+            p.draw_text("No lyrics for this track", Rect::new(LEFT, y + 26.0, WIDTH, 18.0),
+                inter(FontWeight::Regular, 12.0), pal.text_muted, centered())?;
         }
-        Lyric::Missing => p.draw_text("No lyrics for this track", Rect::new(LEFT, y + 8.0, WIDTH, 18.0),
-            inter(FontWeight::Regular, 12.0), pal.text_muted, centered())?,
-        Lyric::Waiting => p.draw_text("Looking for lyrics…", Rect::new(LEFT, y + 8.0, WIDTH, 18.0),
-            inter(FontWeight::Regular, 12.0), pal.text_muted, centered())?,
+        Lyric::Waiting => {
+            reset_motion();
+            p.draw_text("Looking for lyrics…", Rect::new(LEFT, y + 26.0, WIDTH, 18.0),
+                inter(FontWeight::Regular, 12.0), pal.text_muted, centered())?;
+        }
         // Opt in: turning lyrics on sends the title and artist to a web service.
         Lyric::Off => {
-            let button = Rect::new(LEFT + (WIDTH - 130.0) / 2.0, y + 2.0, 130.0, 24.0);
+            reset_motion();
+            let button = Rect::new(LEFT + (WIDTH - 130.0) / 2.0, y + 14.0, 130.0, 24.0);
             p.fill_rounded_rect(button, 12.0, pal.line)?;
             p.draw_text("Show lyrics", button, inter(FontWeight::SemiBold, 12.0), pal.ink, centered())?;
             hits.push_rounded(HIT_LYRICS, button, 12.0, CursorKind::Hand);
-            p.draw_text("Sends the song title and artist to lrclib.net", Rect::new(LEFT, y + 27.0, WIDTH, 16.0),
+            p.draw_text("Sends the song title and artist to lrclib.net", Rect::new(LEFT, y + 42.0, WIDTH, 16.0),
                 inter(FontWeight::Regular, 10.5), pal.text_muted, centered())?;
         }
     }
     Ok(())
+}
+
+fn lerp_color(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
+    let t = t.clamp(0.0, 1.0);
+    D2D1_COLOR_F {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+}
+
+fn lyric_wrap_opts() -> TextOptions {
+    TextOptions {
+        align: TextAlign::Center,
+        valign: VertAlign::Top,
+        wrap: true,
+        ellipsis: true,
+        ..TextOptions::default()
+    }
+}
+
+fn measure_lyric_height(p: &Painter<'_>, text: &str, style: TypeStyle, max_w: f32, single_h: f32) -> f32 {
+    if text.is_empty() {
+        return single_h;
+    }
+    let max_h = single_h * 2.0;
+    p.measure_text(text, style, lyric_wrap_opts(), max_w, max_h)
+        .map_or(single_h, |(_, h)| h.ceil().clamp(single_h, max_h))
+}
+
+fn paint_synced_lyrics(
+    p: &Painter<'_>,
+    theme: &Theme,
+    viewport: Rect,
+    win: &LyricWindow,
+    input: &Input<'_>,
+) -> Result<()> {
+    let pal = &theme.palette;
+    let active_style = inter(FontWeight::Bold, 14.0);
+    let side_style = inter(FontWeight::Regular, 12.0);
+    let active_single_h = 18.0;
+    let side_single_h = 15.0;
+
+    let prev2_h = measure_lyric_height(p, &win.prev2, side_style, viewport.width, side_single_h);
+    let prev_h = measure_lyric_height(p, &win.prev, side_style, viewport.width, side_single_h);
+    let cur_h = measure_lyric_height(p, &win.current, active_style, viewport.width, active_single_h);
+    let next_h = measure_lyric_height(p, &win.next, side_style, viewport.width, side_single_h);
+
+    let step_px = (prev_h + cur_h) * 0.5 + LYRIC_GAP;
+    let (offset_y, progress) = if let Some(override_t) = input.lyric_progress_override {
+        let eased = ease_out_cubic(override_t);
+        (step_px * (1.0 - eased), eased)
+    } else {
+        LYRIC_MOTION.with(|m| {
+            m.borrow_mut().update(
+                win.track_id,
+                win.index,
+                input.position_ms,
+                step_px,
+                input.now_ms,
+                input.animate,
+            )
+        })
+    };
+
+    let mid_y = viewport.y + viewport.height * 0.5;
+    let cur_y = mid_y - cur_h * 0.5 + offset_y;
+    let prev_y = cur_y - LYRIC_GAP - prev_h;
+    let prev2_y = prev_y - LYRIC_GAP - prev2_h;
+    let next_y = cur_y + cur_h + LYRIC_GAP;
+
+    let muted_prev = with_alpha(pal.text_muted, 0.72);
+    let muted_next = with_alpha(pal.text_muted, 0.78);
+    let prev2_color = with_alpha(pal.text_muted, 0.72 * (1.0 - progress));
+    let prev_color = lerp_color(pal.ink, muted_prev, progress);
+    let cur_color = lerp_color(muted_next, pal.ink, progress);
+    let next_color = with_alpha(pal.text_muted, 0.78 * progress);
+    let opts = lyric_wrap_opts();
+
+    p.with_clip(viewport, |p| {
+        if !win.prev2.is_empty() && progress < 0.99 {
+            p.draw_text(&win.prev2, Rect::new(viewport.x, prev2_y, viewport.width, prev2_h), side_style, prev2_color, opts)?;
+        }
+        if !win.prev.is_empty() {
+            p.draw_text(&win.prev, Rect::new(viewport.x, prev_y, viewport.width, prev_h), side_style, prev_color, opts)?;
+        }
+        if !win.current.is_empty() {
+            p.draw_text(&win.current, Rect::new(viewport.x, cur_y, viewport.width, cur_h), active_style, cur_color, opts)?;
+        }
+        if !win.next.is_empty() {
+            p.draw_text(&win.next, Rect::new(viewport.x, next_y, viewport.width, next_h), side_style, next_color, opts)?;
+        }
+        Ok(())
+    })
 }
 
 fn paint_idle(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme, input: &Input<'_>) -> Result<()> {
@@ -440,5 +643,61 @@ mod tests {
     fn offers_one_installed_app_then_websites() {
         assert_eq!(places(|name| name != "Spotify"), ["Apple Music", "YouTube Music", "YouTube"]);
         assert_eq!(places(|_| false), ["YouTube Music", "YouTube"]);
+    }
+
+    #[test]
+    fn lyric_motion_scrolls_smoothly_on_next_line_and_snaps_on_seek_or_track_change() {
+        let mut m = LyricMotionState::default();
+
+        // 1. Initial load snaps without animating.
+        assert_eq!(m.update(1, Some(0), 1_000, 22.0, 100, true), (0.0, 1.0));
+        assert!(!m.is_animating(100));
+
+        // 2. Natural 1-line advance starts a 280 ms ease-out cubic scroll.
+        let (off0, p0) = m.update(1, Some(1), 2_200, 22.0, 200, true);
+        assert!((off0 - 22.0).abs() < 1e-3 && p0 == 0.0);
+        assert!(m.is_animating(200));
+
+        // Mid-scroll (140 ms -> raw t=0.5, ease_out_cubic(0.5) = 0.875).
+        let (off_mid, p_mid) = m.update(1, Some(1), 2_340, 22.0, 340, true);
+        assert!((p_mid - 0.875).abs() < 1e-3);
+        assert!((off_mid - 22.0 * 0.125).abs() < 1e-3);
+        assert!(m.is_animating(340));
+
+        // Settled at >= 280 ms.
+        assert_eq!(m.update(1, Some(1), 2_500, 22.0, 500, true), (0.0, 1.0));
+        assert!(!m.is_animating(500));
+
+        // 3. Wrapped 2-line dynamic height scrolls exact pixel distance (e.g. 38.0 px).
+        let (off_wrap, _) = m.update(1, Some(2), 3_500, 38.0, 600, true);
+        assert!((off_wrap - 38.0).abs() < 1e-3);
+
+        // 4. Backward seek snaps immediately.
+        assert_eq!(m.update(1, Some(1), 2_000, 22.0, 650, true), (0.0, 1.0));
+        assert!(!m.is_animating(650));
+
+        // 5. Multi-line skip (> 1 line) snaps immediately.
+        assert_eq!(m.update(1, Some(4), 3_000, 22.0, 700, true), (0.0, 1.0));
+        assert!(!m.is_animating(700));
+
+        // 6. Fast-forward scrub (> 1500 ms) snaps even if next line is +1.
+        assert_eq!(m.update(1, Some(5), 6_000, 22.0, 750, true), (0.0, 1.0));
+        assert!(!m.is_animating(750));
+
+        // 7. Track change snaps immediately.
+        let _ = m.update(1, Some(6), 7_000, 22.0, 800, true);
+        assert!(m.is_animating(800));
+        assert_eq!(m.update(2, Some(0), 500, 22.0, 850, true), (0.0, 1.0));
+        assert!(!m.is_animating(850));
+
+        // 8. Windows animations off snaps immediately.
+        assert_eq!(m.update(2, Some(1), 1_500, 22.0, 900, false), (0.0, 1.0));
+        assert!(!m.is_animating(900));
+
+        // 9. Reset stops any in-flight scroll cleanly.
+        let _ = m.update(2, Some(2), 2_500, 22.0, 1_000, true);
+        assert!(m.is_animating(1_000));
+        m.reset();
+        assert!(!m.is_animating(1_000));
     }
 }

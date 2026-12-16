@@ -2875,7 +2875,7 @@ fn draw_widgets_tab_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &st
 
 /// Music tab states: playing with lyrics, paused without any, and idle, dark and light.
 fn draw_music_tab_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
-    use crate::lyrics::Lyric;
+    use crate::lyrics::{Lyric, LyricWindow};
     use crate::ui::panels::music;
     let out_path = gallery_dir().join(filename);
     let cover = sample_cover_art();
@@ -2897,18 +2897,37 @@ fn draw_music_tab_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str)
     let idle = idle_media_payload();
     let last = music::Last { title: "Midnight Rain".into(), artist: "Sample Artist".into(), art: None };
     let places = vec!["Spotify".to_string(), "YouTube Music".to_string(), "YouTube".to_string()];
+    let settled_lyric = Lyric::Lines(LyricWindow {
+        track_id: 1,
+        index: Some(2),
+        prev2: "Phố xá dần yên".into(),
+        prev: "Gió thu khẽ lay bên thềm".into(),
+        current: "Và đêm buông xuống giữa lòng thành phố".into(),
+        next: "Từng ánh đèn lên rực sáng phía chân trời".into(),
+    });
+    let wrapped_mid_scroll = Lyric::Lines(LyricWindow {
+        track_id: 2,
+        index: Some(3),
+        prev2: "Một chiều mưa bay qua phố cũ".into(),
+        prev: "Và đêm buông xuống".into(),
+        current: "Một câu hát thật dài sẽ tự động xuống dòng tối đa hai dòng để không bao giờ bị cắt mất lời".into(),
+        next: "Từng ánh đèn lên".into(),
+    });
     let cases = [
-        (&playing, Lyric::Lines("Và đêm buông xuống".into(), "Từng ánh đèn lên".into()), Some((0.62, false))),
-        (&paused, Lyric::Missing, Some((0.4, true))),
-        (&idle, Lyric::Off, None),
+        (&playing, settled_lyric, Some((0.62, false)), None),
+        (&playing, wrapped_mid_scroll, Some((0.62, false)), Some(0.45)),
+        (&paused, Lyric::Missing, Some((0.4, true)), None),
+        (&idle, Lyric::Off, None, None),
     ];
-    DibSurface::render_to_png(gfx.clone(), 1100.0, 1440.0, dpi, rgb(0x1E, 0x20, 0x24), &out_path, |p| {
+    let card_h = crate::ui::panel::PanelId::Music.height();
+    let row_step = card_h + 10.0;
+    DibSurface::render_to_png(gfx.clone(), 1100.0, row_step * cases.len() as f32 + 10.0, dpi, rgb(0x1E, 0x20, 0x24), &out_path, |p| {
         for (column, mode) in [ColorMode::Dark, ColorMode::Light].into_iter().enumerate() {
             let theme = Theme::new(mode, Material::Solid, 38);
-            for (row, (media, lyric, volume)) in cases.iter().enumerate() {
-                let origin = Point::new(5.0 + 550.0 * column as f32, 5.0 + 478.0 * row as f32);
+            for (row, (media, lyric, volume, scroll_t)) in cases.iter().enumerate() {
+                let origin = Point::new(5.0 + 550.0 * column as f32, 5.0 + row_step * row as f32);
                 p.with_offset_scale(origin, 1.0, |p| {
-                    p.fill_rounded_rect(Rect::new(0.0, 0.0, 540.0, crate::ui::panel::PanelId::Music.height()), 14.0, theme.palette.solid)?;
+                    p.fill_rounded_rect(Rect::new(0.0, 0.0, 540.0, card_h), 14.0, theme.palette.solid)?;
                     let mut hits = crate::ui::window::HitMap::default();
                     music::paint(p, &mut hits, &theme, &music::Input {
                         media,
@@ -2921,6 +2940,7 @@ fn draw_music_tab_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str)
                         places: &places,
                         now_ms: 500,
                         animate: true,
+                        lyric_progress_override: *scroll_t,
                     })
                 })?;
             }
