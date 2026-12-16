@@ -149,6 +149,13 @@ impl Renderer {
         Ok(Some(status == DXGI_STATUS_OCCLUDED))
     }
 
+    pub(super) fn video_position_secs(&self) -> Option<f64> {
+        match &self.mode {
+            Content::Video(video) => Some(video.position_secs()),
+            Content::Shader(_) => None,
+        }
+    }
+
     pub(super) fn idle(&mut self) {
         if !self.active { return; }
         let mut active = self.graphics.active_surfaces.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -375,6 +382,7 @@ mod tests {
                 right: 320,
                 bottom: 180,
             },
+            is_primary: true,
             shader_phase_ms: 0,
             image: None,
         };
