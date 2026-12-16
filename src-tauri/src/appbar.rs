@@ -3045,6 +3045,7 @@ pub fn evaluate_bar_smart_hide() {
     let mut min_poll: Option<u32> = None;
     let mut actions: Vec<(HWND, bool, bool)> = Vec::new();
     let mut island_action: Option<(bool, bool)> = None;
+    let mut island_preload = None;
     {
         let mut map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
         for entry in map.values_mut() {
@@ -3097,6 +3098,13 @@ pub fn evaluate_bar_smart_hide() {
             ));
             if hosts_island {
                 island_action = Some((decision.island_shown, instant_fs_hide));
+                let in_strip = cursor.is_some_and(|pt| {
+                    pt.x >= sample.strip.left && pt.x < sample.strip.right
+                        && pt.y >= sample.strip.top && pt.y < sample.strip.bottom
+                });
+                if smart && !sample.fullscreen && !sample.was_shown && in_strip {
+                    island_preload = Some(crate::island::compute_island_rect(mon));
+                }
             }
         }
     }
@@ -3108,6 +3116,9 @@ pub fn evaluate_bar_smart_hide() {
             crate::bar::set_bar_shown(hwnd, shown, slide_ms);
         }
     }
+    crate::ui::comp_window::prepare_liquid_at_edge(
+        HWND(crate::island::hwnd() as *mut c_void), island_preload,
+    );
     if let Some((shown, instant_fullscreen_hide)) = island_action {
         crate::island::set_smart_hide_shown(shown, if instant_fullscreen_hide { 0 } else { slide_ms });
     }

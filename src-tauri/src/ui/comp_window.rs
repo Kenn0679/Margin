@@ -9,7 +9,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::rc::Rc;
-use std::sync::Once;
+use std::sync::{mpsc, Once};
 use std::time::{Duration, Instant};
 
 use windows::core::{s, w, Interface, Result, PCWSTR};
@@ -27,7 +27,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1, ID2D1RenderTarget,
+    ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1, ID2D1RenderTarget, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
@@ -56,13 +56,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindow, KillTimer,
     LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, GWL_EXSTYLE, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_BOTTOM, HWND_TOPMOST,
+    ShowWindow, IsWindowVisible, SetTimer, GWL_EXSTYLE, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_BOTTOM, HWND_TOPMOST,
     IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENWSE, PBT_APMRESUMEAUTOMATIC,
     PBT_APMRESUMESUSPEND, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SW_HIDE, WINDOWPOS, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_DPICHANGED, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
     WM_NCHITTEST, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMECHANGE,
-    WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WM_APP, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -77,6 +77,11 @@ use crate::ui::window::{
 };
 use crate::ui::{system_animations_enabled, DpiScale, Point, Size};
 use crate::widgets;
+use crate::ui::liquid_capture::{self, Scene};
+use crate::ui::liquid_glass::{Lens, LensShape};
+
+const LIQUID_TIMER: usize = 6134;
+pub(super) const WM_APP_LIQUID: u32 = WM_APP + 81;
 
 const COMP_WINDOW_CLASS: PCWSTR = w!("MarginNativeUiCompWindow");
 const DWMWA_USE_HOSTBACKDROPBRUSH: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(17);
@@ -256,20 +261,23 @@ impl CompDevices {
     /// owned by `Graphics` (`gfx.d2d`) so stroke styles and geometries created by `Painter`
     /// never fail with `D2DERR_WRONG_FACTORY` (`0x88990012`).
     fn new(compositor: &Compositor, shared_d2d: &ID2D1Factory) -> Result<Self> {
+        Self::with_device(compositor, shared_d2d, Self::create_d3d()?)
+    }
+
+    fn create_d3d() -> Result<ID3D11Device> {
+        let mut device = None;
         unsafe {
-            let mut d3d: Option<ID3D11Device> = None;
             D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut d3d),
-                None,
-                None,
+                None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION,
+                Some(&mut device), None, None,
             )?;
-            let d3d = d3d.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+        }
+        device.ok_or_else(|| E_FAIL.into())
+    }
+
+    fn with_device(compositor: &Compositor, shared_d2d: &ID2D1Factory, d3d: ID3D11Device) -> Result<Self> {
+        unsafe {
             let dxgi: IDXGIDevice = d3d.cast()?;
             let d2d_factory: ID2D1Factory1 = shared_d2d.cast()?;
             let d2d_device = d2d_factory.CreateDevice(&dxgi)?;
@@ -291,6 +299,7 @@ struct CompGraphics {
     compositor: Compositor,
     d2d_factory: ID2D1Factory,
     devices: RefCell<CompDevices>,
+    reset: RefCell<Option<mpsc::Receiver<Result<ID3D11Device>>>>,
 }
 
 impl CompGraphics {
@@ -312,6 +321,7 @@ impl CompGraphics {
             compositor,
             d2d_factory: shared_d2d.clone(),
             devices: RefCell::new(devices),
+            reset: RefCell::new(None),
         }))
     }
 
@@ -326,6 +336,31 @@ impl CompGraphics {
         )
     }
 
+    fn start_liquid_reset(&self) -> Result<()> {
+        let mut reset = self.reset.borrow_mut();
+        if reset.is_none() {
+            let (tx, rx) = mpsc::sync_channel(1);
+            std::thread::Builder::new().name("margin glass device reset".into())
+                .spawn(move || { let _ = tx.send(CompDevices::create_d3d()); })
+                .map_err(|_| E_FAIL)?;
+            *reset = Some(rx);
+        }
+        Ok(())
+    }
+
+    fn poll_liquid_reset(&self) -> Result<bool> {
+        let mut reset = self.reset.borrow_mut();
+        let Some(rx) = reset.as_ref() else { return Ok(true); };
+        let device = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return Ok(false),
+            Err(mpsc::TryRecvError::Disconnected) => Err(E_FAIL.into()),
+        };
+        *reset = None;
+        let fresh = CompDevices::with_device(&self.compositor, &self.d2d_factory, device?)?;
+        *self.devices.borrow_mut() = fresh;
+        Ok(true)
+    }
     fn recreate_devices(&self) -> Result<()> {
         let fresh = CompDevices::new(&self.compositor, &self.d2d_factory)?;
         *self.devices.borrow_mut() = fresh;
@@ -376,6 +411,8 @@ struct BackdropSlot {
     visual: SpriteVisual,
     geom: CompositionRoundedRectangleGeometry,
     _clip: CompositionGeometricClip,
+    layout: Option<(RECT, LensShape)>,
+    liquid: Option<(Lens, Scene)>,
 }
 
 impl BackdropSlot {
@@ -390,6 +427,8 @@ impl BackdropSlot {
             visual,
             geom,
             _clip: clip,
+            layout: None,
+            liquid: None,
         })
     }
 }
@@ -403,6 +442,15 @@ struct CompWindowInner {
     backdrop_layer: ContainerVisual,
     backdrop_brush: CompositionBackdropBrush,
     backdrop_slots: Vec<BackdropSlot>,
+    glass_context: Option<ID2D1DeviceContext>,
+    content_device: usize,
+    glass_preload: Option<Scene>,
+    glass_epoch: u64,
+    glass_retry_epoch: u64,
+    glass_timer: bool,
+    glass_retry: bool,
+    glass_reset_pending: bool,
+    glass_failed: bool,
     content: SpriteVisual,
     surface: CompositionDrawingSurface,
     width_px: i32,
@@ -441,6 +489,10 @@ impl CompWindowInner {
 
     fn recreate_surface(&mut self) -> Result<()> {
         self.comp.recreate_devices()?;
+        self.replace_content_surface()
+    }
+
+    fn replace_content_surface(&mut self) -> Result<()> {
         let fresh = self.comp.create_drawing_surface(self.width_px, self.height_px)?;
         let brush = self.comp.compositor.CreateSurfaceBrushWithSurface(&fresh)?;
         brush.SetStretch(CompositionStretch::None)?;
@@ -448,6 +500,7 @@ impl CompWindowInner {
         brush.SetVerticalAlignmentRatio(0.0)?;
         self.content.SetBrush(&brush)?;
         self.surface = fresh;
+        self.content_device = self.comp.devices.borrow()._d3d.as_raw() as usize;
         Ok(())
     }
 
@@ -510,8 +563,12 @@ impl CompWindowInner {
         draw_res
     }
 
-    fn update_backdrop_visuals(&mut self, shapes: &[BackdropShape]) -> Result<()> {
+    fn update_backdrop_visuals(&mut self, hwnd: HWND, shapes: &[BackdropShape]) -> Result<()> {
         if shapes.is_empty() || !transparency_enabled() {
+            for slot in &mut self.backdrop_slots {
+                slot.layout = None;
+            }
+            self.stop_liquid(hwnd);
             self.backdrop_layer.SetIsVisible(false)?;
             return Ok(());
         }
@@ -523,7 +580,7 @@ impl CompWindowInner {
         }
 
         let f = self.dpi.factor();
-        for (i, slot) in self.backdrop_slots.iter().enumerate() {
+        for (i, slot) in self.backdrop_slots.iter_mut().enumerate() {
             if let Some(s) = shapes.get(i) {
                 let x = (s.pill.x * f).round();
                 let y = (s.pill.y * f).round();
@@ -542,8 +599,17 @@ impl CompWindowInner {
                     slot.geom.SetSize(Vector2 { X: w, Y: h })?;
                     slot.geom.SetCornerRadius(Vector2 { X: r, Y: r })?;
                 }
+                let radius = (s.radius * f).min(w * 0.5).min(if s.flat_top { h } else { h * 0.5 });
+                slot.layout = Some((
+                    RECT { left: x as i32, top: y as i32, right: (x + w) as i32, bottom: (y + h) as i32 },
+                    LensShape {
+                        width: w as u32, height: h as u32, radius: radius.round() as u32,
+                        dpi: self.dpi.dpi(), flat_top: s.flat_top,
+                    },
+                ));
                 slot.visual.SetIsVisible(true)?;
             } else {
+                slot.layout = None;
                 slot.visual.SetIsVisible(false)?;
             }
         }
@@ -551,6 +617,161 @@ impl CompWindowInner {
         Ok(())
     }
 
+    fn request_liquid(&mut self, hwnd: HWND) {
+        if !self.glass_timer && self.handler.supports_liquid_glass()
+            && (self.glass_failed || crate::config::liquid_glass_selected())
+        {
+            unsafe { let _ = PostMessageW(hwnd, WM_APP_LIQUID, WPARAM(0), LPARAM(0)); }
+        }
+    }
+
+    fn discard_liquid(&mut self) {
+        if let Ok(children) = self.backdrop_layer.Children() {
+            for slot in &mut self.backdrop_slots {
+                if let Some((lens, _)) = slot.liquid.take() {
+                    let _ = lens.visual.SetIsVisible(false);
+                    let _ = children.Remove(&lens.visual);
+                }
+            }
+        } else {
+            for slot in &mut self.backdrop_slots {
+                slot.liquid = None;
+            }
+        }
+        self.glass_context = None;
+    }
+
+    fn stop_liquid(&mut self, hwnd: HWND) {
+        if self.glass_timer {
+            unsafe { let _ = KillTimer(hwnd, LIQUID_TIMER); }
+            self.glass_timer = false;
+        }
+        self.discard_liquid();
+    }
+
+    fn update_liquid(&mut self, hwnd: HWND) -> Result<()> {
+        let (active_session, epoch, retry_epoch) = liquid_capture::session_state();
+        if self.glass_epoch != epoch {
+            self.discard_liquid();
+            self.glass_epoch = epoch;
+            self.glass_preload = None;
+            self.glass_reset_pending = false;
+        }
+        if self.glass_retry_epoch != retry_epoch {
+            self.glass_retry_epoch = retry_epoch;
+            self.glass_failed = false;
+            self.glass_retry = false;
+        }
+        let selected = self.handler.supports_liquid_glass() && crate::config::liquid_glass_selected();
+        if !selected {
+            self.glass_preload = None;
+            self.glass_failed = false;
+            self.glass_retry = false;
+        }
+        if !active_session || !transparency_enabled() {
+            self.glass_preload = None;
+        }
+        if !selected || !active_session || !transparency_enabled() || self.glass_failed
+            || self.backdrop_slots.iter().all(|slot| slot.layout.is_none())
+            || !unsafe { IsWindowVisible(hwnd) }.as_bool()
+        {
+            self.stop_liquid(hwnd);
+            return Ok(());
+        }
+        if !self.glass_timer {
+            self.glass_timer = unsafe { SetTimer(hwnd, LIQUID_TIMER, 34, None) } != 0;
+        }
+
+        if self.glass_reset_pending {
+            if !self.comp.poll_liquid_reset()? {
+                return Ok(());
+            }
+            self.glass_reset_pending = false;
+            self.replace_content_surface()?;
+            self.schedule_redraw(hwnd);
+        }
+        let mut origin = POINT::default();
+        if !unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool() {
+            return Ok(());
+        }
+        let comp = self.comp.clone();
+        let current_device = comp.devices.borrow()._d3d.as_raw() as usize;
+        if current_device != self.content_device {
+            self.discard_liquid();
+            self.replace_content_surface()?;
+            self.schedule_redraw(hwnd);
+        }
+        let devices = comp.devices.borrow();
+        if self.glass_context.is_none() {
+            self.glass_context = Some(unsafe {
+                devices._d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?
+            });
+        }
+        let Some(dc) = self.glass_context.as_ref() else { return Ok(()); };
+        let children = self.backdrop_layer.Children()?;
+
+        for slot in &mut self.backdrop_slots {
+            if slot.liquid.as_ref().is_some_and(|(lens, _)| {
+                slot.layout.is_none_or(|(_, shape)| shape != lens.shape())
+            }) {
+                if let Some((lens, _)) = slot.liquid.take() {
+                    lens.visual.SetIsVisible(false)?;
+                    children.Remove(&lens.visual)?;
+                }
+            }
+            let Some((bounds, shape)) = slot.layout else { continue; };
+            if slot.liquid.is_none() {
+                let clip = self.comp.compositor.CreateGeometricClipWithGeometry(&slot.geom)?;
+                let lens = Lens::new(&self.comp.compositor, &devices.graphics_device, dc, &clip, shape)?;
+                children.InsertAbove(&lens.visual, &slot.visual)?;
+                slot.liquid = Some((lens, self.glass_preload.take().unwrap_or_default()));
+            }
+            let Some((lens, scene)) = &mut slot.liquid else { continue; };
+            lens.place(bounds)?;
+            let screen = RECT {
+                left: bounds.left + origin.x, top: bounds.top + origin.y,
+                right: bounds.right + origin.x, bottom: bounds.bottom + origin.y,
+            };
+            scene.refresh(hwnd, screen, &devices._d3d);
+            let (ready, changed) = scene.poll(&devices._d3d, dc)?;
+            if ready {
+                if changed {
+                    scene.draw(|layers| lens.compose(dc, layers, TRANSPARENT))?;
+                }
+                lens.reveal(self.animations.animations_enabled())?;
+                self.glass_retry = false;
+            } else {
+                lens.hide()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn tick_liquid(&mut self, hwnd: HWND) {
+        if let Err(error) = self.update_liquid(hwnd) {
+            self.handle_liquid_error(hwnd, &error);
+        }
+    }
+
+    fn handle_liquid_error(&mut self, hwnd: HWND, error: &windows::core::Error) {
+        self.discard_liquid();
+        if is_device_lost(error) && !self.glass_retry {
+            self.glass_retry = true;
+            self.glass_failed = self.comp.start_liquid_reset().is_err();
+            self.glass_reset_pending = !self.glass_failed;
+        } else {
+            self.glass_failed = true;
+            self.glass_reset_pending = false;
+        }
+        if self.glass_failed {
+            logger::warn(format!("Liquid Glass using Frosted: {error}"));
+            #[cfg(test)]
+            if std::env::var_os("MARGIN_TEST_LIVE_LIQUID_GLASS").is_some() {
+                eprintln!("liquid fixture rendering failed: {error}");
+            }
+            self.stop_liquid(hwnd);
+        }
+    }
     fn sync_regions(&mut self, hwnd: HWND, specs: &[RegionSpec]) {
         let click_through = self.hits.is_empty();
         unsafe {
@@ -607,7 +828,7 @@ impl CompWindowInner {
             }
         }
 
-        self.update_backdrop_visuals(&backdrop_shapes)?;
+        self.update_backdrop_visuals(hwnd, &backdrop_shapes)?;
         self.sync_regions(hwnd, &region_specs);
 
         if new_pos.is_some() || resized {
@@ -628,6 +849,7 @@ impl CompWindowInner {
         }
 
         self.animations.sync_timer(hwnd);
+        self.request_liquid(hwnd);
         if dirty_during_paint {
             self.schedule_redraw(hwnd);
         }
@@ -746,6 +968,7 @@ impl CompositionWindow {
             );
 
             let setup = (|| -> Result<Box<CompWindowInner>> {
+                let content_device = comp.devices.borrow()._d3d.as_raw() as usize;
                 let interop: ICompositorDesktopInterop = comp.compositor.cast()?;
                 let target: DesktopWindowTarget = interop.CreateDesktopWindowTarget(hwnd, true)?;
                 let root = comp.compositor.CreateContainerVisual()?;
@@ -780,6 +1003,15 @@ impl CompositionWindow {
                     backdrop_layer,
                     backdrop_brush,
                     backdrop_slots: Vec::new(),
+                    glass_context: None,
+                    content_device,
+                    glass_preload: None,
+                    glass_epoch: 0,
+                    glass_retry_epoch: 0,
+                    glass_timer: false,
+                    glass_retry: false,
+                    glass_reset_pending: false,
+                    glass_failed: false,
                     content,
                     surface,
                     width_px: w_px,
@@ -1013,6 +1245,29 @@ impl Drop for CompositionWindow {
             if !self.hwnd.0.is_null() && IsWindow(self.hwnd).as_bool() {
                 let _ = DestroyWindow(self.hwnd);
             }
+        }
+    }
+}
+
+/// Begin preparing the source when an edge is touched. The capture session itself
+/// starts only when the visible pane polls its first frame.
+pub(crate) fn prepare_liquid_at_edge(hwnd: HWND, bounds: Option<RECT>) {
+    unsafe {
+        let Some(inner) = comp_inner_mut(hwnd) else { return; };
+        if IsWindowVisible(hwnd).as_bool() {
+            return;
+        }
+        if let Some(bounds) = bounds.filter(|_| {
+            inner.handler.supports_liquid_glass() && crate::config::liquid_glass_selected()
+                && transparency_enabled() && liquid_capture::session_state().0
+        }) {
+            if inner.glass_preload.is_none() {
+                let mut scene = Scene::default();
+                scene.refresh(hwnd, bounds, &inner.comp.devices.borrow()._d3d);
+                inner.glass_preload = Some(scene);
+            }
+        } else {
+            inner.glass_preload = None;
         }
     }
 }
@@ -1357,6 +1612,27 @@ unsafe extern "system" fn comp_wnd_proc(
                 }
             }
         }
+        WM_WINDOWPOSCHANGED => {
+            if let Some(inner) = comp_inner_mut(hwnd) {
+                if inner.glass_timer || (inner.handler.supports_liquid_glass()
+                    && crate::config::liquid_glass_selected())
+                {
+                    let _ = PostMessageW(hwnd, WM_APP_LIQUID, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        WM_APP_LIQUID => {
+            if let Some(inner) = comp_inner_mut(hwnd) {
+                inner.tick_liquid(hwnd);
+            }
+            return LRESULT(0);
+        }
+        WM_TIMER if wparam.0 == LIQUID_TIMER => {
+            if let Some(inner) = comp_inner_mut(hwnd) {
+                inner.tick_liquid(hwnd);
+            }
+            return LRESULT(0);
+        }
         WM_TIMER if wparam.0 == ANIM_TIMER_ID => {
             if let Some(inner) = comp_inner_mut(hwnd) {
                 let now = Instant::now();
@@ -1410,6 +1686,7 @@ unsafe extern "system" fn comp_wnd_proc(
             return LRESULT(0);
         }
         WM_NCDESTROY => {
+            let _ = KillTimer(hwnd, LIQUID_TIMER);
             let _ = KillTimer(hwnd, ANIM_TIMER_ID);
             let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut CompWindowInner;
             if !ptr.is_null() {
@@ -1429,6 +1706,231 @@ mod tests {
     use super::*;
     use crate::ui::Rect;
 
+    #[test]
+    fn live_liquid_glass_samples_real_windows_on_both_displays() {
+        if std::env::var_os("MARGIN_TEST_LIVE_LIQUID_GLASS").is_none() {
+            return;
+        }
+        use windows::Win32::Foundation::{COLORREF, HINSTANCE};
+        use windows::Win32::Graphics::Gdi::{BeginPaint, CreateSolidBrush, EndPaint, FillRect, InvalidateRect, PAINTSTRUCT};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, GetClientRect, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+            SW_SHOWNOACTIVATE, WM_PAINT,
+        };
+
+        static PHASE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+        unsafe extern "system" fn pattern(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if msg != WM_PAINT {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            let mut paint = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut paint);
+            let mut bounds = RECT::default();
+            let _ = GetClientRect(hwnd, &mut bounds);
+            let dark = CreateSolidBrush(COLORREF(0x201818));
+            let light = CreateSolidBrush(COLORREF(0xc0b0ce));
+            let phase = PHASE.load(std::sync::atomic::Ordering::Relaxed);
+            for x in (0..bounds.right).step_by(12) {
+                let stripe = RECT { left: x, top: 0, right: x + 12, bottom: bounds.bottom };
+                FillRect(dc, &stripe, if (x + phase) % 48 < 24 { dark } else { light });
+            }
+            let _ = DeleteObject(dark);
+            let _ = DeleteObject(light);
+            let _ = EndPaint(hwnd, &paint);
+            LRESULT(0)
+        }
+
+        struct Underlay(HWND);
+        impl Drop for Underlay {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        struct Fixture;
+        impl WindowHandler for Fixture {
+            fn supports_liquid_glass(&self) -> bool { true }
+
+            fn paint(&mut self, _: &mut Painter<'_>, _: &mut HitMap, ctx: &mut WindowCtx<'_>) -> Result<()> {
+                let size = ctx.logical_size;
+                ctx.set_backdrop_shape(Rect::new(0.0, 0.0, size.width, size.height), 14.0);
+                Ok(())
+            }
+        }
+
+        let frosted = std::env::var_os("MARGIN_TEST_LIVE_LIQUID_FROSTED").is_some();
+        let motion = std::env::var_os("MARGIN_TEST_LIVE_LIQUID_MOTION").is_some();
+        crate::config::TEST_LIQUID_GLASS.with(|value| value.set(!frosted));
+        let gfx = Graphics::new().unwrap();
+        let module = unsafe { GetModuleHandleW(None).unwrap() };
+        let class = w!("MarginGlassTestPattern");
+        let definition = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            hInstance: HINSTANCE(module.0),
+            lpfnWndProc: Some(pattern),
+            lpszClassName: class,
+            ..Default::default()
+        };
+        assert_ne!(unsafe { RegisterClassExW(&definition) }, 0);
+        let monitors = crate::monitor::enumerate_monitors();
+        assert!(monitors.len() >= 2);
+        let mut fixtures = Vec::new();
+        for monitor in monitors.iter().take(2) {
+            let origin = POINT {
+                x: monitor.bounds.left + 80,
+                y: monitor.bounds.top + (monitor.bounds.bottom - monitor.bounds.top) / 2,
+            };
+            let source = Underlay(unsafe {
+                CreateWindowExW(
+                    WS_EX_TOPMOST, class, w!("Margin glass test"), WS_POPUP,
+                    origin.x, origin.y, 600, 210, None, None, module, None,
+                ).unwrap()
+            });
+            unsafe { let _ = ShowWindow(source.0, SW_SHOWNOACTIVATE); }
+            let lens = CompositionWindow::create(gfx.clone(), WindowConfig {
+                title: "Margin liquid test".into(),
+                position_px: POINT { x: origin.x + 30, y: origin.y + 40 },
+                dpi: monitor.dpi,
+                logical_size: Size::new(300.0, 54.0),
+                mode: WindowMode::Topmost,
+                visible: true,
+            }, Fixture).unwrap();
+            fixtures.push((source, lens));
+        }
+
+        let pump = |for_at_least: Duration| {
+            let until = Instant::now() + for_at_least;
+            let mut next_frame = Instant::now();
+            while Instant::now() < until {
+                if motion && Instant::now() >= next_frame {
+                    next_frame = Instant::now() + Duration::from_millis(34);
+                    PHASE.fetch_add(12, std::sync::atomic::Ordering::Relaxed);
+                    for (source, _) in &fixtures {
+                        unsafe { let _ = InvalidateRect(source.0, None, false); }
+                    }
+                }
+                let mut msg = MSG::default();
+                unsafe {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let wait = std::env::var("MARGIN_TEST_LIVE_LIQUID_SECONDS").ok()
+            .and_then(|value| value.parse().ok()).unwrap_or(2);
+        crate::ui::tokens::with_test_transparency(true, || {
+            pump(Duration::from_secs(wait));
+            if frosted {
+                for (_, lens) in &fixtures {
+                    let state = unsafe { comp_inner_mut(lens.hwnd()).unwrap() };
+                    assert!(state.backdrop_slots.iter().all(|slot| slot.liquid.is_none()));
+                }
+                return;
+            }
+            for (_, lens) in &fixtures {
+                let state = unsafe { comp_inner_mut(lens.hwnd()).unwrap() };
+                assert!(state.backdrop_slots.iter().any(|slot| {
+                    slot.liquid.as_ref().is_some_and(|(lens, _)| lens.visual.IsVisible().unwrap())
+                }), "no live refracted texture for {:?}: timer={}, failed={}, slots={:?}",
+                    lens.hwnd(), state.glass_timer, state.glass_failed,
+                    state.backdrop_slots.iter().map(|slot| {
+                        (slot.layout, slot.liquid.as_ref().map(|(_, scene)| scene.diagnostic()))
+                    }).collect::<Vec<_>>()
+                );
+            }
+
+            if std::env::var_os("MARGIN_TEST_LIVE_LIQUID_SECONDS").is_none() {
+                let hwnd = fixtures[0].1.hwnd();
+                let recoverable = windows::core::Error::from(DXGI_ERROR_DEVICE_REMOVED);
+                let state = unsafe { comp_inner_mut(hwnd).unwrap() };
+                state.handle_liquid_error(hwnd, &recoverable);
+                assert!(state.glass_reset_pending);
+                assert!(state.backdrop_slots.iter().all(|slot| slot.liquid.is_none()));
+
+                pump(Duration::from_secs(3));
+                for (_, lens) in &fixtures {
+                    let state = unsafe { comp_inner_mut(lens.hwnd()).unwrap() };
+                    assert!(!state.glass_reset_pending && !state.glass_failed);
+                    assert!(state.backdrop_slots.iter().any(|slot| {
+                        slot.liquid.as_ref().is_some_and(|(lens, _)| lens.visual.IsVisible().unwrap())
+                    }));
+                }
+
+                let state = unsafe { comp_inner_mut(hwnd).unwrap() };
+                let (tx, rx) = mpsc::sync_channel(1);
+                tx.send(Err(E_FAIL.into())).unwrap();
+                *state.comp.reset.borrow_mut() = Some(rx);
+                state.handle_liquid_error(hwnd, &windows::core::Error::from(DXGI_ERROR_DEVICE_RESET));
+                state.tick_liquid(hwnd);
+                assert!(state.glass_failed);
+                assert!(state.backdrop_layer.IsVisible().unwrap());
+                assert!(state.backdrop_slots.iter().all(|slot| slot.liquid.is_none()));
+            }
+            liquid_capture::session_changed(7);
+            pump(Duration::from_millis(100));
+            for (_, lens) in &fixtures {
+                let state = unsafe { comp_inner_mut(lens.hwnd()).unwrap() };
+                assert!(!state.glass_timer);
+                assert!(state.glass_context.is_none());
+                assert!(state.backdrop_slots.iter().all(|slot| slot.liquid.is_none()));
+            }
+            liquid_capture::session_changed(8);
+            pump(Duration::from_secs(2));
+            for (_, lens) in &fixtures {
+                lens.set_visible(false);
+            }
+            pump(Duration::from_millis(100));
+            for (_, lens) in &fixtures {
+                let state = unsafe { comp_inner_mut(lens.hwnd()).unwrap() };
+                assert!(!state.glass_timer);
+                assert!(state.backdrop_slots.iter().all(|slot| slot.liquid.is_none()));
+            }
+        });
+        crate::config::TEST_LIQUID_GLASS.with(|value| value.set(false));
+    }
+
+    #[test]
+    fn liquid_lens_draws_from_a_gpu_bitmap_at_two_dpis() {
+        use windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_NONE;
+
+        let gfx = Graphics::new().expect("Graphics");
+        let comp = CompGraphics::new(&gfx.d2d).expect("Composition graphics");
+        let devices = comp.devices.borrow();
+        let dc = unsafe {
+            devices._d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE).unwrap()
+        };
+        for dpi in [96, 120] {
+            let shape = LensShape {
+                width: dpi * 2, height: dpi, radius: dpi / 7, dpi, flat_top: false,
+            };
+            let pattern: Vec<_> = (0..shape.height).flat_map(|y| {
+                (0..shape.width).flat_map(move |x| {
+                    let shade = if (x + y) / 10 % 2 == 0 { 200 } else { 20 };
+                    [shade, shade, shade, 255]
+                })
+            }).collect();
+            let image = crate::ui::liquid_glass::bitmap(
+                &dc, shape.width, shape.height, D2D1_BITMAP_OPTIONS_NONE, Some(&pattern),
+            ).unwrap();
+            let geometry = comp.compositor.CreateRoundedRectangleGeometry().unwrap();
+            let clip = comp.compositor.CreateGeometricClipWithGeometry(&geometry).unwrap();
+            let mut lens = Lens::new(&comp.compositor, &devices.graphics_device, &dc, &clip, shape).unwrap();
+            lens.compose(&dc, &[crate::ui::liquid_glass::Layer {
+                bitmap: &image,
+                destination: D2D_RECT_F {
+                    left: 0.0, top: 0.0, right: shape.width as f32, bottom: shape.height as f32,
+                },
+            }], TRANSPARENT).expect("GPU refraction pass");
+            lens.reveal(false).unwrap();
+            assert_eq!(lens.visual.Opacity().unwrap(), 1.0);
+            lens.hide().unwrap();
+            assert!(!lens.visual.IsVisible().unwrap());
+        }
+    }
     #[test]
     fn region_geometry_collapsed_hover_and_panel_across_dpis() {
         // Collapsed 190x28 pill centered in 480x200 at y=5, radius 10, with 5px top bridge.

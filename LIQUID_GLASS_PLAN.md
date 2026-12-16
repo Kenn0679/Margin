@@ -40,3 +40,20 @@
 - [ ] Khi mọi gate đạt và bản release chạy ổn, merge vào main cục bộ, ưu tiên fast-forward. Nếu main đã đổi, tích hợp thay đổi đó rồi xác minh cuối lại. Dừng ở nhánh triển khai nếu còn lỗi hoặc vượt ngân sách. Không push.
 
 Mọi quyết định về phạm vi và cấu hình đã được chốt.
+
+## Nhật ký xác minh mốc 1
+
+Đã đo sơ bộ renderer trên hai màn hình thật bằng Windows GPU counters. Mỗi chế độ có 61 mẫu trong hơn 61 giây. Nguồn là hai cửa sổ mẫu dựng bằng Win32. Bài nền chuyển động đổi hình ở khoảng 30 FPS. Các mức dưới đây là phần tăng của tiến trình thử Liquid Glass so với Frosted.
+
+| Ca thử | RAM đỉnh | VRAM đỉnh | GPU p95 |
+|---|---:|---:|---:|
+| Nền tĩnh | +6,30 MB | +6,14 MiB | +0,00 điểm % |
+| Nền chuyển động | +18,67 MB | +40,41 MiB | +0,41 điểm % |
+
+Nhật ký và CSV nằm trong target/liquid-validation/m1-counters/. Kết quả này chỉ áp dụng cho cửa sổ mẫu. Phép đo video, độ trễ hiện bề mặt và kiểm tra chụp/chia sẻ với bản Margin đầy đủ còn thuộc gate mốc 1.
+
+PresentMon 2.6.1 trả Access denied khi mở phiên ETW bằng tài khoản hiện tại. Phiên đo bằng Windows GPU counters vẫn thu dữ liệu được. Mốc 1 chưa qua đầy đủ gate. Phần triển khai vẫn ở nhánh feat/liquid-glass trong khi chờ hoàn tất kiểm chứng.
+
+Kiểm tra release workspace đã qua 410 test, 5 test bị bỏ qua theo thiết lập sẵn. Fixture WGC chạy trên hai màn hình thật đã nhận frame và vẽ kính. Fixture cũng kiểm tra việc giải phóng tài nguyên khi ẩn/đổi phiên, tạo lại renderer sau lỗi DXGI giả lập và tiếp tục hiển thị Frosted nếu lần tạo lại thất bại. Gallery Settings đã được xem ở 100% và 125% DPI.
+
+Bản dựng release và Clippy release với -D warnings đã qua. Bản dựng nằm trong target/liquid-validation/release/. Bản Margin chạy thường ngày dùng executable ở thư mục target/release/ riêng.

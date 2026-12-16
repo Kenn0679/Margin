@@ -2320,6 +2320,8 @@ impl IslandWindowHandler {
 }
 
 impl WindowHandler for IslandWindowHandler {
+    fn supports_liquid_glass(&self) -> bool { true }
+
     fn paint(
         &mut self,
         painter: &mut Painter<'_>,

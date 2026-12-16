@@ -14,6 +14,9 @@ use windows::core::{w, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
+use windows::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PostMessageW, PostQuitMessage,
     RegisterClassExW, TranslateMessage, MSG, WM_APP, WM_ENDSESSION, WM_HOTKEY, WM_TIMER, WNDCLASSEXW,
@@ -129,6 +132,10 @@ pub fn init(on_exit: fn()) -> Option<HWND> {
                 return None;
             }
         };
+        if let Err(error) = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) {
+            crate::ui::liquid_capture::invalidate(Some(false));
+            logger::warn(format!("session notifications unavailable: {error}"));
+        }
         MAIN_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
         Some(hwnd)
     }
@@ -152,6 +159,7 @@ pub fn run_message_loop() -> i32 {
         }
     }
     // Later posts fail instead of queueing tasks that would never run.
+    let _ = unsafe { WTSUnRegisterSessionNotification(dispatcher_window()) };
     MAIN_HWND.store(0, Ordering::SeqCst);
     msg.wParam.0 as i32
 }
@@ -210,6 +218,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 
         windows::Win32::UI::WindowsAndMessaging::WM_WTSSESSION_CHANGE => {
             crate::wallpaper::session_changed(wparam.0);
+            crate::ui::liquid_capture::session_changed(wparam.0);
             match wparam.0 {
                 7 => crate::screen_time::session(true),
                 8 => crate::screen_time::session(false),
@@ -224,6 +233,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         windows::Win32::UI::WindowsAndMessaging::WM_POWERBROADCAST if wparam.0 == 0x12 => resync_wall_clock(),
         windows::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE => {
             let _ = AppHandle.run_on_main_thread(|| {
+                crate::ui::liquid_capture::invalidate(None);
                 crate::overlay::dismiss();
                 crate::wallpaper::display_changed();
                 crate::bar::regional_time_changed();
