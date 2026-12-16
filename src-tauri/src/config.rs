@@ -326,24 +326,6 @@ impl DockHover {
     }
 }
 
-/// `[widgets] visualizer_position`: where the audio strip goes when a bottom Dock hides.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VisualizerPosition {
-    #[default]
-    Default,
-    FollowDock,
-}
-
-impl VisualizerPosition {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::FollowDock => "follow_dock",
-        }
-    }
-}
-
 /// `[bar] hover_effect`: pointer-hover motion. `Default` is the built-in behaviour.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -862,7 +844,6 @@ pub struct WidgetsConfig {
     pub mode: DesktopMode,
     pub enabled: bool,
     pub audio_visualizer: bool,
-    pub visualizer_position: VisualizerPosition,
     /// Kept so older config files still load; cards are locked unless Edit Widgets mode is on.
     pub locked: bool,
     pub edit_hotkey: String,
@@ -884,7 +865,6 @@ impl Default for WidgetsConfig {
             mode: DesktopMode::Dashboard,
             enabled: true,
             audio_visualizer: false,
-            visualizer_position: VisualizerPosition::Default,
             locked: false,
             edit_hotkey: DEFAULT_EDIT_HOTKEY.to_string(),
             layout_mode: LayoutMode::Canvas,
@@ -2357,9 +2337,6 @@ mod tests {
         assert_eq!((base.dock.hover_effect, base.bar.hover_effect), (DockHover::Default, BarHover::Default));
         let on: MarginConfig = toml::from_str("[dock]\nhover_effect = \"magnify\"\n[bar]\nhover_effect = \"fade\"\n").unwrap();
         assert_eq!((on.dock.hover_effect, on.bar.hover_effect), (DockHover::Magnify, BarHover::Fade));
-        assert_eq!(base.widgets.visualizer_position, VisualizerPosition::Default);
-        let follow: MarginConfig = toml::from_str("[widgets]\nvisualizer_position = \"follow_dock\"\n").unwrap();
-        assert_eq!(follow.widgets.visualizer_position, VisualizerPosition::FollowDock);
     }
 
     #[test]

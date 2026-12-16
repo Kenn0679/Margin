@@ -54,7 +54,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::config::{
     WallpaperConfig, WallpaperMode, WallpaperPreset, WallpaperSection, WallpaperSource,
     self, parse_hotkey, BarEdge, BarMonitorsMode, ClockDigits, ColorMode, ConfigPayload,
-    BarHover, DashboardPlacement, DashboardTab, DesktopMode, DockHover, DockMonitor, DockSpeed, DockVisibility, VisualizerPosition,
+    BarHover, DashboardPlacement, DashboardTab, DesktopMode, DockHover, DockMonitor, DockSpeed, DockVisibility,
     DockWidth, MarginConfig, Material, WidgetPosition,
     MAX_WEATHER_CITY_CHARS, format_hotkey,
 };
@@ -146,7 +146,6 @@ pub enum Ctl {
     DockGap(u32),
     DockSpeed(DockSpeed),
     DockHover(DockHover),
-    VisualizerPosition(VisualizerPosition),
     TopbarHover(BarHover),
     DockReserve,
     DockThisScreen,
@@ -280,8 +279,6 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::DockSpeed(DockSpeed::Quick), "Quick"),
     (Ctl::DockHover(DockHover::Default), "Default"),
     (Ctl::DockHover(DockHover::Magnify), "Magnify"),
-    (Ctl::VisualizerPosition(VisualizerPosition::Default), "Default"),
-    (Ctl::VisualizerPosition(VisualizerPosition::FollowDock), "Follow Dock"),
     (Ctl::TopbarHover(BarHover::Default), "Default"),
     (Ctl::TopbarHover(BarHover::Fade), "Fade"),
     (Ctl::DockReserve, "Reserve screen space"),
@@ -341,7 +338,7 @@ pub const fn kind(ctl: Ctl) -> Kind {
     match ctl {
         Ctl::ClockDigits(_) => Kind::Segment,
         Ctl::Section(_) | Ctl::OpenConfig | Ctl::OpenLogs | Ctl::OpenUserCss | Ctl::ReloadConfig => Kind::Button,
-        Ctl::DesktopMode(_) | Ctl::DashboardTab(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::DockHover(_) | Ctl::VisualizerPosition(_) | Ctl::TopbarHover(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
+        Ctl::DesktopMode(_) | Ctl::DashboardTab(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::DockHover(_) | Ctl::TopbarHover(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
             Kind::Segment
         }
         Ctl::Page(_) | Ctl::EditWidgets | Ctl::DashboardDisplay | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins => Kind::Button,
@@ -441,7 +438,6 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::DockSpeed(v) => (cfg.dock.speed == v, cfg.dock.enabled),
         Ctl::DockHover(v) => (cfg.dock.hover_effect == v, cfg.dock.enabled),
         Ctl::TopbarHover(v) => (cfg.bar.hover_effect == v, true),
-        Ctl::VisualizerPosition(v) => (w.visualizer_position == v, w.audio_visualizer_active() && cfg.dock.enabled),
         Ctl::DockReserve => (cfg.dock.reserve_space, cfg.dock.enabled && cfg.dock.visibility == DockVisibility::AlwaysShow),
         Ctl::DockThisScreen => (cfg.dock.current_monitor_only, cfg.dock.enabled),
         Ctl::DockImportPins => (false, cfg.dock.enabled),
@@ -472,7 +468,7 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
 pub fn accessible_name(ctl: Ctl, state: CtlState) -> String {
     let l = label(ctl);
     match ctl {
-        Ctl::DesktopMode(_) | Ctl::DashboardTab(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::DockHover(_) | Ctl::VisualizerPosition(_) | Ctl::TopbarHover(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
+        Ctl::DesktopMode(_) | Ctl::DashboardTab(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::DockHover(_) | Ctl::TopbarHover(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
             let group = match ctl {
                 Ctl::DockVisibility(_) => "Topbar, Dock & Island visibility",
                 Ctl::DockMonitor(_) => "Dock monitor",
@@ -551,7 +547,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
     }
     let s = |v: &str| EditValue::Str(v.to_string());
     match ctl {
-        Ctl::DesktopMode(_) | Ctl::DashboardTab(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::DockHover(_) | Ctl::VisualizerPosition(_) | Ctl::TopbarHover(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_)
+        Ctl::DesktopMode(_) | Ctl::DashboardTab(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::DockHover(_) | Ctl::TopbarHover(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_)
             if st.on =>
         {
             None
@@ -572,7 +568,6 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::DockGap(v) => edit("dock", "gap", EditValue::Int(i64::from(v))),
         Ctl::DockSpeed(v) => edit("dock", "speed", s(v.as_str())),
         Ctl::DockHover(v) => edit("dock", "hover_effect", s(v.as_str())),
-        Ctl::VisualizerPosition(v) => edit("widgets", "visualizer_position", s(v.as_str())),
         Ctl::TopbarHover(v) => edit("bar", "hover_effect", s(v.as_str())),
         Ctl::DockReserve => edit("dock", "reserve_space", EditValue::Bool(!st.on)),
         Ctl::DockThisScreen => edit("dock", "current_monitor_only", EditValue::Bool(!st.on)),
@@ -771,7 +766,6 @@ pub fn row_label(ctl: Ctl) -> &'static str {
         Ctl::DockGap(_) => "Edge gap",
         Ctl::DockSpeed(_) => "Dock speed",
         Ctl::DockHover(_) => "Dock hover",
-        Ctl::VisualizerPosition(_) => "Visualizer",
         Ctl::TopbarHover(_) => "Topbar hover",
         Ctl::WallpaperMode(_) => "Mode",
         Ctl::WallpaperDisplay => "Apply to display",
@@ -917,10 +911,6 @@ fn layout_with_sections(
             row(&mut out, &mut y, &[Ctl::DockHover(DockHover::Default), Ctl::DockHover(DockHover::Magnify)]);
             row(&mut out, &mut y, &[Ctl::TopbarHover(BarHover::Default), Ctl::TopbarHover(BarHover::Fade)]);
             out.descriptions.push(("Hover effects follow Windows Animation effects.",
-                Rect::new(left, y, content_w, 18.0)));
-            y += 26.0;
-            row(&mut out, &mut y, &[Ctl::VisualizerPosition(VisualizerPosition::Default), Ctl::VisualizerPosition(VisualizerPosition::FollowDock)]);
-            out.descriptions.push(("Follow Dock lowers the strip when the Dock hides.",
                 Rect::new(left, y, content_w, 18.0)));
             y += 40.0;
         }

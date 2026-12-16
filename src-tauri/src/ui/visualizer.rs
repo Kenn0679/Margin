@@ -42,7 +42,7 @@ type Levels = [f32; BANDS];
 struct Anchor {
     rect: RECT,
     dpi: u32,
-    /// Where the window ends: 6px over `rect`, or the screen edge under `follow_dock`.
+    /// Where the window ends: the screen edge over a bottom dock, else 6px over `rect`.
     floor: i32,
     /// The dock is hidden, so the strip sits at the floor.
     low: bool,
@@ -630,7 +630,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn follow_dock_strip_ends_compact_on_the_floor() {
+    fn hidden_dock_strip_ends_compact_on_the_floor() {
         let rect = RECT { left: 0, top: 1000, right: 400, bottom: 1052 };
         let rest = Anchor::new(rect, 96, None);
         assert_eq!(rest.size().height, HEIGHT);

@@ -71,7 +71,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::DockHover;
 use crate::app::AppHandle;
-use crate::config::{self, BarEdge, ConfigPayload, DockConfig, DockMonitor, DockVisibility, DockWidth, VisualizerPosition, MAX_DOCK_PINNED};
+use crate::config::{self, BarEdge, ConfigPayload, DockConfig, DockMonitor, DockVisibility, DockWidth, MAX_DOCK_PINNED};
 use crate::dock_drop;
 use crate::dock_menu::{self, FlyoutItem, FlyoutRow, MenuAnchor, PickOutcome};
 use crate::dock_preview;
@@ -2568,10 +2568,9 @@ pub type StripDrop = Option<(i32, bool)>;
 
 /// Where the audio visualizer sits: over a bottom dock, else at the bottom of the dock's work
 /// area (its strip is horizontal and never goes over a side or top dock).
-/// The last value: under `follow_dock` over a bottom dock, the work-area bottom the strip may
-/// drop to and whether the dock is hidden now.
+/// The last value: over a bottom dock, the work-area bottom the strip drops to and whether the
+/// dock is hidden now.
 pub fn visualizer_anchor() -> Option<(RECT, u32, StripDrop)> {
-    let follow = config::current_payload().config.widgets.visualizer_position == VisualizerPosition::FollowDock;
     DOCKS.with(|d| {
         let docks = d.borrow();
         let dock = docks.first()?;
@@ -2580,8 +2579,8 @@ pub fn visualizer_anchor() -> Option<(RECT, u32, StripDrop)> {
             return None;
         }
         if placement.edge == BarEdge::Bottom {
-            let drop = follow.then(|| (placement.work.bottom, !dock.model.borrow().shown));
-            return Some((placement.pill, placement.dpi, drop));
+            let drop = (placement.work.bottom, !dock.model.borrow().shown);
+            return Some((placement.pill, placement.dpi, Some(drop)));
         }
         let work = placement.work;
         let top = work.bottom - DpiScale::from_dpi(placement.dpi).dip_to_px(60.0);
