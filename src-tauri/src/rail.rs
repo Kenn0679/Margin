@@ -568,6 +568,7 @@ fn toggle_dashboard(chip: RailChip, owner: isize, theme: Theme, sections: Sectio
     });
     if reused {
         crate::widgets::sync_dashboard_subscribers_on_main_thread();
+        crate::appbar::evaluate_bar_smart_hide();
         return;
     }
 
@@ -592,6 +593,7 @@ fn create_dashboard_popup(
                 chip, anchor, owner, monitor: anchor_monitor(anchor), view, theme, surface, dismiss,
             }));
             crate::widgets::sync_dashboard_subscribers_on_main_thread();
+            crate::appbar::evaluate_bar_smart_hide();
         }
         Ok(None) => {}
         Err(error) => logger::warn(format!("rail: Dashboard popup failed: {error}")),
@@ -640,6 +642,7 @@ pub(crate) fn toggle_dashboard_expanded(window: usize) {
         update_dashboard_popup(popup, Sections::from_config(&config.widgets));
     });
     crate::widgets::sync_dashboard_subscribers_on_main_thread();
+    crate::appbar::evaluate_bar_smart_hide();
 }
 
 /// Opens `chip`'s card beside the chip, or closes it when it is already open.
@@ -657,12 +660,18 @@ pub fn close() {
     if dashboard.is_some() {
         drop(dashboard);
         crate::widgets::sync_dashboard_subscribers_on_main_thread();
+        crate::appbar::evaluate_bar_smart_hide();
     }
 }
 
 /// The chip whose card is open, for the bar's pressed look and tests.
 pub fn open_chip() -> Option<RailChip> {
     DASHBOARD_OPEN.with(|o| o.borrow().as_ref().map(|op| op.chip))
+}
+
+/// True while a Zen Rail chip popover (compact or expanded) owned by `bar_hwnd` is open.
+pub fn open_on_bar(bar_hwnd: isize) -> bool {
+    bar_hwnd != 0 && DASHBOARD_OPEN.with(|o| o.borrow().as_ref().is_some_and(|op| op.owner == bar_hwnd))
 }
 
 pub(crate) fn on_notes_changed(payload: crate::notes::NotesPayload) {
@@ -1031,5 +1040,46 @@ mod tests {
             card_size(RailChip::Batteries, &batteries(Some(50))).height,
             crate::ui::widgets::batteries_card_height(1)
         );
+    }
+
+    #[test]
+    fn open_on_bar_holds_owning_topbar_through_expand_and_releases_on_close() {
+        let owner_a = 0x1010_isize;
+        let owner_b = 0x2020_isize;
+        assert!(!open_on_bar(0));
+        assert!(!open_on_bar(owner_a));
+
+        let anchor = ChipAnchor {
+            chip_rect: RECT { left: -31000, top: -32000, right: -30920, bottom: -31972 },
+            edge: BarEdge::Top,
+            monitor_bounds: RECT { left: -32000, top: -32000, right: -30080, bottom: -30920 },
+            dpi: 96,
+        };
+        let theme = Theme::new(crate::config::ColorMode::Dark, crate::config::Material::Solid, 38);
+        create_dashboard_popup(
+            RailChip::System,
+            owner_a,
+            anchor,
+            vec![anchor.chip_rect],
+            theme,
+            View::Compact(Section::System),
+            Sections::from_config(&crate::config::WidgetsConfig::default()),
+        );
+        assert!(open_on_bar(owner_a), "compact chip popover holds owning Topbar");
+        assert!(!open_on_bar(owner_b), "other display Topbar is not held");
+
+        let popup_hwnd = DASHBOARD_OPEN
+            .with(|slot| slot.borrow().as_ref().map(|p| p.surface.window.hwnd().0 as usize))
+            .expect("popover created");
+        toggle_dashboard_expanded(popup_hwnd);
+        assert!(
+            DASHBOARD_OPEN.with(|slot| slot.borrow().as_ref().is_some_and(|p| p.view == View::Expanded)),
+            "Expand switches popover to Expanded view"
+        );
+        assert!(open_on_bar(owner_a), "expanded Dashboard popover still holds owning Topbar");
+        assert!(!open_on_bar(owner_b), "other display Topbar still not held");
+
+        close();
+        assert!(!open_on_bar(owner_a), "closing popover releases Topbar hold");
     }
 }

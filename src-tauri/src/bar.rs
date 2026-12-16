@@ -1886,12 +1886,12 @@ pub fn hide_bar_window(hwnd: HWND) {
     rail::on_bar_hidden(key);
 }
 
-/// Returns true if any popover anchored to a bar on `monitor_bounds` is open (keeps the bar
+/// Returns true if any popover anchored to `bar_hwnd` on `monitor_bounds` is open (keeps that bar
 /// revealed under `smart_hide` while the user interacts with it).
-pub fn bar_has_open_popover(monitor_bounds: RECT) -> bool {
+pub fn bar_has_open_popover(bar_hwnd: isize, monitor_bounds: RECT) -> bool {
     crate::systray::open_on(monitor_bounds)
         || crate::audio_popup::is_open(crate::audio_popup::Source::Bar)
-        || crate::rail::open_chip().is_some()
+        || crate::rail::open_on_bar(bar_hwnd)
 }
 
 /// Slides a native bar window smoothly toward `shown` over `slide_ms` (instant when Windows

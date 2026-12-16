@@ -2973,7 +2973,7 @@ pub fn evaluate_bar_smart_hide() {
                 || (smart && crate::dock::any_window_covers_edge(mon.work, bar_rect, edge));
             let summoned_this = entry.fullscreen_reveal
                 || summoned.as_deref() == Some(entry.monitor_name.as_str());
-            let popup_open = crate::bar::bar_has_open_popover(mon.bounds);
+            let popup_open = crate::bar::bar_has_open_popover(entry.hwnd, mon.bounds);
             let sample = crate::dock::Sample {
                 mode,
                 fullscreen: entry.fullscreen,
@@ -4735,10 +4735,32 @@ mod tests {
             Decision { shown: true, poll_ms: None }
         );
 
-        // 5. Open popover keeps bar shown under smart_hide (unless fullscreen).
+        // 5. Open Zen Rail popover (chip or Expand) holds its own covered Topbar shown under
+        //    smart_hide without affecting another monitor's covered Topbar, and releases on close;
+        //    fullscreen still wins over popup_open.
         s1.fullscreen = false;
+        s1.overlapped = true;
         s1.cursor = Some(POINT { x: 960, y: 300 });
-        assert!(super::decide_bar_visibility(&mut ah1, &s1, ms(300), false, true).shown);
+        assert!(
+            super::decide_bar_visibility(&mut ah1, &s1, ms(300), false, true).shown,
+            "chip popover / Expand holds owning Topbar shown"
+        );
+        s2.fullscreen = false;
+        s2.overlapped = true;
+        s2.cursor = Some(POINT { x: 960, y: -500 });
+        assert!(
+            !super::decide_bar_visibility(&mut ah2, &s2, ms(300), false, false).shown,
+            "second display without popover stays hidden"
+        );
+        assert!(
+            !super::decide_bar_visibility(&mut ah1, &s1, ms(350), false, false).shown,
+            "closing popover releases Topbar back to smart_hide"
+        );
+        s1.fullscreen = true;
+        assert!(
+            !super::decide_bar_visibility(&mut ah1, &s1, ms(400), false, true).shown,
+            "fullscreen still hides Topbar"
+        );
 
         // 6. always_show vs smart_hide AppBar reservation rule.
         assert!(super::should_reserve_appbar(DockVisibility::AlwaysShow));
