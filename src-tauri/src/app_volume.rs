@@ -101,6 +101,46 @@ pub fn set_mute(enumerator: &IMMDeviceEnumerator, app_id: &str, on: bool) -> Res
     Ok(())
 }
 
+/// Returns `true` when any active, unmuted non-system audio session belonging to a process other
+/// than `own_pid` is currently rendering audio on the default console endpoint.
+pub fn other_app_playing(enumerator: &IMMDeviceEnumerator, own_pid: u32) -> bool {
+    let check = || -> Result<bool> {
+        unsafe {
+            let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
+            let list = manager.GetSessionEnumerator()?;
+            for i in 0..list.GetCount()? {
+                let Ok(ctrl) = list.GetSession(i).and_then(|s| s.cast::<IAudioSessionControl2>()) else {
+                    continue;
+                };
+                if ctrl.IsSystemSoundsSession() == S_OK {
+                    continue;
+                }
+                if ctrl.GetState().ok() != Some(AudioSessionStateActive) {
+                    continue;
+                }
+                let Ok(pid) = ctrl.GetProcessId() else {
+                    continue;
+                };
+                if pid == 0 || pid == own_pid {
+                    continue;
+                }
+                if let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() {
+                    if vol.GetMute().is_ok_and(|m| m.as_bool()) {
+                        continue;
+                    }
+                    if vol.GetMasterVolume().is_ok_and(|v| v <= 0.001) {
+                        continue;
+                    }
+                }
+                return Ok(true);
+            }
+            Ok(false)
+        }
+    };
+    check().unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::plays;

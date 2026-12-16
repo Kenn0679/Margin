@@ -99,6 +99,7 @@ mode = "static"                 # static | ink_shader | video
 shader_preset = "topographic"   # topographic | ink_embers | audio_waves
 video_path = ""                 # local MP4 or WebM
 fps_cap = 30
+video_volume = 0                # 0..=100 (0 = muted, primary display only)
 # Static mode only: show an online picture instead of the Windows wallpaper.
 source = "local"               # local | wallhaven | bing_daily | picsum
 section = "daily"              # Wallhaven only: daily | calm | nature | space
@@ -573,6 +574,8 @@ pub struct WallpaperConfig {
     pub shader_preset: WallpaperPreset,
     pub video_path: String,
     pub fps_cap: u32,
+    /// Local video wallpaper audio volume (`0..=100`, default `0` = muted / no audio engine).
+    pub video_volume: u32,
 }
 
 impl Default for WallpaperConfig {
@@ -585,6 +588,7 @@ impl Default for WallpaperConfig {
             shader_preset: WallpaperPreset::Topographic,
             video_path: String::new(),
             fps_cap: 30,
+            video_volume: 0,
         }
     }
 }
@@ -1558,6 +1562,9 @@ fn parse_config_table(mut table: toml::Table) -> Result<(MarginConfig, Vec<&'sta
 fn validate_wallpaper(section: &str, wallpaper: &WallpaperConfig) -> Result<(), String> {
     if !(1..=120).contains(&wallpaper.fps_cap) {
         return Err(format!("{section}.fps_cap must be in 1..=120"));
+    }
+    if wallpaper.video_volume > 100 {
+        return Err(format!("{section}.video_volume must be in 0..=100"));
     }
     let path = &wallpaper.video_path;
     if !path.is_empty() && (path.contains('\0') || !wallpaper_video_extension(Path::new(path))) {

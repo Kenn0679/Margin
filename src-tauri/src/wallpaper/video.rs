@@ -123,6 +123,7 @@ pub(super) struct Video {
     pending: Option<(i64, IMFSample)>,
     zero: Option<i64>,
     loop_at: i64,
+    last_pos_secs: f64,
     end_of_file: bool,
     _foundation: Foundation,
 }
@@ -176,9 +177,14 @@ impl Video {
             pending: None,
             zero: None,
             loop_at: 0,
+            last_pos_secs: 0.0,
             end_of_file: false,
             _foundation: foundation,
         })
+    }
+
+    pub(super) fn position_secs(&self) -> f64 {
+        self.last_pos_secs
     }
 
     pub(super) fn release_pending(&mut self) {
@@ -202,6 +208,7 @@ impl Video {
     }
 
     fn draw_frame(&mut self, elapsed: i64) -> Result<bool> {
+        self.last_pos_secs = elapsed.saturating_sub(self.loop_at) as f64 / 10_000_000.0;
         let mut frame = None;
         // Consume due timestamps so a 60 fps source preserves its speed at a 30 fps cap.
         for _ in 0..12 {
