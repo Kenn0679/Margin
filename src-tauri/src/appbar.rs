@@ -640,6 +640,34 @@ pub fn decide_bar_visibility(
     decision
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TopbarIslandDecision {
+    pub topbar_shown: bool,
+    pub island_shown: bool,
+    pub poll_ms: Option<u32>,
+}
+
+/// Shared per-monitor visibility decision for the Topbar and (on its host monitor) the Island.
+/// On the Island's host monitor, `island_shown` always equals `topbar_shown` — one shared decision,
+/// never two. Opening either a bar popover or the Island Panel/popover holds BOTH shown until closed.
+pub fn decide_monitor_bar_and_island_visibility(
+    autohide: &mut crate::dock::AutoHide,
+    sample: &crate::dock::Sample,
+    now: Instant,
+    summoned: bool,
+    bar_popup_open: bool,
+    hosts_island: bool,
+    island_popup_or_panel_open: bool,
+) -> TopbarIslandDecision {
+    let hold_open = bar_popup_open || (hosts_island && island_popup_or_panel_open);
+    let decision = decide_bar_visibility(autohide, sample, now, summoned, hold_open);
+    TopbarIslandDecision {
+        topbar_shown: decision.shown,
+        island_shown: hosts_island && decision.shown,
+        poll_ms: decision.poll_ms,
+    }
+}
+
 fn active_bar_hwnds_with_extra(extra: Option<isize>) -> Vec<isize> {
     let guard = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
     let mut hwnds: Vec<isize> = guard
@@ -2959,8 +2987,11 @@ pub fn evaluate_bar_smart_hide() {
     let summoned = crate::overlay::target();
     let now = Instant::now();
 
+    let island_mon = island_monitor_name();
+    let island_hold = crate::island::has_open_popover_or_panel();
     let mut min_poll: Option<u32> = None;
     let mut actions: Vec<(HWND, bool, bool)> = Vec::new();
+    let mut island_action: Option<(bool, bool)> = None;
     {
         let mut map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
         for entry in map.values_mut() {
@@ -2980,7 +3011,8 @@ pub fn evaluate_bar_smart_hide() {
                 || (smart && crate::dock::any_window_covers_edge(mon.work, bar_rect, edge));
             let summoned_this = entry.fullscreen_reveal
                 || summoned.as_deref() == Some(entry.monitor_name.as_str());
-            let popup_open = crate::bar::bar_has_open_popover(entry.hwnd, mon.bounds);
+            let hosts_island = island_mon.as_deref() == Some(entry.monitor_name.as_str());
+            let bar_popup_open = crate::bar::bar_has_open_popover(entry.hwnd, mon.bounds);
             let sample = crate::dock::Sample {
                 mode,
                 fullscreen: entry.fullscreen,
@@ -2991,22 +3023,28 @@ pub fn evaluate_bar_smart_hide() {
                 needs_dwell: zones.needs_dwell,
                 was_shown: entry.smart_shown,
             };
-            let decision = decide_bar_visibility(
+            let decision = decide_monitor_bar_and_island_visibility(
                 &mut entry.smart_hide,
                 &sample,
                 now,
                 summoned_this,
-                popup_open,
+                bar_popup_open,
+                hosts_island,
+                island_hold,
             );
-            entry.smart_shown = decision.shown;
+            entry.smart_shown = decision.topbar_shown;
             if let Some(ms) = decision.poll_ms {
                 min_poll = Some(min_poll.map_or(ms, |cur| cur.min(ms)));
             }
+            let instant_fs_hide = entry.fullscreen && !summoned_this;
             actions.push((
                 HWND(entry.hwnd as *mut c_void),
-                decision.shown,
-                entry.fullscreen && !summoned_this,
+                decision.topbar_shown,
+                instant_fs_hide,
             ));
+            if hosts_island {
+                island_action = Some((decision.island_shown, instant_fs_hide));
+            }
         }
     }
 
@@ -3016,6 +3054,9 @@ pub fn evaluate_bar_smart_hide() {
         } else {
             crate::bar::set_bar_shown(hwnd, shown, slide_ms);
         }
+    }
+    if let Some((shown, instant_fullscreen_hide)) = island_action {
+        crate::island::set_smart_hide_shown(shown, if instant_fullscreen_hide { 0 } else { slide_ms });
     }
 
     if let Some(host) = timer_host_hwnd() {
@@ -4845,5 +4886,137 @@ mod tests {
         crate::bar::hide_bar_window(hwnd);
         assert!(!unsafe { IsWindowVisible(hwnd).as_bool() }, "bar hidden after hide_bar_window");
         crate::bar::destroy_bar_window(hwnd);
+    }
+
+    #[test]
+    fn island_follows_topbar_smart_hide_with_one_shared_decision_per_monitor() {
+        use std::time::{Duration, Instant};
+        use windows::Win32::Foundation::POINT;
+        use crate::config::DockVisibility;
+        use crate::dock::{AutoHide, Sample};
+
+        let d1 = mon("DISPLAY1", 0, 0, 1920, 1080, 96, true);
+        let d2 = mon("DISPLAY2", 0, -1080, 1920, 0, 96, false);
+        let all = [d1.clone(), d2.clone()];
+        let bar1 = propose_bar_rect(d1.bounds, BarEdge::Top, 38);
+        let bar2 = propose_bar_rect(d2.bounds, BarEdge::Top, 38);
+        let z1 = super::bar_smart_hide_zones(&all, 0, bar1, BarEdge::Top);
+        let z2 = super::bar_smart_hide_zones(&all, 1, bar2, BarEdge::Top);
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+
+        let mut ah1 = AutoHide::default();
+        let mut ah2 = AutoHide::default();
+        let mut s1 = Sample {
+            mode: DockVisibility::SmartHide,
+            fullscreen: false,
+            overlapped: true,
+            cursor: Some(POINT { x: 960, y: 400 }),
+            strip: z1.strip,
+            hot: z1.hot,
+            needs_dwell: z1.needs_dwell,
+            was_shown: false,
+        };
+        let mut s2 = Sample {
+            mode: DockVisibility::SmartHide,
+            fullscreen: false,
+            overlapped: false,
+            cursor: Some(POINT { x: 960, y: -500 }),
+            strip: z2.strip,
+            hot: z2.hot,
+            needs_dwell: z2.needs_dwell,
+            was_shown: true,
+        };
+
+        // 1. Covered window on DISPLAY1 hides BOTH Topbar and Island (no special case for media/timer);
+        //    DISPLAY2 (no Island) stays independent and shown on bare desktop.
+        let r1 = super::decide_monitor_bar_and_island_visibility(
+            &mut ah1, &s1, ms(0), false, false, true, false,
+        );
+        assert!(!r1.topbar_shown);
+        assert!(!r1.island_shown, "Island hides with Topbar when covered");
+        assert_eq!(r1.island_shown, r1.topbar_shown);
+
+        let r2 = super::decide_monitor_bar_and_island_visibility(
+            &mut ah2, &s2, ms(0), false, false, false, false,
+        );
+        assert!(r2.topbar_shown, "DISPLAY2 bare desktop stays shown independently");
+        assert!(!r2.island_shown, "DISPLAY2 does not host the Island");
+
+        // 2. Bare desktop / Win+D on DISPLAY1 reveals BOTH Topbar and Island together.
+        s1.overlapped = false;
+        let r1 = super::decide_monitor_bar_and_island_visibility(
+            &mut ah1, &s1, ms(10), false, false, true, false,
+        );
+        assert!(r1.topbar_shown && r1.island_shown);
+
+        // 3. Top-edge hover-hold (with stacked 150ms dwell on DISPLAY1): both hidden during dwell,
+        //    both revealed at 150ms, both held while pointer stays in hot zone, both hidden on leave.
+        s1.overlapped = true;
+        s1.was_shown = false;
+        s1.cursor = Some(POINT { x: 960, y: 1 });
+        let dwell_start = super::decide_monitor_bar_and_island_visibility(
+            &mut ah1, &s1, ms(100), false, false, true, false,
+        );
+        assert!(!dwell_start.topbar_shown && !dwell_start.island_shown);
+        let dwell_done = super::decide_monitor_bar_and_island_visibility(
+            &mut ah1, &s1, ms(250), false, false, true, false,
+        );
+        assert!(dwell_done.topbar_shown && dwell_done.island_shown);
+        s1.was_shown = true;
+        s1.cursor = Some(POINT { x: 960, y: 28 });
+        let held = super::decide_monitor_bar_and_island_visibility(
+            &mut ah1, &s1, ms(300), false, false, true, false,
+        );
+        assert!(held.topbar_shown && held.island_shown);
+        s1.cursor = Some(POINT { x: 960, y: 300 });
+        let left = super::decide_monitor_bar_and_island_visibility(
+            &mut ah1, &s1, ms(350), false, false, true, false,
+        );
+        assert!(!left.topbar_shown && !left.island_shown);
+
+        // 4. Popover holds: opening either a bar/Zen Rail popover OR the Island Panel/popover
+        //    holds BOTH Topbar and Island shown until closed; DISPLAY2 stays unaffected.
+        s1.was_shown = false;
+        s2.overlapped = true;
+        s2.was_shown = false;
+        let bar_hold = super::decide_monitor_bar_and_island_visibility(
+            &mut ah1, &s1, ms(400), false, true, true, false,
+        );
+        assert!(bar_hold.topbar_shown && bar_hold.island_shown);
+        let island_hold = super::decide_monitor_bar_and_island_visibility(
+            &mut ah1, &s1, ms(410), false, false, true, true,
+        );
+        assert!(island_hold.topbar_shown && island_hold.island_shown);
+        let d2_still_hidden = super::decide_monitor_bar_and_island_visibility(
+            &mut ah2, &s2, ms(410), false, false, false, true,
+        );
+        assert!(!d2_still_hidden.topbar_shown && !d2_still_hidden.island_shown);
+        let released = super::decide_monitor_bar_and_island_visibility(
+            &mut ah1, &s1, ms(420), false, false, true, false,
+        );
+        assert!(!released.topbar_shown && !released.island_shown);
+
+        // 5. Fullscreen hides BOTH (even with hover/popover); Alt+B summons BOTH over fullscreen.
+        s1.fullscreen = true;
+        s1.cursor = Some(POINT { x: 960, y: 0 });
+        let fs = super::decide_monitor_bar_and_island_visibility(
+            &mut ah1, &s1, ms(500), false, true, true, true,
+        );
+        assert!(!fs.topbar_shown && !fs.island_shown);
+        let alt_b = super::decide_monitor_bar_and_island_visibility(
+            &mut ah1, &s1, ms(510), true, false, true, false,
+        );
+        assert!(alt_b.topbar_shown && alt_b.island_shown);
+
+        // 6. always_show keeps BOTH visible even when covered (non-fullscreen).
+        s1.fullscreen = false;
+        s1.overlapped = true;
+        s1.cursor = Some(POINT { x: 960, y: 500 });
+        s1.mode = DockVisibility::AlwaysShow;
+        let always = super::decide_monitor_bar_and_island_visibility(
+            &mut ah1, &s1, ms(600), false, false, true, false,
+        );
+        assert!(always.topbar_shown && always.island_shown);
     }
 }

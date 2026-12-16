@@ -412,6 +412,7 @@ pub fn close() {
         if source == Source::Island {
             crate::island::audio_popup_closed();
         }
+        crate::appbar::evaluate_bar_smart_hide();
     }
 }
 
@@ -447,7 +448,7 @@ pub fn toggle(source: Source, anchor: ChipAnchor, theme: Theme) {
     }) {
         Ok(window) => {
             crate::overlay::refresh_z_order(window.hwnd());
-    let dismiss = DismissHooks::new(rect, anchor.chip_rect, close);
+            let dismiss = DismissHooks::new(rect, anchor.chip_rect, close);
             OPEN.with(|slot| {
                 *slot.borrow_mut() = Some(Open {
                     source,
@@ -457,6 +458,7 @@ pub fn toggle(source: Source, anchor: ChipAnchor, theme: Theme) {
                     bounds: rect,
                 })
             });
+            crate::appbar::evaluate_bar_smart_hide();
         }
         Err(error) => crate::logger::warn(format!("audio popover: {error}")),
     }

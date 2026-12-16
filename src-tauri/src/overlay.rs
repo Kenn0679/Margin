@@ -154,16 +154,18 @@ pub fn poll() {
         || crate::rail::open_chip().is_some()
         || crate::audio_popup::any_open()
         || crate::systray::any_open()
+        || crate::island::has_open_popover_or_panel()
         || crate::ui::panels::search::is_open();
     // Resolved before STATE is borrowed: `dock::summon_hwnd` reads `target()`, which borrows STATE.
     let dock_hwnd = dock::summon_hwnd();
+    let island_hwnd = crate::island::hwnd();
     let should_dismiss = STATE.with(|slot| {
         let mut state = slot.borrow_mut();
         let Some(hold) = state.hold.as_mut() else {
             return false;
         };
         let over = cursor.is_some_and(|window| {
-            [hold.bar, dock_hwnd].contains(&window) && window != 0
+            [hold.bar, dock_hwnd, island_hwnd].contains(&window) && window != 0
         });
         let switched = foreground.0 as isize != hold.foreground && pid != std::process::id();
         switched || (cursor.is_some() && pointer_left(&mut hold.entered, over, popup))

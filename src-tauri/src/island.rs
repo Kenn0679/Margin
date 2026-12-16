@@ -85,6 +85,7 @@ const DATE_TIMER_ID: usize = 3006;
 const SIZE_ANIM_ID: u32 = 10;
 const EQ_ANIM_ID: u32 = 11;
 const PROGRESS_ANIM_ID: u32 = 12;
+const SLIDE_ANIM_ID: u32 = 13;
 
 const HIT_COLLAPSED: u32 = 1;
 const HIT_HOVER_CARD: u32 = 2;
@@ -1417,10 +1418,13 @@ fn paint_date_content(
     short_date: &str,
     show_text: bool,
 ) -> Result<()> {
+    // Idle capsule (64x18): plain empty notch (no red dot, no text).
+    if !show_text && pill.width <= 80.0 {
+        return Ok(());
+    }
     let pal = &theme.palette;
     let dot_d = spacing::ISLAND_DOT_SIZE;
-    // Idle capsule (64x18): centered Ink Red dot, no text. DateExpanded or wider toast shows text.
-    if short_date.is_empty() || (!show_text && pill.width <= 80.0) {
+    if short_date.is_empty() {
         return painter.fill_circle(
             Point::new(pill.x + pill.width * 0.5, pill.y + pill.height * 0.5),
             dot_d * 0.5,
@@ -2044,6 +2048,8 @@ struct IslandRuntimeState {
     window_rect: RECT,
     dpi: u32,
     suspended: bool,
+    smart_hide_shown: bool,
+    slide_from: f32,
     visible: bool,
     hovered_region: Option<u32>,
     close_timer_armed: bool,
@@ -2077,6 +2083,8 @@ impl IslandRuntimeState {
             window_rect: RECT::default(),
             dpi: 96,
             suspended: false,
+            smart_hide_shown: true,
+            slide_from: 0.0,
             visible: false,
             hovered_region: None,
             close_timer_armed: false,
@@ -2354,20 +2362,39 @@ impl WindowHandler for IslandWindowHandler {
         if let Some(result) = paint_tab(painter, hits, &st, ctx) {
             return result;
         }
-        paint_island_scene_inner(painter, &st.theme, ctx.logical_size, &input, Some(hits), comp_blur)?;
+        let slide_progress = ctx.animations.eased_progress(SLIDE_ANIM_ID, now_inst);
+        let slide_off = crate::bar::slide_offset(st.slide_from, st.smart_hide_shown, slide_progress);
+        if !st.smart_hide_shown && slide_progress >= 1.0 {
+            let _ = AppHandle.run_on_main_thread(hide_island_if_slid_out);
+            return Ok(());
+        }
         let top_y = island_top_offset(flat_top) as f32;
-        if matches!(view.kind, IslandViewKind::Date | IslandViewKind::DateExpanded | IslandViewKind::Timer) {
+        let slide_y = -slide_off * (top_y + pill_geom.height);
+        let interactive = st.smart_hide_shown && slide_off < 0.5;
+        painter.with_offset_scale(Point::new(0.0, slide_y), 1.0, |p| {
+            paint_island_scene_inner(
+                p,
+                &st.theme,
+                ctx.logical_size,
+                &input,
+                if interactive { Some(hits) } else { None },
+                comp_blur,
+            )
+        })?;
+        if interactive && matches!(view.kind, IslandViewKind::Date | IslandViewKind::DateExpanded | IslandViewKind::Timer) {
             let x = (ctx.logical_size.width - pill_geom.width) * 0.5;
             let top_strip = Rect::new(
                 x,
                 0.0,
                 pill_geom.width,
-                (top_y + pill_geom.radius).min(top_y + pill_geom.height),
+                (top_y + pill_geom.radius + slide_y).clamp(0.0, top_y + pill_geom.height),
             );
-            hits.push_rect(TAB_OPEN, top_strip, CursorKind::Hand);
+            if top_strip.height > 0.0 {
+                hits.push_rect(TAB_OPEN, top_strip, CursorKind::Hand);
+            }
             hits.push_rounded(
                 TAB_OPEN,
-                Rect::new(x, top_y, pill_geom.width, pill_geom.height),
+                Rect::new(x, top_y + slide_y, pill_geom.width, pill_geom.height),
                 pill_geom.radius,
                 CursorKind::Hand,
             );
@@ -2375,7 +2402,7 @@ impl WindowHandler for IslandWindowHandler {
         if comp_blur && view.kind != IslandViewKind::Hidden {
             let pill = Rect::new(
                 (ctx.logical_size.width - pill_geom.width) * 0.5,
-                top_y,
+                top_y + slide_y,
                 pill_geom.width,
                 pill_geom.height,
             );
@@ -2386,7 +2413,9 @@ impl WindowHandler for IslandWindowHandler {
                     ctx.set_backdrop_shape(pill, pill_geom.radius);
                 }
             }
-            if input.hover_backing_open || (input.is_animating_size && view.kind == IslandViewKind::Open) {
+            if !interactive {
+                // While sliding out, keep no hit region so clicks pass straight through.
+            } else if input.hover_backing_open || (input.is_animating_size && view.kind == IslandViewKind::Open) {
                 let open_r = open_visible_rect_for(flat_top);
                 let bridge_rect = if flat_top {
                     Rect::new(open_r.x as f32, 0.0, open_r.width as f32, open_r.radius as f32)
@@ -2402,7 +2431,7 @@ impl WindowHandler for IslandWindowHandler {
                 ctx.set_region_spec(
                     Rect::new(
                         open_r.x as f32,
-                        open_r.y as f32,
+                        open_r.y as f32 + slide_y,
                         open_r.width as f32,
                         open_r.height as f32,
                     ),
@@ -2411,7 +2440,7 @@ impl WindowHandler for IslandWindowHandler {
                 );
             } else {
                 let bridge = if flat_top {
-                    Some(Rect::new(pill.x, 0.0, pill.width, pill_geom.radius.min(pill.height)))
+                    Some(Rect::new(pill.x, 0.0, pill.width, (pill_geom.radius + slide_y).clamp(0.0, pill.height)))
                 } else {
                     matches!(
                         view.kind,
@@ -2811,7 +2840,8 @@ fn sync_island_state_on_main_thread() {
             st.music_panel.close();
         }
         let content_visible = tab_active().is_some() || TOAST.with(|toast| toast.borrow().is_some()) || view.kind != IslandViewKind::Hidden;
-        let want_visible = should_island_be_visible(st.suspended && !summoned, fullscreen, content_visible);
+        let allow_smart = tab_active().is_some() || st.smart_hide_shown;
+        let want_visible = allow_smart && should_island_be_visible(st.suspended && !summoned, fullscreen, content_visible);
         let was_visible = st.visible;
         st.visible = want_visible;
         let bar_height = st.config.bar.height as f64;
@@ -3186,6 +3216,7 @@ pub(crate) fn show_tab(id: crate::ui::panel::PanelId, mon: &monitor::MonitorInfo
     }
     crate::ui::panels::open(id);
     redraw_tab();
+    appbar::evaluate_bar_smart_hide();
 }
 
 pub(crate) fn close_tab() {
@@ -3195,7 +3226,95 @@ pub(crate) fn close_tab() {
         crate::ui::panels::close(Some(tab.id));
         reposition_inner(true);
         sync_island_state_on_main_thread();
+        appbar::evaluate_bar_smart_hide();
     }
+}
+
+/// True while the Island Panel, Island Audio popover, or Music hover card is open and must hold
+/// BOTH the Topbar and the Island shown under `smart_hide`.
+pub fn has_open_popover_or_panel() -> bool {
+    if tab_active().is_some()
+        || crate::audio_popup::is_open(crate::audio_popup::Source::Island)
+    {
+        return true;
+    }
+    ISLAND_HOST.with(|slot| {
+        slot.borrow().as_ref().is_some_and(|host| {
+            host.state
+                .try_borrow()
+                .is_ok_and(|st| st.controller.hover_open_locked || st.music_panel.open)
+        })
+    })
+}
+
+/// Slides the Island in or out together with its host Topbar from the single shared `smart_hide`
+/// decision (same duration; snaps immediately when `slide_ms == 0` or animations are off).
+pub fn set_smart_hide_shown(shown: bool, slide_ms: u64) {
+    if !shown && crate::audio_popup::is_open(crate::audio_popup::Source::Island) {
+        crate::audio_popup::close();
+    }
+    let now = Instant::now();
+    let now_ms = monotonic_now_ms();
+    let (needs_sync, instant_hide) = ISLAND_HOST.with(|slot| {
+        let borrow = slot.borrow();
+        let Some(host) = borrow.as_ref() else {
+            return (false, false);
+        };
+        let mut st = host.state.borrow_mut();
+        if st.smart_hide_shown == shown && st.visible == shown {
+            return (false, false);
+        }
+        let progress = host.window.eased_progress(SLIDE_ANIM_ID, now);
+        let current = crate::bar::slide_offset(st.slide_from, st.smart_hide_shown, progress);
+        st.slide_from = current;
+        st.smart_hide_shown = shown;
+        if !shown {
+            st.hovered_region = None;
+            st.controller = reduce_hover_change(st.controller.clone(), false, now_ms);
+            st.music_panel.close();
+        }
+        let animate = slide_ms > 0 && host.window.is_animations_enabled();
+        if shown {
+            host.window
+                .start_transition(SLIDE_ANIM_ID, Duration::from_millis(slide_ms), now);
+            host.window.request_redraw();
+            (!st.visible, false)
+        } else if !animate {
+            st.slide_from = 1.0;
+            (false, true)
+        } else {
+            host.window.cancel_hover();
+            host.window
+                .start_transition(SLIDE_ANIM_ID, Duration::from_millis(slide_ms), now);
+            host.window.request_redraw();
+            (false, false)
+        }
+    });
+    if needs_sync {
+        sync_island_state_on_main_thread();
+    } else if instant_hide {
+        hide_island_if_slid_out();
+    }
+}
+
+fn hide_island_if_slid_out() {
+    let now = Instant::now();
+    ISLAND_HOST.with(|slot| {
+        let borrow = slot.borrow();
+        let Some(host) = borrow.as_ref() else {
+            return;
+        };
+        let mut st = host.state.borrow_mut();
+        let done = !st.smart_hide_shown
+            && tab_active().is_none()
+            && (host.window.eased_progress(SLIDE_ANIM_ID, now) >= 1.0 || st.slide_from >= 1.0);
+        if done && st.visible {
+            st.visible = false;
+            st.hovered_region = None;
+            host.window.cancel_hover();
+            host.window.set_visible(false);
+        }
+    });
 }
 
 fn active_tabs() -> Vec<crate::ui::panel::PanelId> {
@@ -4847,6 +4966,11 @@ mod tests {
         })
         .expect("render notch");
         let px_alpha = |x: usize, y: usize| surf.pixels_pbgra()[(y * 480 + x) * 4 + 3];
+        let px_rgb = |x: usize, y: usize| {
+            let off = (y * 480 + x) * 4;
+            let p = surf.pixels_pbgra();
+            (p[off + 2], p[off + 1], p[off])
+        };
         // Notch spans x = 208..272, y = 0..18: square top corners at y = 0 must be opaque!
         assert_eq!(px_alpha(208, 0), 255, "square top-left corner at y = 0");
         assert_eq!(px_alpha(240, 0), 255, "top-center flush at y = 0");
@@ -4855,6 +4979,49 @@ mod tests {
         assert_eq!(px_alpha(280, 0), 0, "right of notch is transparent");
         assert_eq!(px_alpha(208, 17), 0, "bottom-left corner is rounded");
         assert_eq!(px_alpha(271, 17), 0, "bottom-right corner is rounded");
+        // Plain idle capsule: NO red dot and NO text — every interior pixel equals Dark Solid fill (#121215).
+        for y in 2..15 {
+            for x in 212..268 {
+                assert_eq!(
+                    px_rgb(x, y),
+                    (0x12, 0x12, 0x15),
+                    "idle capsule interior at ({x}, {y}) must be plain surface with no red dot or text"
+                );
+            }
+        }
+
+        // Hover-expanded DateExpanded pill (128x28) keeps the Ink Red dot (#EF4444) + date text.
+        surf.render(TRANSPARENT, |p| {
+            paint_island_scene(
+                p,
+                &theme,
+                stage,
+                &IslandPaintInput {
+                    view: IslandViewState { kind: IslandViewKind::DateExpanded, status: PlaybackState::Idle },
+                    pill_geom: date_expanded,
+                    flat_top: true,
+                    is_animating_size: false,
+                    hover_backing_open: false,
+                    short_date: "Wed 16 Dec",
+                    media: &idle_media_payload(),
+                    cover_art: None,
+                    display_position_ms: 0,
+                    pomodoro: &pom,
+                    eq_elapsed_secs: None,
+                    hovered_button: None,
+                },
+                None,
+            )
+        })
+        .expect("render date expanded");
+        let has_red_dot = (0..28usize).any(|y| {
+            (176..304usize).any(|x| {
+                let off = (y * 480 + x) * 4;
+                let p = surf.pixels_pbgra();
+                p[off + 2] > 200 && p[off + 1] < 100 && p[off] < 100 && p[off + 3] == 255
+            })
+        });
+        assert!(has_red_dot, "DateExpanded hover pill must retain the Ink Red dot");
 
         // 4. Hover on idle capsule grows via damped spring into DateExpanded (128x28) and shrinks back.
         let compact = PillGeometry::for_view(IslandViewKind::Compact, 38.0);
