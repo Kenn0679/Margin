@@ -21,6 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, PostMessageW, SetTimer, ShowWindow, SW_HIDE, WM_TIMECHANGE,
 };
 
+use crate::config::BarHover;
 use crate::active_window::{self, format_app_tooltip, ActiveAppSnapshot};
 use crate::config::{
     BarEdge, ClockDigits, ColorMode, ConfigPayload, MarginConfig, WINDOWS_CLOCK_FORMAT,
@@ -40,6 +41,10 @@ use crate::ui::{DpiScale, Point, Rect, Size};
 
 pub const APP_SWITCH_ANIM_ID: u32 = 1;
 pub const BAR_SLIDE_ANIM_ID: u32 = 2;
+const HOVER_ANIM_ID: u32 = 3;
+const HOVER_FADE: Duration = Duration::from_millis(120);
+/// Ink alpha of the `[bar] hover_effect = "fade"` button background.
+const HOVER_TINT: f32 = 0.08;
 pub const APP_SWITCH_DURATION: Duration = Duration::from_millis(120);
 pub const APP_SCALE_IN_START: f32 = 0.85;
 pub const TOOLTIP_HOVER_DELAY_MS: u32 = 250;
@@ -1241,6 +1246,8 @@ struct BarState {
     last_tray_rect: Option<Rect>,
     last_audio_rect: Option<Rect>,
     tooltip_hover: TooltipHoverState,
+    /// The button under the pointer.
+    hover_hit: Option<u32>,
 }
 
 impl BarState {
@@ -1364,6 +1371,18 @@ fn execute_tooltip_action(hwnd: HWND, action: TooltipAction, target: Option<Tool
     }
 }
 
+/// The hit id of a module that is a button (the active-app pill and the error dot are not).
+fn button_hit(kind: ModuleKind) -> Option<u32> {
+    match kind {
+        ModuleKind::Launcher => Some(HIT_LAUNCHER),
+        ModuleKind::Clock => Some(HIT_CLOCK),
+        ModuleKind::Audio => Some(HIT_AUDIO),
+        ModuleKind::Tray => Some(HIT_TRAY),
+        ModuleKind::Chip(chip) => Some(chip.hit_id()),
+        ModuleKind::ActiveApp | ModuleKind::ConfigError => None,
+    }
+}
+
 struct BarWindowHandler {
     state: Rc<RefCell<BarState>>,
 }
@@ -1413,6 +1432,15 @@ impl WindowHandler for BarWindowHandler {
                 crate::systray::open_on(st.monitor_bounds),
                 if st.slide_shown && offset < 0.5 { Some(hits) } else { None },
             )?);
+            if st.config.bar.hover_effect == BarHover::Fade && ctx.animations.animations_enabled() {
+                let target = st.hover_hit.zip(layout.as_ref()).and_then(|(hit, l)| {
+                    l.items.iter().find(|item| button_hit(item.kind) == Some(hit))
+                });
+                if let Some(item) = target {
+                    let alpha = HOVER_TINT * ctx.animations.eased_progress(HOVER_ANIM_ID, now);
+                    p.fill_rounded_rect(item.rect, item.radius, crate::ui::tokens::with_alpha(st.theme.palette.ink, alpha))?;
+                }
+            }
             Ok(())
         })?;
         let layout = layout.expect("bar scene painted");
@@ -1456,6 +1484,18 @@ impl WindowHandler for BarWindowHandler {
     fn on_pointer(&mut self, event: PointerEvent, ctx: &mut WindowCtx<'_>) {
         let (action, target) = {
             let mut st = self.state.borrow_mut();
+            let hover = match event {
+                PointerEvent::HoverEnter { id, .. } => Some(Some(id)),
+                PointerEvent::HoverLeave { .. } => Some(None),
+                _ => None,
+            };
+            if let Some(hit) = hover.filter(|_| st.config.bar.hover_effect == BarHover::Fade) {
+                st.hover_hit = hit;
+                if hit.is_some() {
+                    ctx.animations.start_transition(HOVER_ANIM_ID, HOVER_FADE, Instant::now());
+                }
+                ctx.request_redraw();
+            }
             let action = match event {
                 PointerEvent::HoverEnter { id, .. } => {
                     let has_target = st.tooltip_target_for_hit(id).is_some();
@@ -1749,6 +1789,7 @@ pub fn create_bar_window(
         last_tray_rect: None,
         last_audio_rect: None,
         tooltip_hover: TooltipHoverState::default(),
+        hover_hit: None,
     }));
 
     let cfg = WindowConfig {

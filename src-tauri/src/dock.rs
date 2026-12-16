@@ -69,6 +69,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
+use crate::config::DockHover;
 use crate::app::AppHandle;
 use crate::config::{self, BarEdge, ConfigPayload, DockConfig, DockMonitor, DockVisibility, DockWidth, MAX_DOCK_PINNED};
 use crate::dock_drop;
@@ -126,6 +127,10 @@ const HIT_ITEM_BASE: u32 = 100;
 /// A press must travel this far before releasing on another icon reorders.
 const DRAG_MIN_DIP: f32 = 10.0;
 const SLIDE_ANIM: u32 = 1;
+const HOVER_ANIM: u32 = 2;
+const HOVER_TIME: Duration = Duration::from_millis(120);
+/// Largest icon scale of `[dock] hover_effect = "magnify"`.
+const MAGNIFY: f32 = 1.35;
 
 /// The Dock's edge and size (DIPs). The layout is worked out along the edge ("x") and across it
 /// ("y"); on a side edge it is transposed when painted and hit-tested.
@@ -689,6 +694,15 @@ fn slot_hit_rect(layout: &DockLayout, slot: Rect) -> Rect {
     slot.inset(-layout.gap / 2.0, -(layout.thick - slot.height) / 2.0)
 }
 
+/// Scale of the icon centred at `centre` while the pointer is at `pointer` (both along the Dock):
+/// largest under the pointer, back to 1 two slots away. Capped so it stays inside the pill.
+fn magnify_scale(m: &Metrics, centre: f32, pointer: f32, pitch: f32, amount: f32) -> f32 {
+    let max = MAGNIFY.min(1.0 + (m.thick - m.icon - 2.0).max(0.0) / 2.0 / m.icon);
+    let d = ((pointer - centre).abs() / (2.0 * pitch)).min(1.0);
+    let fall = (d * std::f32::consts::FRAC_PI_2).cos().powi(2);
+    1.0 + (max - 1.0) * fall * amount
+}
+
 /// Paints the pill at the origin (live window and gallery). `hover` raises that icon by 2px
 /// when `rise` (Windows animations on). `launcher` adds the leading search button (the bar's
 /// 16px search icon in ink).
@@ -704,10 +718,11 @@ pub fn paint_dock(
 ) -> Result<()> {
     // The sample sheets show the Dock as shipped: with its Power button.
     let layout = add_trailing(layout_dock(launcher, pinned.min(items.len()), items.len().saturating_sub(pinned)), false, true);
-    paint_layout(p, theme, &Metrics::default(), &layout, items, hover, rise)
+    paint_layout(p, theme, &Metrics::default(), &layout, items, hover, rise, None)
 }
 
 /// Paints the pill at the origin in the pill frame (`m` transposes a side-edge dock).
+#[allow(clippy::too_many_arguments)]
 fn paint_layout(
     p: &Painter<'_>,
     theme: &Theme,
@@ -716,6 +731,7 @@ fn paint_layout(
     items: &[ItemView<'_>],
     hover: Option<usize>,
     rise: bool,
+    magnify: Option<(f32, f32)>,
 ) -> Result<()> {
     let pal = &theme.palette;
     let radius = m.radius();
@@ -741,7 +757,13 @@ fn paint_layout(
     let lift = if m.edge_far() { -RISE } else { RISE };
     for (i, (item, slot)) in items.iter().zip(&layout.slots).enumerate() {
         let dy = if rise && hover == Some(i) { lift } else { 0.0 };
-        let r = m.tr(Rect::new(slot.x, slot.y + dy, slot.width, slot.height));
+        let s = magnify.map_or(1.0, |(pointer, amount)| {
+            magnify_scale(m, slot.x + slot.width / 2.0, pointer, slot.width + layout.gap, amount)
+        });
+        // Grown from the screen-edge side, so the indicator dots stay clear.
+        let (w, h) = (slot.width * s, slot.height * s);
+        let y = if m.edge_far() { slot.bottom() - h } else { slot.y };
+        let r = m.tr(Rect::new(slot.x + (slot.width - w) / 2.0, y + dy, w, h));
         if item.active {
             let glow = item.glow.unwrap_or(crate::active_window::FALLBACK_GLOW_COLOR);
             let centre = Point::new(r.x + r.width / 2.0, r.y + r.height / 2.0);
@@ -2129,6 +2151,13 @@ struct Model {
     power: bool,
     /// The wheel steps the volume (`[dock] wheel_volume`).
     wheel: bool,
+    /// `[dock] hover_effect = "magnify"`.
+    magnify: bool,
+    /// Pointer position along the Dock (layout frame), kept while the effect fades out.
+    pointer: f32,
+    /// The pointer is over the Dock, and the effect's strength when the running fade began.
+    pointed: bool,
+    point_from: f32,
     /// Slide target: on screen.
     shown: bool,
     /// Slide offset at the start of the running transition (0 = in place, 1 = hidden).
@@ -2139,6 +2168,11 @@ struct Model {
 impl Model {
     fn layout(&self) -> &DockLayout {
         &self.layout
+    }
+
+    fn magnify_amount(&self, progress: f32) -> f32 {
+        let to = if self.pointed { 1.0 } else { 0.0 };
+        self.point_from + (to - self.point_from) * progress
     }
 
     fn size(&self) -> Size {
@@ -2203,12 +2237,16 @@ impl WindowHandler for DockHandler {
                 flash: flashing(&it.windows),
             })
             .collect();
-        let rise = ctx.animations.animations_enabled();
+        // With Windows animations off, Magnify behaves as Default (which then does not rise either).
+        let animated = ctx.animations.animations_enabled();
+        let magnify = (m.magnify && animated)
+            .then(|| (m.pointer, m.magnify_amount(ctx.animations.eased_progress(HOVER_ANIM, Instant::now()))));
+        let rise = animated && !m.magnify;
         let origin = m.metrics.pill_origin();
         let slide = m.metrics.slide(offset);
         let pill = m.pill();
         p.with_offset_scale(Point::new(origin.x + slide.x, origin.y + slide.y), 1.0, |p| {
-            paint_layout(p, &m.theme, &m.metrics, m.layout(), &views, m.hover, rise)?;
+            paint_layout(p, &m.theme, &m.metrics, m.layout(), &views, m.hover, rise, magnify)?;
             if let Some(cursor) = m.border_cursor {
                 p.stroke_proximity_border(
                     Rect::new(0.0, 0.0, pill.width, pill.height),
@@ -2272,9 +2310,29 @@ impl WindowHandler for DockHandler {
                     model.border_cursor = cursor;
                     ctx.request_redraw();
                 }
+                if model.magnify {
+                    let at = model.metrics.in_layout(pos).x;
+                    if !model.pointed {
+                        let now = Instant::now();
+                        model.point_from = model.magnify_amount(ctx.animations.eased_progress(HOVER_ANIM, now));
+                        model.pointed = true;
+                        ctx.animations.start_transition(HOVER_ANIM, HOVER_TIME, now);
+                    }
+                    if model.pointer != at {
+                        model.pointer = at;
+                        ctx.request_redraw();
+                    }
+                }
             }
             PointerEvent::HoverLeave { .. } => {
-                self.model.borrow_mut().border_cursor = None;
+                let mut model = self.model.borrow_mut();
+                model.border_cursor = None;
+                if model.magnify && model.pointed {
+                    let now = Instant::now();
+                    model.point_from = model.magnify_amount(ctx.animations.eased_progress(HOVER_ANIM, now));
+                    model.pointed = false;
+                    ctx.animations.start_transition(HOVER_ANIM, HOVER_TIME, now);
+                }
                 ctx.request_redraw();
             }
             _ => {}
@@ -2561,6 +2619,10 @@ fn new_dock(cfg: &DockConfig, lead: bool) -> Option<Dock> {
         launcher: cfg.show_launcher_button,
         power: cfg.show_power_button,
         wheel: cfg.wheel_volume,
+        magnify: cfg.hover_effect == DockHover::Magnify,
+        pointer: 0.0,
+        pointed: false,
+        point_from: 0.0,
         shown: false,
         from: 1.0,
         border_cursor: None,
@@ -2695,6 +2757,9 @@ pub fn apply_config(payload: &ConfigPayload) {
                 m.launcher = cfg.show_launcher_button;
                 m.power = cfg.show_power_button;
                 m.wheel = cfg.wheel_volume;
+                m.magnify = cfg.hover_effect == DockHover::Magnify;
+                m.pointed = false;
+                m.point_from = 0.0;
                 m.metrics = metrics;
             }
             if old.monitor != cfg.monitor || old.visibility != cfg.visibility || old.edge != cfg.edge {
@@ -3273,6 +3338,8 @@ fn set_shown(id: u32, shown: bool) {
             if !shown {
                 m.hover = None;
                 m.border_cursor = None;
+                m.pointed = false;
+                m.point_from = 0.0;
             }
         }
         if shown && !dock.visible {
@@ -4246,6 +4313,21 @@ mod tests {
     }
 
     #[test]
+    fn magnify_peaks_under_the_pointer_fades_two_slots_out_and_stays_in_the_pill() {
+        let m = Metrics::default();
+        let at = |d: f32, amount| magnify_scale(&m, 100.0, 100.0 + d, 40.0, amount);
+        assert!(at(0.0, 1.0) > at(40.0, 1.0) && at(40.0, 1.0) > 1.0);
+        assert!((at(80.0, 1.0) - 1.0).abs() < 1e-4);
+        assert_eq!(at(0.0, 0.0), 1.0);
+        for thick in [32.0, 52.0, 72.0] {
+            for icon in [16.0, 32.0, thick - 16.0] {
+                let m = Metrics { thick, icon, ..Metrics::default() };
+                assert!(icon * magnify_scale(&m, 0.0, 0.0, 40.0, 1.0) <= thick);
+            }
+        }
+    }
+
+    #[test]
     fn active_display_ignores_desktop_and_other_non_application_windows() {
         assert!(foreground_sets_display("Notepad", true));
         assert!(!foreground_sets_display("Progman", true));
@@ -5169,7 +5251,7 @@ mod tests {
             theme: Theme::from_config(&crate::config::current_payload().config),
             items: Vec::new(), pinned: 4, raw: Vec::new(), raw_pinned: 0,
             layout: layout.clone(), metrics, active: None, hover: None, launcher: false,
-            power: false, wheel: false, shown: true, from: 1.0, border_cursor: None, drag: None,
+            power: false, wheel: false, magnify: false, pointer: 0.0, pointed: false, point_from: 0.0, shown: true, from: 1.0, border_cursor: None, drag: None,
         }));
         let wcfg = WindowConfig {
             title: "dock drag probe".into(), mode: WindowMode::Topmost, position_px: POINT::default(),

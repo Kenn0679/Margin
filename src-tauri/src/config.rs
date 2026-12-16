@@ -308,6 +308,42 @@ pub const DEFAULT_DOCK_HOTKEY: &str = "Alt+B";
 pub const MAX_DOCK_PINNED: usize = 32;
 const MAX_DOCK_PIN_CHARS: usize = 120;
 
+/// `[dock] hover_effect`: pointer-hover motion. `Default` is the built-in behaviour.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DockHover {
+    #[default]
+    Default,
+    Magnify,
+}
+
+impl DockHover {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Magnify => "magnify",
+        }
+    }
+}
+
+/// `[bar] hover_effect`: pointer-hover motion. `Default` is the built-in behaviour.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BarHover {
+    #[default]
+    Default,
+    Fade,
+}
+
+impl BarHover {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Fade => "fade",
+        }
+    }
+}
+
 /// `[dock]`: the floating App Dock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -332,6 +368,8 @@ pub struct DockConfig {
     pub wheel_volume: bool,
     /// Slide speed.
     pub speed: DockSpeed,
+    /// Icon motion under the pointer.
+    pub hover_effect: DockHover,
     /// Reserve screen space under the dock like a taskbar (only in `always_show`).
     pub reserve_space: bool,
     /// Show only the apps whose windows are on the dock's monitor.
@@ -361,6 +399,7 @@ impl Default for DockConfig {
             number_hotkeys: false,
             wheel_volume: false,
             speed: DockSpeed::default(),
+            hover_effect: DockHover::default(),
             reserve_space: false,
             current_monitor_only: false,
             height: 52,
@@ -1056,6 +1095,8 @@ pub struct BarConfig {
     pub edge: BarEdge,
     pub monitors: BarMonitorsMode,
     pub height: u32,
+    /// Button background under the pointer.
+    pub hover_effect: BarHover,
     pub modules_left: Vec<String>,
     pub modules_center: Vec<String>,
     pub modules_right: Vec<String>,
@@ -1098,6 +1139,7 @@ impl Default for BarConfig {
             edge: BarEdge::Top,
             monitors: BarMonitorsMode::Primary,
             height: 38,
+            hover_effect: BarHover::default(),
             modules_left: vec!["launcher".to_string(), "active_window".to_string()],
             modules_center: Vec::new(),
             modules_right: vec!["clock".to_string()],
@@ -2288,6 +2330,14 @@ pub fn start_watcher() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hover_effects_default_to_built_in_behaviour_and_parse_opt_ins() {
+        let base = MarginConfig::default();
+        assert_eq!((base.dock.hover_effect, base.bar.hover_effect), (DockHover::Default, BarHover::Default));
+        let on: MarginConfig = toml::from_str("[dock]\nhover_effect = \"magnify\"\n[bar]\nhover_effect = \"fade\"\n").unwrap();
+        assert_eq!((on.dock.hover_effect, on.bar.hover_effect), (DockHover::Magnify, BarHover::Fade));
+    }
 
     #[test]
     fn settings_animations_defaults_on_and_round_trips_without_touching_other_settings() {
