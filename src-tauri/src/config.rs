@@ -75,7 +75,7 @@ enabled = true            # floating App Dock at the bottom of a monitor
 hide_windows_taskbar = true
 show_launcher_button = true # App Launcher button at the start of the dock
 show_power_button = true    # Power button at the end: Lock, Sleep, Restart, Shut down (confirmed)
-number_hotkeys = false      # Alt+1..9 open the first nine dock apps (Alt+Shift: new window)
+number_hotkeys = false      # Ctrl+Alt+1..9 open the first nine dock apps (Ctrl+Alt+Shift: new window; note AltGr)
 wheel_volume = false        # mouse wheel over the dock changes the volume
 speed = "normal"           # calm | normal | quick (slide time)
 reserve_space = false       # keep windows clear of the dock (only with visibility = "always_show")
@@ -362,7 +362,7 @@ pub struct DockConfig {
     pub show_launcher_button: bool,
     /// A trailing Power button (Lock, Sleep, Restart, Shut down with a confirming second pick).
     pub show_power_button: bool,
-    /// `Alt+1..9` open the first nine Dock apps (`Shift` for a new window). Off by default.
+    /// `Ctrl+Alt+1..9` open the first nine Dock apps (`Ctrl+Alt+Shift` for a new window). Off by default.
     pub number_hotkeys: bool,
     /// The mouse wheel over the dock steps the volume like the Topbar's volume item. Off by default.
     pub wheel_volume: bool,
@@ -468,6 +468,25 @@ impl MarginConfig {
 
     pub fn summon_hotkey(&self) -> &str {
         self.overlay.summon_hotkey.as_deref().unwrap_or(&self.dock.hotkey)
+    }
+
+    /// User-configured global shortcuts `(mods, vk)` that automatic number-key ranges must yield to.
+    pub fn user_hotkey_bindings(&self) -> Vec<(u32, u32)> {
+        let mut out = Vec::with_capacity(5);
+        for spec in [
+            self.summon_hotkey(),
+            self.launcher.hotkey.as_str(),
+            self.tools.screenshot_hotkey.as_str(),
+            self.widgets.edit_hotkey.as_str(),
+            self.general.settings_hotkey.as_str(),
+        ] {
+            if let Ok(pair) = parse_hotkey(spec) {
+                if !out.contains(&pair) {
+                    out.push(pair);
+                }
+            }
+        }
+        out
     }
 }
 

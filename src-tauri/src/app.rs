@@ -238,9 +238,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             crate::bar::regional_time_changed();
             crate::ui::dashboard::refresh_canvas();
         }
+        WM_HOTKEY if crate::island::number_hotkey(wparam.0 as i32).is_some() => {
+            if let Some(digit) = crate::island::number_hotkey(wparam.0 as i32) {
+                crate::island::open_number_tab(digit);
+            }
+            return LRESULT(0);
+        }
         WM_HOTKEY if crate::dock_actions::number_hotkey(wparam.0 as i32).is_some() => {
             if let Some((digit, shift)) = crate::dock_actions::number_hotkey(wparam.0 as i32) {
-                crate::dock::open_number(digit, shift);
+                if !crate::dock_actions::is_altgr_pressed() {
+                    crate::dock::open_number(digit, shift);
+                }
             }
             return LRESULT(0);
         }
