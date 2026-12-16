@@ -422,6 +422,12 @@ impl DismissHooks {
         self.rects.lock().unwrap_or_else(|p| p.into_inner()).1 = triggers;
     }
 
+    /// A popover that is its own trigger changed size.
+    pub(crate) fn set_bounds(&self, card: RECT) {
+        self.set_card_rect(card);
+        self.set_triggers(vec![card]);
+    }
+
     pub(crate) fn set_card_rect(&self, card: RECT) {
         self.rects.lock().unwrap_or_else(|p| p.into_inner()).0 = card;
     }

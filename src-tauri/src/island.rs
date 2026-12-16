@@ -3225,9 +3225,32 @@ pub(crate) fn tab_origin() -> Option<(POINT, u32)> {
 }
 
 pub(crate) fn redraw_tab() {
+    let height = tab_active().map(crate::ui::panels::height);
     ISLAND_HOST.with(|h| {
         if let Some(host) = h.borrow().as_ref() {
+            let stale = height.zip(host.state.try_borrow().ok()).is_some_and(|(height, st)| {
+                st.window_rect.bottom - st.window_rect.top != tab_height_px(height, st.dpi)
+            });
+            // Posted: the caller may be inside one of this window's own callbacks.
+            if stale { let _ = AppHandle.run_on_main_thread(fit_tab); }
             host.window.request_redraw();
+        }
+    });
+}
+
+fn tab_height_px(height: f32, dpi: u32) -> i32 {
+    let scale = crate::ui::DpiScale::from_dpi(dpi);
+    scale.dip_to_px(height + 5.0) - scale.dip_to_px(5.0)
+}
+
+/// Resizes the open panel to its content, and moves the outside-click area with it.
+fn fit_tab() {
+    if tab_active().is_none() { return; }
+    reposition_inner(false);
+    let Some(rect) = get_window_rect(HWND(hwnd() as *mut c_void)) else { return };
+    TAB_SESSION.with(|s| {
+        if let Some(dismiss) = s.borrow().as_ref().and_then(|tab| tab.dismiss.as_ref()) {
+            dismiss.set_bounds(rect);
         }
     });
 }
@@ -3461,7 +3484,8 @@ fn paint_tab(
     let hovered = HOVERED_TAB.with(|h| h.get());
     let theme = &state.theme;
     let comp_blur = ctx.has_composition_backdrop();
-    let background = Rect::new(0.0, 0.0, TAB_W, id.height());
+    let height = crate::ui::panels::height(id);
+    let background = Rect::new(0.0, 0.0, TAB_W, height);
     if comp_blur {
         if theme.palette.material == Material::Glass {
             ctx.set_backdrop_shape(background, 14.0);
@@ -3493,7 +3517,7 @@ fn paint_tab(
         Ok(())
     };
     Some(paint().and_then(|()| {
-        hits.push_rounded(0, Rect::new(0.0, 0.0, TAB_W, id.height()), 14.0, CursorKind::Arrow);
+        hits.push_rounded(0, background, 14.0, CursorKind::Arrow);
         for (slot, tab) in tabs.iter().enumerate() {
             let index = crate::ui::panel::PanelId::ALL.iter().position(|x| x == tab).unwrap();
             hits.push_rect(TAB_ID + index as u32, tab_cell(slot, tabs.len()), CursorKind::Hand);
@@ -3617,7 +3641,7 @@ fn reposition_inner(force: bool) {
         let width = scale.dip_to_px(TAB_W);
         let left = mon.bounds.left + (mon.bounds.right - mon.bounds.left - width) / 2;
         RECT { left, top: mon.bounds.top + scale.dip_to_px(5.0), right: left + width,
-            bottom: mon.bounds.top + scale.dip_to_px(tab_active().map_or(470.0, |id| id.height()) + 5.0) }
+            bottom: mon.bounds.top + scale.dip_to_px(tab_active().map_or(470.0, crate::ui::panels::height) + 5.0) }
     } else {
         compute_island_rect(&mon)
     };

@@ -2753,7 +2753,8 @@ fn draw_system_tabs_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &st
             let theme = Theme::new(mode, Material::Solid, 38);
             for row in 0..4 {
                 p.with_offset_scale(Point::new(5.0 + 550.0 * column as f32, 5.0 + 478.0 * row as f32), 1.0, |p| {
-                    p.fill_rounded_rect(Rect::new(0.0, 0.0, 540.0, 470.0), 14.0, theme.palette.solid)?;
+                    // The fitted heights of `system::height`; the tools sample shows a status line.
+                    p.fill_rounded_rect(Rect::new(0.0, 0.0, 540.0, [380.0, 470.0, 470.0, 408.0][row]), 14.0, theme.palette.solid)?;
                     let mut hits = crate::ui::window::HitMap::default();
                     match row {
                         0 => system::paint_controls(p, &mut hits, &theme, &controls),

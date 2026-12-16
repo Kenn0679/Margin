@@ -67,6 +67,17 @@ pub fn panel_height(rows: usize, failed: bool) -> f32 {
     HEADER_H + 1.0 + LIST_PAD * 2.0 + lines * ROW_H + if failed { FAIL_H } else { 0.0 }
 }
 
+/// Island Panel height for the Search tab: the strip, then the rows on show. A full list before
+/// the model exists, which is what recent apps usually fill.
+pub fn height() -> f32 {
+    let list = PANEL.with(|p| {
+        let slot = p.try_borrow().ok()?;
+        let model = slot.as_ref().filter(|p| p.open)?.model.try_borrow().ok()?;
+        Some(panel_height(model.visible().len(), model.failed.is_some()))
+    });
+    crate::island::TAB_HEADER + list.unwrap_or_else(|| panel_height(VISIBLE_ROWS, false))
+}
+
 /// Rectangle of the visible row slot `slot` (0-based from the top of the list).
 pub fn row_rect(slot: usize) -> Rect {
     Rect::new(

@@ -42,8 +42,8 @@ impl PanelId {
         }
     }
 
-    /// Island Panel height in DIPs: the tab strip plus what the tab shows, so short tabs leave no
-    /// empty band under their content.
+    /// Base Island Panel height in DIPs. Search, Quick Controls and Tools fit what they show
+    /// (`panels::height`).
     pub fn height(self) -> f32 {
         match self {
             Self::Music => 260.0,
