@@ -191,6 +191,8 @@ Outputs are written to `target/release/`:
 | `Alt+Space` | Open **App Launcher** |
 | `Alt+E` | Toggle **Edit Widgets** mode (Canvas layout) |
 | `Alt+B` | Temporarily reveal Dock & Topbar over borderless fullscreen apps |
+| `Alt+1..9` | Open **Island Panel** on the Nth enabled tab (switches tabs when already open) |
+| `Ctrl+Alt+1..9` *(opt-in)* | Activate the Nth Dock app (`Ctrl+Alt+Shift+1..9` for a new window; enable via `[dock] number_hotkeys`, note AltGr on international layouts) |
 
 <details>
 <summary><strong>Sample <code>config.toml</code> snippet (Dock &amp; Wallpaper)</strong></summary>

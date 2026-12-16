@@ -1,5 +1,5 @@
 //! Dock actions that need no window state: the power menu with its two-click confirmation, the
-//! opt-in `Alt+1..9` slots, and the End task check on a Dock app's processes.
+//! opt-in `Ctrl+Alt+1..9` slots, and the End task check on a Dock app's processes.
 //!
 //! Behaviour modelled on PixelPerch's dock (MIT, (c) Rover1218), written natively for Margin.
 
@@ -68,45 +68,112 @@ pub fn power_label(action: PowerAction, armed: Option<PowerAction>) -> String {
     }
 }
 
-/// `Alt+<digit>` (1..=9) to the Dock slot it opens, when that slot exists.
+/// `Ctrl+Alt+<digit>` (1..=9) to the Dock slot it opens, when that slot exists.
 pub fn number_slot(digit: u8, apps: usize) -> Option<usize> {
     let slot = usize::from(digit.checked_sub(1)?);
     (digit <= 9 && slot < apps).then_some(slot)
 }
 
 const NUMBER_BASE: i32 = 0x4d40;
+const DOCK_NUMBER_MODS: u32 = 0x2 | 0x1; // Ctrl + Alt
+const DOCK_NUMBER_SHIFT_MODS: u32 = 0x2 | 0x1 | 0x4; // Ctrl + Alt + Shift
+
 thread_local! {
-    static NUMBERS_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NUMBERS_WANTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NUMBERS_SUSPENDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NUMBERS_REGISTERED: std::cell::Cell<[bool; 18]> = const { std::cell::Cell::new([false; 18]) };
 }
 
-/// Registers (or releases) `Alt+1..9` and `Alt+Shift+1..9`. Only a Dock that is on and has the
-/// option set owns them; a taken combination is skipped with one log line.
-pub fn configure_numbers(on: bool) {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT};
-    if NUMBERS_ON.get() == on {
-        return;
+/// Computes which of the 18 Dock number slots (`0..9` = `Ctrl+Alt+1..9`,
+/// `9..18` = `Ctrl+Alt+Shift+1..9`) should be registered, skipping any user-configured shortcut.
+pub(crate) fn desired_number_slots(on: bool, conflicts: &[(u32, u32)]) -> [bool; 18] {
+    let mut want = [false; 18];
+    if !on {
+        return want;
     }
-    NUMBERS_ON.set(on);
+    for digit in 1..=9usize {
+        let vk = 0x30 + digit as u32;
+        if !conflicts.contains(&(DOCK_NUMBER_MODS, vk)) {
+            want[digit - 1] = true;
+        }
+        if !conflicts.contains(&(DOCK_NUMBER_SHIFT_MODS, vk)) {
+            want[9 + digit - 1] = true;
+        }
+    }
+    want
+}
+
+/// Returns `true` when the modifier state looks like an AltGr chord (`Left Ctrl` + `Right Alt`
+/// without `Left Alt`), so `Ctrl+Alt+1..9` does not misfire on international keyboard layouts.
+pub(crate) fn is_altgr_state(lctrl: bool, lalt: bool, ralt: bool) -> bool {
+    lctrl && ralt && !lalt
+}
+
+/// Checks whether the current key state indicates an AltGr chord.
+pub fn is_altgr_pressed() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LCONTROL, VK_LMENU, VK_RMENU};
+    let down = |vk: u16| unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 };
+    is_altgr_state(down(VK_LCONTROL.0), down(VK_LMENU.0), down(VK_RMENU.0))
+}
+
+fn sync_numbers(on: bool, conflicts: &[(u32, u32)]) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+    };
+    let want = desired_number_slots(on && !NUMBERS_SUSPENDED.get(), conflicts);
+    let mut reg = NUMBERS_REGISTERED.get();
     let hwnd = crate::app::dispatcher_window();
     let mut taken = 0;
-    for digit in 1..=9i32 {
-        for (n, shift) in [false, true].into_iter().enumerate() {
-            let id = NUMBER_BASE + digit - 1 + 9 * n as i32;
-            unsafe {
-                if !on {
-                    let _ = UnregisterHotKey(hwnd, id);
+    for (idx, &should_reg) in want.iter().enumerate() {
+        if reg[idx] == should_reg {
+            continue;
+        }
+        let id = NUMBER_BASE + idx as i32;
+        let digit = (idx % 9) as u32 + 1;
+        let shift = idx >= 9;
+        unsafe {
+            if !should_reg {
+                let _ = UnregisterHotKey(hwnd, id);
+                reg[idx] = false;
+            } else {
+                let mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT | if shift { MOD_SHIFT } else { Default::default() };
+                if RegisterHotKey(hwnd, id, mods, 0x30 + digit).is_ok() {
+                    reg[idx] = true;
                 } else {
-                    let mods = MOD_ALT | MOD_NOREPEAT | if shift { MOD_SHIFT } else { Default::default() };
-                    if RegisterHotKey(hwnd, id, mods, 0x30 + digit as u32).is_err() {
-                        taken += 1;
-                    }
+                    taken += 1;
                 }
             }
         }
     }
+    NUMBERS_REGISTERED.set(reg);
     if taken > 0 {
-        crate::logger::warn("dock: some Alt+1..9 shortcuts are taken by another app");
+        crate::logger::warn("dock: some Ctrl+Alt+1..9 shortcuts are taken by another app");
     }
+}
+
+/// Registers (or releases) `Ctrl+Alt+1..9` and `Ctrl+Alt+Shift+1..9`. Only a Dock that is on and
+/// has the option set owns them; user-configured shortcuts and combinations taken by another app
+/// are skipped with one log line.
+pub fn configure_numbers(on: bool) {
+    NUMBERS_WANTED.set(on);
+    let conflicts = if on {
+        crate::config::current_payload().config.user_hotkey_bindings()
+    } else {
+        Vec::new()
+    };
+    sync_numbers(on, &conflicts);
+}
+
+/// Temporarily releases (or restores) Dock number hotkeys, e.g. while recording a shortcut.
+pub fn suspend_numbers(suspended: bool) {
+    NUMBERS_SUSPENDED.set(suspended);
+    let on = NUMBERS_WANTED.get();
+    let conflicts = if on && !suspended {
+        crate::config::current_payload().config.user_hotkey_bindings()
+    } else {
+        Vec::new()
+    };
+    sync_numbers(on, &conflicts);
 }
 
 /// A registered number hotkey: its slot and whether Shift asked for a new window.
@@ -208,5 +275,29 @@ mod tests {
         assert_eq!(number_slot(4, 3), None, "no fourth app");
         assert_eq!(number_slot(0, 3), None);
         assert_eq!(number_slot(10, 20), None);
+    }
+
+    #[test]
+    fn ctrl_alt_number_slots_skip_user_hotkey_conflicts_and_detect_altgr() {
+        let mut cfg = crate::config::MarginConfig::default();
+        cfg.overlay.summon_hotkey = Some("Ctrl+Alt+2".into());
+        cfg.launcher.hotkey = "Ctrl+Alt+Shift+5".into();
+        cfg.tools.screenshot_hotkey = "Ctrl+Alt+9".into();
+        let conflicts = cfg.user_hotkey_bindings();
+
+        assert_eq!(desired_number_slots(false, &conflicts), [false; 18]);
+
+        let want = desired_number_slots(true, &conflicts);
+        assert!(want[0], "Ctrl+Alt+1 stays enabled");
+        assert!(!want[1], "Ctrl+Alt+2 yields to summon hotkey");
+        assert!(want[9 + 1], "Ctrl+Alt+Shift+2 stays enabled");
+        assert!(!want[9 + 4], "Ctrl+Alt+Shift+5 yields to search hotkey");
+        assert!(!want[8], "Ctrl+Alt+9 yields to screenshot hotkey");
+
+        // AltGr detection: LCtrl + RAlt without LAlt is AltGr; ordinary Ctrl+Alt chords pass.
+        assert!(is_altgr_state(true, false, true));
+        assert!(!is_altgr_state(true, true, false));
+        assert!(!is_altgr_state(false, false, true));
+        assert!(!is_altgr_state(false, true, false));
     }
 }

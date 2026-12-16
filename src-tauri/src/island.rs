@@ -3104,6 +3104,7 @@ pub fn init(app: AppHandle, initial_payload: &ConfigPayload) -> HWND {
         *slot.borrow_mut() = Some(NativeIslandHost { window, state });
     });
 
+    configure_number_hotkeys(true, &initial_payload.config);
     sync_island_state_on_main_thread();
     reposition();
 
@@ -3156,6 +3157,7 @@ pub fn audio_popup_closed() {
 }
 
 pub fn destroy() {
+    configure_number_hotkeys(false, &crate::config::MarginConfig::default());
     close_tab();
     ISLAND_HWND.store(0, Ordering::SeqCst);
     EXPECTED_RECT.with(|r| r.set(RECT::default()));
@@ -3727,10 +3729,114 @@ pub fn set_suspended(suspend: bool) {
 }
 
 /// Applies hot-reloaded config or primary monitor edge changes on the main UI thread.
+const ISLAND_NUMBER_BASE: i32 = 0x4d60;
+const ISLAND_NUMBER_MODS: u32 = 0x1; // Alt
+
+thread_local! {
+    static ISLAND_NUMBERS_WANTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ISLAND_NUMBERS_SUSPENDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ISLAND_NUMBERS_REGISTERED: std::cell::Cell<[bool; 9]> = const { std::cell::Cell::new([false; 9]) };
+}
+
+/// Maps `Alt+<digit>` (1..=9) to the Nth enabled Island Panel tab (in icon-strip order).
+/// Digits beyond the enabled tab count return `None`.
+pub fn number_tab(digit: u8, tabs: &[crate::ui::panel::PanelId]) -> Option<crate::ui::panel::PanelId> {
+    let slot = usize::from(digit.checked_sub(1)?);
+    (digit <= 9).then(|| tabs.get(slot).copied()).flatten()
+}
+
+/// Decodes a `WM_HOTKEY` id belonging to Island's `Alt+1..9` range into its 1..=9 digit.
+pub fn number_hotkey(id: i32) -> Option<u8> {
+    let i = id.checked_sub(ISLAND_NUMBER_BASE).filter(|i| (0..9).contains(i))?;
+    Some(i as u8 + 1)
+}
+
+/// Computes which `Alt+1..9` digits should be registered, yielding to any user-configured shortcut.
+fn desired_number_digits(enabled: bool, conflicts: &[(u32, u32)]) -> [bool; 9] {
+    let mut want = [false; 9];
+    if !enabled {
+        return want;
+    }
+    for digit in 1..=9usize {
+        let vk = 0x30 + digit as u32;
+        if !conflicts.contains(&(ISLAND_NUMBER_MODS, vk)) {
+            want[digit - 1] = true;
+        }
+    }
+    want
+}
+
+fn sync_number_hotkeys(on: bool, conflicts: &[(u32, u32)]) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT,
+    };
+    let want = desired_number_digits(on && !ISLAND_NUMBERS_SUSPENDED.get(), conflicts);
+    let mut reg = ISLAND_NUMBERS_REGISTERED.get();
+    let hwnd = crate::app::dispatcher_window();
+    let mut taken = 0;
+    for (idx, &should_reg) in want.iter().enumerate() {
+        if reg[idx] == should_reg {
+            continue;
+        }
+        let id = ISLAND_NUMBER_BASE + idx as i32;
+        unsafe {
+            if !should_reg {
+                let _ = UnregisterHotKey(hwnd, id);
+                reg[idx] = false;
+            } else if RegisterHotKey(hwnd, id, MOD_ALT | MOD_NOREPEAT, 0x31 + idx as u32).is_ok() {
+                reg[idx] = true;
+            } else {
+                taken += 1;
+            }
+        }
+    }
+    ISLAND_NUMBERS_REGISTERED.set(reg);
+    if taken > 0 {
+        logger::warn("island: some Alt+1..9 shortcuts are taken by another app");
+    }
+}
+
+/// Registers (or releases) global `Alt+1..9` shortcuts while the Island is active.
+pub fn configure_number_hotkeys(on: bool, cfg: &crate::config::MarginConfig) {
+    ISLAND_NUMBERS_WANTED.set(on);
+    let conflicts = if on { cfg.user_hotkey_bindings() } else { Vec::new() };
+    sync_number_hotkeys(on, &conflicts);
+}
+
+/// Temporarily releases (or restores) Island's `Alt+1..9` hotkeys, e.g. while recording a shortcut.
+pub fn suspend_number_hotkeys(suspended: bool) {
+    ISLAND_NUMBERS_SUSPENDED.set(suspended);
+    let on = ISLAND_NUMBERS_WANTED.get();
+    let conflicts = if on && !suspended {
+        crate::config::current_payload().config.user_hotkey_bindings()
+    } else {
+        Vec::new()
+    };
+    sync_number_hotkeys(on, &conflicts);
+}
+
+/// Opens the Island Panel on the Nth enabled tab (1..=9), or switches to it if already open.
+pub fn open_number_tab(digit: u8) {
+    let active = ISLAND_HOST.with(|slot| slot.borrow().is_some());
+    if !active {
+        return;
+    }
+    let Some(tab) = number_tab(digit, &active_tabs()) else {
+        return;
+    };
+    let index = crate::ui::panel::PanelId::ALL
+        .iter()
+        .position(|x| *x == tab)
+        .unwrap_or(0);
+    activate_tab(TAB_ID + index as u32);
+}
+
 pub fn apply_config(payload: &ConfigPayload) {
     if tab_active().is_some_and(|id| id != crate::ui::panel::PanelId::Search && !payload.config.island.tabs.contains(&id)) {
         close_tab();
     }
+    let island_active = ISLAND_HOST.with(|slot| slot.borrow().is_some());
+    configure_number_hotkeys(island_active, &payload.config);
 
     let theme = Theme::from_config(&payload.config);
     let changed = ISLAND_HOST.with(|slot| {
@@ -5263,5 +5369,40 @@ mod tests {
             derive_island_view_state(PlaybackState::Idle, true, false, true, false, false),
             IslandViewState { kind: IslandViewKind::Hidden, status: PlaybackState::Idle }
         );
+    }
+
+    #[test]
+    fn island_number_hotkeys_map_enabled_tabs_and_skip_user_conflicts() {
+        use crate::ui::panel::PanelId;
+
+        // 1. Hotkey ID decoding covers 1..=9 only.
+        assert_eq!(number_hotkey(ISLAND_NUMBER_BASE), Some(1));
+        assert_eq!(number_hotkey(ISLAND_NUMBER_BASE + 8), Some(9));
+        assert_eq!(number_hotkey(ISLAND_NUMBER_BASE - 1), None);
+        assert_eq!(number_hotkey(ISLAND_NUMBER_BASE + 9), None);
+
+        // 2. Digit -> Nth enabled tab in icon-strip order; out-of-range digits are ignored.
+        let tabs = [PanelId::Music, PanelId::Search, PanelId::Widgets];
+        assert_eq!(number_tab(1, &tabs), Some(PanelId::Music));
+        assert_eq!(number_tab(2, &tabs), Some(PanelId::Search));
+        assert_eq!(number_tab(3, &tabs), Some(PanelId::Widgets));
+        assert_eq!(number_tab(4, &tabs), None);
+        assert_eq!(number_tab(0, &tabs), None);
+        assert_eq!(number_tab(10, &tabs), None);
+
+        // 3. Yield to user-configured summon, search, screenshot hotkeys; disable all when Island is off.
+        let mut cfg = crate::config::MarginConfig::default();
+        cfg.overlay.summon_hotkey = Some("Alt+1".into());
+        cfg.launcher.hotkey = "Alt+3".into();
+        cfg.tools.screenshot_hotkey = "Alt+9".into();
+        let conflicts = cfg.user_hotkey_bindings();
+
+        assert_eq!(desired_number_digits(false, &conflicts), [false; 9]);
+        let want = desired_number_digits(true, &conflicts);
+        assert!(!want[0], "Alt+1 yields to summon hotkey");
+        assert!(want[1], "Alt+2 remains enabled");
+        assert!(!want[2], "Alt+3 yields to search hotkey");
+        assert!(want[3], "Alt+4 remains enabled");
+        assert!(!want[8], "Alt+9 yields to screenshot hotkey");
     }
 }

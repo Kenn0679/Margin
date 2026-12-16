@@ -286,7 +286,7 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::DockImportPins, "Import Windows taskbar pins"),
     (Ctl::HideTaskbar, "Hide Windows Taskbar while Margin runs"),
     (Ctl::DockPowerButton, "Power button on the Dock"),
-    (Ctl::DockNumberKeys, "Alt+1..9 open Dock apps"),
+    (Ctl::DockNumberKeys, "Ctrl+Alt+1..9 open Dock apps"),
     (Ctl::DockWheel, "Mouse wheel changes volume"),
     (Ctl::WallpaperMode(WallpaperMode::Static), "Static"),
     (Ctl::WallpaperDisplay, "Wallpaper display"),
@@ -2787,6 +2787,8 @@ fn suspend_hotkeys(suspended: bool) {
     crate::edit_mode::suspend_hotkey(suspended);
     crate::launcher::suspend_hotkey(suspended);
     crate::overlay::suspend_hotkey(suspended);
+    crate::island::suspend_number_hotkeys(suspended);
+    crate::dock_actions::suspend_numbers(suspended);
     RECORDING_SHORTCUT.set(suspended);
     if suspended {
         if let Some((id, _, _)) = SETTINGS_SHORTCUT.take() {
