@@ -1241,6 +1241,9 @@ fn skeleton_alpha(elapsed_s: f32, animated: bool) -> f32 {
 fn paint_wallpaper(
     p: &Painter<'_>, theme: &Theme, layout: &SettingsLayout, view: &WallpaperView,
 ) -> Result<()> {
+    if layout.page != Page::Wallpaper {
+        return Ok(());
+    }
     let Some(preview) = layout.preview else { return Ok(()); };
     let colors = &theme.palette;
     let body_bounds = Rect::new(preview.x, 83.0, preview.width, (layout.body_bottom() - 83.0).max(1.0));
@@ -4005,6 +4008,94 @@ mod tests {
         let same_window = with_win(|window| window.hwnd) == Some(hwnd);
         close();
         assert!(visible && same_window);
+    }
+
+    #[test]
+    fn native_page_walk_hides_other_pages_controls_and_isolates_previews() {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::ScreenToClient;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            ChildWindowFromPointEx, GetWindowLongW, GetWindowRect,
+            CWP_SKIPINVISIBLE, GWL_STYLE, WS_VISIBLE,
+        };
+        use crate::ui::surface::{DibSurface, Graphics};
+
+        create(false).unwrap();
+        let hwnd = with_win(|w| w.hwnd).unwrap();
+        // Put the wallpaper draft into Video mode (exact repro for the Settings > Desktop leak).
+        with_win(|w| {
+            w.wallpaper.next.mode = WallpaperMode::Video;
+        });
+
+        for page in Page::ALL {
+            unsafe {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_COMMAND,
+                    WPARAM(ctl_id(Ctl::Page(page)) as usize),
+                    LPARAM(0),
+                );
+            }
+            let (layout, children) = with_win(|w| (w.layout.clone(), w.children.clone())).unwrap();
+            assert_eq!(layout.page, page);
+
+            for (ctl, child) in children {
+                let expected_shown = layout
+                    .rect_of(ctl)
+                    .is_some_and(|r| fixed(ctl) || layout.body_fits(r));
+                let shown = unsafe { GetWindowLongW(child, GWL_STYLE) & WS_VISIBLE.0 as i32 != 0 };
+                assert_eq!(
+                    shown, expected_shown,
+                    "page {page:?}: control {ctl:?} visibility mismatch (expected {expected_shown}, got {shown})"
+                );
+                if !expected_shown {
+                    let mut rc = RECT::default();
+                    if unsafe { GetWindowRect(child, &mut rc) }.is_ok() {
+                        let mut pt = POINT {
+                            x: (rc.left + rc.right) / 2,
+                            y: (rc.top + rc.bottom) / 2,
+                        };
+                        unsafe {
+                            let _ = ScreenToClient(hwnd, &mut pt);
+                            let hit = ChildWindowFromPointEx(hwnd, pt, CWP_SKIPINVISIBLE);
+                            assert_ne!(
+                                hit, child,
+                                "page {page:?}: hidden control {ctl:?} must not be hit-testable"
+                            );
+                        }
+                    }
+                }
+            }
+
+            if page == Page::Widgets {
+                let video_child = with_win(|w| {
+                    w.children.iter().find(|(c, _)| *c == Ctl::WallpaperVideo).unwrap().1
+                })
+                .unwrap();
+                let video_shown =
+                    unsafe { GetWindowLongW(video_child, GWL_STYLE) & WS_VISIBLE.0 as i32 != 0 };
+                assert!(!video_shown, "WallpaperVideo must be hidden on Settings > Desktop");
+            }
+        }
+        close();
+
+        // Offscreen proof: paint_wallpaper must draw zero pixels when layout.page == Page::Widgets
+        // even though layout.preview is Some(..) and wallpaper mode is Video.
+        let gfx = Graphics::new().expect("Graphics");
+        let theme = Theme::new(ColorMode::Dark, Material::Solid, 38);
+        let wp = WallpaperConfig { mode: WallpaperMode::Video, ..WallpaperConfig::default() };
+        let desktop_layout = layout_with_sections(Page::Widgets, WIDTH, HEIGHT, &wp, 0.0, 0, DesktopMode::Dashboard);
+        assert!(desktop_layout.preview.is_some(), "Desktop page has a preview rect");
+        let draft = WallpaperDraft::new(&wp);
+        let mut surf = DibSurface::new(gfx, WIDTH, HEIGHT, 96).expect("DibSurface");
+        surf.render(crate::ui::tokens::TRANSPARENT, |p| {
+            paint_wallpaper(p, &theme, &desktop_layout, &WallpaperView::from(&draft))
+        })
+        .expect("paint_wallpaper");
+        assert!(
+            surf.pixels_pbgra().iter().all(|&b| b == 0),
+            "paint_wallpaper must not paint onto Settings > Desktop preview"
+        );
     }
 
     #[test]
