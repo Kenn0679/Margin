@@ -2,7 +2,7 @@
 //! Dashboard surface and the Zen Rail chip popover.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::Rc,
     sync::{atomic::AtomicBool, Arc},
 };
@@ -2267,6 +2267,30 @@ pub(crate) fn provider_source() -> Option<(String, u8)> {
 
 thread_local! {
     static CANVAS: RefCell<Option<Canvas>> = const { RefCell::new(None) };
+    static CANVAS_RECONCILING: Cell<bool> = const { Cell::new(false) };
+    static CANVAS_RECONCILE_PENDING: Cell<bool> = const { Cell::new(false) };
+}
+
+fn run_canvas_reconcile(mut step: impl FnMut()) {
+    if CANVAS_RECONCILING.with(Cell::get) {
+        CANVAS_RECONCILE_PENDING.with(|pending| pending.set(true));
+        return;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CANVAS_RECONCILING.with(|active| active.set(false));
+        }
+    }
+    CANVAS_RECONCILING.with(|active| active.set(true));
+    let _guard = Guard;
+    loop {
+        CANVAS_RECONCILE_PENDING.with(|pending| pending.set(false));
+        step();
+        if !CANVAS_RECONCILE_PENDING.with(Cell::get) {
+            break;
+        }
+    }
 }
 
 pub(crate) fn close_canvas() {
@@ -2475,6 +2499,10 @@ pub(crate) fn refresh_canvas() {
 }
 
 fn reconcile_canvas() {
+    run_canvas_reconcile(reconcile_canvas_once);
+}
+
+fn reconcile_canvas_once() {
     use super::window::WindowMode;
     let cfg = crate::config::current_payload().config;
     if cfg.widgets.mode != DesktopMode::Dashboard {
@@ -2508,23 +2536,25 @@ fn reconcile_canvas() {
         })
     });
     if reusable {
-        CANVAS.with(|slot| {
-            if let Some(canvas) = slot.borrow_mut().as_mut() {
-                canvas.monitor = monitor;
-                crate::widgets::bind_owner_on_main_thread(canvas.surface.window.hwnd(), host.hwnd);
-                if !visible {
-                    canvas.surface.state.borrow_mut().notes.field = None;
-                }
-                if canvas.default_tab != default_tab {
-                    canvas.default_tab = default_tab;
-                    canvas.surface.set_tab(default_tab);
-                }
-                canvas.surface.window.set_visible(visible);
-                canvas.surface.set_bounds(pos, size, dpi);
-                canvas.surface.set_editing(editing);
-                canvas.surface.update(theme, View::Canvas, sections);
+        let existing = CANVAS.with(|slot| slot.borrow_mut().take());
+        if let Some(mut canvas) = existing {
+            canvas.monitor = monitor;
+            crate::widgets::bind_owner_on_main_thread(canvas.surface.window.hwnd(), host.hwnd);
+            if !visible {
+                canvas.surface.state.borrow_mut().notes.field = None;
             }
-        });
+            if canvas.default_tab != default_tab {
+                canvas.default_tab = default_tab;
+                canvas.surface.set_tab(default_tab);
+            }
+            canvas.surface.window.set_visible(visible);
+            canvas.surface.set_bounds(pos, size, dpi);
+            canvas.surface.set_editing(editing);
+            canvas.surface.update(theme, View::Canvas, sections);
+            CANVAS.with(|slot| {
+                *slot.borrow_mut() = Some(canvas);
+            });
+        }
         return;
     }
     close_canvas();
@@ -2808,5 +2838,24 @@ mod tests {
                 .unwrap();
             assert!(anchor.right() <= size.width && anchor.bottom() <= size.height);
         }
+    }
+
+    #[test]
+    fn reconcile_canvas_coalesces_reentrant_calls_without_refcell_panic() {
+        let runs = Cell::new(0usize);
+        run_canvas_reconcile(|| {
+            let n = runs.get() + 1;
+            runs.set(n);
+            if n == 1 {
+                // Simulate WM_SETTINGCHANGE re-entering reconcile_canvas() synchronously
+                // while a Win32 call is in flight.
+                run_canvas_reconcile(|| {
+                    panic!("nested reconcile_canvas must defer instead of re-entering");
+                });
+            }
+        });
+        assert_eq!(runs.get(), 2);
+        assert!(!CANVAS_RECONCILING.with(Cell::get));
+        assert!(!CANVAS_RECONCILE_PENDING.with(Cell::get));
     }
 }

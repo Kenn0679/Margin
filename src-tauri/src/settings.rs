@@ -2226,6 +2226,16 @@ fn with_win<R>(f: impl FnOnce(&mut Win) -> R) -> Option<R> {
     WIN.with(|w| w.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
+/// Escapes literal ampersands for Win32 BUTTON window text so UIA/Narrator does not strip them
+/// as mnemonic prefixes (buttons are `BS_OWNERDRAW` and paint directly from `label()`).
+fn escape_button_ampersands(name: &str) -> String {
+    name.replace('&', "&&")
+}
+
+fn button_window_text(name: &str) -> HSTRING {
+    HSTRING::from(escape_button_ampersands(name))
+}
+
 fn colorref(c: D2D1_COLOR_F) -> COLORREF {
     let ch = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
     COLORREF(ch(c.r) | (ch(c.g) << 8) | (ch(c.b) << 16))
@@ -2389,7 +2399,7 @@ fn create(visible: bool) -> Result<()> {
                 CreateWindowExW(
                     WINDOW_EX_STYLE(0),
                     w!("BUTTON"),
-                    &HSTRING::from(label(*ctl)),
+                    &button_window_text(label(*ctl)),
                     WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS | WINDOW_STYLE(BS_OWNERDRAW as u32),
                     0, 0, 1, 1, hwnd, id, hinst, None,
                 )
@@ -2649,12 +2659,12 @@ fn refresh_controls(reload_fields: bool) {
                     "Glass clarity, {}. Use Left and Right arrows to adjust",
                     clarity_label(cfg.appearance.glass_clarity)
                 );
-                let _ = SetWindowTextW(c, &HSTRING::from(name));
+                let _ = SetWindowTextW(c, &button_window_text(&name));
                 let _ = EnableWindow(c, st.enabled);
                 let _ = InvalidateRect(c, None, BOOL(0));
             } else if kind(ctl) == Kind::Shortcut {
                 let name = shortcut_name(ctl, &text_value(ctl, &cfg), recording == Some(ctl));
-                let _ = SetWindowTextW(c, &HSTRING::from(name));
+                let _ = SetWindowTextW(c, &button_window_text(&name));
                 let _ = InvalidateRect(c, None, BOOL(0));
             } else if kind(ctl) == Kind::Text {
                 if reload_fields && focused != Some(ctl) {
@@ -2670,7 +2680,7 @@ fn refresh_controls(reload_fields: bool) {
                 } else if ctl == Ctl::SettingsAnimations && !windows_motion {
                     format!("{}. {WINDOWS_MOTION_OFF}", accessible_name(ctl, st))
                 } else { accessible_name(ctl, st) };
-                let _ = SetWindowTextW(c, &HSTRING::from(name));
+                let _ = SetWindowTextW(c, &button_window_text(&name));
                 let _ = EnableWindow(c, st.enabled);
                 let _ = InvalidateRect(c, None, BOOL(0));
             }
@@ -4598,6 +4608,18 @@ mod tests {
         assert_eq!(
             accessible_name(Ctl::DockVisibility(DockVisibility::SmartHide), ctl_state(Ctl::DockVisibility(DockVisibility::SmartHide), &cfg, false)),
             "Topbar, Dock & Island visibility: Smart hide, selected"
+        );
+        assert_eq!(
+            escape_button_ampersands("Topbar, Dock & Island visibility: Smart hide, selected"),
+            "Topbar, Dock && Island visibility: Smart hide, selected"
+        );
+        assert_eq!(
+            escape_button_ampersands("Shortcuts & Location, current page"),
+            "Shortcuts && Location, current page"
+        );
+        assert_eq!(
+            escape_button_ampersands("Show Dock & Topbar shortcut, Alt+B. Press Space to change"),
+            "Show Dock && Topbar shortcut, Alt+B. Press Space to change"
         );
         assert_eq!(click_edit(Ctl::EditWidgets, &cfg), None);
         cfg.widgets.mode = DesktopMode::Off;
