@@ -504,20 +504,24 @@ The existing live instance stayed running for all checks. Use one Margin instanc
 
 See the [Canvas Dashboard checklist](DASHBOARD_IMPLEMENTATION_PLAN.md) for implementation commits and verification.
 
-## Settings motion M0 — mixed-DPI Island and fullscreen detection
+## Settings motion M0 — mixed-DPI Island and fullscreen detection (`e600a05`)
 
 Island smart-hide publishes state and releases the mutable borrow before native hover cancellation or window hiding. A layered-window regression drives the pointer callback at 120 and 96 DPI. A maximized app with a native resize frame, including the captionless ChatGPT window, follows maximized-window behavior. Non-resizable borderless fullscreen still hides the shell.
 
-Verified with release Clippy with warnings denied, 381 core and 7 guard release tests, and the Island gallery at 100% and 125%. Five tests were ignored. Static GDI passed on this run. Physical dual-monitor checks remain open.
+Verified with release Clippy with warnings denied, 381 core and 7 guard release tests, and the Island gallery at 100% and 125%. Five tests were ignored. Static GDI passed on this run. Dual-monitor live checks on DISPLAY1 (96 DPI) and DISPLAY2 (120 DPI) were completed during the M1 pass below.
 
-## Settings motion M1 — Settings-only animations
+## Settings motion M1 — Settings-only animations (`7f7fa1a`)
 
 Appearance groups Look, Topbar and Motion. The Dock visibility row identifies Topbar, Dock and Island and keeps the full label at compact widths. Settings animations is stored as `[settings] animations`, defaults on for old configs, and observes the Windows Animation effects preference. Settings switch tracks and section chevrons settle in 120 ms. The Wallpaper loader has a static fallback. Shell surfaces keep their own animation policy.
 
-Release build and Clippy with warnings denied passed. The release workspace suite passed 384 core and 7 guard tests, including Static GDI; five tests were ignored. Settings galleries were checked at 100% and 125%. Live automation moved Settings across DISPLAY1 (96 DPI) and DISPLAY2 (120 DPI) and verified the native switch state and persisted values on both. On both displays, the M0 live fixtures confirmed maximized edge reveal, borderless fullscreen hiding, and Island Search geometry without panic. Narrator speech, real UniKey input and changing the Windows motion preference while watching the transition remain manual checks.
+Release build and Clippy with warnings denied passed. The release workspace suite passed 384 core and 7 guard tests, including Static GDI; five tests were ignored. Settings galleries were checked at 100% and 125%. Live automation moved Settings across DISPLAY1 (96 DPI) and DISPLAY2 (120 DPI) and verified the native switch state and persisted values on both. On both displays, the M0 live fixtures confirmed maximized edge reveal, borderless fullscreen hiding, and Island Search geometry without panic. Narrator speech, real UniKey input on the city field, and changing the Windows Animation effects preference mid-transition remain manual checks.
 
-## Settings motion M2 — Wallpaper drafts and page fade
+## Settings motion M2 — Wallpaper drafts and page fade (`c5cf5d8`)
 
-Settings keeps Wallpaper drafts and preview results through sidebar navigation. Changing the display target or closing Settings with an edited draft opens a native TaskDialog. Apply commits to the original target before continuing, Discard proceeds, and Cancel keeps the draft. The initial mixed All displays selection does not count as an edit. A new page's painted content fades in over 120 ms using the existing Settings motion timer. Sidebar, native text entry and input routing update immediately.
+Settings keeps Wallpaper drafts and preview results through sidebar navigation. Changing the display target or closing Settings with an edited draft opens a native TaskDialog. Apply commits to the original target before continuing, Discard proceeds, and Cancel keeps the draft. The initial mixed All displays selection does not count as an edit. A new page's painted content fades in over 120 ms using the existing Settings motion timer. Sidebar, native text entry and input routing update immediately. Desktop mode controls, Dashboard-scoped Edit Dashboard, and the Dashboard/Zen Rail/Off preview were already present from `f361259`.
 
 Verified with release build, Clippy with warnings denied, and 387 core plus 7 guard release tests. Five tests were ignored. The Wallpaper gallery was reviewed at 100% and 125%. Live automation on DISPLAY2 verified target-specific Apply after visiting Desktop, Cancel and Discard when choosing another target, and Apply-to-All before close. On DISPLAY1, applying an unready video in the prompt kept the draft and window open, then Discard closed it. The live run used a separate profile and restored the previous Margin executable. The regression suite also covers a failed Apply and a stale asynchronous callback.
+
+### Release swap from `main@c5cf5d8` (2026-12-16)
+
+Built `D:\Margin\target\release\margin-core.exe` (5,424,128 bytes, built `2026-12-16 15:48:24`) alongside `D:\Margin\target\release\margin-guard.exe` (`2026-12-15 16:26:32`, unchanged). Stopped the prior `target-desktop-verify` instance and started `D:\Margin\target\release\margin-core.exe` (PID 25736) with `margin-guard.exe` (PID 28012). Verified in `%LOCALAPPDATA%\Margin\logs\core.log` that both displays (`DISPLAY1` 96 DPI and `DISPLAY2` 120 DPI), AppBars, Island, Dock, hotkeys, launcher index (184 apps), and weather initialized cleanly. Manual checks (Narrator, real UniKey input in Weather city, toggling Windows Animation effects mid-animation) remain open.
