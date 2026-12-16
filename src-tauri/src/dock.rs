@@ -5402,4 +5402,122 @@ mod follow_pointer_tests {
         assert!(!follows_pointer(&cfg, false));
         assert!(!follows_pointer(&DockConfig { visibility: DockVisibility::AlwaysShow, ..cfg }, true));
     }
+
+    #[test]
+    fn native_fixture_secondary_dock_at_125_dpi_paints_and_shows_under_always_show() {
+        use windows::Win32::Graphics::Gdi::{GetWindowRgnBox, NULLREGION, RGN_ERROR};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, PeekMessageW,
+            TranslateMessage, GWL_EXSTYLE, MSG, PM_REMOVE, WS_EX_NOACTIVATE, WS_EX_TOPMOST,
+        };
+
+        // Two stacked monitors matching the live bug report (placed off-screen to avoid visual flicker):
+        // DISPLAY1: 1920x1080 @ 96 DPI (primary), DISPLAY2: 1920x1080 @ 120 DPI (125%, secondary).
+        let monitors = vec![
+            MonitorSlot {
+                name: "DISPLAY1".into(),
+                bounds: RECT { left: -32000, top: -32000, right: -30080, bottom: -30920 },
+                work: RECT { left: -32000, top: -31962, right: -30080, bottom: -30920 },
+                dpi: 96,
+                primary: true,
+            },
+            MonitorSlot {
+                name: "DISPLAY2".into(),
+                bounds: RECT { left: -32000, top: -30920, right: -30080, bottom: -29840 },
+                work: RECT { left: -32000, top: -30872, right: -30080, bottom: -29840 },
+                dpi: 120,
+                primary: false,
+            },
+        ];
+
+        let cfg = DockConfig {
+            enabled: true,
+            monitor: DockMonitor::All,
+            visibility: DockVisibility::AlwaysShow,
+            height: 40,
+            gap: 8,
+            ..DockConfig::default()
+        };
+
+        let mut d1 = new_dock(&cfg, true).expect("create DISPLAY1 dock");
+        let mut d2 = new_dock(&cfg, false).expect("create DISPLAY2 dock");
+        d1.monitor = Some("DISPLAY1".into());
+        d2.monitor = Some("DISPLAY2".into());
+
+        place_dock(&mut d1, &monitors, &[]);
+        place_dock(&mut d2, &monitors, &[]);
+        let p1 = d1.placement.clone().expect("DISPLAY1 placement");
+        let p2 = d2.placement.clone().expect("DISPLAY2 placement");
+        assert_eq!(p1.dpi, 96);
+        assert_eq!(p2.dpi, 120);
+        // 48 DIP (40 height + 8 gap) = 48px @ 96 DPI, 60px @ 120 DPI.
+        assert_eq!(p1.window.bottom - p1.window.top, 48);
+        assert_eq!(p2.window.bottom - p2.window.top, 60);
+
+        // Under always_show with a maximized window on DISPLAY2 (fullscreen = false), both docks show.
+        let now = Instant::now();
+        let s2 = Sample {
+            mode: DockVisibility::AlwaysShow,
+            fullscreen: false,
+            overlapped: true,
+            cursor: None,
+            strip: p2.strip,
+            hot: p2.hot,
+            needs_dwell: p2.needs_dwell,
+            was_shown: false,
+        };
+        assert!(dock_visibility(&mut d2.autohide, &s2, now, false, false).shown);
+
+        // Show both docks immediately (0ms slide) and pump WM_APP_REDRAW so the surface paints.
+        for dock in [&mut d1, &mut d2] {
+            {
+                let mut m = dock.model.borrow_mut();
+                m.from = 0.0;
+                m.shown = true;
+            }
+            dock.visible = true;
+            dock.window.set_visible(true);
+            dock.window.start_transition(SLIDE_ANIM, Duration::from_millis(0), now);
+            dock.window.request_redraw();
+        }
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        for (label, dock, expected_p) in [("DISPLAY1", &d1, &p1), ("DISPLAY2", &d2, &p2)] {
+            let hwnd = dock.window.hwnd();
+            assert!(unsafe { IsWindowVisible(hwnd).as_bool() }, "{label} dock must be visible");
+            let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+            assert_ne!(ex & WS_EX_TOPMOST.0, 0, "{label} dock must be WS_EX_TOPMOST");
+            assert_ne!(ex & WS_EX_NOACTIVATE.0, 0, "{label} dock must be WS_EX_NOACTIVATE");
+            let mut rc = RECT::default();
+            unsafe { GetWindowRect(hwnd, &mut rc) }.expect("GetWindowRect");
+            assert_eq!(
+                (rc.right - rc.left, rc.bottom - rc.top),
+                (expected_p.window.right - expected_p.window.left, expected_p.window.bottom - expected_p.window.top),
+                "{label} dock physical window size must match its DPI"
+            );
+            let mut rgn_rc = RECT::default();
+            let rgn_kind = unsafe { GetWindowRgnBox(hwnd, &mut rgn_rc) };
+            assert!(
+                rgn_kind != NULLREGION && rgn_kind != RGN_ERROR,
+                "{label} dock window region must be valid after paint (got kind={rgn_kind:?}, box={rgn_rc:?})"
+            );
+            assert!(
+                rgn_rc.right > rgn_rc.left && rgn_rc.bottom > rgn_rc.top,
+                "{label} dock window region must have non-zero area: {rgn_rc:?}"
+            );
+        }
+
+        // Under smart_hide with a maximized window on DISPLAY2 (overlapped=true, fullscreen=false):
+        // DISPLAY2 hides, and Alt+B summon on DISPLAY2 overrides and shows it.
+        let mut s2_smart = s2;
+        s2_smart.mode = DockVisibility::SmartHide;
+        assert!(!dock_visibility(&mut d2.autohide, &s2_smart, now, false, false).shown);
+        assert!(dock_visibility(&mut d2.autohide, &s2_smart, now, true, false).shown);
+    }
 }

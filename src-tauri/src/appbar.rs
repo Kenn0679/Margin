@@ -1722,6 +1722,7 @@ fn set_bar_fullscreen(hwnd: HWND, entering: bool, via: &'static str, subject: HW
         }
     }
     evaluate_bar_smart_hide();
+    crate::dock::on_windows_changed();
     crate::widgets::on_fullscreen_changed();
 }
 
@@ -2426,7 +2427,12 @@ fn window_on_monitor(win: &WindowCandidate, bounds: RECT) -> bool {
 
 /// A borderless fullscreen popup can be translated by the reserved AppBar band while retaining
 /// the display's width and height. Also allow one physical pixel of rounding on its edges.
+/// An ordinary maximized window (`WS_MAXIMIZE | WS_CAPTION`) is never fullscreen, even when
+/// `work == bounds` (taskbar hidden and no AppBar) causes its outer frame overhang to cover `bounds`.
 fn window_covers_monitor(win: &WindowCandidate, bounds: RECT, bar: Option<(BarEdge, RECT)>) -> bool {
+    if is_ordinary_maximized(win.style) {
+        return false;
+    }
     if rect_covers_bounds(win.rect, bounds) {
         return true;
     }
@@ -2932,6 +2938,7 @@ fn evaluate_foreground_bars(hint: HWND, via: &'static str) {
     retarget_top_window_watchers(&deciding_hwnds);
     crate::wallpaper::visibility_changed(wallpaper_covered);
     if barless_fullscreen_changed {
+        crate::dock::on_windows_changed();
         crate::widgets::on_fullscreen_changed();
     }
     crate::dock::invalidate_covers_cache();
@@ -3535,6 +3542,30 @@ mod tests {
         popup.rect = rect(0, 38, 1920, 1117);
         popup.style |= WS_MAXIMIZE.0;
         assert!(!decide_monitor_fullscreen(bounds, bar, Some(&popup), &[]).fullscreen);
+    }
+
+    #[test]
+    fn maximized_window_with_frame_overhang_on_secondary_monitor_is_never_fullscreen() {
+        // Reproduces live DISPLAY2 (0, 1080)-(1920, 2160) at 125% DPI with taskbar hidden and no
+        // AppBar (work == bounds): maximized Claude (WS_MAXIMIZE | WS_CAPTION, style=0x15c70000)
+        // extends 8px past all four monitor edges via its invisible resize frame.
+        let display2 = rect(0, 1080, 1920, 2160);
+        let mut maximized_claude = app_win(0x20702, rect(-8, 1072, 1928, 2168), "Chrome_WidgetWin_1", "claude");
+        maximized_claude.style = 0x15c7_0000; // WS_VISIBLE | WS_CLIPSIBLINGS | WS_MAXIMIZE | WS_CAPTION | ...
+        assert!(is_ordinary_maximized(maximized_claude.style));
+
+        // Must NOT be treated as fullscreen either as foreground or via z-order, with or without Topbar.
+        assert!(!decide_monitor_fullscreen(display2, None, Some(&maximized_claude), &[]).fullscreen);
+        assert!(!decide_monitor_fullscreen(display2, None, None, std::slice::from_ref(&maximized_claude)).fullscreen);
+        let bar2 = Some((BarEdge::Top, rect(0, 1080, 1920, 1128)));
+        assert!(!decide_monitor_fullscreen(display2, bar2, Some(&maximized_claude), &[]).fullscreen);
+
+        // A true borderless fullscreen window (no WS_CAPTION) on DISPLAY2 still triggers fullscreen.
+        let mut borderless = app_win(0x20703, display2, "Chrome_WidgetWin_1", "chrome");
+        borderless.style = 0x9400_0000; // WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS (no WS_CAPTION)
+        assert!(!is_ordinary_maximized(borderless.style));
+        assert!(decide_monitor_fullscreen(display2, None, Some(&borderless), &[]).fullscreen);
+        assert!(decide_monitor_fullscreen(display2, bar2, Some(&borderless), &[]).fullscreen);
     }
 
     #[test]
