@@ -1,6 +1,6 @@
 # Margin — Checklist cải thiện Settings và Motion
 
-Cập nhật 2026-12-16. Base đã kiểm tra là `main@33a134d` tại `D:/Margin`. Phạm vi trình duyệt là **Mốc 0 + Mốc 1**. Mốc 2 cần duyệt riêng sau demo Mốc 1.
+Cập nhật 2026-12-16. Base đã kiểm tra là `main@33a134d` tại `D:/Margin`. Mốc 0–2 đã được Ken duyệt và triển khai.
 
 ## Cách tiếp tục
 
@@ -32,14 +32,14 @@ Cập nhật 2026-12-16. Base đã kiểm tra là `main@33a134d` tại `D:/Margi
 
 ## Mốc 2 — Bản nháp Wallpaper và chuyển trang
 
-**Điều kiện:** Demo Mốc 1 xong và Ken duyệt riêng Mốc 2.
+**Điều kiện đã đạt:** Ken duyệt tiếp Mốc 2 sau demo và kiểm tra Dock trên hai màn hình.
 
 - [x] **ĐÃ CÓ Desktop mode và preview ở đầu trang.** `src-tauri/src/settings.rs` → `layout_with_sections()`, `paint_desktop_preview()` (`f361259`). Ba mode Dashboard / Zen Rail / Off và nhóm điều khiển theo từng mode đã có.
 - [x] **ĐÃ CÓ fix rò control video giữa Wallpaper và Desktop.** `src-tauri/src/settings.rs` → `native_page_walk_hides_other_pages_controls_and_isolates_previews()` (`9bdc1fd`). Giữ coverage khi chỉnh luồng trang.
-- [ ] **S2.1 Bản nháp giữa các trang. IN PROGRESS.** `settings.rs` đã có `WallpaperDraft`, `apply_wallpaper()` và `wallpaper_applied()`. `on_click()` cho `Ctl::Page` vẫn reset draft khi đổi trang. Giữ draft gắn với target hiện tại khi ghé trang khác rồi quay lại Wallpaper. Kiểm tra Apply / Discard và preview vẫn theo đúng màn hình.
-- [ ] **S2.2 Đổi màn hình đích hoặc đóng cửa sổ.** Dùng cùng một hộp xác nhận native **Apply / Discard / Cancel** khi còn draft. Gắn vào `choose_wallpaper_display()` và nhánh `WM_CLOSE` trong `settings.rs`. **Apply** dùng đường hiện tại, lưu cho target cũ và chỉ tiếp tục đổi màn hình hoặc đóng sau khi thành công. Nếu Apply lỗi hoặc draft chưa sẵn sàng, giữ draft và target để người dùng xử lý. **Discard** bỏ draft rồi tiếp tục. **Cancel** và Esc giữ cửa sổ, draft và target. Khi draft sạch, thao tác tiếp tục trực tiếp.
-- [ ] **S2.3 Chuyển trang.** Thử fade-in nội dung khoảng 120 ms với sidebar đứng yên. Dùng điều kiện motion của S1. Focus, hit testing và Tab theo trang mới ngay khi đổi. Kiểm tra rapid navigation và page-walk.
-- [ ] **Demo S2.** Tạo draft trên DISPLAY2, ghé trang khác, quay lại rồi Apply đúng DISPLAY2. Lặp lại với All displays, ba lựa chọn trong hộp xác nhận, lỗi Apply và lần mở tiếp theo.
+- [x] **S2.1 Bản nháp giữa các trang.** `settings.rs` → `on_click()` giữ `WallpaperDraft`, preview và target khi đổi trang. Live đã mở Desktop rồi quay về và Apply riêng cho DISPLAY2.
+- [x] **S2.2 Đổi màn hình đích hoặc đóng cửa sổ.** Dùng cùng một hộp xác nhận native **Apply / Discard / Cancel** khi còn draft. Gắn vào `choose_wallpaper_display()` và nhánh `WM_CLOSE` trong `settings.rs`. **Apply** dùng đường hiện tại, lưu cho target cũ và chỉ tiếp tục đổi màn hình hoặc đóng sau khi thành công. Nếu Apply lỗi hoặc draft chưa sẵn sàng, giữ draft và target để người dùng xử lý. **Discard** bỏ draft rồi tiếp tục. **Cancel** và Esc giữ cửa sổ, draft và target. Khi draft sạch, thao tác tiếp tục trực tiếp.
+- [x] **S2.3 Chuyển trang.** Thử fade-in nội dung khoảng 120 ms với sidebar đứng yên. Dùng điều kiện motion của S1. Focus, hit testing và Tab theo trang mới ngay khi đổi. Kiểm tra rapid navigation và page-walk.
+- [x] **Demo S2.** Live trên DISPLAY2 giữ draft qua Desktop. Cancel giữ target, Discard chuyển sang All displays, Apply lưu rồi mới đóng. Mở lại trên DISPLAY1, Apply với video chưa sẵn sàng giữ cửa sổ và draft, sau đó Discard đóng được. Test hồi quy mô phỏng lỗi lưu và callback cũ. Các mục S2.1–S2.3 thuộc commit `feat(settings): keep wallpaper drafts and fade page changes`.
 
 ## Cổng xác minh và bàn giao
 
@@ -50,10 +50,10 @@ Cập nhật 2026-12-16. Base đã kiểm tra là `main@33a134d` tại `D:/Margi
 
 - [x] **Tên key duyệt ngày 2026-12-16.** Ken xác nhận `[settings] animations = true`, mặc định On, chỉ cửa sổ Settings. Đặc tả tại `SETTINGS_MOTION_PLAN.md` (bản gốc `e3491ef`).
 - [x] **Duyệt Mốc 0 + Mốc 1.** Ken duyệt ngày 2026-12-16. Phạm vi trong `SETTINGS_MOTION_PLAN.md` (`e3491ef`).
-- [ ] **Duyệt Mốc 2** sau demo Mốc 1.
+- [x] **Duyệt Mốc 2.** Ken đã duyệt tiếp sau demo Mốc 1 và kiểm tra Dock.
 
 ## Bàn giao hiện tại
 
 M0.1 đã kết thúc borrow trạng thái trước khi gọi `cancel_hover()` và các thao tác ẩn cửa sổ trong `island.rs` (`set_smart_hide_shown()`, `hide_island_if_slid_out()`). M0.2 mở rộng `appbar.rs` → `is_ordinary_maximized()` cho cửa sổ maximize có resize frame. Hai lỗi được kiểm tra trong commit Mốc 0. Clippy release với warnings denied đạt. Workspace release có 381 test core và 7 test guard đạt, 5 test được bỏ qua. Test GDI Static đạt trong lượt này. Đã xem PNG Island ở 100% và 125%. Live trên DISPLAY1 và DISPLAY2 xác nhận edge reveal cho cửa sổ maximize có resize frame, tiếp tục ẩn với fullscreen borderless thật và Island Search chuyển được tới tọa độ theo DPI của từng màn hình. Không có panic trong lần chạy hai màn hình. Lần kiểm tra đầu Search ở DISPLAY2 mất focus sớm sau khi đã định vị. Lần lặp kiểm theo vị trí thực và log của ứng dụng.
 
-Mốc 1 đã triển khai. Release build và Clippy với `-D warnings` đạt. Workspace release đạt 384 test core và 7 test guard, gồm Static GDI trong lượt này, với 5 test bỏ qua. Mốc 2 chờ Ken duyệt sau demo.
+Mốc 1 đã triển khai. Release build và Clippy với `-D warnings` đạt. Workspace release đạt 384 test core và 7 test guard, gồm Static GDI trong lượt này, với 5 test bỏ qua. Mốc 2 đã xong. Clippy release với warnings denied và release build đạt. Workspace release đạt 387 test core và 7 test guard, 5 test bỏ qua. Đã xem Wallpaper gallery ở 100% và 125% và chạy hai màn hình bằng cấu hình QA riêng. Không thay đổi cấu hình wallpaper cá nhân.

@@ -2063,6 +2063,24 @@ impl ControlMotion {
     }
 }
 
+
+fn page_fade_alpha(started: Option<Instant>, now: Instant) -> f32 {
+    started.map_or(0.0, |start| {
+        let elapsed = now.saturating_duration_since(start).as_secs_f32();
+        let remaining = (1.0 - elapsed / CONTROL_MOTION_DURATION.as_secs_f32()).max(0.0);
+        remaining * remaining * 0.75
+    })
+}
+enum WallpaperTarget {
+    Single(String),
+    All,
+}
+
+enum WallpaperExit {
+    Display(WallpaperTarget),
+    Close,
+}
+
 struct Win {
     hwnd: HWND,
     dpi: u32,
@@ -2082,12 +2100,16 @@ struct Win {
     city_list: HWND,
     city_matches: Vec<&'static str>,
     wallpaper: WallpaperDraft,
+    wallpaper_status: String,
+    wallpaper_prompt_open: bool,
+    wallpaper_exit: Option<WallpaperExit>,
     wallpaper_display: String,
     all_wallpaper_displays: Option<Vec<(String, WallpaperConfig)>>,
     scroll: f32,
     sections: u8,
     windows_motion: bool,
     control_motion: Vec<ControlMotion>,
+    page_fade_started: Option<Instant>,
 }
 
 impl Win {
@@ -2118,7 +2140,9 @@ impl WallpaperDraft {
             saving: false, loader_started: None, video: VideoStatus::Unselected, video_file: None, image: None, mixed: false }
     }
 
-    fn dirty(&self) -> bool { self.mixed || self.base != self.next }
+    fn has_edits(&self) -> bool { self.base != self.next }
+
+    fn dirty(&self) -> bool { self.mixed || self.has_edits() }
 
     fn can_apply(&self) -> bool {
         self.dirty() && !self.saving && (self.next.mode != WallpaperMode::Video
@@ -2338,12 +2362,16 @@ fn create(visible: bool) -> Result<()> {
                 city_list: HWND::default(),
                 city_matches: Vec::new(),
                 wallpaper: WallpaperDraft::new(cfg.wallpaper_for(&wallpaper_display)),
+                wallpaper_status: String::new(),
+                wallpaper_prompt_open: false,
+                wallpaper_exit: None,
                 wallpaper_display,
                 all_wallpaper_displays: None,
                 scroll: 0.0,
                 sections: 0,
                 windows_motion: crate::ui::system_animations_enabled(),
                 control_motion: Vec::new(),
+                page_fade_started: None,
             })
         });
         let mut children = Vec::new();
@@ -2525,6 +2553,7 @@ fn sync_control_motion() {
     let now = Instant::now();
     let Some((hwnd, active)) = with_win(|w| {
         let animate = w.cfg.settings.animations && w.windows_motion;
+        if !animate { w.page_fade_started = None; }
         w.control_motion.retain(|motion| w.layout.rect_of(motion.ctl).is_some_and(|r| w.layout.body_fits(r)));
         for &(ctl, rect) in &w.layout.controls {
             if !(matches!(ctl, Ctl::Section(_)) || kind(ctl) == Kind::Toggle) || !w.layout.body_fits(rect) {
@@ -2545,12 +2574,15 @@ fn sync_control_motion() {
                 });
             }
         }
-        (w.hwnd, w.control_motion.iter().any(|motion| motion.started.is_some()))
+        (w.hwnd, w.page_fade_started.is_some() || w.control_motion.iter().any(|motion| motion.started.is_some()))
     }) else { return; };
     unsafe {
         if active {
             if SetTimer(hwnd, CONTROL_MOTION_TIMER, CONTROL_MOTION_FRAME_MS, None) == 0 {
-                with_win(|w| w.control_motion.iter_mut().for_each(|motion| motion.started = None));
+                with_win(|w| {
+                    w.page_fade_started = None;
+                    w.control_motion.iter_mut().for_each(|motion| motion.started = None);
+                });
             }
         } else {
             let _ = KillTimer(hwnd, CONTROL_MOTION_TIMER);
@@ -2560,8 +2592,19 @@ fn sync_control_motion() {
 
 fn tick_control_motion(hwnd: HWND) {
     let now = Instant::now();
-    let Some((dirty, active)) = with_win(|w| {
+    let Some((dirty, content, active)) = with_win(|w| {
         let mut dirty = Vec::new();
+        let content = w.page_fade_started.map(|start| {
+            if page_fade_alpha(Some(start), now) == 0.0 { w.page_fade_started = None; }
+            for &(ctl, child) in &w.children {
+                if !matches!(ctl, Ctl::Page(_)) && kind(ctl) != Kind::Text
+                    && w.layout.rect_of(ctl).is_some_and(|r| fixed(ctl) || w.layout.body_fits(r))
+                {
+                    dirty.push(child);
+                }
+            }
+            px(w.dpi, Rect::new(SIDEBAR_W, 0.0, w.layout.size.width - SIDEBAR_W, w.layout.size.height))
+        });
         for motion in &mut w.control_motion {
             let Some(started) = motion.started else { continue; };
             if let Some((_, child)) = w.children.iter().find(|(ctl, _)| *ctl == motion.ctl) {
@@ -2571,10 +2614,11 @@ fn tick_control_motion(hwnd: HWND) {
                 motion.started = None;
             }
         }
-        (dirty, w.control_motion.iter().any(|motion| motion.started.is_some()))
+        (dirty, content, w.page_fade_started.is_some() || w.control_motion.iter().any(|motion| motion.started.is_some()))
     }) else { return; };
     unsafe {
         if !active { let _ = KillTimer(hwnd, CONTROL_MOTION_TIMER); }
+        if let Some(content) = content { let _ = InvalidateRect(hwnd, Some(&content), BOOL(0)); }
         for child in dirty { let _ = InvalidateRect(child, None, BOOL(0)); }
     }
 }
@@ -2931,12 +2975,18 @@ pub fn edit_mode_changed() {
 
 fn set_status(text: String) {
     if let Some(hwnd) = with_win(|w| {
-        w.status = text;
+        if w.layout.page == Page::Wallpaper { w.wallpaper_status = text; } else { w.status = text; }
         w.hwnd
     }) {
         unsafe {
             let _ = InvalidateRect(hwnd, None, BOOL(0));
         }
+    }
+}
+
+fn set_wallpaper_status(text: String) {
+    if let Some(hwnd) = with_win(|w| { w.wallpaper_status = text; w.hwnd }) {
+        unsafe { let _ = InvalidateRect(hwnd, None, BOOL(0)); }
     }
 }
 
@@ -2975,25 +3025,18 @@ fn on_click(ctl: Ctl) {
         return;
     }
     if let Ctl::Page(page) = ctl {
-        if with_win(|w| w.layout.page == page) == Some(true) { return; }
-            if let Some((hwnd, button)) = with_win(|w| {
-            if w.layout.page != page {
-                w.wallpaper = WallpaperDraft::new(w.cfg.wallpaper_for(&w.wallpaper_display));
-                if let Some(displays) = &mut w.all_wallpaper_displays {
-                    for (display, wallpaper) in displays.iter_mut() {
-                        wallpaper.clone_from(w.cfg.wallpaper_for(display));
-                    }
-                    w.wallpaper.mixed = displays.iter().any(|(_, wallpaper)| wallpaper != &w.wallpaper.base);
-                }
-                w.scroll = 0.0;
-                w.status.clear();
-            }
+        if let Some((hwnd, button, needs_preview)) = with_win(|w| {
+            if w.layout.page == page { return None; }
+            w.scroll = 0.0;
+            w.status.clear();
             w.layout.page = page;
-            (
+            w.page_fade_started = (w.cfg.settings.animations && w.windows_motion).then(Instant::now);
+            Some((
                 w.hwnd,
                 w.children.iter().find(|(c, _)| *c == ctl).map(|(_, h)| *h),
-            )
-        }) {
+                page == Page::Wallpaper && w.wallpaper.generation == 0,
+            ))
+        }).flatten() {
             if let Some(button) = button.filter(|_| unsafe { IsWindowVisible(hwnd).as_bool() }) {
                 unsafe {
                     let _ = SetFocus(button);
@@ -3001,7 +3044,7 @@ fn on_click(ctl: Ctl) {
             }
             resize_layout(hwnd);
             refresh_controls(false);
-            if page == Page::Wallpaper { update_wallpaper_page(); }
+            if needs_preview { update_wallpaper_page(); }
             if page == Page::Shortcuts {
                 let expected = with_win(|w| w.cfg.general.settings_hotkey.clone());
                 let active = SETTINGS_SHORTCUT.get().map(|(_, mods, key)| (mods, key));
@@ -3063,19 +3106,26 @@ fn on_click(ctl: Ctl) {
         return;
     }
     if ctl == Ctl::WallpaperApply {
-        apply_wallpaper();
+        apply_wallpaper(None);
         return;
     }
     if ctl == Ctl::WallpaperDiscard {
+        if with_win(|w| w.wallpaper.saving) != Some(false) { return; }
         with_win(|w| {
             w.wallpaper = WallpaperDraft::new(w.cfg.wallpaper_for(&w.wallpaper_display));
-            w.all_wallpaper_displays = None;
+            if let Some(displays) = &mut w.all_wallpaper_displays {
+                for (display, wallpaper) in displays.iter_mut() {
+                    wallpaper.clone_from(w.cfg.wallpaper_for(display));
+                }
+                w.wallpaper.mixed = displays.iter().any(|(_, wallpaper)| *wallpaper != w.wallpaper.base);
+            }
         });
         set_status(String::new());
         update_wallpaper_page();
         return;
     }
     if with_win(|w| {
+        if w.wallpaper.saving { return false; }
         let next = &mut w.wallpaper.next;
         match ctl {
             Ctl::WallpaperMode(mode) => { next.mode = mode; w.scroll = 0.0; }
@@ -3244,27 +3294,108 @@ fn choose_wallpaper_display(ctl: Ctl) {
         let _ = DestroyMenu(menu);
         result as usize
     };
-    let choose_all = monitors.len() > 1 && chosen == monitors.len() + 1;
-    let monitor = chosen.checked_sub(1).and_then(|index| monitors.get(index));
-    if (choose_all && !all) || monitor.is_some_and(|monitor| all || monitor.name != selected) {
-        let discarded = with_win(|w| {
-            let discarded = w.wallpaper.dirty();
-            if let Some(monitor) = monitor { w.wallpaper_display.clone_from(&monitor.name); }
-            w.wallpaper = WallpaperDraft::new(w.cfg.wallpaper_for(&w.wallpaper_display));
-            w.all_wallpaper_displays = choose_all.then(|| monitors.iter().map(|monitor| {
-                (monitor.name.clone(), w.cfg.wallpaper_for(&monitor.name).clone())
-            }).collect());
-            w.wallpaper.mixed = w.all_wallpaper_displays.as_ref().is_some_and(|displays| {
-                displays.iter().any(|(_, wallpaper)| *wallpaper != w.wallpaper.base)
-            });
-            w.scroll = 0.0;
-            discarded
-        }).unwrap_or(false);
-        set_status(if discarded { "Unapplied changes discarded".into() } else { String::new() });
-        if with_win(|w| w.layout.page == Page::Wallpaper) == Some(true) {
-            update_wallpaper_page();
-        } else if let Some(hwnd) = with_win(|w| w.hwnd) {
-            resize_layout(hwnd);
+    if monitors.len() > 1 && chosen == monitors.len() + 1 {
+        if !all { resolve_wallpaper_exit(WallpaperExit::Display(WallpaperTarget::All)); }
+    } else if let Some(monitor) = chosen.checked_sub(1).and_then(|index| monitors.get(index)) {
+        if all || monitor.name != selected {
+            resolve_wallpaper_exit(WallpaperExit::Display(WallpaperTarget::Single(monitor.name.clone())));
+        }
+    }
+}
+
+/// One native prompt serves both actions that can abandon the draft.
+fn resolve_wallpaper_exit(action: WallpaperExit) {
+    let Some((owner, changed, busy)) = with_win(|w| {
+        (w.hwnd, w.wallpaper.has_edits(), w.wallpaper.saving || w.wallpaper_prompt_open)
+    }) else { return; };
+    if busy { return; }
+    if !changed {
+        finish_wallpaper_exit(action);
+        return;
+    }
+
+    use windows::Win32::UI::Controls::{
+        TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDCBF_CANCEL_BUTTON,
+        TDF_ALLOW_DIALOG_CANCELLATION, TDF_POSITION_RELATIVE_TO_WINDOW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::IDCANCEL;
+    const APPLY_DRAFT: i32 = 100;
+    const DISCARD_DRAFT: i32 = 101;
+    let buttons = [
+        TASKDIALOG_BUTTON { nButtonID: APPLY_DRAFT, pszButtonText: w!("Apply") },
+        TASKDIALOG_BUTTON { nButtonID: DISCARD_DRAFT, pszButtonText: w!("Discard") },
+    ];
+    let dialog = TASKDIALOGCONFIG {
+        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: owner,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
+        dwCommonButtons: TDCBF_CANCEL_BUTTON,
+        pszWindowTitle: w!("Margin Settings"),
+        pszMainInstruction: w!("Apply wallpaper changes?"),
+        pszContent: w!("Apply the changes to the current display selection, or discard them to continue."),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: IDCANCEL.0,
+        ..Default::default()
+    };
+    with_win(|w| w.wallpaper_prompt_open = true);
+    let mut selected = IDCANCEL.0;
+    let result = unsafe { TaskDialogIndirect(&dialog, Some(&mut selected), None, None) };
+    if with_win(|w| { w.wallpaper_prompt_open = false; w.hwnd == owner }) != Some(true) {
+        return;
+    }
+    match (result, selected) {
+        (Ok(()), APPLY_DRAFT) => apply_wallpaper(Some(action)),
+        (Ok(()), DISCARD_DRAFT) => finish_wallpaper_exit(action),
+        (Err(error), _) => {
+            logger::warn(format!("settings wallpaper confirmation: {error}"));
+            on_click(Ctl::Page(Page::Wallpaper));
+            set_wallpaper_status("Could not open confirmation. Apply or discard the wallpaper changes here.".into());
+        }
+        _ => {}
+    }
+}
+
+fn finish_wallpaper_exit(action: WallpaperExit) {
+    match action {
+        WallpaperExit::Close => {
+            commit_focused_field();
+            if let Some(hwnd) = with_win(|w| w.hwnd) {
+                unsafe { let _ = DestroyWindow(hwnd); }
+            }
+        }
+        WallpaperExit::Display(target) => {
+            let monitors = crate::monitor::enumerate_monitors();
+            let Some(hwnd) = with_win(|w| {
+                let all = matches!(target, WallpaperTarget::All);
+                let display = match target {
+                    WallpaperTarget::Single(ref name) => {
+                        if !monitors.iter().any(|monitor| monitor.name == *name) { return None; }
+                        name.clone()
+                    }
+                    WallpaperTarget::All => monitors.iter().find(|monitor| monitor.name == w.wallpaper_display)
+                        .or_else(|| monitors.first())?.name.clone(),
+                };
+                w.wallpaper_display = display;
+                w.wallpaper = WallpaperDraft::new(w.cfg.wallpaper_for(&w.wallpaper_display));
+                w.all_wallpaper_displays = all.then(|| monitors.iter().map(|monitor| {
+                    (monitor.name.clone(), w.cfg.wallpaper_for(&monitor.name).clone())
+                }).collect());
+                w.wallpaper.mixed = w.all_wallpaper_displays.as_ref().is_some_and(|displays| {
+                    displays.iter().any(|(_, wallpaper)| *wallpaper != w.wallpaper.base)
+                });
+                w.wallpaper_status.clear();
+                w.scroll = 0.0;
+                Some(w.hwnd)
+            }).flatten() else {
+                set_wallpaper_status("That display is no longer connected.".into());
+                return;
+            };
+            if with_win(|w| w.layout.page == Page::Wallpaper) == Some(true) {
+                update_wallpaper_page();
+            } else {
+                resize_layout(hwnd);
+            }
         }
     }
 }
@@ -3274,7 +3405,9 @@ fn pick_wallpaper_video() {
         CommDlgExtendedError, GetOpenFileNameW, OPENFILENAMEW, OFN_EXPLORER, OFN_FILEMUSTEXIST,
         OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
     };
-    let Some((hwnd, saved)) = with_win(|w| (w.hwnd, w.wallpaper.next.video_path.clone())) else {
+    let Some((hwnd, saved)) = with_win(|w| {
+        (!w.wallpaper.saving).then(|| (w.hwnd, w.wallpaper.next.video_path.clone()))
+    }).flatten() else {
         return;
     };
     let mut file = vec![0u16; 32_768];
@@ -3355,14 +3488,22 @@ fn finish_wallpaper_preview(token: u64, status: VideoStatus, image: Option<Image
     if active == Some(true) { refresh_controls(false); }
 }
 
-fn apply_wallpaper() {
+fn apply_wallpaper(after: Option<WallpaperExit>) {
+    let navigate_to_wallpaper = after.is_some();
     let Some(Some((token, targets, next, verified))) = with_win(|w| {
         if !w.wallpaper.can_apply() { return None; }
+        w.wallpaper_exit = after;
         w.wallpaper.saving = true;
         let targets = w.all_wallpaper_displays.clone()
             .unwrap_or_else(|| vec![(w.wallpaper_display.clone(), w.wallpaper.base.clone())]);
         Some((w.wallpaper.generation, targets, w.wallpaper.next.clone(), w.wallpaper.video_file))
-    }) else { return; };
+    }) else {
+        if navigate_to_wallpaper {
+            set_wallpaper_status("Wallpaper is not ready to apply yet.".into());
+            on_click(Ctl::Page(Page::Wallpaper));
+        }
+        return;
+    };
     refresh_controls(false);
     let spawned = std::thread::Builder::new().name("margin-wallpaper-apply".into()).spawn(move || {
         let result = if next.mode == WallpaperMode::Video {
@@ -3375,30 +3516,39 @@ fn apply_wallpaper() {
             targets.iter().try_for_each(|(display, _)| crate::wallpaper::feeds::prepare(display, &next))
                 .map_err(|_| "Could not download this wallpaper. The desktop wallpaper was kept.".to_owned())
         }.and_then(|()| config::save_wallpaper(&targets, &next));
-        let _ = AppHandle.run_on_main_thread(move || wallpaper_applied(token, result.map(|()| next)));
+        let _ = AppHandle.run_on_main_thread(move || wallpaper_applied(token, result.map(|()| (targets, next))));
     });
     if spawned.is_err() { wallpaper_applied(token, Err("Could not start wallpaper Apply.".into())); }
 }
 
-fn wallpaper_applied(token: u64, result: std::result::Result<WallpaperConfig, String>) {
+type AppliedWallpaper = (Vec<(String, WallpaperConfig)>, WallpaperConfig);
+
+fn wallpaper_applied(token: u64, result: std::result::Result<AppliedWallpaper, String>) {
     let message = with_win(|w| {
-        if w.wallpaper.generation != token { return None; }
+        if w.wallpaper.generation != token || !w.wallpaper.saving { return None; }
         w.wallpaper.saving = false;
+        let after = w.wallpaper_exit.take();
         Some(match result {
-            Ok(next) => {
+            Ok((targets, next)) => {
                 let preview = online_wallpaper(&next);
                 if let Some(displays) = &mut w.all_wallpaper_displays {
                     for (_, wallpaper) in displays { wallpaper.clone_from(&next); }
                 }
+                for (display, _) in targets { w.cfg.wallpaper_displays.insert(display, next.clone()); }
                 w.wallpaper.base = next;
                 w.wallpaper.mixed = false;
-                ("Wallpaper saved".into(), preview)
+                ("Wallpaper saved".into(), preview, after, false)
             }
-            Err(error) => (error, w.wallpaper.next.mode == WallpaperMode::Video),
+            Err(error) => (error, w.wallpaper.next.mode == WallpaperMode::Video, None, after.is_some()),
         })
     }).flatten();
-    if let Some((message, preview)) = message {
-        set_status(message);
+    if let Some((message, preview, after, return_to_wallpaper)) = message {
+        set_wallpaper_status(message);
+        if let Some(action) = after {
+            finish_wallpaper_exit(action);
+            return;
+        }
+        if return_to_wallpaper { on_click(Ctl::Page(Page::Wallpaper)); }
         if preview { update_wallpaper_page(); } else { refresh_controls(false); }
     }
 }
@@ -3496,9 +3646,11 @@ fn scroll_body(delta: f32) {
 }
 
 fn paint_window(hwnd: HWND) {
-    let Some((dpi, layout, cfg, status, focused, wallpaper, windows_motion)) =
-        with_win(|w| (w.dpi, w.layout.clone(), w.cfg.clone(), w.status.clone(), w.focused_field,
-            WallpaperView::from(&w.wallpaper), w.windows_motion))
+    let Some((dpi, layout, cfg, status, focused, wallpaper, windows_motion, fade)) =
+        with_win(|w| (w.dpi, w.layout.clone(), w.cfg.clone(),
+            if w.layout.page == Page::Wallpaper { w.wallpaper_status.clone() } else { w.status.clone() },
+            w.focused_field, WallpaperView::from(&w.wallpaper), w.windows_motion,
+            page_fade_alpha(w.page_fade_started, Instant::now())))
     else {
         return;
     };
@@ -3522,7 +3674,12 @@ fn paint_window(hwnd: HWND) {
                         }
                     }
                     paint_desktop_preview(p, &theme, &layout, &cfg)?;
-                    paint_wallpaper(p, &theme, &layout, &wallpaper)
+                    paint_wallpaper(p, &theme, &layout, &wallpaper)?;
+                    if fade > 0.0 {
+                        let content = Rect::new(SIDEBAR_W, 0.0, layout.size.width - SIDEBAR_W, layout.size.height);
+                        p.fill_rect(content, with_alpha(theme.palette.solid, fade))?;
+                    }
+                    Ok(())
                 });
                 if ok.is_ok() {
                     let _ = surf.blit_to(hdc, 0, 0);
@@ -3565,12 +3722,13 @@ fn draw_item(di: &DrawItem) {
     let Some(ctl) = ctl_from_id(di.ctl_id as u16) else {
         return;
     };
-    let Some((dpi, cfg, hovered, recording, mut st, display, motion)) =
+    let Some((dpi, cfg, hovered, recording, mut st, display, motion, fade)) =
         with_win(|w| (w.dpi, w.cfg.clone(), w.hovered, w.recording,
             w.control_state(ctl, crate::edit_mode::is_active()),
             if w.all_wallpaper_displays.is_some() { "All displays".into() } else { w.wallpaper_display.clone() },
             w.control_motion.iter().find(|motion| motion.ctl == ctl && motion.started.is_some())
-                .map(|motion| motion.position(Instant::now()))))
+                .map(|motion| motion.position(Instant::now())),
+            page_fade_alpha(w.page_fade_started, Instant::now())))
     else {
         return;
     };
@@ -3588,11 +3746,13 @@ fn draw_item(di: &DrawItem) {
     let visual = Rect::new(RING, RING, scale.px_to_dip(w) - RING * 2.0, scale.px_to_dip(h) - RING * 2.0);
     if let Ok(mut surf) = DibSurface::new_px(gfx, w.max(1), h.max(1), dpi) {
         let ok = surf.render(control_background(&theme, ctl), |p| {
+            let dim = if matches!(ctl, Ctl::Page(_)) { 0.0 } else { fade };
+            let paint = || {
             if ctl == Ctl::DashboardDisplay {
-                return paint_picker_button(p, &theme, visual, &dashboard_display_label(&cfg), st, focused);
+                return paint_picker_button(p, &theme, visual, &dashboard_display_label(&cfg), st, focused && dim == 0.0);
             }
             if ctl == Ctl::WallpaperDisplay {
-                return paint_display_button(p, &theme, visual, &display, st, focused);
+                return paint_display_button(p, &theme, visual, &display, st, focused && dim == 0.0);
             }
             if kind(ctl) == Kind::Slider {
                 let clarity = with_win(|w| w.clarity_drag.unwrap_or(w.cfg.appearance.glass_clarity))
@@ -3603,7 +3763,7 @@ fn draw_item(di: &DrawItem) {
                     visual,
                     clarity,
                     st.enabled,
-                    focused,
+                    focused && dim == 0.0,
                     pressed || hovered == di.hwnd_item,
                 );
             }
@@ -3614,12 +3774,20 @@ fn draw_item(di: &DrawItem) {
                     visual,
                     &text_value(ctl, &cfg),
                     recording == Some(ctl),
-                    focused,
+                    focused && dim == 0.0,
                     pressed || hovered == di.hwnd_item,
                 );
             }
             paint_control_motion(p, &theme, ctl, visual, st,
-                (focused, pressed || hovered == di.hwnd_item), motion)
+                (focused && dim == 0.0, pressed || hovered == di.hwnd_item), motion)
+            };
+            paint()?;
+            if dim > 0.0 {
+                p.fill_rect(Rect::from_size(scale.px_to_dip(w), scale.px_to_dip(h)),
+                    with_alpha(control_background(&theme, ctl), dim))?;
+                if focused { p.draw_focus_ring(visual, 8.0, theme.palette.accent)?; }
+            }
+            Ok(())
         });
         if ok.is_ok() {
             let _ = surf.blit_to(di.hdc, di.rc_item.left, di.rc_item.top);
@@ -3770,8 +3938,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_CLOSE => {
             // The X button, Alt+F4 and Esc all land here. Esc in a field has already put the
             // saved value back, so this commit is then a no-op.
-            commit_focused_field();
-            let _ = DestroyWindow(hwnd);
+            resolve_wallpaper_exit(WallpaperExit::Close);
             return LRESULT(0);
         }
         WM_DESTROY => {
@@ -4150,6 +4317,64 @@ mod tests {
         let same_window = with_win(|window| window.hwnd) == Some(hwnd);
         close();
         assert!(visible && same_window);
+    }
+
+    #[test]
+    fn wallpaper_draft_survives_page_changes_and_failed_apply_keeps_its_target() {
+        create(false).unwrap();
+        let token = next_wallpaper_request();
+        with_win(|w| {
+            w.wallpaper_display = "DISPLAY2".into();
+            w.wallpaper.next.mode = WallpaperMode::Video;
+            w.wallpaper.next.video_path = "draft.mp4".into();
+            w.wallpaper.generation = token;
+            w.wallpaper.video = VideoStatus::Ready;
+            w.wallpaper.saving = true;
+            w.wallpaper_exit = Some(WallpaperExit::Display(WallpaperTarget::All));
+        });
+
+        on_click(Ctl::Page(Page::Wallpaper));
+        on_click(Ctl::Page(Page::Dock));
+        with_win(|w| {
+            assert_eq!(w.wallpaper.generation, token);
+            assert_eq!(w.wallpaper.video, VideoStatus::Ready);
+            assert!(w.wallpaper.saving);
+        }).unwrap();
+
+        // A late worker from another draft cannot consume the queued action.
+        wallpaper_applied(token + 1, Err("stale".into()));
+        assert!(with_win(|w| w.wallpaper_exit.is_some()).unwrap());
+        wallpaper_applied(token, Err("Could not apply this wallpaper.".into()));
+        with_win(|w| {
+            assert_eq!(w.layout.page, Page::Wallpaper);
+            assert_eq!(w.wallpaper_display, "DISPLAY2");
+            assert_eq!(w.wallpaper.next.video_path, "draft.mp4");
+            assert!(w.wallpaper.has_edits());
+            assert!(!w.wallpaper.saving);
+            assert!(w.wallpaper_exit.is_none());
+            assert_eq!(w.wallpaper_status, "Could not apply this wallpaper.");
+        }).unwrap();
+        close();
+    }
+
+    #[test]
+    fn selecting_all_with_mixed_wallpapers_does_not_by_itself_create_an_edit() {
+        let mut draft = WallpaperDraft::new(&WallpaperConfig::default());
+        draft.mixed = true;
+        assert!(!draft.has_edits());
+        assert!(draft.can_apply());
+        draft.next.mode = WallpaperMode::InkShader;
+        assert!(draft.has_edits());
+    }
+
+    #[test]
+    fn page_fade_is_nonblocking_and_finishes_at_the_motion_deadline() {
+        let now = Instant::now();
+        assert_eq!(page_fade_alpha(None, now), 0.0);
+        let start = page_fade_alpha(Some(now), now);
+        let middle = page_fade_alpha(Some(now), now + CONTROL_MOTION_DURATION / 2);
+        assert!(start > middle && middle > 0.0);
+        assert_eq!(page_fade_alpha(Some(now), now + CONTROL_MOTION_DURATION), 0.0);
     }
 
     #[test]
