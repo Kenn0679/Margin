@@ -13,7 +13,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Get_DevNode_PropertyW, CM_Get_Device_ID_ListW, CM_Get_Device_ID_List_SizeW,
     CM_Locate_DevNodeW, CM_Register_Notification, CM_Unregister_Notification,
     CM_GETIDLIST_FILTER_ENUMERATOR, CM_GETIDLIST_FILTER_PRESENT, CM_LOCATE_DEVNODE_NORMAL,
-    CM_NOTIFY_ACTION, CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL,
+    CM_LOCATE_DEVNODE_PHANTOM, CM_NOTIFY_ACTION, CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL,
     CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL, CM_NOTIFY_EVENT_DATA, CM_NOTIFY_FILTER,
     CM_NOTIFY_FILTER_FLAG_ALL_INTERFACE_CLASSES, CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE,
     CR_BUFFER_SMALL, CR_SUCCESS, HCMNOTIFICATION,
@@ -87,6 +87,15 @@ pub struct BatteryEntry {
 pub struct PcPowerDetail {
     pub ac_connected: Option<bool>,
     pub remaining_secs: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairedBluetoothDevice {
+    pub id: String,
+    pub name: String,
+    pub kind: BatteryDeviceKind,
+    pub connected: bool,
+    pub battery_percent: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -448,6 +457,85 @@ pub fn merge_bluetooth_batteries(nodes: &[RawBluetoothNode]) -> Vec<BatteryEntry
     result
 }
 
+/// Merges enumerated Bluetooth PnP nodes into one entry per paired physical device
+/// (connected or disconnected), attaching battery % only when currently connected.
+pub fn merge_paired_bluetooth_devices(nodes: &[RawBluetoothNode]) -> Vec<PairedBluetoothDevice> {
+    let mut by_container: BTreeMap<String, Vec<&RawBluetoothNode>> = BTreeMap::new();
+    for node in nodes {
+        if !is_bluetooth_instance(&node.instance_id) {
+            continue;
+        }
+        let Some(cid) = normalize_container_id(node.container_id.as_deref()) else {
+            continue;
+        };
+        by_container.entry(cid).or_default().push(node);
+    }
+
+    let mut result = Vec::new();
+    for (container_id, group) in by_container {
+        let parents: Vec<&&RawBluetoothNode> =
+            group.iter().filter(|n| is_parent_bt_node(n)).collect();
+        if parents.is_empty() {
+            continue;
+        }
+        let parent_has_conn = parents.iter().any(|p| p.is_connected.is_some());
+        let connected = if parent_has_conn {
+            parents.iter().any(|p| p.is_connected == Some(true))
+        } else {
+            group.iter().any(|n| n.is_connected == Some(true))
+        };
+
+        let battery_percent = if connected {
+            let mut connected_levels = Vec::new();
+            let mut inherited_levels = Vec::new();
+            for node in &group {
+                let Some(level) = node.battery_percent.filter(|&p| p <= 100) else {
+                    continue;
+                };
+                match node.is_connected {
+                    Some(true) => connected_levels.push(level),
+                    None => inherited_levels.push(level),
+                    Some(false) => {}
+                }
+            }
+            if !connected_levels.is_empty() {
+                connected_levels.into_iter().min()
+            } else {
+                inherited_levels.into_iter().min()
+            }
+        } else {
+            None
+        };
+
+        let name = resolve_container_name(&parents, &group);
+        let cod = parents
+            .iter()
+            .find_map(|p| p.class_of_device)
+            .or_else(|| group.iter().find_map(|n| n.class_of_device));
+
+        result.push(PairedBluetoothDevice {
+            id: format!("bt:{container_id}"),
+            name,
+            kind: classify_bt_device_kind(cod),
+            connected,
+            battery_percent,
+        });
+    }
+
+    result.sort_by(|a, b| {
+        b.connected
+            .cmp(&a.connected)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    result
+}
+
+/// Enumerates paired Bluetooth devices (connected and disconnected) on the calling thread.
+pub fn list_paired_bluetooth_devices() -> Vec<PairedBluetoothDevice> {
+    merge_paired_bluetooth_devices(&enumerate_bluetooth_nodes_with(false))
+}
+
 fn resolve_container_name(
     parents: &[&&RawBluetoothNode],
     battery_nodes: &[&RawBluetoothNode],
@@ -631,9 +719,13 @@ fn read_devnode_guid(devinst: u32, key: &DEVPROPKEY) -> Option<GUID> {
     })
 }
 
-fn list_enumerator_device_ids(enumerator: &str) -> Vec<String> {
+fn list_enumerator_device_ids(enumerator: &str, present_only: bool) -> Vec<String> {
     let filter_wide: Vec<u16> = enumerator.encode_utf16().chain(std::iter::once(0)).collect();
-    let flags = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
+    let flags = if present_only {
+        CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT
+    } else {
+        CM_GETIDLIST_FILTER_ENUMERATOR
+    };
     let mut len: u32 = 0;
 
     let cr = unsafe {
@@ -671,10 +763,19 @@ fn read_pc_power_status() -> Option<PcPowerInput> {
 }
 
 fn enumerate_bluetooth_nodes() -> Vec<RawBluetoothNode> {
+    enumerate_bluetooth_nodes_with(true)
+}
+
+fn enumerate_bluetooth_nodes_with(present_only: bool) -> Vec<RawBluetoothNode> {
     let mut nodes = Vec::new();
+    let locate_flags = if present_only {
+        CM_LOCATE_DEVNODE_NORMAL
+    } else {
+        CM_LOCATE_DEVNODE_PHANTOM
+    };
 
     for enumerator in ["BTHENUM", "BTHLE", "BTHLEDEVICE"] {
-        for instance_id in list_enumerator_device_ids(enumerator) {
+        for instance_id in list_enumerator_device_ids(enumerator, present_only) {
             let id_wide: Vec<u16> = instance_id
                 .encode_utf16()
                 .chain(std::iter::once(0))
@@ -684,7 +785,7 @@ fn enumerate_bluetooth_nodes() -> Vec<RawBluetoothNode> {
                 CM_Locate_DevNodeW(
                     &mut devinst,
                     PCWSTR(id_wide.as_ptr()),
-                    CM_LOCATE_DEVNODE_NORMAL,
+                    locate_flags,
                 )
             };
             if cr != CR_SUCCESS {
@@ -1274,5 +1375,76 @@ mod tests {
             s.apply_batch(true, false, false),
             BatteryTransition::StartInitial
         );
+    }
+
+    #[test]
+    fn merges_paired_bluetooth_devices_with_connected_first_and_no_stale_battery() {
+        let nodes = vec![
+            // Disconnected headphones with a stale cached battery reading (must be hidden).
+            RawBluetoothNode {
+                instance_id: "BTHENUM\\DEV_1111\\8&1".into(),
+                container_id: Some("11111111-1111-1111-1111-111111111111".into()),
+                device_class: Some("Bluetooth".into()),
+                friendly_name: Some("AirPods Pro".into()),
+                device_desc: None,
+                is_connected: Some(false),
+                battery_percent: None,
+                class_of_device: Some(0x240404),
+                is_zero_service_guid: true,
+            },
+            RawBluetoothNode {
+                instance_id: "BTHENUM\\{0000111E}\\8&1".into(),
+                container_id: Some("11111111-1111-1111-1111-111111111111".into()),
+                device_class: Some("System".into()),
+                friendly_name: Some("AirPods Pro Hands-Free AG".into()),
+                device_desc: None,
+                is_connected: Some(false),
+                battery_percent: Some(62),
+                class_of_device: None,
+                is_zero_service_guid: false,
+            },
+            // Connected mouse with live battery reading.
+            RawBluetoothNode {
+                instance_id: "BTHLE\\DEV_2222\\8&2".into(),
+                container_id: Some("22222222-2222-2222-2222-222222222222".into()),
+                device_class: Some("Bluetooth".into()),
+                friendly_name: Some("MX Master 3S".into()),
+                device_desc: None,
+                is_connected: Some(true),
+                battery_percent: Some(85),
+                class_of_device: Some(0x002580),
+                is_zero_service_guid: true,
+            },
+            // Connected keyboard without battery reading.
+            RawBluetoothNode {
+                instance_id: "BTHLE\\DEV_3333\\8&3".into(),
+                container_id: Some("33333333-3333-3333-3333-333333333333".into()),
+                device_class: Some("Bluetooth".into()),
+                friendly_name: Some("HHKB Hybrid".into()),
+                device_desc: None,
+                is_connected: Some(true),
+                battery_percent: None,
+                class_of_device: Some(0x002540),
+                is_zero_service_guid: true,
+            },
+        ];
+
+        let devices = merge_paired_bluetooth_devices(&nodes);
+        assert_eq!(devices.len(), 3);
+        // Connected first (alphabetical), then disconnected.
+        assert_eq!(devices[0].name, "HHKB Hybrid");
+        assert!(devices[0].connected);
+        assert_eq!(devices[0].battery_percent, None);
+        assert_eq!(devices[0].kind, BatteryDeviceKind::Keyboard);
+
+        assert_eq!(devices[1].name, "MX Master 3S");
+        assert!(devices[1].connected);
+        assert_eq!(devices[1].battery_percent, Some(85));
+        assert_eq!(devices[1].kind, BatteryDeviceKind::Mouse);
+
+        assert_eq!(devices[2].name, "AirPods Pro");
+        assert!(!devices[2].connected);
+        assert_eq!(devices[2].battery_percent, None, "disconnected device must never show cached battery");
+        assert_eq!(devices[2].kind, BatteryDeviceKind::Headphones);
     }
 }
