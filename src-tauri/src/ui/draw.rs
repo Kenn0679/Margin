@@ -505,6 +505,25 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// Clips drawing inside `draw` to the axis-aligned rectangle `clip_rect`.
+    /// Lighter than `with_rounded_clip` because it avoids allocating a Direct2D layer.
+    pub fn with_clip<F>(&self, clip_rect: Rect, draw: F) -> Result<()>
+    where
+        F: FnOnce(&Painter<'_>) -> Result<()>,
+    {
+        if clip_rect.width <= 0.0 || clip_rect.height <= 0.0 {
+            return Ok(());
+        }
+        let snapped = self.scale.snap_fill_rect(clip_rect);
+        unsafe {
+            self.rt
+                .PushAxisAlignedClip(&snapped, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            let res = draw(self);
+            self.rt.PopAxisAlignedClip();
+            res
+        }
+    }
+
     /// Clips drawing inside `draw` strictly to the rounded rectangle `(clip_rect, clip_radius)`
     /// using a Direct2D geometric mask layer.
     pub fn with_rounded_clip<F>(&self, clip_rect: Rect, clip_radius: f32, draw: F) -> Result<()>
