@@ -1,0 +1,2 @@
+# Extra files for the release zip (LICENSE, README, THIRD_PARTY_NOTICES are automatic).
+scripts/emergency-reset.ps1
