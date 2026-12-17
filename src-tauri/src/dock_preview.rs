@@ -22,7 +22,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, KillTimer, RegisterClassExW, SetTimer,
-    SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SW_SHOWNOACTIVATE, WM_DESTROY, WM_LBUTTONUP, WM_MBUTTONUP,
+    SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SW_SHOWNOACTIVATE, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
     WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -305,6 +305,7 @@ unsafe extern "system" fn preview_subclass(
     hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, subclass_id: usize, _: usize,
 ) -> LRESULT {
     match msg {
+        WM_LBUTTONDOWN => return LRESULT(0),
         WM_MOUSEMOVE | WM_LBUTTONUP | WM_MBUTTONUP => return proc(hwnd, msg, wp, lp),
         WM_TIMER if wp.0 == LEAVE_TIMER => return proc(hwnd, msg, wp, lp),
         WM_NCDESTROY => { let _ = RemoveWindowSubclass(hwnd, Some(preview_subclass), subclass_id); }
@@ -545,8 +546,9 @@ mod tests {
         use std::time::{Duration, Instant};
         use windows::Win32::Foundation::COLORREF;
         use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, GetDC, GetPixel, ReleaseDC};
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
         use windows::Win32::UI::WindowsAndMessaging::{
-            DispatchMessageW, GetWindowRect, PeekMessageW, TranslateMessage, UnregisterClassW, MSG, PM_REMOVE,
+            DispatchMessageW, GetWindowRect, PeekMessageW, SendMessageW, TranslateMessage, UnregisterClassW, MSG, PM_REMOVE,
         };
 
         struct Source(HWND);
@@ -630,6 +632,13 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(16));
                 };
                 eprintln!("{}: Liquid Glass and live DWM thumbnail sampled at {pixel:#08x}", monitor.name);
+                let preview = PREVIEW.with_borrow(|state| state.as_ref().unwrap().hwnd);
+                unsafe {
+                    let padding = LPARAM((16 << 16) | 5);
+                    SendMessageW(preview, WM_LBUTTONDOWN, WPARAM(1), padding);
+                    SendMessageW(preview, WM_LBUTTONUP, WPARAM(0), padding);
+                    assert_ne!(GetCapture(), preview);
+                }
             }
         });
         crate::config::TEST_LIQUID_GLASS.with(|value| value.set(false));
