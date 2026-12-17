@@ -153,13 +153,17 @@ Margin/
 - **Windows 10 or Windows 11** (`x86_64`)
 - **Rust MSVC toolchain** (`x86_64-pc-windows-msvc`)
 - **Visual Studio C++ Build Tools** (for MSVC `link.exe`)
-- *No Node.js, pnpm, WebView2 SDK, or external resource compiler is needed.*
+- **npm**, only to download the Inter and JetBrains Mono font files once before the first build. The fonts are compiled into the binary, so the built app and the installer need no Node.js and no installed fonts.
+- *No WebView2 SDK or external resource compiler is needed.*
 
 ### Build, Test & Run
 
 ```powershell
 git clone https://github.com/Kenn0679/Margin.git
 cd Margin
+
+# Fetch the fonts into node_modules/ (installing them in Windows is not enough)
+npm install --no-save @fontsource/inter@5.3.1 @fontsource/jetbrains-mono@5.3.1
 
 # Build optimized release binaries
 cargo build --release --workspace
