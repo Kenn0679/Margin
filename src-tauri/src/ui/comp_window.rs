@@ -54,7 +54,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindow, KillTimer,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowTextW, IsWindow, KillTimer,
     LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, IsWindowVisible, SetTimer, GWL_EXSTYLE, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_BOTTOM, HWND_TOPMOST,
     IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENWSE, PBT_APMRESUMEAUTOMATIC,
@@ -818,7 +818,12 @@ impl CompWindowInner {
                 if changed {
                     scene.draw(|layers| lens.compose(dc, layers, TRANSPARENT))?;
                 }
-                lens.reveal(self.animations.animations_enabled())?;
+                if lens.reveal(self.animations.animations_enabled())? && glass_diagnostics_enabled() {
+                    let mut title = [0; 96];
+                    let len = unsafe { GetWindowTextW(hwnd, &mut title) }.max(0) as usize;
+                    let title = String::from_utf16_lossy(&title[..len]);
+                    logger::info(format!("glass-lens visible hwnd={:p} title={title}", hwnd.0));
+                }
                 self.glass_retry = false;
             } else {
                 lens.hide()?;
@@ -1153,6 +1158,15 @@ impl CompositionWindow {
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    #[cfg(test)]
+    pub(crate) fn liquid_glass_visible(&self) -> bool {
+        unsafe { comp_inner_mut(self.hwnd) }.is_some_and(|state| {
+            state.backdrop_slots.iter().any(|slot| {
+                slot.liquid.as_ref().is_some_and(|(lens, _)| lens.visual.IsVisible() == Ok(true))
+            })
+        })
     }
 
     pub fn request_redraw(&self) {

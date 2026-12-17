@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::Once;
 
-use windows::core::{w, PCWSTR};
+use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail,
@@ -19,22 +19,27 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::Graphics::Gdi::{BeginPaint, CreateRoundRectRgn, EndPaint, InvalidateRect, SetWindowRgn, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, KillTimer, RegisterClassExW, SetTimer,
     SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SW_SHOWNOACTIVATE, WM_DESTROY, WM_LBUTTONUP, WM_MBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::config::BarEdge;
+use crate::config::{BarEdge, Material};
 use crate::dock::{from_bottom, to_bottom};
+use crate::ui::comp_window::CompositionWindow;
+use crate::ui::draw::Painter;
 use crate::ui::fonts::{TextOptions, VertAlign};
 use crate::ui::surface::{shared_graphics, DibSurface};
 use crate::ui::tokens::Theme;
+use crate::ui::window::{CursorKind, HitMap, WindowConfig, WindowCtx, WindowHandler, WindowMode};
 use crate::ui::{DpiScale, Point, Rect, Size};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
 const CLASS: PCWSTR = w!("MarginDockPreview");
 const LEAVE_TIMER: usize = 1;
+const PREVIEW_SUBCLASS_ID: usize = 1;
 /// How often the pointer is checked against the preview while it is open.
 const LEAVE_MS: u32 = 120;
 
@@ -134,6 +139,7 @@ pub fn in_leave_zone(pt: POINT, popup: RECT, pill: RECT, edge: BarEdge) -> bool 
 
 struct State {
     hwnd: HWND,
+    composition: Option<CompositionWindow>,
     windows: Vec<isize>,
     titles: Vec<String>,
     thumbs: Vec<isize>,
@@ -161,7 +167,7 @@ pub fn showing() -> Option<Vec<isize>> {
     PREVIEW.with(|p| p.borrow().as_ref().map(|s| s.windows.clone()))
 }
 
-/// Requests a coalesced repaint for an open Acrylic Glass Dock preview (main thread).
+/// Requests a coalesced repaint for an open Glass Dock preview (main thread).
 pub(crate) fn redraw_glass() -> bool {
     PREVIEW.with(|slot| {
         let Ok(guard) = slot.try_borrow() else {
@@ -170,15 +176,21 @@ pub(crate) fn redraw_glass() -> bool {
         let Some(st) = guard.as_ref() else {
             return false;
         };
-        if st.acrylic && st.theme.palette.material == crate::config::Material::Glass {
-            unsafe {
-                let _ = InvalidateRect(st.hwnd, None, false);
-            }
+        if st.composition.is_some() || st.acrylic {
+            redraw(st);
             true
         } else {
             false
         }
     })
+}
+
+fn redraw(state: &State) {
+    if let Some(window) = &state.composition {
+        window.request_redraw();
+    } else {
+        unsafe { let _ = InvalidateRect(state.hwnd, None, false); }
+    }
 }
 
 /// Opens the preview for `windows` above `anchor` (screen px), replacing any open one.
@@ -204,9 +216,14 @@ pub fn show(
     let (cells, size) = grid(windows.len());
     let (wpx, hpx) = (scale.dip_to_px(size.width), scale.dip_to_px(size.height));
     let (x, y) = place(anchor, (wpx, hpx), work, scale.dip_to_px(ANCHOR_GAP), edge);
-    let (hwnd, acrylic) = match create(x, y, wpx, hpx, scale.dip_to_px(RADIUS) * 2, &theme) {
-        Some(v) => v,
-        None => return,
+    let composition = create_liquid_preview(POINT { x, y }, size, dpi, theme.palette.material);
+    let (hwnd, acrylic) = if let Some(window) = &composition {
+        (window.hwnd(), false)
+    } else {
+        let Some(native) = create(x, y, wpx, hpx, scale.dip_to_px(RADIUS) * 2, &theme) else {
+            return;
+        };
+        native
     };
     let mut thumbs = Vec::new();
     for (cell, &src) in cells.iter().zip(&windows) {
@@ -217,13 +234,14 @@ pub fn show(
         }
     }
     PREVIEW.with(|p| {
-        *p.borrow_mut() = Some(State { hwnd, windows, titles, thumbs, cells, size, hover: None, theme, acrylic, dpi, pill, edge, pick, close });
+        *p.borrow_mut() = Some(State { hwnd, composition, windows, titles, thumbs, cells, size, hover: None, theme, acrylic, dpi, pill, edge, pick, close });
     });
     unsafe {
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, wpx, hpx, SWP_NOACTIVATE);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(hwnd, LEAVE_TIMER, LEAVE_MS, None);
     }
+    redraw_glass();
 }
 
 /// Closes the preview: stops its timer, unregisters its thumbnails and destroys the window.
@@ -235,9 +253,64 @@ pub fn dismiss() {
             for t in s.thumbs.iter().filter(|t| **t != 0) {
                 let _ = DwmUnregisterThumbnail(*t);
             }
-            let _ = DestroyWindow(s.hwnd);
+            if s.composition.is_none() {
+                let _ = DestroyWindow(s.hwnd);
+            }
         }
     }
+}
+
+struct LiquidPreview;
+
+impl WindowHandler for LiquidPreview {
+    fn supports_liquid_glass(&self) -> bool {
+        true
+    }
+
+    fn paint(&mut self, painter: &mut Painter<'_>, hits: &mut HitMap, ctx: &mut WindowCtx<'_>) -> Result<()> {
+        PREVIEW.with(|slot| {
+            let preview = slot.borrow();
+            let Some(state) = preview.as_ref() else { return Ok(()); };
+            let bounds = Rect::new(0.0, 0.0, state.size.width, state.size.height);
+            let palette = &state.theme.palette;
+            ctx.set_backdrop_shape(bounds, RADIUS);
+            ctx.set_region_spec(bounds, RADIUS, None);
+            hits.push_rounded(1, bounds, RADIUS, CursorKind::Arrow);
+            painter.fill_rounded_rect(bounds, RADIUS, palette.glass_panel_surface(ctx.has_composition_backdrop()))?;
+            paint_cards(painter, &state.theme, &state.cells, &state.titles, state.hover, state.size)
+        })
+    }
+}
+
+fn create_liquid_preview(position_px: POINT, logical_size: Size, dpi: u32, material: Material) -> Option<CompositionWindow> {
+    if material != Material::Glass || !crate::config::liquid_glass_selected()
+        || !crate::ui::tokens::transparency_enabled()
+    {
+        return None;
+    }
+    let window = CompositionWindow::create(shared_graphics()?, WindowConfig {
+        title: "Margin Dock preview".into(),
+        position_px,
+        dpi,
+        logical_size,
+        mode: WindowMode::Topmost,
+        visible: false,
+    }, LiquidPreview).ok()?;
+    // Keep the existing native thumbnail interactions while the shared host paints the glass.
+    unsafe { SetWindowSubclass(window.hwnd(), Some(preview_subclass), PREVIEW_SUBCLASS_ID, 0) }
+        .as_bool().then_some(window)
+}
+
+unsafe extern "system" fn preview_subclass(
+    hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, subclass_id: usize, _: usize,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE | WM_LBUTTONUP | WM_MBUTTONUP => return proc(hwnd, msg, wp, lp),
+        WM_TIMER if wp.0 == LEAVE_TIMER => return proc(hwnd, msg, wp, lp),
+        WM_NCDESTROY => { let _ = RemoveWindowSubclass(hwnd, Some(preview_subclass), subclass_id); }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wp, lp)
 }
 
 fn create(x: i32, y: i32, w: i32, h: i32, round: i32, theme: &Theme) -> Option<(HWND, bool)> {
@@ -409,15 +482,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            let changed = PREVIEW.with(|p| {
+            PREVIEW.with(|p| {
                 let mut guard = p.borrow_mut();
-                let st = guard.as_mut()?;
-                let hover = hit_at(st, lparam);
-                (st.hover != hover).then(|| st.hover = hover)
+                if let Some(st) = guard.as_mut() {
+                    let hover = hit_at(st, lparam);
+                    if st.hover != hover {
+                        st.hover = hover;
+                        redraw(st);
+                    }
+                }
             });
-            if changed.is_some() {
-                let _ = InvalidateRect(hwnd, None, false);
-            }
             LRESULT(0)
         }
         WM_LBUTTONUP | WM_MBUTTONUP => {
@@ -462,6 +536,108 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_dwm_thumbnail_stays_above_liquid_glass_on_both_displays() {
+        if std::env::var_os("MARGIN_TEST_LIVE_LIQUID_GLASS").is_none() {
+            return;
+        }
+        use std::time::{Duration, Instant};
+        use windows::Win32::Foundation::COLORREF;
+        use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, GetDC, GetPixel, ReleaseDC};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, GetWindowRect, PeekMessageW, TranslateMessage, UnregisterClassW, MSG, PM_REMOVE,
+        };
+
+        struct Source(HWND);
+        impl Drop for Source {
+            fn drop(&mut self) {
+                dismiss();
+                unsafe { let _ = DestroyWindow(self.0); }
+            }
+        }
+
+        unsafe extern "system" fn source_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+
+        let monitors = crate::monitor::enumerate_monitors();
+        assert!(monitors.len() >= 2);
+        let module = unsafe { GetModuleHandleW(None).unwrap() };
+        let class = w!("MarginPreviewLayerTest");
+        let brush = unsafe { CreateSolidBrush(COLORREF(0x2040f0)) };
+        let registration = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            hInstance: module.into(),
+            lpfnWndProc: Some(source_proc),
+            lpszClassName: class,
+            hbrBackground: brush,
+            ..Default::default()
+        };
+        assert_ne!(unsafe { RegisterClassExW(&registration) }, 0);
+        crate::config::TEST_LIQUID_GLASS.with(|value| value.set(true));
+        crate::ui::tokens::with_test_transparency(true, || {
+            for monitor in monitors.iter().take(2) {
+                let left = monitor.bounds.left;
+                let top = monitor.bounds.top;
+                let source = Source(unsafe {
+                    let hwnd = CreateWindowExW(
+                        WS_EX_TOPMOST, class, w!("Margin thumbnail fixture"), WS_POPUP,
+                        left + 100, top + 100, 950, 620, None, None, module, None,
+                    ).unwrap();
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    hwnd
+                });
+                let mut cursor = POINT::default();
+                unsafe { GetCursorPos(&mut cursor).unwrap(); }
+                show(
+                    vec![source.0.0 as isize], vec!["Thumbnail fixture".into()],
+                    r(left + 532, top + 640, left + 568, top + 675),
+                    r(cursor.x - 80, cursor.y - 80, cursor.x + 80, cursor.y + 80),
+                    monitor.work, monitor.dpi, Theme::new(crate::config::ColorMode::Dark, Material::Glass, 38),
+                    BarEdge::Bottom, |_| {}, |_| {},
+                );
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let pixel = loop {
+                    let mut msg = MSG::default();
+                    unsafe {
+                        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                    let (ready, pixel) = PREVIEW.with_borrow(|preview| {
+                        let state = preview.as_ref().expect("preview stays open");
+                        assert_ne!(state.thumbs[0], 0);
+                        let window = state.composition.as_ref().expect("Liquid Glass host");
+                        let thumb = state.cells[0].thumb;
+                        let scale = DpiScale::from_dpi(monitor.dpi);
+                        let mut rect = RECT::default();
+                        let pixel = unsafe {
+                            GetWindowRect(state.hwnd, &mut rect).unwrap();
+                            let dc = GetDC(None);
+                            let pixel = GetPixel(dc, rect.left + scale.dip_to_px(thumb.x + thumb.width / 2.0),
+                                rect.top + scale.dip_to_px(thumb.y + thumb.height / 2.0));
+                            ReleaseDC(None, dc);
+                            pixel.0
+                        };
+                        (window.liquid_glass_visible(), pixel)
+                    });
+                    if ready && (pixel & 0xff) > 220 && ((pixel >> 8) & 0xff) < 90 {
+                        break pixel;
+                    }
+                    assert!(Instant::now() < deadline, "{}: lens={ready}, thumbnail color={pixel:#08x}", monitor.name);
+                    std::thread::sleep(Duration::from_millis(16));
+                };
+                eprintln!("{}: Liquid Glass and live DWM thumbnail sampled at {pixel:#08x}", monitor.name);
+            }
+        });
+        crate::config::TEST_LIQUID_GLASS.with(|value| value.set(false));
+        unsafe {
+            let _ = UnregisterClassW(class, module);
+            let _ = DeleteObject(brush);
+        }
+    }
 
     fn r(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT { left, top, right, bottom }

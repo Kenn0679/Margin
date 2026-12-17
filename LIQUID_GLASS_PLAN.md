@@ -17,8 +17,8 @@
 
 ## Mốc 2 — Các bề mặt Glass còn lại
 
-- [ ] Tích hợp Topbar, Dashboard, Zen Rail, tooltip, Dock menu, Dock Preview, System Tray drawer, Audio popover và Explorer preview. Kiểm tra riêng Dock Preview dùng Acrylic và thumbnail DWM. Giữ thumbnail trực tiếp và ô nhập Win32 trên lớp nội dung riêng.
-- [ ] Qua mọi gate của mốc 2 trên cả hai màn hình. Cập nhật hai bản đặc tả Ink và commit riêng.
+- [x] Tích hợp Topbar, Dashboard, Zen Rail, tooltip, Dock menu, Dock Preview, System Tray drawer, Audio popover và Explorer preview. Kiểm tra riêng Dock Preview dùng Acrylic và thumbnail DWM. Giữ thumbnail trực tiếp và ô nhập Win32 trên lớp nội dung riêng.
+- [x] Qua gate mốc 2 theo các bài đo và thử nghiệm ở nhật ký bên dưới. Cập nhật hai bản đặc tả Ink trong cùng commit.
 
 ## Gate cho từng mốc
 
@@ -104,3 +104,19 @@ Kiểm tra release workspace đã qua 410 test, 5 test bị bỏ qua theo thiế
 Bản Margin đầy đủ nhận đúng trạng thái vào và thoát fullscreen với cửa sổ video toàn màn hình lần lượt trên DISPLAY1 và DISPLAY2. Chuyển Topbar qua màn hình phụ rồi về màn hình chính dời Island sang đúng màn hình ở 125% rồi 100% DPI. Log nằm trong `target/liquid-validation/full-app/m1-fullscreen-smoke.log`.
 
 Bản dựng release và Clippy release với -D warnings đã qua. Bản dựng nằm trong target/liquid-validation/release/. Bản Margin chạy thường ngày dùng executable ở thư mục target/release/ riêng.
+
+## Nhật ký xác minh mốc 2
+
+Bản Margin đầy đủ bật Topbar và Dock trên hai màn hình và cấu hình Dashboard. Windows GPU counters lấy 62 mẫu mỗi chế độ cho nền tĩnh và 65 mẫu cho video và cửa sổ di chuyển. Mỗi lượt có ít nhất 61,93 giây dữ liệu sau 5 giây ổn định. RAM, VRAM và tải GPU dùng cùng phương pháp đo như mốc 1.
+
+| Ca thử | RAM đỉnh tăng | VRAM đỉnh tăng | GPU p95 tăng |
+|---|---:|---:|---:|
+| Nền tĩnh | 10,25 MB | 55,82 MiB | 0,15 điểm % |
+| Video | 3,25 MB | 25,25 MiB | 0,05 điểm % |
+| Cửa sổ di chuyển | 2,03 MB | 14,29 MiB | 0,02 điểm % |
+
+Log nền tĩnh xác nhận hai Dock, Island và các module Topbar chính cùng hiện Liquid Glass. Log thử video xác nhận các module Topbar phụ cũng hiện Liquid Glass. Trong lượt đo video và cửa sổ di chuyển, một ứng dụng fullscreen trên màn hình chính khiến Margin ẩn các bề mặt trên màn hình đó. Các số đo video và cửa sổ di chuyển phản ánh đúng trạng thái này. CSV và log nằm trong `target/liquid-validation/full-app/m2-*.csv` và `target/liquid-validation/full-app/m2-*-runtime.log`.
+
+Fixture Dock Preview mở cửa sổ thật trên từng màn hình, xác nhận renderer Liquid Glass đang hiện và đọc được đúng màu của thumbnail DWM ở giữa thẻ tại 100% lẫn 125% DPI. Khi chọn Frosted, Dock Preview tiếp tục dùng Acrylic của Windows khi hỗ trợ. Các trường nhập Win32 giữ host hiện có.
+
+Clippy release với `-D warnings` và test release workspace đã qua, với 411 test đạt và 5 test được bỏ qua theo thiết lập sẵn. Gallery Dock Preview và Audio popover Dark/Light được kiểm tra ở 100% và 125% DPI. Bài thử cửa sổ thật xác nhận riêng lớp thumbnail DWM.

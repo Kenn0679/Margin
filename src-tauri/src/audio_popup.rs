@@ -316,6 +316,10 @@ impl Popup {
 }
 
 impl WindowHandler for Popup {
+    fn supports_liquid_glass(&self) -> bool {
+        true
+    }
+
     fn paint(
         &mut self,
         p: &mut Painter<'_>,

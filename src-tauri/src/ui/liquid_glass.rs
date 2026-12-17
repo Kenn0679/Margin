@@ -306,9 +306,9 @@ impl Lens {
         self.visual.SetIsVisible(false)
     }
 
-    pub fn reveal(&mut self, animate: bool) -> Result<()> {
+    pub fn reveal(&mut self, animate: bool) -> Result<bool> {
         if self.fully_visible {
-            return Ok(());
+            return Ok(false);
         }
         let first_frame = self.shown_at.is_none();
         let start = self.shown_at.get_or_insert_with(Instant::now);
@@ -322,7 +322,7 @@ impl Lens {
             self.visual.SetIsVisible(true)?;
         }
         self.fully_visible = progress >= 1.0;
-        Ok(())
+        Ok(first_frame)
     }
 }
 
