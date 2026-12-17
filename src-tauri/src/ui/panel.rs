@@ -46,7 +46,7 @@ impl PanelId {
     /// (`panels::height`).
     pub fn height(self) -> f32 {
         match self {
-            Self::Music => 260.0,
+            Self::Music => 290.0,
             Self::Widgets => 312.0,
             _ => 470.0,
         }

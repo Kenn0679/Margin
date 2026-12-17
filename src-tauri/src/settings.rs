@@ -159,6 +159,8 @@ pub enum Ctl {
     WallpaperDisplay,
     WallpaperPreset(WallpaperPreset),
     WallpaperVideo,
+    WallpaperAudio,
+    WallpaperVolume,
     WallpaperSource(WallpaperSource),
     WallpaperSection(WallpaperSection),
     WallpaperDaily,
@@ -299,6 +301,8 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::WallpaperPreset(WallpaperPreset::InkEmbers), "Ink Embers"),
     (Ctl::WallpaperPreset(WallpaperPreset::AudioWaves), "Audio Waves"),
     (Ctl::WallpaperVideo, "Choose local video…"),
+    (Ctl::WallpaperAudio, "Video sound"),
+    (Ctl::WallpaperVolume, "Volume"),
     (Ctl::WallpaperSource(WallpaperSource::Local), "Windows"),
     (Ctl::WallpaperSource(WallpaperSource::Wallhaven), "Wallhaven"),
     (Ctl::WallpaperSource(WallpaperSource::BingDaily), "Bing Daily"),
@@ -346,7 +350,7 @@ pub const fn kind(ctl: Ctl) -> Kind {
         }
         Ctl::Page(_) | Ctl::EditWidgets | Ctl::DashboardDisplay | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins => Kind::Button,
         Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey => Kind::Shortcut,
-        Ctl::GlassClarity => Kind::Slider,
+        Ctl::GlassClarity | Ctl::WallpaperVolume => Kind::Slider,
         Ctl::City => Kind::Text,
         Ctl::Rail(_)
         | Ctl::DashboardSection(_)
@@ -363,6 +367,7 @@ pub const fn kind(ctl: Ctl) -> Kind {
         | Ctl::DockReserve
         | Ctl::DockThisScreen
         | Ctl::WallpaperDaily
+        | Ctl::WallpaperAudio
         | Ctl::AutoLocation
         | Ctl::Autostart => {
             Kind::Toggle
@@ -455,6 +460,8 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::WallpaperMode(mode) => (cfg.wallpaper.mode == mode, true),
         Ctl::WallpaperPreset(preset) => (cfg.wallpaper.shader_preset == preset, cfg.wallpaper.mode == WallpaperMode::InkShader),
         Ctl::WallpaperVideo => (false, cfg.wallpaper.mode == WallpaperMode::Video),
+        Ctl::WallpaperAudio => (cfg.wallpaper.video_volume > 0, true),
+        Ctl::WallpaperVolume => (false, true),
         Ctl::WallpaperSource(source) => (cfg.wallpaper.source == source, cfg.wallpaper.mode == WallpaperMode::Static),
         Ctl::WallpaperSection(section) => (
             cfg.wallpaper.section == section,
@@ -602,7 +609,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::ClockDigits(ClockDigits::Inter) => edit("modules.clock", "digits", s("inter")),
         Ctl::ClockDigits(ClockDigits::Dot) => edit("modules.clock", "digits", s("dot")),
         Ctl::Section(_) | Ctl::OpenConfig | Ctl::OpenLogs | Ctl::OpenUserCss | Ctl::ReloadConfig => None,
-        Ctl::Page(_) | Ctl::EditWidgets | Ctl::DashboardDisplay | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey | Ctl::GlassClarity | Ctl::City | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins => None,
+        Ctl::Page(_) | Ctl::EditWidgets | Ctl::DashboardDisplay | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey | Ctl::GlassClarity | Ctl::City | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperAudio | Ctl::WallpaperVolume | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins => None,
     }
 }
 
@@ -780,6 +787,8 @@ pub fn row_label(ctl: Ctl) -> &'static str {
         Ctl::WallpaperDisplay => "Apply to display",
         Ctl::WallpaperPreset(_) => "Shader preset",
         Ctl::WallpaperVideo => "Video file",
+        Ctl::WallpaperAudio => "Video sound",
+        Ctl::WallpaperVolume => "Volume",
         Ctl::WallpaperSource(_) => "Source",
         Ctl::WallpaperSection(_) => "Wallhaven section",
         Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey | Ctl::City => label(ctl),
@@ -966,6 +975,8 @@ fn layout_with_sections(
             }
             if wallpaper.mode == WallpaperMode::Video {
                 tiles(&mut out, &mut y, &[Ctl::WallpaperVideo], 1);
+                tiles(&mut out, &mut y, &[Ctl::WallpaperAudio], 1);
+                row(&mut out, &mut y, &[Ctl::WallpaperVolume]);
             }
             let footer_y = height - 78.0;
             let right = width - PAD;
@@ -1537,6 +1548,9 @@ pub(crate) fn paint_wallpaper_sample(
             let state = draft.state(ctl, cfg, false, layout.page);
             if ctl == Ctl::WallpaperDisplay {
                 paint_display_button(p, &theme, rect, "DISPLAY1", state, false)?;
+            } else if ctl == Ctl::WallpaperVolume {
+                let vol = cfg.wallpaper.video_volume.min(100) as u8;
+                paint_slider(p, &theme, rect, vol, &wallpaper_volume_label(vol), &[], state.enabled, false, false)?;
             } else { paint_control(p, &theme, ctl, rect, state, false, false)?; }
         }
     }
@@ -1866,11 +1880,107 @@ fn commit_glass_clarity(hwnd: HWND, value: u8) {
     }
 }
 
+fn wallpaper_volume_label(volume: u8) -> String {
+    if volume == 0 {
+        "Muted".to_string()
+    } else {
+        format!("{volume}%")
+    }
+}
+
+fn preview_wallpaper_volume(hwnd: HWND, value: u8) {
+    let clamped = value.min(100);
+    let (changed, audio_btn) = with_win(|w| {
+        let prev = w.volume_drag.replace(clamped);
+        if clamped > 0 {
+            w.last_wallpaper_volume = clamped;
+        }
+        let audio_btn = w.children.iter().find(|(c, _)| *c == Ctl::WallpaperAudio).map(|(_, h)| *h);
+        (prev != Some(clamped), audio_btn)
+    })
+    .unwrap_or((false, None));
+    if changed {
+        crate::wallpaper::set_live_video_volume(u32::from(clamped));
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, BOOL(0));
+            if let Some(btn) = audio_btn {
+                let _ = InvalidateRect(btn, None, BOOL(0));
+            }
+        }
+    }
+}
+
+fn commit_wallpaper_volume(hwnd: HWND, value: u8) {
+    let clamped = value.min(100);
+    crate::wallpaper::set_live_video_volume(u32::from(clamped));
+    let (current, audio_btn) = with_win(|w| {
+        if clamped > 0 {
+            w.last_wallpaper_volume = clamped;
+        }
+        let cur = w.cfg.wallpaper.video_volume.min(100) as u8;
+        // Update in-memory config immediately so releasing the slider never snaps back to the
+        // old value while config.toml is writing and hot-reloading.
+        w.cfg.wallpaper.video_volume = u32::from(clamped);
+        let audio_btn = w.children.iter().find(|(c, _)| *c == Ctl::WallpaperAudio).map(|(_, h)| *h);
+        (cur, audio_btn)
+    })
+    .unwrap_or((0, None));
+    unsafe {
+        let _ = InvalidateRect(hwnd, None, BOOL(0));
+        if let Some(btn) = audio_btn {
+            let _ = InvalidateRect(btn, None, BOOL(0));
+        }
+    }
+    if current != clamped {
+        if let Some(e) = edit("wallpaper", "video_volume", EditValue::Int(i64::from(clamped))) {
+            write(e);
+        }
+    }
+}
+
+fn toggle_wallpaper_audio() {
+    let Some((next, vol_hwnd)) = with_win(|w| {
+        let cur = w.volume_drag.unwrap_or(w.cfg.wallpaper.video_volume.min(100) as u8);
+        let next = if cur > 0 {
+            w.last_wallpaper_volume = cur;
+            0
+        } else {
+            w.last_wallpaper_volume.clamp(1, 100)
+        };
+        w.volume_drag = None;
+        let vol_hwnd = w
+            .children
+            .iter()
+            .find(|(c, _)| *c == Ctl::WallpaperVolume)
+            .map(|(_, h)| *h)
+            .unwrap_or_default();
+        (next, vol_hwnd)
+    }) else {
+        return;
+    };
+    commit_wallpaper_volume(vol_hwnd, next);
+}
+
 pub(crate) fn paint_clarity_slider(
     p: &Painter<'_>,
     theme: &Theme,
     visual: Rect,
     clarity: u8,
+    enabled: bool,
+    focused: bool,
+    hovered: bool,
+) -> Result<()> {
+    paint_slider(p, theme, visual, clarity, &clarity_label(clarity), &[0.50, 0.85], enabled, focused, hovered)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_slider(
+    p: &Painter<'_>,
+    theme: &Theme,
+    visual: Rect,
+    value: u8,
+    value_label: &str,
+    ticks: &[f32],
     enabled: bool,
     focused: bool,
     hovered: bool,
@@ -1888,14 +1998,13 @@ pub(crate) fn paint_clarity_slider(
     let track = Rect::new(left, cy - 2.0, track_w, 4.0);
     p.fill_rounded_rect(track, 2.0, fade(pal.line))?;
 
-    let frac = (clarity.min(100) as f32) / 100.0;
+    let frac = (value.min(100) as f32) / 100.0;
     let fill_w = (track_w * frac).max(0.0);
     if fill_w > 0.5 {
         p.fill_rounded_rect(Rect::new(left, cy - 2.0, fill_w, 4.0), 2.0, fade(pal.accent))?;
     }
 
-    // Subtle tick marks at Balanced (50%) and Clear (85%).
-    for mark in [0.50f32, 0.85] {
+    for &mark in ticks {
         let mx = left + track_w * mark;
         p.draw_line(
             Point::new(mx, cy + 5.0),
@@ -1916,7 +2025,7 @@ pub(crate) fn paint_clarity_slider(
         ..TextOptions::single_line()
     };
     p.draw_text(
-        &clarity_label(clarity),
+        value_label,
         text_rect,
         TypeStyle::mono(11.5, 1.2),
         fade(pal.muted),
@@ -2127,6 +2236,10 @@ struct Win {
     recording: Option<Ctl>,
     /// Live drag value for `Ctl::GlassClarity` while the mouse button is held.
     clarity_drag: Option<u8>,
+    /// Live drag value for `Ctl::WallpaperVolume` while the mouse button is held.
+    volume_drag: Option<u8>,
+    /// Last non-zero wallpaper volume remembered when toggling `Ctl::WallpaperAudio`.
+    last_wallpaper_volume: u8,
     city_list: HWND,
     city_matches: Vec<&'static str>,
     wallpaper: WallpaperDraft,
@@ -2146,6 +2259,10 @@ impl Win {
     fn control_state(&self, ctl: Ctl, editing: bool) -> CtlState {
         if let Ctl::Section(section) = ctl {
             return CtlState { enabled: true, on: section.is_open(self.sections) };
+        }
+        if ctl == Ctl::WallpaperAudio {
+            let vol = self.volume_drag.unwrap_or(self.cfg.wallpaper.video_volume.min(100) as u8);
+            return CtlState { enabled: true, on: vol > 0 };
         }
         self.wallpaper.state(ctl, &self.cfg, editing, self.layout.page)
     }
@@ -2399,6 +2516,8 @@ fn create(visible: bool) -> Result<()> {
                 hovered: HWND::default(),
                 recording: None,
                 clarity_drag: None,
+                volume_drag: None,
+                last_wallpaper_volume: (cfg.wallpaper.video_volume.min(100) as u8).max(50),
                 city_list: HWND::default(),
                 city_matches: Vec::new(),
                 wallpaper: WallpaperDraft::new(cfg.wallpaper_for(&wallpaper_display)),
@@ -2685,10 +2804,17 @@ fn refresh_controls(reload_fields: bool) {
     for (ctl, c, st) in children {
         unsafe {
             if kind(ctl) == Kind::Slider {
-                let name = format!(
-                    "Glass clarity, {}. Use Left and Right arrows to adjust",
-                    clarity_label(cfg.appearance.glass_clarity)
-                );
+                let name = if ctl == Ctl::WallpaperVolume {
+                    format!(
+                        "Volume, {}. Use Left and Right arrows to adjust",
+                        wallpaper_volume_label(cfg.wallpaper.video_volume.min(100) as u8)
+                    )
+                } else {
+                    format!(
+                        "Glass clarity, {}. Use Left and Right arrows to adjust",
+                        clarity_label(cfg.appearance.glass_clarity)
+                    )
+                };
                 let _ = SetWindowTextW(c, &button_window_text(&name));
                 let _ = EnableWindow(c, st.enabled);
                 let _ = InvalidateRect(c, None, BOOL(0));
@@ -3119,6 +3245,10 @@ fn on_click(ctl: Ctl) {
     }
     if ctl == Ctl::WallpaperVideo {
         pick_wallpaper_video();
+        return;
+    }
+    if ctl == Ctl::WallpaperAudio {
+        toggle_wallpaper_audio();
         return;
     }
     if ctl == Ctl::DashboardDisplay {
@@ -3797,6 +3927,23 @@ fn draw_item(di: &DrawItem) {
                 return paint_display_button(p, &theme, visual, &display, st, focused && dim == 0.0);
             }
             if kind(ctl) == Kind::Slider {
+                if ctl == Ctl::WallpaperVolume {
+                    let volume = with_win(|w| {
+                        w.volume_drag.unwrap_or(w.cfg.wallpaper.video_volume.min(100) as u8)
+                    })
+                    .unwrap_or(cfg.wallpaper.video_volume.min(100) as u8);
+                    return paint_slider(
+                        p,
+                        &theme,
+                        visual,
+                        volume,
+                        &wallpaper_volume_label(volume),
+                        &[],
+                        st.enabled,
+                        focused && dim == 0.0,
+                        pressed || hovered == di.hwnd_item,
+                    );
+                }
                 let clarity = with_win(|w| w.clarity_drag.unwrap_or(w.cfg.appearance.glass_clarity))
                     .unwrap_or(cfg.appearance.glass_clarity);
                 return paint_clarity_slider(
@@ -4013,6 +4160,36 @@ unsafe extern "system" fn child_proc(
     _data: usize,
 ) -> LRESULT {
     match msg {
+        WM_LBUTTONDOWN if child_ctl(hwnd) == Some(Ctl::WallpaperVolume) => {
+            if IsWindowEnabled(hwnd).as_bool() {
+                let _ = SetFocus(hwnd);
+                SetCapture(hwnd);
+                let x = (lparam.0 & 0xFFFF) as i16 as f32;
+                let value = slider_value_from_client_x(hwnd, x);
+                preview_wallpaper_volume(hwnd, value);
+                return LRESULT(0);
+            }
+        }
+        WM_MOUSEMOVE if child_ctl(hwnd) == Some(Ctl::WallpaperVolume) => {
+            if with_win(|w| w.volume_drag.is_some()).unwrap_or(false) {
+                let x = (lparam.0 & 0xFFFF) as i16 as f32;
+                let value = slider_value_from_client_x(hwnd, x);
+                preview_wallpaper_volume(hwnd, value);
+                return LRESULT(0);
+            }
+        }
+        WM_LBUTTONUP if child_ctl(hwnd) == Some(Ctl::WallpaperVolume) => {
+            if let Some(value) = with_win(|w| w.volume_drag.take()).flatten() {
+                let _ = ReleaseCapture();
+                commit_wallpaper_volume(hwnd, value);
+                return LRESULT(0);
+            }
+        }
+        WM_CAPTURECHANGED if child_ctl(hwnd) == Some(Ctl::WallpaperVolume) => {
+            if let Some(value) = with_win(|w| w.volume_drag.take()).flatten() {
+                commit_wallpaper_volume(hwnd, value);
+            }
+        }
         WM_LBUTTONDOWN if child_ctl(hwnd) == Some(Ctl::GlassClarity) => {
             if IsWindowEnabled(hwnd).as_bool() {
                 let _ = SetFocus(hwnd);
@@ -4078,6 +4255,16 @@ unsafe extern "system" fn child_proc(
         }
         WM_KEYDOWN => {
             let ctl = child_ctl(hwnd);
+            if ctl == Some(Ctl::WallpaperVolume) && IsWindowEnabled(hwnd).as_bool() {
+                let cur = with_win(|w| {
+                    w.volume_drag.unwrap_or(w.cfg.wallpaper.video_volume.min(100) as u8)
+                })
+                .unwrap_or(0);
+                if let Some(next) = slider_key_step(cur, wparam.0 as u16) {
+                    commit_wallpaper_volume(hwnd, next);
+                    return LRESULT(0);
+                }
+            }
             if ctl == Some(Ctl::GlassClarity) && IsWindowEnabled(hwnd).as_bool() {
                 let cur = with_win(|w| w.clarity_drag.unwrap_or(w.cfg.appearance.glass_clarity))
                     .unwrap_or(50);

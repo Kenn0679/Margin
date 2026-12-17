@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -22,10 +22,30 @@ use crate::config::{ColorMode, MarginConfig, WallpaperConfig, WallpaperMode, Wal
 use crate::logger;
 use crate::ui::surface::ImageData;
 
+mod audio;
 mod render;
 mod cache;
 pub(crate) mod feeds;
 mod video;
+
+/// Live video wallpaper audio volume (`0..=100`). Applied immediately without restarting video.
+static LIVE_VIDEO_VOLUME: AtomicU32 = AtomicU32::new(0);
+
+/// Sets live video wallpaper audio volume (`0..=100`) and wakes the primary wallpaper worker.
+pub fn set_live_video_volume(volume: u32) {
+    let clamped = volume.min(100);
+    if LIVE_VIDEO_VOLUME.swap(clamped, Ordering::AcqRel) != clamped {
+        CONTROLLER.with(|controller| {
+            if let Ok(c) = controller.try_borrow() {
+                for (req, worker) in c.displays.values() {
+                    if req.is_primary && req.config.mode == WallpaperMode::Video {
+                        worker.signal.wake();
+                    }
+                }
+            }
+        });
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VideoStatus {
@@ -138,6 +158,7 @@ struct Request {
     config: WallpaperConfig,
     theme: ColorMode,
     bounds: RECT,
+    is_primary: bool,
     shader_phase_ms: u64,
     image: Option<std::path::PathBuf>,
 }
@@ -217,6 +238,7 @@ pub fn init(hwnd: HWND, cfg: &MarginConfig) {
 }
 
 pub fn apply_config(cfg: &MarginConfig) {
+    set_live_video_volume(cfg.wallpaper.video_volume);
     let monitors = crate::monitor::enumerate_monitors();
     let requests = display_requests(cfg, &monitors);
     feeds::configure(monitors.iter().map(|monitor| (monitor.name.as_str(), cfg.wallpaper_for(&monitor.name))));
@@ -238,8 +260,11 @@ fn display_requests(cfg: &MarginConfig, monitors: &[crate::monitor::MonitorInfo]
         }
         let phase = monitor.name.bytes().fold(0_u64, |value, byte| (value * 31 + u64::from(byte)) % 8000);
         let shader_phase_ms = if config.mode == WallpaperMode::InkShader && !monitor.is_primary { phase } else { 0 };
+        let mut normalized = config.clone();
+        // Volume is applied live via LIVE_VIDEO_VOLUME and must never restart the video renderer.
+        normalized.video_volume = 0;
         Some((monitor.name.clone(), Request {
-            config: config.clone(), theme: cfg.appearance.mode, bounds: monitor.bounds, shader_phase_ms, image,
+            config: normalized, theme: cfg.appearance.mode, bounds: monitor.bounds, is_primary: monitor.is_primary, shader_phase_ms, image,
         }))
     }).collect()
 }
@@ -488,27 +513,85 @@ fn run(display: &str, request: &Request, signal: &Signal) -> Result<()> {
     let mut elapsed = Duration::from_millis(request.shader_phase_ms);
     let mut prior_frame = None;
     let mut shown = false;
+    let mut audio_engine: Option<audio::WallpaperAudio> = None;
+    let mut audio_failed = false;
+    let mut audio_fade = audio::VolumeFade::default();
+    let mut other_audio = audio::OtherAudioProbe::default();
+    let mut last_vol_seen = LIVE_VIDEO_VOLUME.load(Ordering::Acquire);
     while !signal.stop.load(Ordering::Acquire) && unsafe { IsWindow(host.0).as_bool() } {
         pump_messages();
         visibility.paused_by_system = signal.pause.load(Ordering::Acquire);
+        let now = Instant::now();
+        let vol = LIVE_VIDEO_VOLUME.load(Ordering::Acquire);
+        let want_audio = audio::should_play_audio_on_display(request.is_primary, request.config.mode, vol);
+        if !want_audio {
+            if audio_engine.take().is_some() {
+                audio_fade.set_immediate(0.0);
+            }
+            audio_failed = false;
+        } else if audio_engine.is_none() && !audio_failed {
+            match audio::WallpaperAudio::open(&request.config.video_path) {
+                Ok(engine) => {
+                    audio_engine = Some(engine);
+                    audio_fade.set_immediate(0.0);
+                }
+                Err(error) => {
+                    logger::warn(format!("wallpaper audio unavailable on {display}: {error}"));
+                    audio_failed = true;
+                }
+            }
+        }
+        if let Some(engine) = audio_engine.as_mut() {
+            if engine.has_error() {
+                logger::warn(format!("wallpaper audio playback error on {display}"));
+                audio_engine = None;
+                audio_failed = true;
+            } else {
+                let other_playing = other_audio.is_other_app_playing(now);
+                let target = audio::target_gain(visibility.paused_by_system, other_playing, vol);
+                if vol != last_vol_seen && !audio::should_mute_audio(visibility.paused_by_system, other_playing, vol) {
+                    // Live slider drag updates audible volume immediately without 300 ms lag.
+                    audio_fade.set_immediate(target);
+                } else {
+                    audio_fade.set_target(target, now);
+                }
+                let gain = audio_fade.sample(now);
+                let should_run = !visibility.paused_by_system;
+                // Only sync audio position to video while video is actively rendering (not occluded).
+                let sync_pos = (!visibility.occluded && should_run)
+                    .then(|| surface.video_position_secs())
+                    .flatten();
+                engine.apply(gain, should_run, sync_pos, now);
+            }
+        }
+        last_vol_seen = vol;
+        let audio_active = audio_engine.is_some();
+        let audio_fading = audio_active && audio_fade.is_fading();
+
         match visibility.tick() {
             Tick::Paused => {
                 prior_frame = None;
                 surface.idle();
-                wait(INFINITE);
+                if audio_fading {
+                    wait(33);
+                } else {
+                    wait(INFINITE);
+                }
             }
             Tick::CheckOcclusion => {
                 prior_frame = None;
                 surface.idle();
                 visibility.occluded = surface.occluded()?;
                 if visibility.occluded {
-                    wait(500);
+                    // Ordinary windows covering desktop do NOT mute audio: keep fade/probe responsive.
+                    wait(if audio_fading { 33 } else if audio_active { 250 } else { 500 });
                 }
             }
             Tick::Render => {
                 let now = Instant::now();
                 if now < next_frame {
-                    wait(((next_frame - now).as_millis() as u32).max(1));
+                    let until_frame = ((next_frame - now).as_millis() as u32).max(1);
+                    wait(if audio_fading { until_frame.min(33) } else { until_frame });
                     continue;
                 }
                 if let Some(previous) = prior_frame.replace(now) {

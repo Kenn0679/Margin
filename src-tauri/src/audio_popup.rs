@@ -427,6 +427,15 @@ pub fn is_open(source: Source) -> bool {
     OPEN.with(|slot| slot.borrow().as_ref().is_some_and(|o| o.source == source))
 }
 
+/// True while the popover from `source` is open on the monitor with these bounds.
+pub(crate) fn open_on(source: Source, monitor_bounds: RECT) -> bool {
+    OPEN.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|o| o.source == source && o.anchor.monitor_bounds == monitor_bounds)
+    })
+}
+
 pub fn close() {
     let prior = OPEN.with(|slot| slot.borrow_mut().take());
     if let Some(open) = prior {

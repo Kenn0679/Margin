@@ -15,7 +15,10 @@ pub fn close(tab: Option<PanelId>) {
     if let Some(tab) = tab { system::close(tab); }
     if tab == Some(PanelId::Search) { search::stop(false); }
     if tab == Some(PanelId::Widgets) { tiles::watch(false); }
-    if tab == Some(PanelId::Music) { crate::audio_devices::follow(String::new()); }
+    if tab == Some(PanelId::Music) {
+        crate::audio_devices::follow(String::new());
+        music::reset_motion();
+    }
     if tab == Some(PanelId::NotesTodo) { notes_todo::close(); }
     if tab == Some(PanelId::Calendar) { calendar::close(); }
     if tab == Some(PanelId::Clipboard) { clipboard::close(); }

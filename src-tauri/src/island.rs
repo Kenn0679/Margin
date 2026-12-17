@@ -2182,6 +2182,10 @@ impl IslandRuntimeState {
     fn kill_all_timers(&mut self, hwnd: HWND) {
         self.kill_close_timer(hwnd);
         self.music_panel.close();
+        crate::ui::panels::music::reset_motion();
+        unsafe {
+            let _ = KillTimer(hwnd, MUSIC_FRAME_TIMER_ID);
+        }
         if self.grace_timer_armed {
             unsafe {
                 let _ = KillTimer(hwnd, GRACE_TIMER_ID);
@@ -3576,6 +3580,7 @@ fn paint_music_tab(painter: &Painter<'_>, hits: &mut HitMap, state: &IslandRunti
         places: &places,
         now_ms,
         animate: crate::ui::system_animations_enabled(),
+        lyric_progress_override: None,
     };
     music::paint(painter, hits, &state.theme, &input)?;
     let hwnd = ISLAND_HWND.load(Ordering::SeqCst);
