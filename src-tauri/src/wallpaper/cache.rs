@@ -103,6 +103,43 @@ pub(super) fn raster(path: &Path, desktop: RECT, monitors: &[RECT]) -> Result<Im
     }
 }
 
+/// A glass pane samples this image in screen coordinates, so preserve the display's
+/// crop even when making a smaller GPU backdrop. Decode through WIC's windowed
+/// pipeline so we do not also allocate a full-size CPU desktop composite.
+pub(super) fn raster_glass(path: &Path, display: RECT) -> Result<ImageData> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::GENERIC_READ;
+
+    let width = (display.right - display.left).max(1) as u32;
+    let height = (display.bottom - display.top).max(1) as u32;
+    let max_edge = width.max(height);
+    let width_out = if max_edge > 1280 { (width * 1280 / max_edge).max(1) } else { width };
+    let height_out = if max_edge > 1280 { (height * 1280 / max_edge).max(1) } else { height };
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    unsafe {
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let decoder = factory.CreateDecoderFromFilename(PCWSTR(name.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+        let frame = decoder.GetFrame(0)?;
+        let (mut source_w, mut source_h) = (0, 0);
+        frame.GetSize(&mut source_w, &mut source_h)?;
+        if source_w == 0 || source_h == 0 || u64::from(source_w) * u64::from(source_h) > 8_500_000 {
+            return Err(E_FAIL.into());
+        }
+        let clip = factory.CreateBitmapClipper()?;
+        clip.Initialize(&frame, &crop((source_w, source_h), (width, height)))?;
+        let scale = factory.CreateBitmapScaler()?;
+        scale.Initialize(&clip, width_out, height_out, WICBitmapInterpolationModeFant)?;
+        let converter = factory.CreateFormatConverter()?;
+        converter.Initialize(
+            &scale, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None,
+            0.0, WICBitmapPaletteTypeCustom,
+        )?;
+        let mut pbgra = vec![0; (width_out * height_out * 4) as usize];
+        converter.CopyPixels(std::ptr::null(), width_out * 4, &mut pbgra)?;
+        Ok(ImageData { width: width_out, height: height_out, pbgra })
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

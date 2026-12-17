@@ -1048,6 +1048,10 @@ struct TooltipHandler {
 }
 
 impl WindowHandler for TooltipHandler {
+    fn supports_liquid_glass(&self) -> bool {
+        true
+    }
+
     fn paint(
         &mut self,
         painter: &mut Painter<'_>,
@@ -1388,6 +1392,10 @@ struct BarWindowHandler {
 }
 
 impl WindowHandler for BarWindowHandler {
+    fn supports_liquid_glass(&self) -> bool {
+        true
+    }
+
     fn paint(
         &mut self,
         painter: &mut Painter<'_>,

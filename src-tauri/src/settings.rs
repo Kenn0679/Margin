@@ -55,7 +55,7 @@ use crate::config::{
     WallpaperConfig, WallpaperMode, WallpaperPreset, WallpaperSection, WallpaperSource,
     self, parse_hotkey, BarEdge, BarMonitorsMode, ClockDigits, ColorMode, ConfigPayload,
     BarHover, DashboardPlacement, DashboardTab, DesktopMode, DockHover, DockMonitor, DockSpeed, DockVisibility,
-    DockWidth, MarginConfig, Material, WidgetPosition,
+    DockWidth, GlassEffect, MarginConfig, Material, WidgetPosition,
     MAX_WEATHER_CITY_CHARS, format_hotkey,
 };
 use crate::logger;
@@ -132,6 +132,7 @@ pub enum Ctl {
     Rail(&'static str),
     AudioVisualizer,
     Material(Material),
+    GlassEffect(GlassEffect),
     GlassClarity,
     SettingsAnimations,
     Mode(ColorMode),
@@ -241,6 +242,8 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::AudioVisualizer, "Audio visualizer"),
     (Ctl::Material(Material::Glass), "Glass"),
     (Ctl::Material(Material::Solid), "Solid"),
+    (Ctl::GlassEffect(GlassEffect::Frosted), "Frosted"),
+    (Ctl::GlassEffect(GlassEffect::Liquid), "Liquid Glass"),
     (Ctl::GlassClarity, "Glass clarity"),
     (Ctl::SettingsAnimations, "Settings animations"),
     (Ctl::Mode(ColorMode::Dark), "Dark"),
@@ -342,7 +345,7 @@ pub const fn kind(ctl: Ctl) -> Kind {
     match ctl {
         Ctl::ClockDigits(_) => Kind::Segment,
         Ctl::Section(_) | Ctl::OpenConfig | Ctl::OpenLogs | Ctl::OpenUserCss | Ctl::ReloadConfig => Kind::Button,
-        Ctl::DesktopMode(_) | Ctl::DashboardTab(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::DockHover(_) | Ctl::TopbarHover(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
+        Ctl::DesktopMode(_) | Ctl::DashboardTab(_) | Ctl::Material(_) | Ctl::GlassEffect(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::DockHover(_) | Ctl::TopbarHover(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
             Kind::Segment
         }
         Ctl::Page(_) | Ctl::EditWidgets | Ctl::DashboardDisplay | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins => Kind::Button,
@@ -428,6 +431,10 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::IslandOsd => (cfg.island.osd, true),
         Ctl::AudioVisualizer => (w.audio_visualizer, w.mode != DesktopMode::Off),
         Ctl::Material(m) => (cfg.appearance.material == m, true),
+        Ctl::GlassEffect(effect) => (
+            cfg.appearance.glass_effect == effect,
+            cfg.appearance.material == Material::Glass,
+        ),
         Ctl::GlassClarity => (false, cfg.appearance.material == Material::Glass),
         Ctl::SettingsAnimations => (cfg.settings.animations, true),
         Ctl::Mode(m) => (cfg.appearance.mode == m, true),
@@ -475,7 +482,7 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
 pub fn accessible_name(ctl: Ctl, state: CtlState) -> String {
     let l = label(ctl);
     match ctl {
-        Ctl::DesktopMode(_) | Ctl::DashboardTab(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::DockHover(_) | Ctl::TopbarHover(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
+        Ctl::DesktopMode(_) | Ctl::DashboardTab(_) | Ctl::Material(_) | Ctl::GlassEffect(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::DockHover(_) | Ctl::TopbarHover(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
             let group = match ctl {
                 Ctl::DockVisibility(_) => "Topbar, Dock & Island visibility",
                 Ctl::DockMonitor(_) => "Dock monitor",
@@ -554,7 +561,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
     }
     let s = |v: &str| EditValue::Str(v.to_string());
     match ctl {
-        Ctl::DesktopMode(_) | Ctl::DashboardTab(_) | Ctl::Material(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::DockHover(_) | Ctl::TopbarHover(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_)
+        Ctl::DesktopMode(_) | Ctl::DashboardTab(_) | Ctl::Material(_) | Ctl::GlassEffect(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::DockHover(_) | Ctl::TopbarHover(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_)
             if st.on =>
         {
             None
@@ -563,6 +570,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::DashboardTab(tab) => edit("widgets.dashboard", "default_tab", s(tab.as_str())),
         Ctl::DashboardSection(k) => edit("widgets.dashboard.sections", k, EditValue::Bool(!st.on)),
         Ctl::Material(m) => edit("appearance", "material", s(m.as_str())),
+        Ctl::GlassEffect(effect) => edit("appearance", "glass_effect", s(effect.as_str())),
         Ctl::Mode(m) => edit("appearance", "mode", s(m.as_str())),
         Ctl::Edge(e) => edit("bar", "edge", s(e.as_str())),
         Ctl::DockVisibility(v) => edit("dock", "visibility", s(v.as_str())),
@@ -759,6 +767,7 @@ pub fn row_label(ctl: Ctl) -> &'static str {
         Ctl::DashboardDisplay => "Display",
         Ctl::DashboardTab(_) => "Default tab",
         Ctl::Material(_) => "Material",
+        Ctl::GlassEffect(_) => "Glass effect",
         Ctl::GlassClarity => "Glass clarity",
         Ctl::Mode(_) => "Theme",
         Ctl::ClockDigits(_) => "Clock digits",
@@ -888,6 +897,10 @@ fn layout_with_sections(
                     Ctl::Material(Material::Solid),
                 ],
             );
+            row(&mut out, &mut y, &[
+                Ctl::GlassEffect(GlassEffect::Frosted),
+                Ctl::GlassEffect(GlassEffect::Liquid),
+            ]);
             row(&mut out, &mut y, &[Ctl::GlassClarity]);
             row(
                 &mut out,

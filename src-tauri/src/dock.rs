@@ -2216,6 +2216,8 @@ struct DockHandler {
 }
 
 impl WindowHandler for DockHandler {
+    fn supports_liquid_glass(&self) -> bool { true }
+
     fn on_wheel(&mut self, delta: i32, _hit: u32, _: &mut WindowCtx<'_>) {
         // The Topbar's volume step; the Island OSD follows from the Core Audio callback.
         if self.model.borrow().wheel {
@@ -3292,6 +3294,11 @@ fn evaluate() {
                 needs_dwell: p.needs_dwell,
                 was_shown: dock.visible,
             };
+            let near_reveal = smart && !empty && !sample.fullscreen && !sample.was_shown
+                && sample.cursor.is_some_and(|pt| contains(sample.strip, pt));
+            crate::ui::comp_window::prepare_liquid_at_edge(
+                dock.window.hwnd(), near_reveal.then_some(p.pill),
+            );
             let override_visibility = summoned.as_deref() == Some(p.monitor_name.as_str());
             let mut decision = dock_visibility(&mut dock.autohide, &sample, Instant::now(), override_visibility, empty);
             if !empty && menu_open && !sample.fullscreen {
@@ -3357,6 +3364,7 @@ fn set_shown(id: u32, shown: bool) {
                 m.point_from = 0.0;
             }
         }
+        crate::ui::comp_window::trace_glass_reveal(dock.window.hwnd(), "Dock", shown);
         if shown && !dock.visible {
             dock.visible = true;
             dock.window.set_visible(true);

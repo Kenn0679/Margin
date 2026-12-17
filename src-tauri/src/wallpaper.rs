@@ -14,9 +14,6 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITH
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING};
 use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
-use windows::Win32::System::RemoteDesktop::{
-    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
-};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, INFINITE};
 use windows::Win32::UI::HiDpi::{GetWindowDpiAwarenessContext, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -101,6 +98,10 @@ pub(crate) fn settings_preview(display: &str, config: &WallpaperConfig) -> (Vide
         }
         WallpaperMode::InkShader => (VideoStatus::Unselected, Some(shader_still(config.shader_preset))),
     }
+}
+
+pub(crate) fn raster_glass_wallpaper(path: &std::path::Path, bounds: RECT) -> Result<ImageData> {
+    cache::raster_glass(path, bounds)
 }
 
 fn in_com<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -190,7 +191,6 @@ impl RunState {
 #[derive(Default)]
 struct Controller {
     displays: BTreeMap<String, (Request, Worker)>,
-    registered: bool,
     locked: bool,
     display_off: bool,
     power: bool,
@@ -244,13 +244,6 @@ pub fn apply_config(cfg: &MarginConfig) {
     feeds::configure(monitors.iter().map(|monitor| (monitor.name.as_str(), cfg.wallpaper_for(&monitor.name))));
     CONTROLLER.with(|controller| {
         let mut controller = controller.borrow_mut();
-        if !controller.registered && !requests.is_empty() {
-            let hwnd = SESSION_WINDOW.with(Cell::get);
-            match unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) } {
-                Ok(()) => controller.registered = true,
-                Err(error) => logger::warn(format!("wallpaper session notifications: {error}")),
-            }
-        }
         controller.reconcile(requests);
     });
     watch_display_power();
@@ -341,10 +334,6 @@ pub fn shutdown() {
     CONTROLLER.with(|controller| {
         let mut controller = controller.borrow_mut();
         controller.stop_all();
-        if controller.registered {
-            let _ = unsafe { WTSUnRegisterSessionNotification(SESSION_WINDOW.with(Cell::get)) };
-            controller.registered = false;
-        }
     });
 }
 
@@ -902,7 +891,15 @@ mod tests {
             SelectObject(dc, previous);
             let _ = DeleteObject(target);
             let _ = DeleteDC(dc);
-            assert_eq!((top, bottom), (0x000000ff, 0x00ff0000));
+            // HALFTONE scales this 1x2 image. Its output can dither differently
+            // across drivers, so check that the two rows keep their dominant colors.
+            let dominant = |pixel: u32, shift: u32| {
+                let expected = (pixel >> shift) & 0xff;
+                (pixel & 0xff000000) == 0 && expected >= 192
+                    && [0, 8, 16].into_iter().filter(|channel| *channel != shift)
+                        .all(|channel| (pixel >> channel) & 0xff <= 63)
+            };
+            assert!(dominant(top, 0) && dominant(bottom, 16), "{top:#010x}, {bottom:#010x}");
         }
     }
 

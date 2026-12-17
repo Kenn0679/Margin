@@ -23,6 +23,7 @@ animations = true        # animate controls in the Settings window
 
 [appearance]
 material = "glass"        # glass | solid
+glass_effect = "frosted"  # frosted | liquid
 mode = "dark"             # dark | light
 
 [bar]
@@ -1062,6 +1063,23 @@ impl Default for SettingsConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GlassEffect {
+    #[default]
+    Frosted,
+    Liquid,
+}
+
+impl GlassEffect {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Frosted => "frosted",
+            Self::Liquid => "liquid",
+        }
+    }
+}
+
 fn default_glass_clarity() -> u8 {
     50
 }
@@ -1073,6 +1091,7 @@ pub struct AppearanceConfig {
     pub mode: ColorMode,
     #[serde(default = "default_glass_clarity")]
     pub glass_clarity: u8,
+    pub glass_effect: GlassEffect,
 }
 
 impl Default for AppearanceConfig {
@@ -1081,6 +1100,7 @@ impl Default for AppearanceConfig {
             material: Material::default(),
             mode: ColorMode::default(),
             glass_clarity: default_glass_clarity(),
+            glass_effect: GlassEffect::Frosted,
         }
     }
 }
@@ -1745,6 +1765,21 @@ pub fn current_payload() -> ConfigPayload {
     guard.payload()
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_LIQUID_GLASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn liquid_glass_selected() -> bool {
+    #[cfg(test)]
+    if TEST_LIQUID_GLASS.with(std::cell::Cell::get) {
+        return true;
+    }
+    let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
+    guard.current.appearance.material == Material::Glass
+        && guard.current.appearance.glass_effect == GlassEffect::Liquid
+}
+
 pub fn current_bar_config() -> BarConfig {
     let guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
     guard.current.bar.clone()
@@ -2357,6 +2392,15 @@ pub fn start_watcher() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn glass_effect_defaults_to_frosted_and_survives_solid_mode() {
+        let legacy = parse_and_validate("[appearance]\nmaterial = \"glass\"").unwrap();
+        assert_eq!(legacy.appearance.glass_effect, GlassEffect::Frosted);
+        let solid = "[appearance]\nmaterial = \"solid\"\nglass_effect = \"liquid\"";
+        let glass = patch_toml_value(solid, "appearance", "material", "glass").unwrap();
+        assert_eq!(parse_and_validate(&glass).unwrap().appearance.glass_effect, GlassEffect::Liquid);
+        assert!(parse_and_validate("[appearance]\nglass_effect = \"other\"").is_err());
+    }
     #[test]
     fn hover_effects_default_to_built_in_behaviour_and_parse_opt_ins() {
         let base = MarginConfig::default();

@@ -495,6 +495,8 @@ impl<'a> WindowCtx<'a> {
 
 /// Surface callback implemented by each native UI surface (Bar, Island, Widget, etc.).
 pub trait WindowHandler {
+    fn supports_liquid_glass(&self) -> bool { false }
+
     /// Paints the surface and populates `hits` with the interactive painted shapes.
     fn paint(
         &mut self,

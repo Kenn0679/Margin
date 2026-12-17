@@ -217,6 +217,10 @@ struct FlyoutHandler {
 }
 
 impl WindowHandler for FlyoutHandler {
+    fn supports_liquid_glass(&self) -> bool {
+        true
+    }
+
     fn paint(&mut self, p: &mut Painter<'_>, hits: &mut HitMap, ctx: &mut WindowCtx<'_>) -> Result<()> {
         let st = self.state.borrow();
         let pal = &st.theme.palette;

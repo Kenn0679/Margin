@@ -153,6 +153,10 @@ fn close() { PREVIEW.with(|s| s.borrow_mut().take()); }
 
 struct View { theme: Theme, title: String, text: Vec<String>, image: Option<ImageData> }
 impl WindowHandler for View {
+    fn supports_liquid_glass(&self) -> bool {
+        true
+    }
+
     fn paint(&mut self, p: &mut Painter<'_>, hits: &mut HitMap, ctx: &mut WindowCtx<'_>) -> Result<()> {
         let full = Rect::from_size(ctx.logical_size.width, ctx.logical_size.height);
         if ctx.has_composition_backdrop() {
