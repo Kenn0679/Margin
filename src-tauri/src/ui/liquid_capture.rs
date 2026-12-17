@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::core::{factory, Interface, Result, PCWSTR};
@@ -12,7 +13,7 @@ use windows::Graphics::Capture::{
     GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat};
-use windows::Win32::Foundation::{BOOL, E_FAIL, E_POINTER, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, E_FAIL, E_POINTER, HWND, LPARAM, LUID, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
@@ -22,7 +23,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
-use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface, DXGI_ERROR_WAS_STILL_DRAWING};
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIKeyedMutex, IDXGISurface, DXGI_ERROR_WAS_STILL_DRAWING};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONULL,
 };
@@ -43,6 +44,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 
 use crate::ui::liquid_glass::{bitmap, Layer};
 use crate::ui::surface::ImageData;
+use crate::wallpaper::live::{self, Frame, Subscriber, TextureLock};
 
 const SCENE_INTERVAL: Duration = Duration::from_millis(150);
 const TEXTURE_BUDGET: u64 = 42 * 1024 * 1024;
@@ -72,6 +74,7 @@ pub(crate) fn session_changed(event: usize) {
 }
 
 pub(crate) fn invalidate(session: Option<bool>) {
+    live::invalidate();
     CACHE.with_borrow_mut(|cache| {
         if let Some(active) = session {
             cache.active_session = active;
@@ -532,10 +535,92 @@ impl Capture {
     }
 }
 
-#[derive(Default)]
-struct Wallpaper {
-    pending: Option<Receiver<Result<ImageData>>>,
-    image: Option<ID2D1Bitmap1>,
+enum Wallpaper {
+    Loading(Receiver<Result<Option<ImageData>>>),
+    Static(Option<ID2D1Bitmap1>),
+    Live(LiveWallpaper),
+}
+
+struct LiveWallpaper {
+    adapter: Option<LUID>,
+    subscriber: Subscriber,
+    imported: Option<ImportedFrame>,
+}
+
+struct ImportedFrame {
+    frame: Arc<Frame>,
+    image: Option<(ID2D1Bitmap1, IDXGIKeyedMutex)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WallpaperVersion {
+    Static,
+    Live(u64),
+}
+
+impl ImportedFrame {
+    fn import(frame: Arc<Frame>, device: &ID3D11Device, dc: &ID2D1DeviceContext) -> Result<Self> {
+        let open = || unsafe {
+            let texture = frame.open(device)?;
+            let surface: IDXGISurface = texture.cast()?;
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            Ok((dc.CreateBitmapFromDxgiSurface(&surface, Some(&props))?, texture.cast()?))
+        };
+        let image = match open() {
+            Ok(image) => Some(image),
+            Err(error) if super::comp_window::is_device_lost(&error) => return Err(error),
+            Err(_) => None,
+        };
+        Ok(Self { frame, image })
+    }
+}
+
+impl Wallpaper {
+    fn poll(&mut self, bounds: RECT, device: &ID3D11Device, dc: &ID2D1DeviceContext) -> Result<Option<WallpaperVersion>> {
+        if let Self::Loading(pending) = self {
+            *self = match pending.try_recv() {
+                Ok(Ok(Some(data))) => Self::Static(Some(bitmap(
+                    dc, data.width, data.height, D2D1_BITMAP_OPTIONS_NONE, Some(&data.pbgra),
+                )?)),
+                Ok(Ok(None)) => Self::Live(LiveWallpaper {
+                    adapter: live::adapter_luid(device).ok(),
+                    subscriber: Subscriber::default(),
+                    imported: None,
+                }),
+                Ok(Err(_)) | Err(TryRecvError::Disconnected) => Self::Static(None),
+                Err(TryRecvError::Empty) => return Ok(None),
+            };
+        }
+        if let Self::Live(wallpaper) = self {
+            let frame = wallpaper.adapter.and_then(|adapter| wallpaper.subscriber.sample(bounds, adapter));
+            match frame {
+                Some(frame) if wallpaper.imported.as_ref().is_none_or(|old| !Arc::ptr_eq(&old.frame, &frame)) => {
+                    wallpaper.imported = Some(ImportedFrame::import(frame, device, dc)?);
+                }
+                None => wallpaper.imported = None,
+                Some(_) => {}
+            }
+        }
+        Ok(self.version())
+    }
+
+    fn version(&self) -> Option<WallpaperVersion> {
+        match self {
+            Self::Static(Some(_)) => Some(WallpaperVersion::Static),
+            Self::Live(wallpaper) => wallpaper.imported.as_ref().and_then(|imported| {
+                imported.image.as_ref().map(|_| WallpaperVersion::Live(imported.frame.serial()))
+            }),
+            _ => None,
+        }
+    }
 }
 
 fn wallpaper_path(bounds: RECT) -> Result<PathBuf> {
@@ -627,8 +712,8 @@ fn wallpaper_source(device: &ID3D11Device, desktop: RECT) -> Rc<RefCell<Wallpape
         if let Some(wallpaper) = cache.wallpapers.get(&key).and_then(Weak::upgrade) {
             return wallpaper;
         }
-        let wallpaper = Rc::new(RefCell::new(Wallpaper {
-            pending: Some(start_background("margin glass wallpaper", move || {
+        let wallpaper = Rc::new(RefCell::new(Wallpaper::Loading(
+            start_background("margin glass wallpaper", move || {
                 let cfg = crate::config::current_payload().config;
                 let monitors = crate::monitor::enumerate_monitors();
                 let monitor = monitors
@@ -637,7 +722,7 @@ fn wallpaper_source(device: &ID3D11Device, desktop: RECT) -> Rc<RefCell<Wallpape
                     .ok_or(E_FAIL)?;
                 let config = cfg.wallpaper_for(&monitor.name);
                 if config.mode != crate::config::WallpaperMode::Static {
-                    return Err(E_FAIL.into());
+                    return Ok(None);
                 }
                 let path =
                     if let Some(image) = crate::wallpaper::feeds::current(&monitor.name, config) {
@@ -645,10 +730,9 @@ fn wallpaper_source(device: &ID3D11Device, desktop: RECT) -> Rc<RefCell<Wallpape
                     } else {
                         wallpaper_path(desktop)?
                     };
-                crate::wallpaper::raster_glass_wallpaper(&path, desktop)
-            })),
-            image: None,
-        }));
+                crate::wallpaper::raster_glass_wallpaper(&path, desktop).map(Some)
+            }),
+        )));
         cache.wallpapers.insert(key, Rc::downgrade(&wallpaper));
         wallpaper
     })
@@ -660,8 +744,15 @@ pub(super) struct Scene {
     checked: Option<Instant>,
     windows: Vec<(Source, Rc<RefCell<Capture>>)>,
     desktop: Option<(RECT, Rc<RefCell<Wallpaper>>)>,
-    fingerprint: Option<(RECT, Vec<(Source, u64)>)>,
+    fingerprint: Option<Fingerprint>,
     available: bool,
+}
+
+#[derive(PartialEq, Eq)]
+struct Fingerprint {
+    bounds: RECT,
+    wallpaper: Option<WallpaperVersion>,
+    windows: Vec<(Source, u64)>,
 }
 
 impl Scene {
@@ -702,30 +793,15 @@ impl Scene {
         if !self.available {
             return Ok((false, false));
         }
-        if let Some((_, wallpaper)) = &self.desktop {
-            let mut wallpaper = wallpaper.borrow_mut();
-            if let Some(pending) = &wallpaper.pending {
-                match pending.try_recv() {
-                    Ok(Ok(data)) => {
-                        wallpaper.pending = None;
-                        wallpaper.image = Some(bitmap(
-                            dc,
-                            data.width,
-                            data.height,
-                            D2D1_BITMAP_OPTIONS_NONE,
-                            Some(&data.pbgra),
-                        )?);
-                    }
-                    Ok(Err(_)) | Err(TryRecvError::Disconnected) => wallpaper.pending = None,
-                    Err(TryRecvError::Empty) => {}
-                }
-            }
-            if wallpaper.image.is_none() {
+        let wallpaper = if let Some((bounds, source)) = &self.desktop {
+            let Some(version) = source.borrow_mut().poll(*bounds, device, dc)? else {
                 self.fingerprint = None;
                 return Ok((false, false));
-            }
-        }
-
+            };
+            Some(version)
+        } else {
+            None
+        };
         let mut frames = Vec::with_capacity(self.windows.len());
         for (source, capture) in &self.windows {
             let mut capture: RefMut<'_, Capture> = capture.borrow_mut();
@@ -736,7 +812,7 @@ impl Scene {
             }
             frames.push((*source, capture.serial));
         }
-        let fingerprint = (self.bounds, frames);
+        let fingerprint = Fingerprint { bounds: self.bounds, wallpaper, windows: frames };
         let changed = self.fingerprint.as_ref() != Some(&fingerprint);
         self.fingerprint = Some(fingerprint);
         Ok((true, changed))
@@ -746,7 +822,7 @@ impl Scene {
     pub fn diagnostic(&self) -> String {
         let background = self.desktop.as_ref().map(|(rect, state)| {
             let wallpaper = state.borrow();
-            (rect, wallpaper.pending.is_some(), wallpaper.image.is_some())
+            (rect, wallpaper.version())
         });
         let windows: Vec<_> = self
             .windows
@@ -769,7 +845,11 @@ impl Scene {
         )
     }
 
-    pub fn draw(&self, draw: impl FnOnce(&[Layer<'_>]) -> Result<()>) -> Result<()> {
+    pub fn retry_draw(&mut self) {
+        self.fingerprint = None;
+    }
+
+    pub fn draw(&self, draw: impl FnOnce(&[Layer<'_>]) -> Result<()>) -> Result<bool> {
         let desktop = self
             .desktop
             .as_ref()
@@ -787,13 +867,30 @@ impl Scene {
             bottom: (rect.bottom - self.bounds.top) as f32,
         };
         let mut layers = Vec::with_capacity(windows.len() + 1);
+        let mut lock = None;
         if let Some((bounds, wallpaper)) = &desktop {
-            if let Some(bitmap) = &wallpaper.image {
-                layers.push(Layer {
-                    bitmap,
-                    destination: relative(**bounds),
-                });
-            }
+            let bitmap = match &**wallpaper {
+                Wallpaper::Static(Some(bitmap)) => bitmap,
+                Wallpaper::Live(wallpaper) => {
+                    let Some(imported) = &wallpaper.imported else { return Ok(false); };
+                    let Some((bitmap, mutex)) = &imported.image else { return Ok(false); };
+                    match TextureLock::acquire(mutex) {
+                        Ok(Some(acquired)) => lock = Some(acquired),
+                        Ok(None) => return Ok(false),
+                        Err(error) if super::comp_window::is_device_lost(&error) => return Err(error),
+                        Err(_) => {
+                            wallpaper.subscriber.discard(&imported.frame);
+                            return Ok(false);
+                        }
+                    }
+                    bitmap
+                }
+                _ => return Ok(false),
+            };
+            layers.push(Layer {
+                bitmap,
+                destination: relative(**bounds),
+            });
         }
         for (rect, capture) in &windows {
             if let Some(bitmap) = &capture.image {
@@ -803,6 +900,24 @@ impl Scene {
                 });
             }
         }
-        draw(&layers)
+        let result = draw(&layers);
+        drop(lock);
+        result.map(|()| true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_wallpaper_serial_changes_scene_fingerprint() {
+        let fingerprint = |serial| Fingerprint {
+            bounds: RECT::default(),
+            wallpaper: Some(WallpaperVersion::Live(serial)),
+            windows: Vec::new(),
+        };
+        assert!(fingerprint(10) == fingerprint(10));
+        assert!(fingerprint(10) != fingerprint(11));
     }
 }

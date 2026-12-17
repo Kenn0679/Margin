@@ -454,7 +454,7 @@ fn shared_comp_graphics(shared_d2d: &ID2D1Factory) -> Result<Rc<CompGraphics>> {
     })
 }
 
-fn is_device_lost(err: &windows::core::Error) -> bool {
+pub(super) fn is_device_lost(err: &windows::core::Error) -> bool {
     let code = err.code();
     code == D2DERR_RECREATE_TARGET
         || code == DXGI_ERROR_DEVICE_REMOVED
@@ -815,8 +815,9 @@ impl CompWindowInner {
             scene.refresh(hwnd, screen, &devices._d3d);
             let (ready, changed) = scene.poll(&devices._d3d, dc)?;
             if ready {
-                if changed {
-                    scene.draw(|layers| lens.compose(dc, layers, TRANSPARENT))?;
+                if changed && !scene.draw(|layers| lens.compose(dc, layers, TRANSPARENT))? {
+                    scene.retry_draw();
+                    continue;
                 }
                 if lens.reveal(self.animations.animations_enabled())? && glass_diagnostics_enabled() {
                     let mut title = [0; 96];
@@ -839,6 +840,9 @@ impl CompWindowInner {
     }
 
     fn handle_liquid_error(&mut self, hwnd: HWND, error: &windows::core::Error) {
+        if is_device_lost(error) {
+            crate::wallpaper::live::invalidate();
+        }
         self.discard_liquid();
         if is_device_lost(error) && !self.glass_retry {
             self.glass_retry = true;

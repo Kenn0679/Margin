@@ -42,7 +42,7 @@
 |---|---|
 | **Pure Native Stack** | Written in **100% Rust + Win32 + Direct2D / DirectWrite + D3D11**. No WebView2, no Electron, no Node.js runtime. Heavy GPU and Media Foundation DLLs (`d3d11`, `mfplat`, `mfreadwrite`) are **delay-loaded** so Static mode keeps RAM minimal. |
 | **Cohesive Ink Design System** | Every surface follows one strict visual spec ([DESIGN.md](DESIGN.md)): neutral Dark (`#111114` / `#121215`) & Light (`#F8F8FA` / `#FFFFFF`) glass/solid surfaces, `1px` hairlines, Ink Red (`#EF4444` / `#E11D48`) signal accents, **Inter** & **JetBrains Mono**. |
-| **Frosted or Liquid Glass** | Settings, Appearance, Glass effect. Frosted is the default; Liquid Glass adds live refraction of what is behind the Dock, Island and panels. |
+| **Frosted or Liquid Glass** | Settings, Appearance, Glass effect. Liquid Glass refracts windows, static wallpaper, Local Video and Ink Shader behind the Dock, Island and panels when a backdrop frame is available. Frosted is the default and the fallback while a live wallpaper is paused or its frame is unavailable. |
 | **Crash-Safe Taskbar Guard** | `margin-core.exe` spawns a tiny companion watchdog (`margin-guard.exe`). If Margin ever crashes or is killed while hiding the Windows taskbar or reserving AppBar space, `margin-guard` restores your desktop automatically. |
 | **Multi-DPI & IME Friendly** | Per-Monitor DPI v2 across mixed-DPI multi-monitor setups, plus native Win32 `EDIT` popups for text fields so Vietnamese IMEs (**UniKey**, Windows Telex) work without composition glitches. |
 

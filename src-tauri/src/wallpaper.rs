@@ -26,6 +26,7 @@ mod audio;
 mod render;
 mod cache;
 pub(crate) mod feeds;
+pub(crate) mod live;
 mod video;
 
 /// Live video wallpaper audio volume (`0..=100`). Applied immediately without restarting video.
@@ -191,6 +192,7 @@ impl RunState {
 #[derive(Default)]
 struct Controller {
     displays: BTreeMap<String, (Request, Worker)>,
+    modes: BTreeMap<String, WallpaperMode>,
     locked: bool,
     display_off: bool,
     power: bool,
@@ -241,11 +243,18 @@ pub fn apply_config(cfg: &MarginConfig) {
     set_live_video_volume(cfg.wallpaper.video_volume);
     let monitors = crate::monitor::enumerate_monitors();
     let requests = display_requests(cfg, &monitors);
+    let modes = monitors.iter().map(|monitor| {
+        (monitor.name.clone(), cfg.wallpaper_for(&monitor.name).mode)
+    }).collect();
     feeds::configure(monitors.iter().map(|monitor| (monitor.name.as_str(), cfg.wallpaper_for(&monitor.name))));
-    CONTROLLER.with(|controller| {
+    if CONTROLLER.with(|controller| {
         let mut controller = controller.borrow_mut();
-        controller.reconcile(requests);
-    });
+        // An invalid or empty live source may not produce a worker request.
+        let old_modes = std::mem::replace(&mut controller.modes, modes);
+        controller.reconcile(requests) || old_modes != controller.modes
+    }) {
+        crate::ui::liquid_capture::invalidate(None);
+    }
     watch_display_power();
 }
 
@@ -348,7 +357,7 @@ impl Controller {
         }
     }
 
-    fn reconcile(&mut self, requests: BTreeMap<String, Request>) {
+    fn reconcile(&mut self, requests: BTreeMap<String, Request>) -> bool {
         let displays = &self.displays;
         let failures = &mut self.failures;
         // A changed request starts with a clean count.
@@ -359,6 +368,7 @@ impl Controller {
             requests.get(*display) != Some(active)
                 || worker.thread.is_finished() && !worker.signal.failed.load(Ordering::Acquire)
         }).map(|(display, _)| display.clone()).collect();
+        let changed = !stale.is_empty() || requests.keys().any(|display| !displays.contains_key(display));
         for display in stale {
             if let Some((_, worker)) = self.displays.remove(&display) { worker.stop(); }
         }
@@ -373,6 +383,7 @@ impl Controller {
             }
         }
         self.sync_pause();
+        changed
     }
 
     /// Drops the failed worker so the next reconcile starts a new one, unless it was already

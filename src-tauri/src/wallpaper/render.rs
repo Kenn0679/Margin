@@ -19,7 +19,7 @@ use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
-use super::{video::Video, Request};
+use super::{live::Publisher, video::Video, Request};
 use crate::config::{Material, WallpaperMode, WallpaperPreset};
 use crate::ui::tokens::Theme;
 
@@ -38,7 +38,11 @@ impl GraphicsDevice {
     fn acquire() -> Result<Arc<Self>> {
         static SHARED: Mutex<Weak<GraphicsDevice>> = Mutex::new(Weak::new());
         let mut shared = SHARED.lock().unwrap_or_else(|poison| poison.into_inner());
-        if let Some(device) = shared.upgrade() { return Ok(device); }
+        if let Some(device) = shared.upgrade().filter(|graphics| unsafe {
+            graphics.device.GetDeviceRemovedReason().is_ok()
+        }) {
+            return Ok(device);
+        }
         let (mut device, mut context) = (None, None);
         let create = |flags, device: &mut _, context: &mut _| unsafe {
             D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, None, flags, None,
@@ -62,8 +66,10 @@ pub(super) struct Renderer {
     _compositor: IDCompositionDevice,
     _root: IDCompositionTarget,
     swap: IDXGISwapChain1,
+    backbuffer: ID3D11Texture2D,
     mode: Content,
     graphics: Arc<GraphicsDevice>,
+    glass: Option<Publisher>,
     active: bool,
 }
 
@@ -109,19 +115,23 @@ impl Renderer {
             WallpaperMode::Video => Content::Video(Box::new(Video::new(
                 device,
                 context,
-                texture,
+                texture.clone(),
                 desc,
                 &request.config.video_path,
             )?)),
             WallpaperMode::Static => return Err(Error::from(E_FAIL)),
         };
+        let glass = unsafe { adapter.GetDesc() }.ok()
+            .map(|desc| Publisher::new(request.bounds, desc.AdapterLuid));
         drop(gate);
         Ok(Self {
             _compositor: compositor,
             _root: root,
             swap,
+            backbuffer: texture,
             mode,
             graphics,
+            glass,
             active: false,
         })
     }
@@ -144,6 +154,13 @@ impl Renderer {
                 }
             }
         }
+        if let Some(glass) = &self.glass {
+            if let Err(error) = glass.publish(&self.graphics.device, &self.graphics.context, &self.backbuffer) {
+                self.glass = None;
+                unsafe { self.graphics.device.GetDeviceRemovedReason()? };
+                crate::logger::warn(format!("wallpaper frame sharing unavailable: {error}"));
+            }
+        }
         let status = unsafe { self.swap.Present(0, DXGI_PRESENT(0)) };
         status.ok()?;
         Ok(Some(status == DXGI_STATUS_OCCLUDED))
@@ -158,6 +175,7 @@ impl Renderer {
 
     pub(super) fn idle(&mut self) {
         if !self.active { return; }
+        if let Some(glass) = &self.glass { glass.clear(); }
         let mut active = self.graphics.active_surfaces.lock().unwrap_or_else(|poison| poison.into_inner());
         self.active = false;
         if let Content::Video(video) = &mut self.mode { video.release_pending(); }
