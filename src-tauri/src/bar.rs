@@ -1901,10 +1901,7 @@ pub fn sync_bar_rect(
 /// timer and dismissing any open tooltip.
 pub fn hide_bar_window(hwnd: HWND) {
     let key = hwnd.0 as isize;
-    crate::systray::close();
-    if crate::audio_popup::is_open(crate::audio_popup::Source::Bar) {
-        crate::audio_popup::close();
-    }
+    close_bar_popovers(key);
     NATIVE_BARS.with(|bars| {
         let map = bars.borrow();
         if let Some(handle) = map.get(&key) {
@@ -1927,11 +1924,27 @@ pub fn hide_bar_window(hwnd: HWND) {
     rail::on_bar_hidden(key);
 }
 
+/// Closes the tray and audio popovers opened from this bar's monitor. Smart-hide re-applies
+/// "hidden" to every covered bar on each pass, so another monitor's popover must survive it.
+fn close_bar_popovers(key: isize) {
+    let Some(bounds) = NATIVE_BARS.with(|bars| {
+        bars.borrow().get(&key).map(|handle| handle.state.borrow().monitor_bounds)
+    }) else {
+        return;
+    };
+    if crate::systray::open_on(bounds) {
+        crate::systray::close();
+    }
+    if crate::audio_popup::open_on(crate::audio_popup::Source::Bar, bounds) {
+        crate::audio_popup::close();
+    }
+}
+
 /// Returns true if any popover anchored to `bar_hwnd` on `monitor_bounds` is open (keeps that bar
 /// revealed under `smart_hide` while the user interacts with it).
 pub fn bar_has_open_popover(bar_hwnd: isize, monitor_bounds: RECT) -> bool {
     crate::systray::open_on(monitor_bounds)
-        || crate::audio_popup::is_open(crate::audio_popup::Source::Bar)
+        || crate::audio_popup::open_on(crate::audio_popup::Source::Bar, monitor_bounds)
         || crate::rail::open_on_bar(bar_hwnd)
 }
 
@@ -1940,10 +1953,7 @@ pub fn bar_has_open_popover(bar_hwnd: isize, monitor_bounds: RECT) -> bool {
 pub fn set_bar_shown(hwnd: HWND, shown: bool, slide_ms: u64) {
     let key = hwnd.0 as isize;
     if !shown {
-        crate::systray::close();
-        if crate::audio_popup::is_open(crate::audio_popup::Source::Bar) {
-            crate::audio_popup::close();
-        }
+        close_bar_popovers(key);
         hide_tooltip_for_bar(key);
         rail::on_bar_hidden(key);
     }

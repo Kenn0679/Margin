@@ -1332,6 +1332,70 @@ mod tests {
     }
 
     #[test]
+    fn hiding_another_monitors_bar_keeps_the_drawer_open() {
+        let monitor = |name: &str, left: i32| {
+            let bounds = RECT {
+                left,
+                top: -32000,
+                right: left + 1920,
+                bottom: -30920,
+            };
+            crate::monitor::MonitorInfo {
+                name: name.into(),
+                bounds,
+                work: bounds,
+                dpi: 96,
+                is_primary: false,
+            }
+        };
+        let payload = crate::config::ConfigPayload {
+            config: crate::config::MarginConfig::default(),
+            user_css: String::new(),
+            error: None,
+            revision: 1,
+            primary_edge: BarEdge::Top,
+        };
+        let (here, there) = (monitor("TRAY_HERE", -32000), monitor("TRAY_THERE", -30080));
+        let here_bar = bar::create_bar_window(&here, BarEdge::Top, &payload).unwrap();
+        let there_bar = bar::create_bar_window(&there, BarEdge::Top, &payload).unwrap();
+        let view = Rc::new(RefCell::new(View {
+            icons: None,
+            first_row: 0,
+            rows: 1,
+            footer_height: 24.0,
+            hover: None,
+        }));
+        let (inputs, _rx) = mpsc::channel();
+        let theme = Theme::from_config(&payload.config);
+        let (window, dismiss) = rail::test_popover(
+            here.bounds,
+            here.bounds,
+            Popup {
+                view: view.clone(),
+                theme,
+                inputs,
+            },
+        );
+        OPEN.with(|o| {
+            *o.borrow_mut() = Some(Open {
+                generation: 0,
+                window,
+                view,
+                dismiss,
+                monitor_bounds: here.bounds,
+                material: theme.palette.material,
+            })
+        });
+        bar::set_bar_shown(there_bar, false, 0);
+        bar::hide_bar_window(there_bar);
+        assert!(open_on(here.bounds), "the other monitor's bar closed the drawer");
+        bar::set_bar_shown(here_bar, false, 0);
+        assert!(!open_on(here.bounds), "the drawer must close with its own bar");
+        bar::destroy_bar_window(here_bar);
+        bar::destroy_bar_window(there_bar);
+    }
+
+    #[test]
     #[ignore = "requires a live Windows Explorer notification area"]
     fn live_explorer_dispatches_double_click_or_uia_fallback_to_fixture_icon() {
         use windows::Win32::UI::Shell::{
