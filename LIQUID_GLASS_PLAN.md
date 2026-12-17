@@ -50,9 +50,36 @@ Mọi quyết định về phạm vi và cấu hình đã được chốt.
 | Nền tĩnh | +6,30 MB | +6,14 MiB | +0,00 điểm % |
 | Nền chuyển động | +18,67 MB | +40,41 MiB | +0,41 điểm % |
 
-Nhật ký và CSV nằm trong target/liquid-validation/m1-counters/. Kết quả này chỉ áp dụng cho cửa sổ mẫu. Phép đo video, độ trễ hiện bề mặt và kiểm tra chụp/chia sẻ với bản Margin đầy đủ còn thuộc gate mốc 1.
+Nhật ký và CSV nằm trong `target/liquid-validation/m1-counters/`. Kết quả này chỉ áp dụng cho cửa sổ mẫu.
 
-PresentMon 2.6.1 trả Access denied khi mở phiên ETW bằng tài khoản hiện tại. Phiên đo bằng Windows GPU counters vẫn thu dữ liệu được. Mốc 1 chưa qua đầy đủ gate. Phần triển khai vẫn ở nhánh feat/liquid-glass trong khi chờ hoàn tất kiểm chứng.
+PresentMon 2.6.1 trả Access denied khi mở phiên ETW từ terminal thường. Lượt chạy 75 giây từ terminal admin với PID của bản Margin thử nghiệm kết thúc mà không xuất CSV. Phép đo dự phòng dùng đồng hồ đơn điệu `Instant` khi `MARGIN_GLASS_TIMING=1`. `glass-timing start` ghi lúc quyết định hiện bề mặt, sau thời gian chờ ở mép. `glass-timing submitted` ghi lần gửi khung hình đầu tiên thành công cho DWM sau khi bề mặt hiện và có nội dung trong vùng cửa sổ. Đây là độ trễ đến lần gửi khung hình từ ứng dụng. Thời điểm màn hình quét khung hình và thời điểm Liquid Glass nhận nền hợp lệ không nằm trong phép đo này.
+
+Lượt đầu dùng hồ sơ riêng của bản Margin đầy đủ và chuyển `smart_hide` sang `always_show` để lặp lại cùng đường gọi hiện bề mặt. p95 tính theo hạng `ceil(0,95 × n)`. Các giá trị dùng đơn vị ms.
+
+| Bề mặt | Frosted p95 | Liquid p95 | Chênh lệch | Một chu kỳ làm tươi |
+|---|---:|---:|---:|---:|
+| Island trên màn hình chính | 74,55 (28 mẫu) | 78,03 (24 mẫu) | +3,48 | 5,00 |
+| Dock trên màn hình phụ | 14,33 (24 mẫu) | 17,79 (24 mẫu) | +3,46 | 16,67 |
+
+Lượt đầu gặp khoảng hở giữa video và cạnh dưới màn hình chính. Dock chính chủ yếu giữ trạng thái hiện, nên chỉ ghi được bốn mẫu Frosted và không đủ mẫu ghép cặp. Lượt thứ hai đưa video chạm mép và ghi 24 mẫu mỗi chế độ cho từng bề mặt. Vị trí của Dock được đối chiếu theo khung cửa sổ trong DWM. CSV nằm trong `target/liquid-validation/full-app/reveal-timing-second.csv`.
+
+| Bề mặt | Frosted p95 | Liquid p95 | Chênh lệch | Một chu kỳ làm tươi |
+|---|---:|---:|---:|---:|
+| Island trên màn hình chính | 30,982 | 29,759 | −1,223 | 5,00 |
+| Dock trên màn hình chính | 22,194 | 23,985 | +1,791 | 5,00 |
+| Dock trên màn hình phụ | 28,473 | 27,035 | −1,438 | 16,67 |
+
+Lượt đo video với bản Margin đầy đủ gồm hai video H.264, mỗi cửa sổ 1440 × 1080, phát đồng thời trên hai màn hình 1920 × 1080 ở 200 Hz và 60 Hz. Windows GPU counters lấy 62 mẫu mỗi chế độ, trải trên 62,00 giây (Frosted) và 61,88 giây (Liquid) sau 5 giây ổn định. RAM là working set tổng của `margin-core` và `margin-guard`. VRAM là bộ nhớ GPU dedicated tổng của hai tiến trình. Tải GPU là p95 của engine bận nhất của hai tiến trình mỗi mẫu.
+
+| Chỉ số | Frosted | Liquid | Chênh lệch | Ngưỡng mốc 1 |
+|---|---:|---:|---:|---:|
+| RAM đỉnh | 104,98 MB | 109,04 MB | +4,06 MB | +50 MB |
+| VRAM đỉnh | 22,34 MiB | 71,60 MiB | +49,25 MiB | +64 MiB |
+| GPU p95 | 0,00% | 1,33% | +1,33 điểm % | +5 điểm % |
+
+Với bản Margin đầy đủ và video đang phát trên hai màn hình, ảnh chụp GDI cho thấy Dock trên cả hai màn hình và Island trên màn hình chính. Luồng chia sẻ thử nghiệm dùng DXGI Desktop Duplication cho toàn màn hình, mã hóa H.264 và truyền qua UDP loopback. Khung hình giải mã cho thấy Dock trên cả hai màn hình. Kiểm tra này xác nhận các bề mặt xuất hiện trong ảnh và luồng cục bộ. Ảnh và CSV nằm trong `target/liquid-validation/full-app/`.
+
+Gate viền Windows chưa đạt. Mã hiện tại gọi `SetIsBorderRequired(false)` và kiểm tra lại thuộc tính. Windows có thể chấp nhận giá trị đó và vẫn hiện viền nếu ứng dụng chưa có quyền capture không viền. API xin quyền yêu cầu capability `graphicsCaptureWithoutBorder` trong app package manifest, còn bản phân phối hiện tại dùng Inno Setup và chạy Win32 trực tiếp. Cần xác nhận phạm vi đóng gói trước khi bật WGC cho bản phát hành. [Tài liệu Windows Graphics Capture](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired?view=winrt-26100).
 
 Kiểm tra release workspace đã qua 410 test, 5 test bị bỏ qua theo thiết lập sẵn. Fixture WGC chạy trên hai màn hình thật đã nhận frame và vẽ kính. Fixture cũng kiểm tra việc giải phóng tài nguyên khi ẩn/đổi phiên, tạo lại renderer sau lỗi DXGI giả lập và tiếp tục hiển thị Frosted nếu lần tạo lại thất bại. Gallery Settings đã được xem ở 100% và 125% DPI.
 
