@@ -13,9 +13,10 @@ use windows::Graphics::Capture::{
 };
 use windows::Graphics::DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat};
 use windows::Win32::Foundation::{BOOL, E_FAIL, E_POINTER, HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_IGNORE, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1DeviceContext, D2D1_BITMAP_OPTIONS_NONE,
+    ID2D1Bitmap1, ID2D1DeviceContext, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_INTERPOLATION_MODE_LINEAR,
 };
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dwm::{
@@ -45,6 +46,8 @@ use crate::ui::surface::ImageData;
 
 const SCENE_INTERVAL: Duration = Duration::from_millis(150);
 const TEXTURE_BUDGET: u64 = 42 * 1024 * 1024;
+const CAPTURE_FRAME_COUNT: i32 = 1;
+const MAX_NATIVE_SNAPSHOT_PIXELS: u32 = 1280 * 720;
 
 thread_local! {
     static CACHE: RefCell<Cache> = RefCell::default();
@@ -236,6 +239,8 @@ fn start_background<T: Send + 'static>(
 struct RunningCapture {
     session: GraphicsCaptureSession,
     pool: Direct3D11CaptureFramePool,
+    hwnd: usize,
+    started: bool,
 }
 
 impl RunningCapture {
@@ -256,7 +261,7 @@ impl RunningCapture {
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            2,
+            CAPTURE_FRAME_COUNT,
             size,
         )?;
         let session = pool.CreateCaptureSession(&item)?;
@@ -268,14 +273,29 @@ impl RunningCapture {
         let _ = session.SetIsCursorCaptureEnabled(false);
         let _ = session.SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly);
         let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 333_333 });
-        Ok(Self { session, pool })
+        Ok(Self { session, pool, hwnd, started: false })
+    }
+
+    fn begin(&mut self) -> Result<()> {
+        self.session.StartCapture()?;
+        self.started = true;
+        if super::comp_window::glass_diagnostics_enabled() {
+            crate::logger::info(format!("glass-capture started hwnd=0x{:x}", self.hwnd));
+        }
+        Ok(())
     }
 }
 
 impl Drop for RunningCapture {
     fn drop(&mut self) {
-        let _ = self.session.Close();
-        let _ = self.pool.Close();
+        let session = self.session.Close();
+        let pool = self.pool.Close();
+        if self.started && super::comp_window::glass_diagnostics_enabled() {
+            crate::logger::info(format!(
+                "glass-capture closed hwnd=0x{:x} session_ok={} pool_ok={}",
+                self.hwnd, session.is_ok(), pool.is_ok()
+            ));
+        }
     }
 }
 
@@ -385,13 +405,66 @@ struct Capture {
 }
 
 impl Capture {
+    fn update_snapshot(
+        &mut self,
+        device: &ID3D11Device,
+        dc: &ID2D1DeviceContext,
+        context: &ID3D11DeviceContext,
+        source: &ID3D11Texture2D,
+        mut desc: D3D11_TEXTURE2D_DESC,
+    ) -> Result<()> {
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: desc.Format,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        unsafe {
+            if desc.Width.saturating_mul(desc.Height) > MAX_NATIVE_SNAPSHOT_PIXELS {
+                let width = desc.Width.div_ceil(2);
+                let height = desc.Height.div_ceil(2);
+                let surface: IDXGISurface = source.cast()?;
+                let input = dc.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
+                if self.image.is_none() {
+                    self.image = Some(bitmap(dc, width, height, D2D1_BITMAP_OPTIONS_TARGET, None)?);
+                }
+                let image = self.image.as_ref().ok_or(E_FAIL)?;
+                let dest = D2D_RECT_F { left: 0.0, top: 0.0, right: width as f32, bottom: height as f32 };
+                dc.SetDpi(96.0, 96.0);
+                dc.SetTarget(image);
+                dc.BeginDraw();
+                dc.DrawBitmap(&input, Some(&dest), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+                let result = dc.EndDraw(None, None);
+                dc.SetTarget(None);
+                result?;
+            } else {
+                if self.texture.is_none() {
+                    desc.BindFlags = (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32;
+                    desc.CPUAccessFlags = 0;
+                    desc.MiscFlags = 0;
+                    let mut texture = None;
+                    device.CreateTexture2D(&desc, None, Some(&mut texture))?;
+                    let texture = texture.ok_or(E_FAIL)?;
+                    let surface: IDXGISurface = texture.cast()?;
+                    self.image = Some(dc.CreateBitmapFromDxgiSurface(&surface, Some(&props))?);
+                    self.texture = Some(texture);
+                }
+                context.CopyResource(self.texture.as_ref().ok_or(E_FAIL)?, source);
+            }
+        }
+        Ok(())
+    }
+
     fn poll(&mut self, device: &ID3D11Device, dc: &ID2D1DeviceContext) -> Result<()> {
         if let Some(pending) = &self.pending {
             match pending.try_recv() {
-                Ok(Ok(running)) if !self.starting => {
+                Ok(Ok(mut running)) if !self.starting => {
                     self.starting = true;
                     self.pending = Some(start_background("margin glass start", move || {
-                        running.session.StartCapture()?;
+                        running.begin()?;
                         Ok(running)
                     }));
                     return Ok(());
@@ -442,39 +515,15 @@ impl Capture {
         }
         let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
         let source: ID3D11Texture2D = unsafe { access.GetInterface()? };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe {
-            if self.texture.is_none() {
-                let mut desc = D3D11_TEXTURE2D_DESC::default();
-                source.GetDesc(&mut desc);
-                desc.BindFlags = (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32;
-                desc.CPUAccessFlags = 0;
-                desc.MiscFlags = 0;
-                let mut texture = None;
-                device.CreateTexture2D(&desc, None, Some(&mut texture))?;
-                let texture = texture.ok_or(E_FAIL)?;
-                let surface: IDXGISurface = texture.cast()?;
-                let props = windows::Win32::Graphics::Direct2D::D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: windows::Win32::Graphics::Direct2D::Common::D2D1_PIXEL_FORMAT {
-                        format: desc.Format,
-                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
-                    },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                    ..Default::default()
-                };
-                self.image = Some(dc.CreateBitmapFromDxgiSurface(&surface, Some(&props))?);
-                self.texture = Some(texture);
+            source.GetDesc(&mut desc);
+            self.update_snapshot(device, dc, &context, &source, desc)?;
+            if self.probe.is_none() {
+                self.probe = Some(BlackProbe::new(device, &desc)?);
             }
-            if let Some(texture) = &self.texture {
-                context.CopyResource(texture, &source);
-                if self.probe.is_none() {
-                    let mut desc = D3D11_TEXTURE2D_DESC::default();
-                    source.GetDesc(&mut desc);
-                    self.probe = Some(BlackProbe::new(device, &desc)?);
-                }
-                if let Some(probe) = &mut self.probe {
-                    probe.enqueue(&context, &source);
-                }
+            if let Some(probe) = &mut self.probe {
+                probe.enqueue(&context, &source);
             }
             device.GetDeviceRemovedReason()?;
         }
@@ -534,7 +583,8 @@ fn capture_source(device: &ID3D11Device, source: Source) -> Option<Rc<RefCell<Ca
         }
         let reserved = (source.rect.right - source.rect.left + 16) as u64
             * (source.rect.bottom - source.rect.top + 16) as u64
-            * 12;
+            * 4
+            * (CAPTURE_FRAME_COUNT as u64 + 1);
         let already_used: u64 = cache
             .captures
             .values()

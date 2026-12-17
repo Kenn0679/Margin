@@ -4,7 +4,7 @@
 //! Used by the Island when `Material::Glass` is active on Windows 10 1903+ (build >= 18362).
 //! Falls back to [`super::window::LayeredWindow`] on older Windows or if Composition init fails.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
@@ -36,7 +36,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    IDXGIDevice, IDXGIDevice3, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
 };
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, ScreenToClient,
@@ -97,13 +97,13 @@ thread_local! {
     static REVEALS: RefCell<std::collections::HashMap<usize, RevealSample>> = RefCell::default();
 }
 
-fn trace_reveals() -> bool {
+pub(super) fn glass_diagnostics_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("MARGIN_GLASS_TIMING").is_some())
 }
 
 pub(crate) fn trace_glass_reveal(hwnd: HWND, surface: &'static str, shown: bool) {
-    if !trace_reveals() {
+    if !glass_diagnostics_enabled() {
         return;
     }
     REVEALS.with_borrow_mut(|samples| {
@@ -118,7 +118,7 @@ pub(crate) fn trace_glass_reveal(hwnd: HWND, surface: &'static str, shown: bool)
 }
 
 fn trace_glass_frame(hwnd: HWND, shapes: &[BackdropShape], size: Size) {
-    if !trace_reveals() || !unsafe { IsWindowVisible(hwnd) }.as_bool()
+    if !glass_diagnostics_enabled() || !unsafe { IsWindowVisible(hwnd) }.as_bool()
         || !shapes.iter().any(|shape| {
             shape.pill.width > 0.0 && shape.pill.height > 0.0
                 && shape.pill.x < size.width && shape.pill.right() > 0.0
@@ -348,6 +348,7 @@ struct CompGraphics {
     d2d_factory: ID2D1Factory,
     devices: RefCell<CompDevices>,
     reset: RefCell<Option<mpsc::Receiver<Result<ID3D11Device>>>>,
+    liquid_contexts: Cell<usize>,
 }
 
 impl CompGraphics {
@@ -370,7 +371,29 @@ impl CompGraphics {
             d2d_factory: shared_d2d.clone(),
             devices: RefCell::new(devices),
             reset: RefCell::new(None),
+            liquid_contexts: Cell::new(0),
         }))
+    }
+
+    fn release_liquid_context(&self) {
+        let remaining = self.liquid_contexts.get() - 1;
+        self.liquid_contexts.set(remaining);
+        if remaining != 0 {
+            return;
+        }
+        // D3D defers texture destruction and the shared device outlives the last lens.
+        let devices = self.devices.borrow();
+        let _ = devices.graphics_device.Trim();
+        unsafe {
+            devices._d2d_device.ClearResources(0);
+            if let Ok(context) = devices._d3d.GetImmediateContext() {
+                context.ClearState();
+                context.Flush();
+            }
+            if let Ok(dxgi) = devices._d3d.cast::<IDXGIDevice3>() {
+                dxgi.Trim();
+            }
+        }
     }
 
     fn create_drawing_surface(&self, w_px: i32, h_px: i32) -> Result<CompositionDrawingSurface> {
@@ -686,7 +709,10 @@ impl CompWindowInner {
                 slot.liquid = None;
             }
         }
-        self.glass_context = None;
+        if let Some(context) = self.glass_context.take() {
+            drop(context);
+            self.comp.release_liquid_context();
+        }
     }
 
     fn stop_liquid(&mut self, hwnd: HWND) {
@@ -697,7 +723,7 @@ impl CompWindowInner {
         self.discard_liquid();
     }
 
-    fn update_liquid(&mut self, hwnd: HWND) -> Result<()> {
+    fn update_liquid(&mut self, hwnd: HWND, timer_tick: bool) -> Result<()> {
         let (active_session, epoch, retry_epoch) = liquid_capture::session_state();
         if self.glass_epoch != epoch {
             self.discard_liquid();
@@ -729,6 +755,11 @@ impl CompWindowInner {
         if !self.glass_timer {
             self.glass_timer = unsafe { SetTimer(hwnd, LIQUID_TIMER, 34, None) } != 0;
         }
+        // Window-position messages can arrive ahead of the posted foreground redraw.
+        // Leave refraction work to the lower-priority timer so Frosted can appear first.
+        if !timer_tick {
+            return Ok(());
+        }
 
         if self.glass_reset_pending {
             if !self.comp.poll_liquid_reset()? {
@@ -754,6 +785,7 @@ impl CompWindowInner {
             self.glass_context = Some(unsafe {
                 devices._d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?
             });
+            comp.liquid_contexts.set(comp.liquid_contexts.get() + 1);
         }
         let Some(dc) = self.glass_context.as_ref() else { return Ok(()); };
         let children = self.backdrop_layer.Children()?;
@@ -795,8 +827,8 @@ impl CompWindowInner {
         Ok(())
     }
 
-    fn tick_liquid(&mut self, hwnd: HWND) {
-        if let Err(error) = self.update_liquid(hwnd) {
+    fn tick_liquid(&mut self, hwnd: HWND, timer_tick: bool) {
+        if let Err(error) = self.update_liquid(hwnd, timer_tick) {
             self.handle_liquid_error(hwnd, &error);
         }
     }
@@ -1672,13 +1704,13 @@ unsafe extern "system" fn comp_wnd_proc(
         }
         WM_APP_LIQUID => {
             if let Some(inner) = comp_inner_mut(hwnd) {
-                inner.tick_liquid(hwnd);
+                inner.tick_liquid(hwnd, false);
             }
             return LRESULT(0);
         }
         WM_TIMER if wparam.0 == LIQUID_TIMER => {
             if let Some(inner) = comp_inner_mut(hwnd) {
-                inner.tick_liquid(hwnd);
+                inner.tick_liquid(hwnd, true);
             }
             return LRESULT(0);
         }
@@ -1741,6 +1773,8 @@ unsafe extern "system" fn comp_wnd_proc(
             let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut CompWindowInner;
             if !ptr.is_null() {
                 let mut boxed = Box::from_raw(ptr);
+                boxed.glass_preload = None;
+                boxed.discard_liquid();
                 boxed.handler.on_destroy(hwnd);
                 drop(boxed);
             }
@@ -1893,6 +1927,24 @@ mod tests {
                 );
             }
 
+            crate::ui::tokens::with_test_transparency(false, || {
+                for (_, window) in &fixtures {
+                    window.request_redraw();
+                }
+                pump(Duration::from_millis(150));
+                for (_, window) in &fixtures {
+                    let state = unsafe { comp_inner_mut(window.hwnd()).unwrap() };
+                    assert!(!state.glass_timer);
+                    assert!(state.glass_context.is_none());
+                    assert!(!state.backdrop_layer.IsVisible().unwrap());
+                    assert!(state.backdrop_slots.iter().all(|slot| slot.liquid.is_none()));
+                }
+            });
+            for (_, window) in &fixtures {
+                window.request_redraw();
+            }
+            pump(Duration::from_secs(2));
+
             if std::env::var_os("MARGIN_TEST_LIVE_LIQUID_SECONDS").is_none() {
                 let hwnd = fixtures[0].1.hwnd();
                 let recoverable = windows::core::Error::from(DXGI_ERROR_DEVICE_REMOVED);
@@ -1915,7 +1967,7 @@ mod tests {
                 tx.send(Err(E_FAIL.into())).unwrap();
                 *state.comp.reset.borrow_mut() = Some(rx);
                 state.handle_liquid_error(hwnd, &windows::core::Error::from(DXGI_ERROR_DEVICE_RESET));
-                state.tick_liquid(hwnd);
+                state.tick_liquid(hwnd, true);
                 assert!(state.glass_failed);
                 assert!(state.backdrop_layer.IsVisible().unwrap());
                 assert!(state.backdrop_slots.iter().all(|slot| slot.liquid.is_none()));

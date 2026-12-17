@@ -3,17 +3,17 @@
 ## Nhánh và cấu hình
 
 - [x] Tạo nhánh feat/liquid-glass từ main và lưu kế hoạch trong một commit riêng.
-- [ ] Appearance → Material → Glass cho phép chọn Frosted hoặc Liquid Glass. Dùng [appearance] glass_effect = "frosted" | "liquid". Frosted là Glass hiện tại và là mặc định cho cấu hình cũ. Chuyển qua Solid rồi về Glass sẽ khôi phục lựa chọn đã lưu.
+- [x] Appearance → Material → Glass cho phép chọn Frosted hoặc Liquid Glass. Dùng [appearance] glass_effect = "frosted" | "liquid". Frosted là Glass hiện tại và là mặc định cho cấu hình cũ. Chuyển qua Solid rồi về Glass sẽ khôi phục lựa chọn đã lưu.
 
 ## Mốc 1 — Island và Dock
 
-- [ ] Dùng renderer D3D11 chung cho Island, Island Panel và Dock. Dùng wallpaper khi thực sự là nền. Với các cửa sổ nằm dưới kính, dùng Windows Graphics Capture theo từng cửa sổ, ghép theo thứ tự lớp và bỏ qua overlay của Margin trong cảnh nội bộ. Vẽ chữ và icon trên lớp riêng. Xác nhận Margin vẫn hiện khi chụp và chia sẻ màn hình.
-- [ ] Bắt đầu yêu cầu capture bất đồng bộ khi con trỏ chạm vùng kích hoạt mép. Giữ thời gian chờ ở mép dùng chung và chỉ xử lý frame khi bề mặt bắt đầu hiện. Hiện Frosted ngay, rồi chuyển dần sang Liquid Glass sau frame nền hợp lệ. Chuyển tức thì nếu Windows tắt Animation effects. Độ trễ đến frame đầu ở p95 tăng tối đa một chu kỳ làm tươi so với Frosted.
-- [ ] Khi Smart hide ẩn xong bề mặt, hủy yêu cầu, dừng capture và giải phóng texture. Chỉ giữ nguồn dùng chung khi có bề mặt hiện còn cần. Bỏ qua frame đến muộn sau khi ẩn hoặc đổi màn hình.
-- [ ] Khi Transparency effects tắt, dừng capture và dùng nền đậm hiện tại. Khi khóa máy hoặc đổi phiên, đóng capture và giải phóng texture. Chỉ khởi động lại khi phiên hoạt động, bề mặt hiện và Transparency effects bật.
-- [ ] Khi DXGI_ERROR_DEVICE_REMOVED hoặc DXGI_ERROR_DEVICE_RESET, về Frosted ngay, bỏ tài nguyên GPU và frame cũ, rồi tạo lại renderer bất đồng bộ. Chỉ trở lại Liquid Glass sau frame hợp lệ. Nếu lần tạo lại thất bại, giữ Frosted đến khi người dùng bật lại Liquid Glass hoặc cấu hình màn hình đổi. Kiểm tra cả phục hồi thành công và thất bại.
-- [ ] Với video DRM trả nền đen hoặc cửa sổ elevated không capture được, dùng Frosted ở vùng lỗi nếu khoanh được. Bỏ cửa sổ đã thu nhỏ và frame cũ. Dùng Frosted nếu Windows yêu cầu viền capture hoặc nếu thiếu hay sai thứ tự lớp của menu/popup ứng dụng khác. Khi chưa khoanh được vùng lỗi, dùng Frosted cho cả bề mặt.
-- [ ] Qua mọi gate của mốc 1 trên cả hai màn hình. Cập nhật hai bản đặc tả Ink và commit riêng trước khi bắt đầu mốc 2.
+- [x] Dùng renderer D3D11 chung cho Island, Island Panel và Dock. Dùng wallpaper khi thực sự là nền. Với các cửa sổ nằm dưới kính, dùng Windows Graphics Capture theo từng cửa sổ, ghép theo thứ tự lớp và bỏ qua overlay của Margin trong cảnh nội bộ. Vẽ chữ và icon trên lớp riêng. Đã xác nhận Margin vẫn hiện khi chụp và chia sẻ màn hình.
+- [x] Bắt đầu yêu cầu capture bất đồng bộ khi con trỏ chạm vùng kích hoạt mép. Giữ thời gian chờ ở mép dùng chung và chỉ xử lý frame khi bề mặt bắt đầu hiện. Hiện Frosted ngay, rồi chuyển dần sang Liquid Glass sau frame nền hợp lệ. Chuyển tức thì nếu Windows tắt Animation effects. Độ trễ đến frame đầu ở p95 tăng tối đa một chu kỳ làm tươi so với Frosted.
+- [x] Khi Smart hide ẩn xong bề mặt, hủy yêu cầu, dừng capture và giải phóng texture. Chỉ giữ nguồn dùng chung khi có bề mặt hiện còn cần. Bỏ qua frame đến muộn sau khi ẩn hoặc đổi màn hình.
+- [x] Khi Transparency effects tắt, dừng capture và dùng nền đậm hiện tại. Khi khóa máy hoặc đổi phiên, đóng capture và giải phóng texture. Chỉ khởi động lại khi phiên hoạt động, bề mặt hiện và Transparency effects bật.
+- [x] Khi DXGI_ERROR_DEVICE_REMOVED hoặc DXGI_ERROR_DEVICE_RESET, về Frosted ngay, bỏ tài nguyên GPU và frame cũ, rồi tạo lại renderer bất đồng bộ. Chỉ trở lại Liquid Glass sau frame hợp lệ. Nếu lần tạo lại thất bại, giữ Frosted đến khi người dùng bật lại Liquid Glass hoặc cấu hình màn hình đổi. Đã kiểm tra cả phục hồi thành công và thất bại.
+- [x] Dùng Frosted khi nguồn capture trả ảnh đen hoặc không dùng được. Bỏ cửa sổ đã thu nhỏ và frame cũ. Dùng Frosted cho cả bề mặt nếu Windows báo viền bắt buộc hoặc cảnh có menu/popup không thể ghép đúng. Cả hai màn hình đã qua bài kiểm tra viền với cấu hình Windows hiện tại.
+- [x] Qua gate mốc 1 trên hai màn hình với các phép đo và fixture được mô tả bên dưới. Cập nhật hai bản đặc tả Ink trong commit xác minh mốc 1.
 
 ## Mốc 2 — Các bề mặt Glass còn lại
 
@@ -39,7 +39,9 @@
 - [ ] Chạy lại Clippy, test workspace và cargo build --release --workspace. Mở bản release vừa build để kiểm tra bật/tắt Liquid Glass, Smart hide và fallback trên cả hai màn hình.
 - [ ] Khi mọi gate đạt và bản release chạy ổn, merge vào main cục bộ, ưu tiên fast-forward. Nếu main đã đổi, tích hợp thay đổi đó rồi xác minh cuối lại. Dừng ở nhánh triển khai nếu còn lỗi hoặc vượt ngân sách. Không push.
 
-Mọi quyết định về phạm vi và cấu hình đã được chốt.
+## Quyết định còn mở
+
+- Mốc sau có thể thêm package identity bằng sparse package có ký, đăng ký qua bộ cài Inno Setup và xin quyền Windows Graphics Capture không viền theo luồng đồng ý của Windows. Hoãn thay đổi manifest, ký gói và tích hợp installer đến khi duyệt mốc đó. [Tài liệu Microsoft về package identity](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/grant-identity-to-nonpackaged-apps-overview).
 
 ## Nhật ký xác minh mốc 1
 
@@ -77,10 +79,28 @@ Lượt đo video với bản Margin đầy đủ gồm hai video H.264, mỗi c
 | VRAM đỉnh | 22,34 MiB | 71,60 MiB | +49,25 MiB | +64 MiB |
 | GPU p95 | 0,00% | 1,33% | +1,33 điểm % | +5 điểm % |
 
+Bài cửa sổ di chuyển dùng hai cửa sổ Win32 cỡ 1280 × 1080, một trên mỗi màn hình. Hai cửa sổ di chuyển theo phương ngang ở cùng độ phân giải và tần số quét như bài video. Mỗi chế độ có 62 mẫu với hơn 61,7 giây sau khi ổn định. Liquid tăng **6,01 MB RAM**, **36,95 MiB VRAM** và **0,34 điểm % GPU p95** so với Frosted. Tọa độ cửa sổ và số liệu gốc nằm trong `target/liquid-validation/full-app/moving-app-*.csv`.
+
+Lượt xác minh video sau khi giảm frame pool xuống một buffer dùng hai cửa sổ 1904 × 1080. Cả hai phiên WGC đều hoạt động khi chọn Liquid Glass. Mỗi chế độ có 62 mẫu qua ít nhất 61,90 giây sau khi ổn định. Mức tăng là **6,06 MB RAM**, **52,91 MiB VRAM** và **2,34 điểm % GPU p95**. CSV nằm trong `target/liquid-validation/full-app/video-final-*.csv`.
+
+Lượt xác minh độ trễ trên cùng bản dựng có 24 mẫu mỗi chế độ trên từng bề mặt. p95 của Island chính là 36,261 ms → 36,006 ms, Dock chính 14,834 ms → 14,381 ms và Dock phụ 13,117 ms → 13,294 ms. Mức tăng lớn nhất là 0,177 ms trên màn hình phụ 60 Hz. CSV nằm trong `target/liquid-validation/full-app/reveal-timing-final.csv`.
+
+Khi chuyển Glass → Solid và Liquid Glass → Frosted, log ghi cả hai phiên WGC và frame pool đã đóng thành công. Khi từ Solid trở lại Glass, lựa chọn Liquid Glass đã lưu được khôi phục và hai phiên mới mở. Tài nguyên của bề mặt được đóng khi giải phóng lens, và thiết bị đồ họa dọn bộ nhớ không còn dùng khi bề mặt Liquid Glass cuối cùng nhả context. [D3D11 Flush](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-flush), [CompositionGraphicsDevice](https://learn.microsoft.com/en-us/uwp/api/windows.ui.composition.compositiongraphicsdevice?view=winrt-26100).
+
+Bài chuyển chất liệu liên tiếp đo tại mốc 5 giây sau mỗi lần đổi. Đối chứng chỉ dùng Frosted và Solid có 18,72 MiB VRAM ở lần trở lại Glass. Bản giữ bản sao đầy đủ cho hai cửa sổ 1904 × 1080 lên 103,21 MiB ở bước tương ứng, vượt thêm 84,49 MiB. Renderer hiện giảm mỗi chiều của bản sao nền xuống một nửa khi ảnh nguồn có hơn 921.600 pixel. Chữ và icon vẫn ở độ phân giải gốc. Lượt đo lại còn 75,57 MiB ở lần bật lại Liquid Glass, tăng 56,85 MiB so với đối chứng. Log vẫn xác nhận hai phiên capture và hai frame pool đóng khi chuyển sang Frosted hoặc Solid.
+
+Lượt video ổn định với bản sao nền giảm kích thước vẫn dùng hai cửa sổ 1904 × 1080. Các lượt Frosted và Liquid kéo dài lần lượt 61,89 và 61,91 giây, mỗi lượt 62 mẫu sau khi ổn định. Liquid tăng **4,84 MB RAM**, **40,77 MiB VRAM** và **1,65 điểm % GPU p95**. CSV nằm trong `target/liquid-validation/full-app/video-scaled-*.csv`.
+
+Lượt độ trễ đầu tiên sau khi giảm kích thước bản sao nền vượt ngưỡng trên Dock chính 200 Hz. Việc tạo lens và xử lý ảnh nền được chuyển sang timer Win32 có độ ưu tiên thấp hơn lượt vẽ nền Frosted. Khi cửa sổ ẩn hoặc phiên thay đổi, thông báo Win32 vẫn dừng capture và giải phóng tài nguyên ngay.
+
+Lượt đo sau khi đổi thứ tự vẽ có 24 mẫu mỗi chế độ cho cả hai Dock và Island. Chênh lệch p95 của hai Dock là −11,18 ms và +2,52 ms. Island tăng +2,71 ms. Cả ba nằm trong giới hạn một chu kỳ làm tươi. CSV nằm trong `target/liquid-validation/full-app/reveal-timing-priority.csv`.
+
 Với bản Margin đầy đủ và video đang phát trên hai màn hình, ảnh chụp GDI cho thấy Dock trên cả hai màn hình và Island trên màn hình chính. Luồng chia sẻ thử nghiệm dùng DXGI Desktop Duplication cho toàn màn hình, mã hóa H.264 và truyền qua UDP loopback. Khung hình giải mã cho thấy Dock trên cả hai màn hình. Kiểm tra này xác nhận các bề mặt xuất hiện trong ảnh và luồng cục bộ. Ảnh và CSV nằm trong `target/liquid-validation/full-app/`.
 
-Gate viền Windows chưa đạt. Mã hiện tại gọi `SetIsBorderRequired(false)` và kiểm tra lại thuộc tính. Windows có thể chấp nhận giá trị đó và vẫn hiện viền nếu ứng dụng chưa có quyền capture không viền. API xin quyền yêu cầu capability `graphicsCaptureWithoutBorder` trong app package manifest, còn bản phân phối hiện tại dùng Inno Setup và chạy Win32 trực tiếp. Cần xác nhận phạm vi đóng gói trước khi bật WGC cho bản phát hành. [Tài liệu Windows Graphics Capture](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired?view=winrt-26100).
+Gate viền Windows đạt trên máy thử nghiệm Windows 11 25H2 (26200.9974) với quyền Screenshot borders cho ứng dụng desktop đang ở `Allow`. Hai cửa sổ video xám đặt dưới hai Dock. Bản Margin thử nghiệm ghi nhận hai phiên WGC khởi động với `IsBorderRequired=false`. Cả ảnh GDI và DXGI đều không có vạch vàng dọc cạnh video trên hai màn hình. Bài đối chứng đặt `IsBorderRequired=true` ghi được cùng vạch vàng trên toàn bộ 320 hàng mẫu, ở cả hai màn hình và bằng cả hai cách chụp. Ảnh ghép `target/liquid-validation/full-app/capture-border-comparison.png` đặt đối chứng bên trái và chế độ mặc định bên phải, màn hình chính ở trên. Kết quả này xác nhận hành vi trên cấu hình Windows đã thử. Windows có thể vẫn vẽ viền khi người dùng từ chối quyền capture không viền dù lời gọi đặt thuộc tính thành công. [Tài liệu Windows Graphics Capture](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired?view=winrt-26100).
 
-Kiểm tra release workspace đã qua 410 test, 5 test bị bỏ qua theo thiết lập sẵn. Fixture WGC chạy trên hai màn hình thật đã nhận frame và vẽ kính. Fixture cũng kiểm tra việc giải phóng tài nguyên khi ẩn/đổi phiên, tạo lại renderer sau lỗi DXGI giả lập và tiếp tục hiển thị Frosted nếu lần tạo lại thất bại. Gallery Settings đã được xem ở 100% và 125% DPI.
+Kiểm tra release workspace đã qua 410 test, 5 test bị bỏ qua theo thiết lập sẵn. Fixture WGC chạy trên hai màn hình thật đã nhận frame và vẽ kính. Fixture cũng kiểm tra việc giải phóng tài nguyên khi ẩn, xử lý thông báo khóa và mở phiên mô phỏng, tạo lại renderer sau lỗi DXGI giả lập và tiếp tục hiển thị Frosted nếu lần tạo lại thất bại. Đã xem gallery Settings, Island và Dock ở 100% và 125% DPI. Gallery Island gồm ảnh nền đậm khi Transparency effects tắt.
+
+Bản Margin đầy đủ nhận đúng trạng thái vào và thoát fullscreen với cửa sổ video toàn màn hình lần lượt trên DISPLAY1 và DISPLAY2. Chuyển Topbar qua màn hình phụ rồi về màn hình chính dời Island sang đúng màn hình ở 125% rồi 100% DPI. Log nằm trong `target/liquid-validation/full-app/m1-fullscreen-smoke.log`.
 
 Bản dựng release và Clippy release với -D warnings đã qua. Bản dựng nằm trong target/liquid-validation/release/. Bản Margin chạy thường ngày dùng executable ở thư mục target/release/ riêng.

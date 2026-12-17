@@ -89,7 +89,7 @@ impl LensShape {
 
 pub(super) struct Lens {
     pub visual: SpriteVisual,
-    _output: CompositionDrawingSurface,
+    output: CompositionDrawingSurface,
     draw: ICompositionDrawingSurfaceInterop,
     substrate: ID2D1Bitmap1,
     effects: ID2D1Effect,
@@ -209,7 +209,7 @@ impl Lens {
         };
         Ok(Self {
             visual,
-            _output: output,
+            output,
             draw,
             substrate,
             effects,
@@ -323,6 +323,12 @@ impl Lens {
         }
         self.fully_visible = progress >= 1.0;
         Ok(())
+    }
+}
+
+impl Drop for Lens {
+    fn drop(&mut self) {
+        let _ = self.output.Close();
     }
 }
 
