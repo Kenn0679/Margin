@@ -163,7 +163,7 @@ git clone https://github.com/Kenn0679/Margin.git
 cd Margin
 
 # Fetch the fonts into node_modules/ (installing them in Windows is not enough)
-npm install --no-save @fontsource/inter@5.3.1 @fontsource/jetbrains-mono@5.3.1
+npm install --prefix . --no-save @fontsource/inter@5.3.1 @fontsource/jetbrains-mono@5.3.1
 
 # Build optimized release binaries
 cargo build --release --workspace
