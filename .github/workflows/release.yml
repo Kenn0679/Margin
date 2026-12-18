@@ -1,0 +1,40 @@
+# Builds the same packages as scripts/package.ps1 on a clean runner.
+# Unsigned for now: signing is a later, optional step (see the comment before "Upload").
+name: release
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      # Fonts are not committed; they are compiled into the binary.
+      - run: npm install --prefix . --no-save @fontsource/inter@5.3.1 @fontsource/jetbrains-mono@5.3.1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Inno Setup
+        shell: pwsh
+        run: if (-not (Get-Command ISCC.exe -ErrorAction SilentlyContinue)) { choco install innosetup -y --no-progress }
+      - name: Test, build, package
+        shell: pwsh
+        run: |
+          $v = if ('${{ github.ref_type }}' -eq 'tag') { '${{ github.ref_name }}' } else { '' }
+          ./scripts/package.ps1 -Version $(if ($v) { $v } else { (Select-String src-tauri\Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value })
+      # shortcut: unsigned. Add a signing step here (Azure Trusted Signing or a paid cert) before Upload, then re-hash.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: margin-win64
+          path: dist/*
+      - name: Draft release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: gh release create '${{ github.ref_name }}' --draft --generate-notes (Get-ChildItem dist -File | ForEach-Object FullName)
