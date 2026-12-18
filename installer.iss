@@ -1,4 +1,4 @@
-; Built by /rust-release (release.ps1), which passes AppVersion, Stage, OutDir and OutName.
+; Built by scripts/package.ps1, which passes AppVersion, Stage, OutDir and OutName.
 ; Per-user install: no admin prompt. Config and notes are never touched on uninstall.
 
 [Setup]
@@ -21,6 +21,10 @@ SolidCompression=yes
 WizardStyle=modern
 ; Margin is closed by the code below, so it can restore the taskbar and work area.
 CloseApplications=no
+#ifdef UseAuthenticode
+SignTool=MarginAuthenticode
+SignedUninstaller=yes
+#endif
 
 [Files]
 Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
