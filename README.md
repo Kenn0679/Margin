@@ -149,6 +149,18 @@ Margin/
 
 ## Quick Start
 
+### Windows SmartScreen
+
+Releases are not code-signed yet, so Windows may show "Windows protected your PC" when you run the installer or the executables. Click **More info**, then **Run anyway**.
+
+To check a download, compare its hash with the `.sha256` file next to it on the release page:
+
+```powershell
+Get-FileHash .\Margin-v0.2.0-win64-setup.exe -Algorithm SHA256
+```
+
+The hash printed must match the one in the `.sha256` file.
+
 ### Prerequisites
 
 - **Windows 10 or Windows 11** (`x86_64`)
