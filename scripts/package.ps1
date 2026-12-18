@@ -7,6 +7,8 @@
 .PARAMETER Publish
     Also commits the version, pushes the current branch and uploads the signed packages to GitHub
     as a DRAFT release (needs `gh auth login`). Nothing is public until you press Publish there.
+.PARAMETER TestSkip
+    libtest name filters to skip (substring match). CI uses it for tests that need a GPU or an interactive desktop.
 .PARAMETER SigningThumbprint
     Thumbprint of the code-signing certificate in Cert:\CurrentUser\My.
     Required for -Publish. Local packages can be built without a certificate.
@@ -14,6 +16,7 @@
 param(
     [string]$Version,
     [switch]$Publish,
+    [string[]]$TestSkip = @(),
     [string]$SigningThumbprint = $env:MARGIN_SIGNING_THUMBPRINT
 )
 
@@ -94,7 +97,8 @@ foreach ($manifest in $manifests) {
 
 # Its own target folder, so a running Margin does not lock the output.
 $target = Join-Path $root 'target\package'
-cargo test --release --workspace --target-dir $target
+$skipArgs = @($TestSkip | ForEach-Object { '--skip'; $_ })
+cargo test --release --workspace --target-dir $target -- @skipArgs
 if ($LASTEXITCODE -ne 0) { throw 'Tests failed; nothing packaged.' }
 cargo build --release --workspace --target-dir $target
 if ($LASTEXITCODE -ne 0) { throw 'Build failed; nothing packaged.' }

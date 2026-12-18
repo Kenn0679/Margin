@@ -27,7 +27,9 @@ jobs:
         shell: pwsh
         run: |
           $v = if ('${{ github.ref_type }}' -eq 'tag') { '${{ github.ref_name }}' } else { '' }
-          ./scripts/package.ps1 -Version $(if ($v) { $v } else { (Select-String src-tauri\Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value })
+          # shortcut: hosted runners have no GPU or desktop, so tests that build windows/D3D/D2D are skipped here; they still run locally.
+          $skip = 'ui::','settings::','systray::','wallpaper::','widgets::tests','rail::tests::open_on_bar','media::tests::decode_cover_art','appbar::tests::native_','appbar::tests::win32_','appbar::tests::real_'
+          ./scripts/package.ps1 -TestSkip $skip -Version $(if ($v) { $v } else { (Select-String src-tauri\Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value })
       # shortcut: unsigned. Add a signing step here (Azure Trusted Signing or a paid cert) before Upload, then re-hash.
       - uses: actions/upload-artifact@v4
         with:
