@@ -39,9 +39,9 @@ Settings, launcher, dock, D3D11 wallpaper). See `NATIVE_UI_HANDOVER_REPORT.md`.
    - Code adapted from PixelPerch carries `// Adapted from PixelPerch (MIT, (c) Rover1218)`.
      Each milestone's section in `NATIVE_UI_HANDOVER_REPORT.md` lists what was adapted. Add the
      MIT notice once to a `THIRD_PARTY_NOTICES.md` in N12.
-   - **The Notifications tab is skipped** (needs signed MSIX package identity and an admin-trusted
-     certificate). Not planned. Also not planned: installer, signed updater, MSIX, i18n packs, AI
-     brand-logo tab.
+   - **Notifications was deferred during N12–N17.** The later [Notification Station plan](NOTIFICATION_STATION_PLAN.md)
+     records the validated unpackaged path. The original exclusions also covered an installer,
+     signed updater, MSIX, i18n packs and an AI brand-logo tab.
 5. **Milestone checkpoint (definition of done).** A milestone is done only when all of these hold:
    - [ ] unit tests for the new logic (pure logic separated from Win32 so it is testable);
    - [ ] `cargo build --release`;
@@ -323,7 +323,9 @@ Locked defaults and guards:
 
 ## Notification Station checkpoint
 
-- [x] NS0 spike: đăng ký sparse package, xác nhận identity, đọc toast và nhận callback Win32 trên máy thật.
-- [x] NS0: workspace tests đạt 412 core và 7 guard, 5 bài tương tác opt-in được bỏ qua. Ken đã xác nhận tiếp tục sau spike.
+- [x] NS0 đối chứng lịch sử: sparse package xác nhận identity, đọc toast và nhận callback Win32 trên máy thật.
+- [x] NS0 unpackaged: exe chạy không cert, không admin trên màn phụ, đọc 3/3 toast bằng poll 1,5 giây. Đăng ký sự kiện trả `0x80070490`.
+- [x] NS0: đọc được toast trong Do Not Disturb và xác nhận Windows lọc sender đã tắt thông báo. Đã khôi phục công tắc sender.
+- [x] NS0 unpackaged: release build, workspace tests và Clippy đạt sau khi gỡ identity.
 - [ ] Xác minh hộp thoại cấp quyền khi trạng thái ban đầu là Unspecified trên màn phụ.
-- [x] NS1 không cần cert: kiểm tra manifest của gói chưa ký, identity nhúng trong exe, đường portable và ba cổng Cargo. Đăng ký lặp chờ quyết định ký.
+- [x] NS1 identity đã bỏ theo yêu cầu mới. Chờ Ken xác nhận NS0 unpackaged trước NS2.

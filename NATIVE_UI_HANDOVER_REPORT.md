@@ -15,6 +15,14 @@ Branch `native-ui` (every surface is native since N7a; since N8b the app is a pu
 - Kiểm tra identity trên process hiện tại để nhận biết đường portable và trả Unavailable. NS1 chưa đăng ký package sản phẩm hoặc thay đổi installer. Kiểm tra đăng ký lặp cần gói đã ký được duyệt theo mục 8 của plan.
 - Release build, workspace tests (414 core, 7 guard, bỏ qua 5 bài opt-in) và Clippy `-D warnings` đều đạt. Bài portable trả Unavailable trong process test không có package. NS1 chưa có UI mới để chạy trên màn phụ.
 
+## Notification Station NS0 unpackaged · 2026-12-20
+
+- Thay quyết định identity ở trên. Trên Windows 11 Pro 25H2 build 26200.9974, exe Margin chưa package chạy trên `DISPLAY2` với token người dùng thường, một thread WinRT STA. `RequestAccessAsync` và `GetAccessStatus` trả `Allowed`; trạng thái đầu đã là `Allowed` nên chưa thử được hộp thoại từ `Unspecified`.
+- Đọc được 3/3 toast Windows qua poll 1,5 giây, độ trễ 426–1.457 ms từ CreationTime. Đăng ký `NotificationChanged` trả `0x80070490`. Exe trả 15700 khi hỏi package identity. Xem [bảng HRESULT và điều kiện thử](NOTIFICATION_STATION_PLAN.md#kết-quả-ns0-unpackaged--2026-12-20).
+- Windows Settings được đặt trên màn phụ trước khi thao tác. Khi Do Not Disturb đang bật, listener nhận 2/2 toast gửi với yêu cầu banner bình thường. Khi tắt thông báo của sender thử, không có toast tương ứng trong 16 snapshot. Sau khi bật lại, nhận được toast mới. DND giữ nguyên và công tắc sender đã khôi phục.
+- Gỡ phần manifest và kiểm tra identity đã thêm ở NS1. Mã spike nằm ngoài nhánh sản phẩm. Dừng ở NS0 để Ken xác nhận trước NS2.
+- Sau khi gỡ identity, release build, workspace tests (412 core, 7 guard, 5 bài opt-in được bỏ qua) và release Clippy `-D warnings` đều đạt. Spike chỉ xác nhận tích hợp WinRT trên máy hiện tại. Các ca thu hồi quyền, vòng đời feed, UI và ngân sách tài nguyên thuộc các mốc tiếp theo.
+
 ## Desktop mode S8 legacy cleanup
 
 - **Removed legacy paths.** Deleted `desktop_themes.rs`, the Settings `Themes` page and `Gallery Local` preset UI/save/apply flow, `ThemeRollback` and its 4 `wallpaper.rs` rollback call sites, the `Pure` toggle, the legacy single-card Zen Rail popup (`rail.rs`), and the standalone loose-widget runtime (`NATIVE_WIDGETS` in `ui/widgets.rs`, `margin-widgets` worker thread and per-card placement/drag/resize in `widgets.rs`, `patch_widget_position_toml`/`save_widget_layout` in `config.rs`, and raw desktop-mouse proximity polling in `app.rs`).
