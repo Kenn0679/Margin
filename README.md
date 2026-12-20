@@ -73,6 +73,8 @@
 | **Screen Time** | Daily foreground app usage breakdown |
 | **Tools** | Built-in quick utilities (screen capture, image conversion, calculator) |
 
+Notification Station development status and the unpackaged Windows listener checks are recorded in [the milestone plan](NOTIFICATION_STATION_PLAN.md).
+
 ### Floating App Dock
 - **Flexible Layout:** Place on any of the 4 edges (`bottom`, `top`, `left`, `right`), tune height (`32–72px`), icon scale (`100–150%`), edge gap (`0–24px`), and `fit` or `full`-width mode.
 - **Multi-Monitor Ready:** Supports `primary`, `secondary`, `bottom_most`, `active` (follows foreground/cursor with dwell), and `all` (one Dock per monitor).

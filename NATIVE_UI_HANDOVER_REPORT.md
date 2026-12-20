@@ -23,6 +23,12 @@ Branch `native-ui` (every surface is native since N7a; since N8b the app is a pu
 - Gỡ phần manifest và kiểm tra identity đã thêm ở NS1. Mã spike nằm ngoài nhánh sản phẩm. Dừng ở NS0 để Ken xác nhận trước NS2.
 - Sau khi gỡ identity, release build, workspace tests (412 core, 7 guard, 5 bài opt-in được bỏ qua) và release Clippy `-D warnings` đều đạt. Spike chỉ xác nhận tích hợp WinRT trên máy hiện tại. Các ca thu hồi quyền, vòng đời feed, UI và ngân sách tài nguyên thuộc các mốc tiếp theo.
 
+
+## Notification Station NS2 · 2026-12-20
+
+- Feed tách biệt WinRT, giữ tối đa 50 mục trong RAM. Snapshot thay thế mục bị Windows xóa, khớp ID và CreationTime, giữ cờ đã đọc và bỏ dựng lại khi khóa snapshot giữ nguyên.
+- Worker STA unpackaged sở hữu mọi thao tác listener. Poll 1,5 giây, hủy phép chờ và join khi drop; cấp quyền chỉ theo lệnh UI. Phân biệt Unspecified, Denied, Unavailable và lỗi timeout. Kiểm tra lại quyền trước khi công bố snapshot.
+- Unit test kiểm tra feed, lọc, Unicode, thời gian, quyền, thao tác cùng thread qua provider giả và xóa dữ liệu khi thu hồi quyền. Build release, Clippy -D warnings và workspace tests đạt (418 core, 7 guard, 5 opt-in bỏ qua). Chưa thử hộp thoại cấp quyền hoặc thu hồi quyền bằng Windows Settings. UI và config được nối ở NS3.
 ## Desktop mode S8 legacy cleanup
 
 - **Removed legacy paths.** Deleted `desktop_themes.rs`, the Settings `Themes` page and `Gallery Local` preset UI/save/apply flow, `ThemeRollback` and its 4 `wallpaper.rs` rollback call sites, the `Pure` toggle, the legacy single-card Zen Rail popup (`rail.rs`), and the standalone loose-widget runtime (`NATIVE_WIDGETS` in `ui/widgets.rs`, `margin-widgets` worker thread and per-card placement/drag/resize in `widgets.rs`, `patch_widget_position_toml`/`save_widget_layout` in `config.rs`, and raw desktop-mouse proximity polling in `app.rs`).

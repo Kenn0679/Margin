@@ -189,6 +189,10 @@ Smart hide prepares the source at the reveal edge, shows Frosted immediately, an
 - **N16 online wallpaper feeds.** Static mode can show an online picture. `local` keeps Windows' own wallpaper and starts no renderer. Wallhaven (SFW only, sections Top, Calm, Nature, Space), Bing Daily and Picsum fetch one picture over HTTPS from a fixed host allowlist with a size cap, validate it with WIC and crop it to the target display's aspect ratio. Draw the cached bitmap below desktop icons on paint messages through Win32. Static images do not allocate a Margin D3D11 device or swap chain, and do not change the user's Windows wallpaper. Pictures and state live in `%USERPROFILE%\.margin\wallpapers\`; keep the latest picture per display, source and section. An older shared cache can supply the initial picture. Fetch on Apply for an uncached source, on Refresh now and, with Change daily on, once after local midnight. Automatic refresh skips downloads when Windows reports no internet and attempts at most once a day, with no polling. Failure keeps the previous picture. Manual refresh reports its result in Settings and the Island. The attribution caption is stored with the picture. Endpoints: wallhaven.cc API and w.wallhaven.cc, www.bing.com, picsum.photos and fastly.picsum.photos.
 - Workspaces remain outside the current scope.
 
+## Notification Station data
+
+- Notification Station keeps its bounded Windows toast feed in memory. The unpackaged listener stays on one WinRT STA thread and polls every 1.5 seconds while enabled. The Island integration owns teardown on disable and session lock.
+
 ## States and motion
 
 - **Motion is opt-in.** The current behaviour of every surface is its `Default` and stays unchanged. A new motion or hover effect ships as an extra choice in Settings → Appearance → Motion, with `Default` preselected. Changing what `Default` does needs the owner's approval first.

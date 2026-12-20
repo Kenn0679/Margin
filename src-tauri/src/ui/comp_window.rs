@@ -147,7 +147,7 @@ fn log_fallback_once(reason: impl std::fmt::Display) {
 }
 
 /// Queries the real OS build number via `ntdll!RtlGetVersion` (unaffected by compatibility shims).
-fn os_build_number() -> Option<u32> {
+pub(crate) fn os_build_number() -> Option<u32> {
     unsafe {
         let ntdll = GetModuleHandleW(w!("ntdll.dll")).ok()?;
         let proc = GetProcAddress(ntdll, s!("RtlGetVersion"))?;
