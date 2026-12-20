@@ -16,19 +16,20 @@ pub enum PanelId {
     FileShelf,
     QuickControls,
     TaskManager,
+    Notifications,
     ScreenTime,
     Tools,
 }
 
 impl PanelId {
-    pub const ALL: &[Self] = &[Self::Music, Self::Search, Self::Widgets, Self::NotesTodo, Self::Calendar, Self::Clipboard, Self::FileShelf, Self::QuickControls, Self::TaskManager, Self::ScreenTime, Self::Tools];
+    pub const ALL: &[Self] = &[Self::Music, Self::Search, Self::Widgets, Self::NotesTodo, Self::Calendar, Self::Clipboard, Self::FileShelf, Self::QuickControls, Self::TaskManager, Self::Notifications, Self::ScreenTime, Self::Tools];
 
     pub fn key(self) -> &'static str {
         match self {
             Self::Music => "music", Self::Search => "search", Self::Widgets => "widgets",
             Self::NotesTodo => "notes_todo", Self::Calendar => "calendar",
             Self::Clipboard => "clipboard", Self::FileShelf => "file_shelf", Self::QuickControls => "quick_controls",
-            Self::TaskManager => "task_manager", Self::ScreenTime => "screen_time", Self::Tools => "tools",
+            Self::TaskManager => "task_manager", Self::Notifications => "notifications", Self::ScreenTime => "screen_time", Self::Tools => "tools",
         }
     }
 
@@ -38,7 +39,7 @@ impl PanelId {
             Self::Music => '\u{E8D6}', Self::Search => '\u{E721}', Self::Widgets => '\u{ECA5}',
             Self::NotesTodo => '\u{E70B}', Self::Calendar => '\u{E787}', Self::Clipboard => '\u{E77F}',
             Self::FileShelf => '\u{E7B8}', Self::QuickControls => '\u{E713}', Self::TaskManager => '\u{E9D9}',
-            Self::ScreenTime => '\u{E823}', Self::Tools => '\u{E90F}',
+            Self::Notifications => '\u{EA8F}', Self::ScreenTime => '\u{E823}', Self::Tools => '\u{E90F}',
         }
     }
 
@@ -59,7 +60,7 @@ impl PanelId {
             Self::Widgets => "Widgets",
             Self::NotesTodo => "Notes & Todo",
             Self::Calendar => "Calendar", Self::Clipboard => "Clipboard", Self::FileShelf => "File Shelf", Self::QuickControls => "Quick Controls",
-            Self::TaskManager => "Task Manager", Self::ScreenTime => "Screen Time", Self::Tools => "Tools",
+            Self::TaskManager => "Task Manager", Self::Notifications => "Notifications", Self::ScreenTime => "Screen Time", Self::Tools => "Tools",
         }
     }
 

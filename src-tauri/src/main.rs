@@ -111,6 +111,7 @@ fn main() {
     launcher::init(app, &initial_cfg.launcher);
     dock::init(&initial_cfg.dock);
     clipboard::configure();
+    ui::panels::notifications::configure(&initial_cfg);
     reminders::configure();
     screen_time::configure();
     screen_capture::configure();
@@ -137,6 +138,7 @@ fn main() {
 
 /// Exit cleanup: after the message loop ends, and when Windows ends the session.
 fn on_exit() {
+    ui::panels::notifications::shutdown();
     dock::restore_windows_taskbar();
     logger::info("App exiting; removing AppBars");
     overlay::dismiss();

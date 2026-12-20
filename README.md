@@ -70,10 +70,11 @@
 | **File Shelf** | Drag-and-drop staging shelf for moving files between windows |
 | **Quick Controls** | Click-to-set volume, brightness, and audio output switching |
 | **Task Manager** | Live CPU/memory meters and safe process termination |
+| **Notifications** | Windows toast inbox, inline details, individual dismiss and confirmed Clear all |
 | **Screen Time** | Daily foreground app usage breakdown |
 | **Tools** | Built-in quick utilities (screen capture, image conversion, calculator) |
 
-Notification Station development status and the unpackaged Windows listener checks are recorded in [the milestone plan](NOTIFICATION_STATION_PLAN.md).
+Enable Notifications under **Settings → Desktop → Island tabs and popups**. Notification Station uses the unpackaged Windows listener and keeps toasts in RAM. An Island toast opens the matching row. Selecting the row reveals its full detail and an **Open app** action. See [the milestone plan](NOTIFICATION_STATION_PLAN.md) for platform behavior and verification.
 
 ### Floating App Dock
 - **Flexible Layout:** Place on any of the 4 edges (`bottom`, `top`, `left`, `right`), tune height (`32–72px`), icon scale (`100–150%`), edge gap (`0–24px`), and `fit` or `full`-width mode.

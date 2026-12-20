@@ -29,6 +29,15 @@ Branch `native-ui` (every surface is native since N7a; since N8b the app is a pu
 - Feed tách biệt WinRT, giữ tối đa 50 mục trong RAM. Snapshot thay thế mục bị Windows xóa, khớp ID và CreationTime, giữ cờ đã đọc và bỏ dựng lại khi khóa snapshot giữ nguyên.
 - Worker STA unpackaged sở hữu mọi thao tác listener. Poll 1,5 giây, hủy phép chờ và join khi drop; cấp quyền chỉ theo lệnh UI. Phân biệt Unspecified, Denied, Unavailable và lỗi timeout. Kiểm tra lại quyền trước khi công bố snapshot.
 - Unit test kiểm tra feed, lọc, Unicode, thời gian, quyền, thao tác cùng thread qua provider giả và xóa dữ liệu khi thu hồi quyền. Build release, Clippy -D warnings và workspace tests đạt (418 core, 7 guard, 5 opt-in bỏ qua). Chưa thử hộp thoại cấp quyền hoặc thu hồi quyền bằng Windows Settings. UI và config được nối ở NS3.
+
+## Notification Station NS3 · 2026-12-20
+
+- Desktop settings bật tab Notifications và hiện trạng thái Windows notification access. Từ toast thu gọn hoặc thẻ hover, bấm để focus đúng hàng. Bấm hàng đọc chi tiết và đánh dấu đã đọc. Open app dùng Application Activation Manager, với lỗi inline nếu app nguồn không mở được.
+- Worker dùng app logo Windows/WIC có giới hạn. Feed, logo và trạng thái chi tiết được dọn khi tắt tab, khóa hoặc ngắt phiên. Clear all cần xác nhận. Windows quản lý việc lọc sender bị tắt thông báo.
+- Toast dùng tín hiệu Shell, fullscreen trên màn chứa Island và Focus session khi API có hỗ trợ. Do Not Disturb bật riêng có thể nằm ngoài các tín hiệu này. Chưa kiểm tay hộp thoại từ Unspecified hay thao tác thu hồi quyền trên máy Ken.
+- ui-gallery dùng dữ liệu giả và renderer Direct2D/DirectWrite thật. Ảnh offscreen kiểm tra Ink và bố cục theo từng chất liệu. Khúc xạ Liquid từ desktop, hai màn hình, quyền Windows và ngân sách RAM thuộc lượt kiểm thực tế.
+- Ma trận nằm trong `target/ui-gallery/notifications-{dark,light}-{frosted,liquid,solid}-{100,125}.png`. Đã kiểm đủ 12 ảnh, cả 100% và 125% DPI. Release build và Clippy `-D warnings` đạt. Workspace tests qua 421 core và 7 guard, bỏ qua 5 bài opt-in. Bài tự động kiểm cấu hình, hit targets của xem chi tiết và xóa riêng, cùng việc dựng ma trận ảnh.
+- Dừng sau NS3 để Ken duyệt gallery. Việc gỡ Task Manager khỏi Island và chuyển `task_manager` trong cấu hình thuộc NS4.
 ## Desktop mode S8 legacy cleanup
 
 - **Removed legacy paths.** Deleted `desktop_themes.rs`, the Settings `Themes` page and `Gallery Local` preset UI/save/apply flow, `ThemeRollback` and its 4 `wallpaper.rs` rollback call sites, the `Pure` toggle, the legacy single-card Zen Rail popup (`rail.rs`), and the standalone loose-widget runtime (`NATIVE_WIDGETS` in `ui/widgets.rs`, `margin-widgets` worker thread and per-card placement/drag/resize in `widgets.rs`, `patch_widget_position_toml`/`save_widget_layout` in `config.rs`, and raw desktop-mouse proximity polling in `app.rs`).

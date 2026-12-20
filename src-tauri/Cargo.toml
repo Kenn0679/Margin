@@ -34,6 +34,7 @@ windows = { version = "0.58", features = [
     "UI_Composition",
     "UI_Composition_Desktop",
     "UI_Notifications_Management",
+    "UI_Shell",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Display",
     "Win32_Devices_Properties",

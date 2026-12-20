@@ -6,6 +6,7 @@ pub mod calendar;
 pub mod clipboard;
 pub mod shelf;
 pub mod system;
+pub mod notifications;
 
 use super::{draw::Painter, fonts::{TextOptions, VertAlign}, panel::PanelId,
     tokens::{FontWeight, Theme, TypeStyle}, window::{CursorKind, HitMap, PointerEvent}, Rect};
@@ -23,6 +24,7 @@ pub fn close(tab: Option<PanelId>) {
     if tab == Some(PanelId::Calendar) { calendar::close(); }
     if tab == Some(PanelId::Clipboard) { clipboard::close(); }
     if tab == Some(PanelId::FileShelf) { crate::file_shelf::close(); }
+    if tab == Some(PanelId::Notifications) { notifications::close_panel(); }
 }
 
 /// Panel height for what the tab shows right now.
@@ -47,6 +49,7 @@ pub fn open(tab: PanelId) {
         PanelId::Calendar => calendar::open(),
         PanelId::Clipboard => clipboard::open(),
         PanelId::FileShelf => shelf::open(),
+        PanelId::Notifications => notifications::open_panel(),
         _ => {}
     }
 }
@@ -61,6 +64,7 @@ pub fn paint(tab: PanelId, painter: &Painter<'_>, hits: &mut HitMap, theme: &The
         PanelId::Calendar => calendar::paint_tab(painter, hits, theme),
         PanelId::Clipboard => clipboard::paint_tab(painter, hits, theme),
         PanelId::FileShelf => shelf::paint_tab(painter, hits, theme),
+        PanelId::Notifications => notifications::paint_tab(painter, hits, theme),
         tab => system::paint(tab, painter, hits, theme),
     }
 }
@@ -73,6 +77,7 @@ pub fn pointer(tab: PanelId, event: PointerEvent) {
         PanelId::Clipboard => clipboard::pointer(event),
         PanelId::FileShelf => shelf::pointer(event),
         PanelId::Widgets => tiles::pointer(event),
+        PanelId::Notifications => notifications::pointer(event),
         PanelId::Music => music::pointer(event, unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }),
         tab => system::pointer(tab, event),
     }
@@ -97,6 +102,7 @@ pub fn wheel(tab: PanelId, delta: i32) {
         PanelId::Calendar => calendar::wheel(delta),
         PanelId::Clipboard => clipboard::wheel(delta),
         PanelId::FileShelf => shelf::wheel(delta),
+        PanelId::Notifications => notifications::wheel(delta),
         tab => system::wheel(tab, delta)
     }
 }

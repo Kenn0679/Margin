@@ -1,15 +1,20 @@
 //! Unpackaged Windows toast polling. All WinRT objects stay in the worker's STA.
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::core::{Error, HRESULT, Result, RuntimeType};
-use windows::Foundation::{AsyncStatus, IAsyncOperation};
+use windows::core::{Error, HRESULT, Interface, Result, RuntimeType};
+use windows::ApplicationModel::AppDisplayInfo;
+use windows::Foundation::{AsyncStatus, IAsyncInfo, IAsyncOperation, Size};
+use windows::Storage::Streams::{Buffer, DataReader, InputStreamOptions};
 use windows::UI::Notifications::Management::{UserNotificationListener, UserNotificationListenerAccessStatus as Access};
 use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds, UserNotification};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_SINGLETHREADED};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -18,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::notification_feed::{self, Entry, Feed, Key, Options, TICKS_PER_SECOND};
+use crate::ui::surface::ImageData;
 
 const POLL: Duration = Duration::from_millis(1500);
 const CANCELLED: HRESULT = HRESULT(0x800704c7_u32 as i32);
@@ -59,6 +65,13 @@ pub struct View {
     pub arrival: Option<Key>,
     pub action_failed: bool,
     options: Options,
+    icons: HashMap<String, Arc<ImageData>>,
+}
+
+impl View {
+    pub(crate) fn icon(&self, entry: &Entry) -> Option<&ImageData> {
+        self.icons.get(&entry.app_id).map(Arc::as_ref)
+    }
 }
 
 struct Wake {
@@ -164,6 +177,7 @@ impl Worker {
         // Drop newly blocked content immediately, even if a WinRT operation is still finishing.
         let mut view = guard(&self.view);
         view.feed.apply_options(&options);
+        view.icons.retain(|app_id, _| options.allows(app_id));
         view.arrival = None;
         options.clone_into(&mut view.options);
         drop(view);
@@ -202,6 +216,8 @@ trait Backend {
     fn entry(&mut self, key: Key, item: Self::Item, options: &Options, wake: &Wake) -> Option<Entry>;
     fn dismiss(&mut self, key: Key) -> Result<()>;
     fn clear(&mut self) -> Result<()>;
+    fn icon(&self, _app_id: &str) -> Option<Arc<ImageData>> { None }
+    fn forget_icons(&mut self) {}
 }
 
 fn change(view: &Mutex<View>, wake: &Wake, notify: &impl Fn(), update: impl FnOnce(&mut View)) {
@@ -219,6 +235,7 @@ fn status_only(view: &Mutex<View>, wake: &Wake, notify: &impl Fn(), status: Stat
         change(view, wake, notify, |view| {
             view.status = status;
             view.feed = Feed::default();
+            view.icons.clear();
             view.arrival = None;
             view.action_failed = false;
         });
@@ -289,6 +306,7 @@ fn run<B: Backend>(
         }
         let status = backend.access().map(permission_status).unwrap_or(Status::Unavailable);
         if status != Status::Ready {
+            backend.forget_icons();
             fingerprint = None;
             status_only(view, wake, notify, status);
         } else {
@@ -301,16 +319,22 @@ fn run<B: Backend>(
                     // A permission change can race a successful, empty WinRT snapshot.
                     let current = backend.access().map(permission_status).unwrap_or(Status::Unavailable);
                     if current != Status::Ready {
+                        backend.forget_icons();
                         fingerprint = None;
                         status_only(view, wake, notify, current);
                     } else if fingerprint.as_ref() != Some(&keys) {
-                        let entries = items.into_iter().filter_map(|(key, item)| {
+                        let entries: Vec<_> = items.into_iter().filter_map(|(key, item)| {
                             backend.entry(key, item, &options, wake)
                         }).take(options.limit()).collect();
                         match backend.access().map(permission_status) {
                             Ok(Status::Ready) => {
+                                let mut icons: HashMap<_, _> = entries.iter().filter_map(|entry| {
+                                    backend.icon(&entry.app_id).map(|icon| (entry.app_id.clone(), icon))
+                                }).collect();
                                 change(view, wake, notify, |view| {
                                     let arrival = view.feed.replace(entries, &view.options);
+                                    icons.retain(|app_id, _| view.options.allows(app_id));
+                                    view.icons = icons;
                                     view.status = Status::Ready;
                                     view.arrival = fingerprint.as_ref().and_then(|previous| {
                                         let key = view.feed.entries().iter().find(|entry| Some(entry.id) == arrival)?.key();
@@ -320,6 +344,7 @@ fn run<B: Backend>(
                                 fingerprint = Some(keys);
                             }
                             status => {
+                                backend.forget_icons();
                                 fingerprint = None;
                                 status_only(view, wake, notify, status.unwrap_or(Status::Unavailable));
                             }
@@ -327,6 +352,7 @@ fn run<B: Backend>(
                     }
                 }
                 Err(error) => {
+                    backend.forget_icons();
                     fingerprint = None;
                     let status = match backend.access().map(permission_status) {
                         Ok(status) if status != Status::Ready => status,
@@ -359,6 +385,8 @@ impl Drop for Apartment {
 struct WindowsBackend {
     listener: UserNotificationListener,
     toast_binding: windows::core::HSTRING,
+    icons: HashMap<String, Option<Arc<ImageData>>>,
+    icon_deadline: Instant,
     _sta: Apartment,
 }
 
@@ -371,12 +399,47 @@ impl WindowsBackend {
         Ok(Self {
             listener: UserNotificationListener::Current()?,
             toast_binding: KnownNotificationBindings::ToastGeneric()?,
+            icons: HashMap::new(),
+            icon_deadline: Instant::now(),
             _sta: sta,
         })
+    }
+
+    fn cache_icon(&mut self, app_id: &str, display: &AppDisplayInfo, wake: &Wake) {
+        if app_id.is_empty() || self.icons.contains_key(app_id) || Instant::now() >= self.icon_deadline {
+            return;
+        }
+        let image = self.read_icon(display, wake).map(Arc::new);
+        if self.icons.len() == notification_feed::MAX_ENTRIES {
+            self.icons.clear();
+        }
+        self.icons.insert(app_id.to_owned(), image);
+    }
+
+    fn read_icon(&self, display: &AppDisplayInfo, wake: &Wake) -> Option<ImageData> {
+        let reference = display.GetLogo(Size { Width: 48.0, Height: 48.0 }).ok()?;
+        let remaining = || self.icon_deadline.saturating_duration_since(Instant::now());
+        let stream = complete(reference.OpenReadAsync().ok()?, wake, remaining()).ok()?;
+        let bytes = u32::try_from(stream.Size().ok()?).ok()?;
+        if !(1..=65_536).contains(&bytes) { return None; }
+        let buffer = Buffer::Create(bytes).ok()?;
+        let read = stream.ReadAsync(&buffer, bytes, InputStreamOptions::None).ok()?;
+        wait_operation(&read.cast().ok()?, wake, remaining()).ok()?;
+        let buffer = read.GetResults().ok()?;
+        let mut bytes = vec![0; buffer.Length().ok()? as usize];
+        DataReader::FromBuffer(&buffer).ok()?.ReadBytes(&mut bytes).ok()?;
+        let factory: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()? };
+        crate::media::decode_cover_art_bounded(&bytes, &factory)
+            .filter(|image| image.width <= 64 && image.height <= 64)
     }
 }
 
 fn complete<T: RuntimeType>(op: IAsyncOperation<T>, wake: &Wake, timeout: Duration) -> Result<T> {
+    wait_operation(&op.cast()?, wake, timeout)?;
+    op.GetResults()
+}
+
+fn wait_operation(op: &IAsyncInfo, wake: &Wake, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
         if wake.stopped() || Instant::now() >= deadline {
@@ -384,7 +447,7 @@ fn complete<T: RuntimeType>(op: IAsyncOperation<T>, wake: &Wake, timeout: Durati
             return Err(Error::from_hresult(if wake.stopped() { CANCELLED } else { TIMED_OUT }));
         }
         if op.Status()? != AsyncStatus::Started {
-            return op.GetResults();
+            return Ok(());
         }
         // Active WinRT operations need the STA's message pump. Idle scheduling uses
         // a separate, interruptible event wait at the 1.5-second deadline.
@@ -414,6 +477,7 @@ impl Backend for WindowsBackend {
         let list = complete(
             self.listener.GetNotificationsAsync(NotificationKinds::Toast)?, wake, Duration::from_secs(5)
         )?;
+        self.icon_deadline = Instant::now() + Duration::from_millis(320);
         let mut items = Vec::new();
         for index in 0..list.Size()? {
             if wake.stopped() {
@@ -439,8 +503,9 @@ impl Backend for WindowsBackend {
         if !options.allows(&app_id) {
             return None;
         }
-        let name = info.and_then(|info| info.DisplayInfo().ok())
-            .and_then(|info| info.DisplayName().ok()).map(|name| name.to_string_lossy());
+        let display = info.and_then(|info| info.DisplayInfo().ok());
+        if let Some(display) = &display { self.cache_icon(&app_id, display, wake); }
+        let name = display.and_then(|info| info.DisplayName().ok()).map(|name| name.to_string_lossy());
         let mut title = String::new();
         let mut body = String::new();
         if let Ok(visual) = item.Notification().and_then(|notification| notification.Visual()) {
@@ -469,6 +534,14 @@ impl Backend for WindowsBackend {
 
     fn clear(&mut self) -> Result<()> {
         self.listener.ClearNotifications()
+    }
+
+    fn icon(&self, app_id: &str) -> Option<Arc<ImageData>> {
+        self.icons.get(app_id).and_then(Clone::clone)
+    }
+
+    fn forget_icons(&mut self) {
+        self.icons.clear();
     }
 }
 

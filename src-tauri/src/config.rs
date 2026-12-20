@@ -427,6 +427,20 @@ pub struct IslandConfig {
     pub tabs: Vec<crate::ui::panel::PanelId>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotificationsConfig {
+    pub island_toast: bool,
+    pub blocked_apps: Vec<String>,
+    pub max_entries: usize,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self { island_toast: true, blocked_apps: Vec::new(), max_entries: crate::notification_feed::MAX_ENTRIES }
+    }
+}
+
 impl Default for IslandConfig {
     fn default() -> Self {
         Self { lyrics: false, calendar_alerts: true, osd: true, tabs: vec![crate::ui::panel::PanelId::Music, crate::ui::panel::PanelId::Widgets, crate::ui::panel::PanelId::NotesTodo, crate::ui::panel::PanelId::Calendar, crate::ui::panel::PanelId::FileShelf, crate::ui::panel::PanelId::QuickControls, crate::ui::panel::PanelId::TaskManager, crate::ui::panel::PanelId::Tools] }
@@ -457,6 +471,7 @@ pub struct MarginConfig {
     pub dock: DockConfig,
     pub overlay: OverlayConfig,
     pub island: IslandConfig,
+    pub notifications: NotificationsConfig,
     pub tools: ToolsConfig,
     pub weather: WeatherConfig,
     pub wallpaper: WallpaperConfig,
@@ -1548,6 +1563,9 @@ fn parse_config_table(mut table: toml::Table) -> Result<(MarginConfig, Vec<&'sta
         parse_hotkey(hotkey).map_err(|e| format!("overlay.summon_hotkey: {e}"))?;
     }
     parse_hotkey(&cfg.general.settings_hotkey).map_err(|e| format!("general.settings_hotkey: {e}"))?;
+    if !(1..=crate::notification_feed::MAX_ENTRIES).contains(&cfg.notifications.max_entries) {
+        return Err("notifications.max_entries must be in 1..=50".into());
+    }
     if !(32..=72).contains(&cfg.dock.height) {
         return Err(format!("dock.height must be in 32..=72 (got {})", cfg.dock.height));
     }
@@ -2291,6 +2309,7 @@ fn reload_from_disk(dir: &Path, started_at: Instant, allow_suppress: bool) {
         crate::appbar::apply_visibility_config(payload_for_main.config.dock.visibility);
         crate::island::apply_config(&payload_for_main);
         crate::clipboard::configure();
+        crate::ui::panels::notifications::configure(&payload_for_main.config);
         crate::reminders::configure();
         crate::screen_time::configure();
         crate::screen_capture::configure();
@@ -2620,6 +2639,17 @@ mod tests {
         assert_eq!(state.user_css, ".bar {}");
         state.apply_user_css(Err(Error::from(ErrorKind::NotFound)));
         assert_eq!(state.user_css, "");
+    }
+
+    #[test]
+    fn notifications_config_defaults_and_validates() {
+        let initial = parse_and_validate("[island]\ntabs = ['notifications']\n[notifications]\nblocked_apps = ['Example!App']").unwrap();
+        assert!(initial.island.tabs.contains(&crate::ui::panel::PanelId::Notifications));
+        assert!(initial.notifications.island_toast);
+        assert_eq!(initial.notifications.max_entries, 50);
+        assert_eq!(initial.notifications.blocked_apps, ["Example!App"]);
+        assert!(parse_and_validate("[notifications]\nmax_entries = 51").unwrap_err().contains("max_entries"));
+        assert!(parse_and_validate("[notifications]\nisland_toast = 'bad'").unwrap_err().contains("island_toast"));
     }
 
     #[test]

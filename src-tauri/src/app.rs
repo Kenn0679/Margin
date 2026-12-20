@@ -153,6 +153,9 @@ pub fn run_message_loop() -> i32 {
             logger::error("app: GetMessageW failed; leaving the message loop");
             break;
         }
+        if crate::ui::panels::notifications::keyboard(&msg) {
+            continue;
+        }
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -217,6 +220,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
 
         windows::Win32::UI::WindowsAndMessaging::WM_WTSSESSION_CHANGE => {
+            crate::ui::panels::notifications::session_changed(wparam.0);
             crate::wallpaper::session_changed(wparam.0);
             crate::ui::liquid_capture::session_changed(wparam.0);
             match wparam.0 {
@@ -263,6 +267,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return LRESULT(0);
         }
         WM_HOTKEY if crate::screen_capture::key(wparam.0 as i32, lparam.0) => return LRESULT(0),
+        WM_TIMER if wparam.0 == crate::ui::panels::notifications::TOAST_TIMER => {
+            crate::ui::panels::notifications::expire_toast(); return LRESULT(0);
+        }
         WM_TIMER if wparam.0 == crate::task_manager::TIMER => { crate::task_manager::sample(); return LRESULT(0); }
         WM_TIMER if wparam.0 == crate::screen_time::TIMER => { crate::screen_time::tick(); return LRESULT(0); }
         WM_TIMER if wparam.0 == crate::explorer_preview::TIMER => { crate::explorer_preview::refresh(); return LRESULT(0); }
