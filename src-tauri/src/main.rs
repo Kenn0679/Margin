@@ -17,6 +17,7 @@ mod date_input;
 mod dpapi;
 mod file_shelf;
 mod ics;
+mod identity;
 mod reminders;
 mod explorer_preview;
 mod image_conversion;
@@ -65,6 +66,10 @@ fn main() {
         appbar::unregister_all_on_panic();
     }));
     logger::info(format!("margin-core starting (pid={})", std::process::id()));
+
+    if identity::status() == identity::Status::Unavailable {
+        logger::info("Windows notification access unavailable without Margin package identity");
+    }
 
     if !app::acquire_single_instance() {
         logger::info("second instance blocked; exiting");

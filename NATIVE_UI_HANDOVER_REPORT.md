@@ -6,8 +6,14 @@ Branch `native-ui` (every surface is native since N7a; since N8b the app is a pu
 
 - Spike Rust Win32 dùng WinRT UserNotificationListener. Trên Windows 11 25H2 build 26200.9974, sparse package đăng ký được, exe xác nhận package identity, API trả Allowed và đọc được toast. Cửa sổ hiển thị nhận một callback Added khớp ID của toast thử. Hộp thoại từ Unspecified chưa được xác minh vì trạng thái ban đầu đã là Allowed.
 - Đăng ký với cert chỉ tin cậy theo tài khoản trả 0x800B0109. Kho Trusted People của máy cho phép đăng ký với đúng cert thử Ken đã chấp thuận. Đã xác nhận gỡ package và cert. Xem [kết quả và cách đăng ký](NOTIFICATION_STATION_PLAN.md#kết-quả-ns0--2026-12-20).
-- Cargo release build và Clippy với warnings denied đạt sau khi sao chép font build có sẵn vào worktree riêng. Workspace tests dừng khi đang biên dịch để tránh ảnh hưởng game. Gallery và kiểm tra hai màn hình thuộc các mốc có UI sản phẩm.
-- Tạm dừng ở NS0 để Ken xác nhận. Kiểm thử cấp ứng dụng của mục 9 và quyết định ký bản phát hành còn mở.
+- Cargo release build và Clippy với warnings denied đạt sau khi sao chép font build có sẵn vào worktree riêng. Lượt workspace tests ban đầu dừng khi đang biên dịch để tránh ảnh hưởng game. Lượt chạy lại đạt 412 core, 7 guard và bỏ qua 5 bài opt-in.
+- Ken đã chốt cho tiếp tục, duyệt luồng toast → hover → danh sách → chi tiết và yêu cầu chỉ dùng màn phụ khi thử tương tác. Hộp thoại từ Unspecified và quyết định ký bản phát hành còn mở.
+
+## Notification Station NS1 · 2026-12-20
+
+- Thêm AppxManifest.xml cho sparse package. Build lấy Name, Publisher và Application ID từ manifest này để nhúng vào exe. `MakeAppx` dựng được gói chưa ký. `mt.exe` đọc resource #1 từ exe release, xác nhận identity khớp và kiểm Common Controls v6 cùng PerMonitorV2.
+- Kiểm tra identity trên process hiện tại để nhận biết đường portable và trả Unavailable. NS1 chưa đăng ký package sản phẩm hoặc thay đổi installer. Kiểm tra đăng ký lặp cần gói đã ký được duyệt theo mục 8 của plan.
+- Release build, workspace tests (414 core, 7 guard, bỏ qua 5 bài opt-in) và Clippy `-D warnings` đều đạt. Bài portable trả Unavailable trong process test không có package. NS1 chưa có UI mới để chạy trên màn phụ.
 
 ## Desktop mode S8 legacy cleanup
 

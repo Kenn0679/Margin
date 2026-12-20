@@ -14,9 +14,12 @@ const RT_VERSION: u16 = 16;
 const RT_MANIFEST: u16 = 24;
 const APP_ICON_ID: u16 = 32512;
 const LANG_EN_US: u16 = 0x0409;
+const IDENTITY_MANIFEST: &str = include_str!("../packaging/identity/AppxManifest.xml");
 
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="Margin" version="1.0.0.0" />
+  @PACKAGE_IDENTITY@
   <dependency>
     <dependentAssembly>
       <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0"
@@ -31,6 +34,32 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
   </application>
 </assembly>
 "#;
+
+// Read the fixed, double-quoted attributes of our package manifest so an exe and its
+// sparse package cannot be built with different identity strings.
+fn manifest_attribute(tag: &str, attribute: &str) -> &'static str {
+    let start = IDENTITY_MANIFEST
+        .find(&format!("<{tag} "))
+        .unwrap_or_else(|| panic!("identity manifest missing {tag}"));
+    let (element, _) = IDENTITY_MANIFEST[start..]
+        .split_once('>')
+        .expect("identity manifest tag end");
+    let (_, value) = element
+        .split_once(&format!(" {attribute}=\""))
+        .unwrap_or_else(|| panic!("identity manifest missing {tag}.{attribute}"));
+    value.split_once('"').expect("identity manifest attribute end").0
+}
+
+fn application_manifest() -> String {
+    let name = manifest_attribute("Identity", "Name");
+    let publisher = manifest_attribute("Identity", "Publisher");
+    let application_id = manifest_attribute("Application", "Id");
+    println!("cargo:rustc-env=MARGIN_IDENTITY_NAME={name}");
+    let identity = format!(
+        r#"<msix xmlns="urn:schemas-microsoft-com:msix.v1" publisher="{publisher}" packageName="{name}" applicationId="{application_id}" />"#
+    );
+    MANIFEST.replace("@PACKAGE_IDENTITY@", &identity)
+}
 
 fn pad4(b: &mut Vec<u8>) {
     while !b.len().is_multiple_of(4) {
@@ -171,6 +200,8 @@ fn icon_entries(out: &mut Vec<u8>, ico: &[u8]) {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=icons/icon.ico");
+    println!("cargo:rerun-if-changed=../packaging/identity/AppxManifest.xml");
+    let manifest = application_manifest();
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         println!("cargo:warning=Windows resources are only embedded for MSVC targets");
         return;
@@ -183,7 +214,7 @@ fn main() {
     res.extend([0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0, 0]);
     res.extend([0u8; 16]);
     icon_entries(&mut res, &ico);
-    res_entry(&mut res, RT_MANIFEST, 1, MANIFEST.as_bytes());
+    res_entry(&mut res, RT_MANIFEST, 1, manifest.as_bytes());
     res_entry(&mut res, RT_VERSION, 1, &version_info());
 
     let path = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("margin.res");

@@ -1,6 +1,6 @@
 # Plan: Notification Station thay tab Task Manager của Island
 
-Trạng thái: Ken duyệt plan. NS0 có kết quả spike trên máy thật và đang tạm dừng để Ken xác nhận trước NS1.
+Trạng thái: Ken đã duyệt tiếp tục sau spike NS0 và chốt luồng xem chi tiết theo preview. Các phép thử tương tác tiếp theo chỉ dùng màn phụ. Hộp thoại cấp quyền lần đầu còn cần xác minh.
 Nhánh đề xuất: `notification-station` từ `main`. Mô hình: Codex (code), Claude (review theo test plan).
 
 ## 1. Mục tiêu và phạm vi
@@ -29,7 +29,7 @@ Windows 11 25H2, build 26200.9974. Spike Rust Win32 chạy trong phiên người
 
 Spike chỉ xuất trạng thái, mã lỗi và số đếm. ID và dấu nhận diện toast thử được đối chiếu trong RAM. Đã gỡ package, gỡ cert và xác nhận không còn cả hai. Dừng kiểm thử tương tác theo yêu cầu của Ken đang chơi game. Chưa chủ động đặt cửa sổ thử lên màn phụ.
 
-Mục 9 có bằng chứng ở cấp spike cho khớp manifest, đọc toast (một phần mục 1), nhận sự kiện (một phần mục 2) và đầu ra chẩn đoán không chứa dữ liệu toast trong phiên thử (một phần mục 10). Chưa đo ngưỡng ≤2 giây. Cổng release build và Clippy đạt. Workspace tests dừng khi đang biên dịch để tránh ảnh hưởng game.
+Mục 9 có bằng chứng ở cấp spike cho khớp manifest, đọc toast (một phần mục 1), nhận sự kiện (một phần mục 2) và đầu ra chẩn đoán không chứa dữ liệu toast trong phiên thử (một phần mục 10). Chưa đo ngưỡng ≤2 giây. Cổng release build và Clippy đạt. Workspace tests được chạy lại sau khi Ken yêu cầu tiếp tục, đạt 412 core và 7 guard, 5 bài tương tác opt-in được bỏ qua.
 
 #### Cách đăng ký spike đã kiểm tra
 
@@ -59,9 +59,9 @@ Tuân `.claude/DESIGN_FROZEN.md`; không blur/gradient riêng của tab; mọi c
 - Danh sách tối đa 6 hàng nhìn thấy, cuộn bằng bánh xe (thanh cuộn kiểu hiện có). Mỗi hàng 56px: icon app 24px bo 6 (lấy từ `AppInfo.DisplayInfo.GetLogo`, rơi về chữ cái đầu trong ô `line`), dòng 1 tên app (Inter SemiBold 12.5, primary) + thời gian bên phải (JetBrains Mono 11, muted), dòng 2 tiêu đề (Inter Regular 12, primary, ellipsis), dòng 3 nội dung (Inter 11.5, muted, tối đa 1 dòng ellipsis). Mục chưa đọc có vạch Ink Red 2px bên trái. Hover: nền `line`, hiện nút "x" (dismiss) 20px bên phải.
 - Màu: dùng `theme.palette` (ink, text_muted, line, accent) giống `system.rs`; không hard-code. Light dùng token Light. Khớp Frosted/Liquid/Solid vì thẻ chỉ tô bằng alpha từ `line`.
 - Trạng thái bắt buộc: **Loading** (chưa có kết quả đầu), **Empty** ("No notifications"), **Permission needed** (nút "Allow access", gọi `RequestAccessAsync`; sau Denied đổi thành "Open Windows settings" mở `ms-settings:privacy-notifications`), **Unavailable** (không có identity/Windows quá cũ: "Notifications need Margin's package identity" kèm nút mở Settings > About, không lỗi chồng lỗi), **Error** (dòng chữ Ink Red inline).
-- Hành vi: bấm hàng = đánh dấu đã đọc và kích hoạt app nguồn nếu có AUMID (`IApplicationActivationManager`), thất bại thì chỉ đánh dấu. "x" = `RemoveNotification(id)` (xóa cả trong Action Center). "Clear all" = hỏi xác nhận inline một lần ("Clear all Windows notifications?"), rồi `ClearNotifications()` (xóa của mọi app).
-- Island: khi có thông báo mới và tab bật, hiện toast Island ngắn qua `island::show_toast` ("{app}: {title}") nếu `[notifications] island_toast = true` (mặc định true). Không hiện khi toàn màn hình (theo quy tắc hiện có).
-- Phím: Esc đóng panel như các tab khác; hàng focus được bằng Tab, Enter kích hoạt (a11y).
+- Hành vi: bấm hàng đánh dấu đã đọc và mở chi tiết trong cùng tab. Chi tiết có lối quay lại danh sách, tên app, thời gian, tiêu đề và toàn bộ nội dung được Windows cung cấp trong giới hạn bộ nhớ của feed. Nội dung dài cuộn được. Nút **Mở ứng dụng** (`Open app` trong UI tiếng Anh) kích hoạt app nguồn nếu có AUMID qua `IApplicationActivationManager`. Nếu không mở được, giữ chi tiết và hiện lỗi inline. Quay lại khôi phục focus và vị trí cuộn của hàng. "x" = `RemoveNotification(id)` (xóa cả trong Action Center). "Clear all" hỏi xác nhận inline một lần ("Clear all Windows notifications?"), rồi `ClearNotifications()` (xóa của mọi app).
+- Island: khi có toast mới, tab được bật và `[notifications] island_toast = true` (mặc định true), Island hiện icon app hoặc chữ cái đầu, tên app ngắn và đoạn nội dung một dòng có ellipsis. Hover mở rộng cùng bề mặt như thẻ Music, với thanh tab, icon, app, thời gian, tiêu đề và tối đa ba dòng nội dung. Thẻ giữ mở khi con trỏ ở trong. Bấm toast thu gọn hoặc thẻ hover mở Notifications và đưa đúng hàng vào vùng nhìn thấy và focus, chưa đánh dấu đã đọc. Bấm hàng mới mở chi tiết. Dùng chuyển động và chế độ giảm chuyển động của Island, giữ quy tắc fullscreen hiện có. Phát hiện và xử lý toast dựa trên sự kiện WinRT, không poll khi sự kiện hoạt động.
+- Phím: Tab chuyển focus, Enter mở mục hoặc kích hoạt nút, Esc từ chi tiết trở về đúng hàng và Esc từ danh sách đóng panel. Dùng cùng hành vi đóng ngoài cửa sổ như các tab khác.
 
 ## 5. Cấu hình và Settings
 - `[island] tabs`: thay `task_manager` bằng `notifications` trong mặc định. File cũ còn `task_manager` thì bỏ qua và log một dòng (không báo lỗi). Nếu người dùng đã bật tab Task Manager, thay bằng Notifications tại đúng vị trí.
@@ -76,14 +76,20 @@ Tuân `.claude/DESIGN_FROZEN.md`; không blur/gradient riêng của tab; mọi c
 - Người dùng bản zip portable: tab hiện Unavailable kèm hướng dẫn, không tự đòi admin.
 - Gỡ cài đặt: gỡ đăng ký package (`RemovePackageAsync`).
 
+### Kiểm tra NS1 không cần cert
+
+- `packaging/identity/AppxManifest.xml` là nguồn Name, Publisher và Application ID cho manifest nhúng. `CN=Margin` là giá trị manifest hiện tại, sẽ cần khớp Subject của cert nếu Ken duyệt ký bản phát hành.
+- `MakeAppx pack /nv` dựng được gói chưa ký. `mt.exe` parse resource #1 của exe release, xác nhận cả ba trường identity khớp MSIX và xác nhận Common Controls v6, PerMonitorV2 còn trong manifest.
+- Đường chạy portable kiểm tra identity của chính process và trả Unavailable khi không có package. Chưa kiểm tra đăng ký lặp của gói Margin vì khâu ký của bản phát hành đang chờ mục 8.1.
+
 ## 7. Mốc và cổng
 Mỗi mốc kết thúc bằng: `cargo build --release`, `cargo test --release --workspace`, `cargo clippy --release --workspace -- -D warnings`, ảnh ui-gallery 100% và 125% DPI (khi có UI), cập nhật `DESIGN_FROZEN.md` + `DESIGN.md` cùng commit, `NATIVE_UI_HANDOVER_REPORT.md`, tick `MIGRATION_PLAN.md`, rồi một commit riêng.
 - **NS0 Spike (bỏ đi sau khi xong, không merge):** exe thử + sparse package ký tự ký trên máy Ken. Chứng minh: (a) đăng ký identity thành công, (b) `RequestAccessAsync` hiện hộp thoại và trả Allowed, (c) `GetNotificationsAsync` trả toast thật, (d) `NotificationChanged` bắn trong app Win32 hay phải poll. Ghi kết quả vào plan này. **Không qua NS0 thì dừng, báo Ken.**
-- **NS1 Identity:** `build.rs`, manifest package, script ký, `identity.rs`, đăng ký/gỡ trong installer, trạng thái Unavailable. Test: parse manifest, so khớp Identity giữa hai manifest, đăng ký lặp không lỗi.
+- **NS1 Identity:** `build.rs`, manifest package, `identity.rs` và trạng thái Unavailable. Script ký và đăng ký/gỡ trong installer chờ chấp thuận ở mục 8.1. Test: parse manifest, so khớp Identity giữa hai manifest, kiểm tra exe portable, kiểm tra đăng ký lặp khi có package đã ký được duyệt.
 - **NS2 Feed core:** `notification_feed.rs` thuần + unit test (mục 9), provider Windows, theo dõi chỉ khi tab bật.
 - **NS3 UI:** `panels/notifications.rs`, `PanelId::Notifications`, toast Island, đủ các trạng thái, Settings, ảnh gallery cho Dark/Light × Frosted/Liquid/Solid.
 - **NS4 Gỡ Task Manager:** bỏ `PanelId::TaskManager`, `TIMER` lấy mẫu CPU, `paint_tasks`, phần panel trong `system.rs`; giữ `identify`/`endable`/`end` cho Dock trong module nhỏ (đổi tên `process_end.rs`). Migration config cũ. Cập nhật DESIGN (dòng 120, 130), README (dòng 72), `MIGRATION_PLAN.md` (ghi rõ đảo quyết định bỏ Notifications ở dòng 42).
-- **NS5 QA:** chạy toàn bộ mục 9, hai màn hình, RAM.
+- **NS5 QA:** chạy toàn bộ mục 9 và đo RAM. Theo chỉ đạo của Ken, chỉ tương tác với UI trên màn phụ. Các bước cần màn chính ghi là chờ Ken mở lại phạm vi.
 
 ## 8. Quyết định còn mở (cần Ken)
 
@@ -106,17 +112,17 @@ Mỗi mốc kết thúc bằng: `cargo build --release`, `cargo test --release -
 
 **Kiểm tra tay trên máy Ken (checklist):**
 1. Bật tab trong Settings, cấp quyền trong hộp thoại Windows → danh sách hiện thông báo thật (gửi từ Teams/Chrome/PowerShell `New-BurntToastNotification` hoặc Settings > Notifications > "Send test"). Thêm bớt tab không cần khởi động lại.
-2. Thông báo mới xuất hiện trong ≤2 giây khi panel mở; Island toast hiện khi panel đóng; không hiện khi đang toàn màn hình.
-3. Dismiss "x" xóa cả trong Action Center; Clear all hỏi xác nhận; bấm hàng mở đúng app.
+2. Thông báo mới xuất hiện trong ≤2 giây khi panel mở. Lúc đóng panel, kiểm tra toast thu gọn cắt một dòng, hover mở rộng tối đa ba dòng, giữ khi con trỏ ở trong, và bấm từ cả hai trạng thái đưa đúng hàng vào focus mà chưa đánh dấu đã đọc. Toast không hiện khi đang toàn màn hình.
+3. Dismiss "x" xóa cả trong Action Center. Clear all hỏi xác nhận. Bấm hàng đánh dấu đã đọc và mở đủ nội dung, quay lại phục hồi hàng và vị trí cuộn. Nút Mở ứng dụng mở đúng app; trường hợp mở lỗi giữ lại nội dung chi tiết.
 4. Từ chối quyền → trạng thái Permission needed → mở Windows settings; bật lại → danh sách trở lại không cần khởi động lại Margin.
 5. Tắt tab → ngừng theo dõi (kiểm tra bằng log/Process Explorer: không còn handle/luồng mới, RAM về mức nền).
 6. Bản zip portable và máy chưa đăng ký package: tab Unavailable, không crash, không đòi admin.
 7. Gỡ cài đặt gỡ package và cert; cài lại lần hai không lỗi `0x80073CF9`.
-8. **Ma trận hiển thị:** Dark/Light × Frosted/Liquid/Solid × DPI 100%/125% (ảnh ui-gallery cho cả 5 trạng thái: Loading, Empty, Permission needed, Unavailable, danh sách có cả mục chưa đọc và hàng dài). Chữ đọc được trên nền sáng/tối, vạch Ink Red thấy rõ, không có nền đặc đè lên Glass, Liquid không lỗi khi smart-hide.
+8. **Ma trận hiển thị:** Dark/Light × Frosted/Liquid/Solid × DPI 100%/125%. Ảnh ui-gallery gồm Loading, Empty, Permission needed, Unavailable, danh sách có mục chưa đọc và hàng dài, chi tiết, toast thu gọn và thẻ hover. Chữ đọc được trên nền sáng/tối, vạch Ink Red thấy rõ, không có nền đặc đè lên Glass, Liquid không lỗi khi smart-hide.
 9. **Hai màn hình:** mở panel trên màn phụ, toast Island đúng màn hình, panel không tràn work area.
 10. Không ghi nội dung thông báo vào log hoặc đĩa (grep log sau phiên thử; `app_name` cũng không log ở mức info).
 11. Khóa máy/chuyển người dùng: danh sách xóa khỏi bộ nhớ và không vẽ nội dung.
-12. Truy cập bàn phím và đọc màn hình: Tab/Enter/Esc, độ tương phản chữ muted đạt mức hiện dùng của dự án.
+12. Truy cập bàn phím và đọc màn hình: Tab/Enter/Esc cho hàng, nút quay lại, Mở ứng dụng và việc trả focus về hàng. Độ tương phản chữ muted đạt mức hiện dùng của dự án.
 
 **Ngân sách tài nguyên:** RAM nền hiện ~23-25 MB; Notifications tab bật không được thêm quá ~3 MB và tắt tab phải trả về mức nền; CPU nhàn rỗi 0% khi không có thông báo (không poll nếu `NotificationChanged` hoạt động; nếu phải poll thì 3 giây, chỉ khi tab bật).
 

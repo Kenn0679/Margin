@@ -324,4 +324,6 @@ Locked defaults and guards:
 ## Notification Station checkpoint
 
 - [x] NS0 spike: đăng ký sparse package, xác nhận identity, đọc toast và nhận callback Win32 trên máy thật.
-- [ ] NS0: xác minh hộp thoại từ Unspecified và chạy xong workspace tests. Đợi Ken xác nhận trước NS1.
+- [x] NS0: workspace tests đạt 412 core và 7 guard, 5 bài tương tác opt-in được bỏ qua. Ken đã xác nhận tiếp tục sau spike.
+- [ ] Xác minh hộp thoại cấp quyền khi trạng thái ban đầu là Unspecified trên màn phụ.
+- [x] NS1 không cần cert: kiểm tra manifest của gói chưa ký, identity nhúng trong exe, đường portable và ba cổng Cargo. Đăng ký lặp chờ quyết định ký.
