@@ -108,6 +108,7 @@ fn main() {
     settings::init(app);
     launcher::init(app, &initial_cfg.launcher);
     dock::init(&initial_cfg.dock);
+    systray::init();
     clipboard::configure();
     reminders::configure();
     screen_time::configure();

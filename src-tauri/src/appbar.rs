@@ -3186,6 +3186,7 @@ fn install_ctrl_c_handler() {
 
 fn handle_taskbar_created() {
     logger::info("TaskbarCreated received; re-registering all AppBars");
+    crate::systray::explorer_restarted();
     let bars_to_restore: Vec<(isize, String)> = {
         let mut map = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
         map.values_mut()

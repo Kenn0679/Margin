@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::{w, Interface, Result, GUID, PCWSTR, PWSTR};
@@ -57,6 +57,11 @@ const MAX_VISIBLE_ROWS: usize = 6;
 const FIRST_ITEM_HIT: u32 = 2;
 const XAML_BRIDGE: PCWSTR = w!("Windows.UI.Composition.DesktopWindowContentBridge");
 static OVERFLOW_QUERY: Mutex<()> = Mutex::new(());
+static BRIDGE: OnceLock<mpsc::Sender<Msg>> = OnceLock::new();
+/// Explorer can still be starting at logon or after a restart: an empty scan is retried after
+/// 1, 2, 4, 8, 16 and 32 seconds, then left until the drawer opens.
+const SCAN_RETRIES: u32 = 6;
+const RESTART_SETTLE: Duration = Duration::from_secs(2);
 
 /// Unit direction the tray chevron points: away from the bar toward the popover while closed,
 /// turned 180 degrees back toward the bar while open.
@@ -130,6 +135,8 @@ pub(crate) struct TrayIcon {
 
 struct View {
     icons: Option<Vec<TrayIcon>>,
+    /// Which published list `icons` is, so a click still finds its item after a refresh.
+    epoch: u32,
     first_row: usize,
     rows: usize,
     footer_height: f32,
@@ -272,6 +279,7 @@ pub(crate) fn paint_preview(p: &Painter<'_>, theme: &Theme, icons: Vec<TrayIcon>
     let view = View {
         rows: icons.len().div_ceil(COLUMNS),
         icons: Some(icons),
+        epoch: 0,
         first_row: 0,
         footer_height: 42.0,
         hover: Some(2),
@@ -286,67 +294,115 @@ enum Action {
     ContextMenu,
 }
 
+/// A clickable item: the published list it belongs to and its position in that list.
+type Item = (u32, usize);
+
 enum Input {
-    Left { index: usize, when: Instant },
-    Right(usize),
+    Left { item: Item, when: Instant },
+    Right(Item),
     Flush,
+}
+
+enum Msg {
+    Input(Input),
+    Refresh,
+    ExplorerRestarted,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Event {
+    Click(Item, Action),
+    Scan,
 }
 
 struct ClickSequence {
     interval: Duration,
-    pending: Option<(usize, Instant)>,
+    pending: Option<(Item, Instant)>,
 }
 
 impl ClickSequence {
-    fn flush(&mut self, dispatch: &mut impl FnMut(usize, Action)) {
-        if let Some((index, _)) = self.pending.take() {
-            dispatch(index, Action::Single);
+    fn flush(&mut self, dispatch: &mut impl FnMut(Item, Action)) {
+        if let Some((item, _)) = self.pending.take() {
+            dispatch(item, Action::Single);
         }
     }
 
-    fn input(&mut self, input: Input, dispatch: &mut impl FnMut(usize, Action)) {
-        if let Input::Left { index, when } = input {
+    fn input(&mut self, input: Input, dispatch: &mut impl FnMut(Item, Action)) {
+        if let Input::Left { item, when } = input {
             if self.pending.is_some_and(|(previous, first)| {
-                previous == index && when.saturating_duration_since(first) <= self.interval
+                previous == item && when.saturating_duration_since(first) <= self.interval
             }) {
                 self.pending = None;
-                dispatch(index, Action::Double);
+                dispatch(item, Action::Double);
             } else {
                 self.flush(dispatch);
-                self.pending = Some((index, when));
+                self.pending = Some((item, when));
             }
         } else {
             self.flush(dispatch);
-            if let Input::Right(index) = input {
-                dispatch(index, Action::ContextMenu);
+            if let Input::Right(item) = input {
+                dispatch(item, Action::ContextMenu);
             }
         }
     }
 }
 
+/// The worker loop. It blocks while idle: a scan runs only when asked for, or as a retry after
+/// `handle` returns false for one (nothing found).
 fn dispatch_tray_input(
-    inputs: mpsc::Receiver<Input>,
+    inbox: mpsc::Receiver<Msg>,
     interval: Duration,
-    mut dispatch: impl FnMut(usize, Action),
+    retry: Duration,
+    mut handle: impl FnMut(Event) -> bool,
 ) {
     let mut clicks = ClickSequence {
         interval,
         pending: None,
     };
+    let mut scan_at: Option<Instant> = None;
+    let mut retries = 0;
     loop {
-        let input = if let Some((_, first)) = clicks.pending {
-            inputs.recv_timeout(interval.saturating_sub(first.elapsed()))
-        } else {
-            inputs
+        let click_wait = clicks
+            .pending
+            .map(|(_, first)| interval.saturating_sub(first.elapsed()));
+        let scan_wait = scan_at.map(|at| at.saturating_duration_since(Instant::now()));
+        let message = match click_wait.into_iter().chain(scan_wait).min() {
+            Some(wait) => inbox.recv_timeout(wait),
+            None => inbox
                 .recv()
-                .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
         };
-        match input {
-            Ok(input) => clicks.input(input, &mut dispatch),
-            Err(mpsc::RecvTimeoutError::Timeout) => clicks.flush(&mut dispatch),
+        let mut dispatch = |item, action| {
+            handle(Event::Click(item, action));
+        };
+        match message {
+            Ok(Msg::Input(input)) => clicks.input(input, &mut dispatch),
+            Ok(Msg::Refresh) => {
+                retries = 0;
+                scan_at = Some(Instant::now());
+            }
+            Ok(Msg::ExplorerRestarted) => {
+                retries = 0;
+                scan_at = Some(Instant::now() + RESTART_SETTLE);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if clicks
+                    .pending
+                    .is_some_and(|(_, first)| first.elapsed() >= interval)
+                {
+                    clicks.flush(&mut dispatch);
+                }
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 clicks.flush(&mut dispatch);
                 break;
+            }
+        }
+        if scan_at.is_some_and(|at| at <= Instant::now()) {
+            scan_at = None;
+            if !handle(Event::Scan) && retries < SCAN_RETRIES {
+                scan_at = Some(Instant::now() + retry * (1 << retries));
+                retries += 1;
             }
         }
     }
@@ -355,7 +411,13 @@ fn dispatch_tray_input(
 struct Popup {
     view: Rc<RefCell<View>>,
     theme: Theme,
-    inputs: mpsc::Sender<Input>,
+    inputs: mpsc::Sender<Msg>,
+}
+
+impl Popup {
+    fn send(&self, input: Input) {
+        let _ = self.inputs.send(Msg::Input(input));
+    }
 }
 
 impl WindowHandler for Popup {
@@ -387,11 +449,11 @@ impl WindowHandler for Popup {
             PointerEvent::HoverEnter { id, .. } | PointerEvent::HoverMove { id, .. } => index(id),
             PointerEvent::HoverLeave { .. } => None,
             PointerEvent::Click { id, .. } => {
-                let input = index(id).map_or(Input::Flush, |index| Input::Left {
-                    index,
+                let epoch = self.view.borrow().epoch;
+                self.send(index(id).map_or(Input::Flush, |index| Input::Left {
+                    item: (epoch, index),
                     when: Instant::now(),
-                });
-                let _ = self.inputs.send(input);
+                }));
                 return;
             }
             _ => return,
@@ -406,8 +468,9 @@ impl WindowHandler for Popup {
     fn on_context_menu(&mut self, mut pt: POINT, ctx: &mut WindowCtx<'_>) {
         if unsafe { ScreenToClient(ctx.hwnd, &mut pt) }.as_bool() {
             let pos = Point::new(ctx.dpi.px_to_dip(pt.x), ctx.dpi.px_to_dip(pt.y));
-            if let Some(index) = self.view.borrow().icon_at(pos) {
-                let _ = self.inputs.send(Input::Right(index));
+            let view = self.view.borrow();
+            if let Some(index) = view.icon_at(pos) {
+                self.send(Input::Right((view.epoch, index)));
             }
         }
     }
@@ -426,7 +489,7 @@ impl WindowHandler for Popup {
         };
         let next = next.min(rows.saturating_sub(view.rows));
         if next != view.first_row {
-            let _ = self.inputs.send(Input::Flush);
+            self.send(Input::Flush);
             view.first_row = next;
             view.hover = None;
             ctx.request_redraw();
@@ -435,18 +498,18 @@ impl WindowHandler for Popup {
 }
 
 struct Open {
-    generation: u64,
     window: SurfaceWindow,
     view: Rc<RefCell<View>>,
     dismiss: DismissHooks,
-    /// The bar monitor whose chevron shows the open state.
-    monitor_bounds: RECT,
+    /// Where it opened from; `monitor_bounds` picks the chevron that shows the open state.
+    anchor: ChipAnchor,
     material: crate::config::Material,
 }
 
 thread_local! {
     static OPEN: RefCell<Option<Open>> = const { RefCell::new(None) };
-    static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The last published list and its epoch, so the drawer opens already filled.
+    static CACHE: RefCell<(u32, Option<Vec<TrayIcon>>)> = const { RefCell::new((0, None)) };
 }
 
 pub(crate) fn any_open() -> bool {
@@ -484,7 +547,7 @@ pub(crate) fn open_on(monitor_bounds: RECT) -> bool {
     OPEN.with(|o| {
         o.try_borrow().is_ok_and(|op| {
             op.as_ref()
-                .is_some_and(|op| op.monitor_bounds == monitor_bounds)
+                .is_some_and(|op| op.anchor.monitor_bounds == monitor_bounds)
         })
     })
 }
@@ -509,18 +572,23 @@ pub(crate) fn toggle(anchor: ChipAnchor, theme: Theme) {
     let Some(gfx) = crate::ui::surface::shared_graphics() else {
         return;
     };
-    let generation = GENERATION.with(|g| {
-        g.set(g.get() + 1);
-        g.get()
-    });
-    let (tx, rx) = mpsc::channel();
+    let inputs = BRIDGE.get().cloned();
+    let (epoch, mut icons) = CACHE.with(|cache| cache.borrow().clone());
+    if inputs.is_none() {
+        icons.get_or_insert_with(Vec::new); // No worker: nothing will ever arrive.
+    }
     let view = Rc::new(RefCell::new(View {
         icons: None,
+        epoch,
         first_row: 0,
         rows: 1,
         footer_height: 24.0,
         hover: None,
     }));
+    if let Some(icons) = icons {
+        fill(&mut view.borrow_mut(), anchor, epoch, icons);
+    }
+    let inputs = inputs.unwrap_or_else(|| mpsc::channel().0);
     let size = view.borrow().size();
     let rect = place(anchor, size);
     let cfg = WindowConfig {
@@ -534,74 +602,104 @@ pub(crate) fn toggle(anchor: ChipAnchor, theme: Theme) {
         dpi: anchor.dpi,
         visible: true,
     };
-    let window = match SurfaceWindow::create_for_material(theme.palette.material, gfx, cfg, || Popup {
-        view: view.clone(),
-        theme,
-        inputs: tx.clone(),
-    }) {
-        Ok(window) => window,
-        Err(error) => {
-            logger::warn(format!("system tray: cannot open popover: {error}"));
-            return;
-        }
-    };
+    let window =
+        match SurfaceWindow::create_for_material(theme.palette.material, gfx, cfg, || Popup {
+            view: view.clone(),
+            theme,
+            inputs: inputs.clone(),
+        }) {
+            Ok(window) => window,
+            Err(error) => {
+                logger::warn(format!("system tray: cannot open popover: {error}"));
+                return;
+            }
+        };
     crate::overlay::refresh_z_order(window.hwnd());
     let dismiss = DismissHooks::new(rect, anchor.chip_rect, close);
     OPEN.with(|o| {
         *o.borrow_mut() = Some(Open {
-            generation,
             window,
             view,
             dismiss,
-            monitor_bounds: anchor.monitor_bounds,
+            anchor,
             material: theme.palette.material,
         })
     });
     bar::redraw_all_bars();
-    if let Err(error) = std::thread::Builder::new()
+    notify(Msg::Refresh);
+}
+
+/// Starts the tray worker and its first scan, so the drawer has icons before it is first opened.
+pub(crate) fn init() {
+    let (tx, rx) = mpsc::channel();
+    match std::thread::Builder::new()
         .name("margin-tray-bridge".into())
-        .spawn(move || run_bridge(generation, anchor, rx))
+        .spawn(move || run_bridge(rx))
     {
-        logger::warn(format!("system tray: cannot start bridge: {error}"));
-        receive_icons(generation, anchor, Vec::new());
+        Ok(_) => {
+            let _ = BRIDGE.set(tx);
+            notify(Msg::Refresh);
+        }
+        Err(error) => logger::warn(format!("system tray: cannot start bridge: {error}")),
     }
 }
 
-fn receive_icons(generation: u64, anchor: ChipAnchor, icons: Vec<TrayIcon>) {
+/// `TaskbarCreated`: Explorer rebuilt its notification area.
+pub(crate) fn explorer_restarted() {
+    notify(Msg::ExplorerRestarted);
+}
+
+fn notify(message: Msg) {
+    if let Some(bridge) = BRIDGE.get() {
+        let _ = bridge.send(message);
+    }
+}
+
+/// Puts a published list into a drawer view and sizes it for the anchor's monitor.
+fn fill(view: &mut View, anchor: ChipAnchor, epoch: u32, icons: Vec<TrayIcon>) {
+    let footer = crate::ui::surface::shared_graphics().map_or(34.0_f32, |gfx| {
+        icons.iter().fold(34.0_f32, |height, icon| {
+            let text_height = gfx
+                .fonts
+                .measure(
+                    &icon.label,
+                    label_style(),
+                    wrapped_label(),
+                    WIDTH - 2.0 * INSET,
+                    180.0,
+                )
+                .map_or(0.0, |(_, h)| h);
+            height.max(text_height.ceil() + 12.0)
+        })
+    });
+    let dpi = DpiScale::from_dpi(anchor.dpi);
+    let monitor_h = dpi.px_to_dip(anchor.monitor_bounds.bottom - anchor.monitor_bounds.top);
+    let room = ((monitor_h - footer - 64.0) / CELL_H).floor() as usize;
+    let total = icons.len().div_ceil(COLUMNS);
+    view.rows = total.clamp(1, room.clamp(1, MAX_VISIBLE_ROWS));
+    view.first_row = view.first_row.min(total.saturating_sub(view.rows));
+    if view.epoch != epoch {
+        view.hover = None;
+    }
+    view.epoch = epoch;
+    view.footer_height = footer;
+    view.icons = Some(icons);
+}
+
+/// Main thread: caches a scan result and updates the drawer if it is open.
+fn receive_icons(epoch: u32, icons: Vec<TrayIcon>) {
+    CACHE.with(|cache| *cache.borrow_mut() = (epoch, Some(icons.clone())));
     OPEN.with(|o| {
         let open = o.borrow();
-        let Some(op) = open.as_ref().filter(|op| op.generation == generation) else {
+        let Some(op) = open.as_ref() else {
             return;
         };
         let size = {
             let mut view = op.view.borrow_mut();
-            let footer = crate::ui::surface::shared_graphics().map_or(34.0_f32, |gfx| {
-                icons.iter().fold(34.0_f32, |height, icon| {
-                    let text_height = gfx
-                        .fonts
-                        .measure(
-                            &icon.label,
-                            label_style(),
-                            wrapped_label(),
-                            WIDTH - 2.0 * INSET,
-                            180.0,
-                        )
-                        .map_or(0.0, |(_, h)| h);
-                    height.max(text_height.ceil() + 12.0)
-                })
-            });
-            let dpi = DpiScale::from_dpi(anchor.dpi);
-            let monitor_h = dpi.px_to_dip(anchor.monitor_bounds.bottom - anchor.monitor_bounds.top);
-            let room = ((monitor_h - footer - 64.0) / CELL_H).floor() as usize;
-            view.rows = icons
-                .len()
-                .div_ceil(COLUMNS)
-                .clamp(1, room.clamp(1, MAX_VISIBLE_ROWS));
-            view.footer_height = footer;
-            view.icons = Some(icons);
+            fill(&mut view, op.anchor, epoch, icons);
             view.size()
         };
-        let rect = place(anchor, size);
+        let rect = place(op.anchor, size);
         op.dismiss.set_card_rect(rect);
         op.window.sync_bounds_dip(
             POINT {
@@ -609,9 +707,10 @@ fn receive_icons(generation: u64, anchor: ChipAnchor, icons: Vec<TrayIcon>) {
                 y: rect.top,
             },
             size,
-            anchor.dpi,
+            op.anchor.dpi,
             true,
         );
+        op.window.request_redraw();
     });
 }
 
@@ -732,44 +831,104 @@ impl Target {
     }
 }
 
-fn run_bridge(generation: u64, anchor: ChipAnchor, inputs: mpsc::Receiver<Input>) {
+/// The worker's UI Automation targets. The previous list is kept so that a click made just
+/// before a refresh still reaches the icon the user saw.
+struct Targets<T> {
+    epoch: u32,
+    labels: Vec<String>,
+    current: Vec<T>,
+    previous: Vec<T>,
+}
+
+impl<T> Targets<T> {
+    fn new() -> Self {
+        Self {
+            epoch: 0,
+            labels: Vec::new(),
+            current: Vec::new(),
+            previous: Vec::new(),
+        }
+    }
+
+    /// Replaces the targets; the epoch advances only when positions could now mean other icons.
+    fn replace(&mut self, labels: Vec<String>, targets: Vec<T>) -> u32 {
+        if labels == self.labels {
+            self.current = targets;
+        } else {
+            self.previous = std::mem::replace(&mut self.current, targets);
+            self.labels = labels;
+            self.epoch += 1;
+        }
+        self.epoch
+    }
+
+    fn get(&self, (epoch, index): Item) -> Option<&T> {
+        match self.epoch.checked_sub(epoch) {
+            Some(0) => self.current.get(index),
+            Some(1) => self.previous.get(index),
+            _ => None,
+        }
+    }
+}
+
+/// Reads the notification area and publishes it; false when Explorer exposed nothing.
+fn scan(ui: &IUIAutomation, targets: &mut Targets<Target>) -> bool {
+    let started = Instant::now();
+    let found = enumerate(ui);
+    let bitmaps = icon_bitmaps();
+    let icons: Vec<TrayIcon> = found
+        .iter()
+        .map(|target| {
+            let label = target.label();
+            let bitmap = bitmap_for(&label, &bitmaps);
+            TrayIcon { label, bitmap }
+        })
+        .collect();
+    logger::info(format!(
+        "system tray: {} icons in {} ms",
+        icons.len(),
+        started.elapsed().as_millis()
+    ));
+    let any = !icons.is_empty();
+    let labels = icons.iter().map(|icon| icon.label.clone()).collect();
+    let epoch = targets.replace(labels, found);
+    let _ = AppHandle.run_on_main_thread(move || receive_icons(epoch, icons));
+    any
+}
+
+fn run_bridge(inbox: mpsc::Receiver<Msg>) {
     let bridge = ComApartment::enter().and_then(|apartment| {
         let ui: IUIAutomation =
             unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
-        let targets = enumerate(&ui);
-        let bitmaps = icon_bitmaps();
-        let icons = targets
-            .iter()
-            .map(|target| {
-                let label = target.label();
-                let bitmap = bitmap_for(&label, &bitmaps);
-                TrayIcon { label, bitmap }
-            })
-            .collect();
-        Ok((apartment, targets, icons))
+        Ok((apartment, ui))
     });
-    let (apartment, targets, icons) = match bridge {
+    let (_apartment, ui) = match bridge {
         Ok(value) => value,
         Err(error) => {
             logger::warn(format!("system tray: Explorer bridge unavailable: {error}"));
-            let _ =
-                AppHandle.run_on_main_thread(move || receive_icons(generation, anchor, Vec::new()));
+            for message in inbox {
+                if matches!(message, Msg::Refresh) {
+                    let _ = AppHandle.run_on_main_thread(|| receive_icons(0, Vec::new()));
+                }
+            }
             return;
         }
     };
-    let _ = AppHandle.run_on_main_thread(move || receive_icons(generation, anchor, icons));
+    let mut targets = Targets::new();
     let interval = Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }));
-    dispatch_tray_input(inputs, interval, |index, action| {
-        if let Some(target) = targets.get(index) {
-            if let Err(error) = target.click(action) {
-                logger::warn(format!(
-                    "system tray: Explorer rejected tray action: {error}"
-                ));
+    dispatch_tray_input(inbox, interval, Duration::from_secs(1), |event| {
+        match event {
+            Event::Scan => return scan(&ui, &mut targets),
+            Event::Click(item, action) => {
+                if let Some(Err(error)) = targets.get(item).map(|target| target.click(action)) {
+                    logger::warn(format!(
+                        "system tray: Explorer rejected tray action: {error}"
+                    ));
+                }
             }
         }
+        true
     });
-    drop(targets);
-    drop(apartment);
 }
 
 fn descendants(ui: &IUIAutomation, hwnd: HWND) -> Result<Vec<IUIAutomationElement>> {
@@ -1155,22 +1314,76 @@ mod tests {
         }
     }
 
+    fn clicks_from(rx: mpsc::Receiver<Msg>, interval: Duration) -> Vec<(usize, Action)> {
+        let mut actions = Vec::new();
+        dispatch_tray_input(rx, interval, Duration::from_secs(1), |event| {
+            if let Event::Click((_, index), action) = event {
+                actions.push((index, action));
+            }
+            true
+        });
+        actions
+    }
+
+    #[test]
+    fn worker_scans_on_request_retries_an_empty_scan_then_goes_idle() {
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut scans = 0;
+            dispatch_tray_input(
+                rx,
+                Duration::from_millis(5),
+                Duration::from_millis(1),
+                |event| {
+                    assert_eq!(event, Event::Scan);
+                    scans += 1;
+                    scans >= 3 // Explorer is ready at the third attempt.
+                },
+            );
+            scans
+        });
+        tx.send(Msg::Refresh).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        tx.send(Msg::Refresh).unwrap(); // The drawer opening: exactly one more scan.
+        std::thread::sleep(Duration::from_millis(200));
+        drop(tx);
+        assert_eq!(worker.join().unwrap(), 4);
+    }
+
+    #[test]
+    fn refresh_keeps_a_click_on_the_list_the_user_saw() {
+        let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let mut targets = Targets::new();
+        let first = targets.replace(list(&["a", "b"]), vec![1, 2]);
+        assert_eq!(targets.replace(list(&["a", "b"]), vec![3, 4]), first);
+        assert_eq!(
+            targets.get((first, 1)),
+            Some(&4),
+            "same list: fresh element"
+        );
+        let second = targets.replace(list(&["new", "a", "b"]), vec![5, 6, 7]);
+        assert_ne!(second, first);
+        assert_eq!(targets.get((first, 1)), Some(&4));
+        assert_eq!(targets.get((second, 1)), Some(&6));
+        targets.replace(list(&["a"]), vec![8]);
+        assert_eq!(targets.get((first, 0)), None, "two lists ago is gone");
+    }
+
     #[test]
     fn same_item_within_double_click_time_dispatches_one_native_double_click() {
         let interval = Duration::from_millis(500);
         let t = Instant::now();
         let (tx, rx) = mpsc::channel();
         for (index, delay) in [(3, 0), (3, 220), (2, 240), (4, 300), (4, 900)] {
-            tx.send(Input::Left {
-                index,
+            tx.send(Msg::Input(Input::Left {
+                item: (0, index),
                 when: t + Duration::from_millis(delay),
-            })
+            }))
             .unwrap();
         }
-        tx.send(Input::Right(1)).unwrap();
+        tx.send(Msg::Input(Input::Right((0, 1)))).unwrap();
         drop(tx);
-        let mut actions = Vec::new();
-        dispatch_tray_input(rx, interval, |index, action| actions.push((index, action)));
+        let actions = clicks_from(rx, interval);
         assert_eq!(
             actions,
             [
@@ -1271,6 +1484,7 @@ mod tests {
                     label: "Test icon".into(),
                     bitmap: None,
                 }]),
+                epoch: 0,
                 first_row: 0,
                 rows: 1,
                 footer_height: 34.0,
@@ -1289,11 +1503,10 @@ mod tests {
             let hwnd = window.hwnd();
             OPEN.with(|o| {
                 *o.borrow_mut() = Some(Open {
-                    generation: 0,
                     window,
                     view,
                     dismiss,
-                    monitor_bounds: bounds,
+                    anchor,
                     material: theme.palette.material,
                 })
             });
@@ -1306,11 +1519,10 @@ mod tests {
         assert!(open_on(bounds));
         toggle(anchor, theme);
         assert!(!open_on(bounds));
-        let mut actions = Vec::new();
-        dispatch_tray_input(rx, Duration::from_secs(1), |index, action| {
-            actions.push((index, action))
-        });
-        assert_eq!(actions, [(0, Action::Double)]);
+        assert_eq!(
+            clicks_from(rx, Duration::from_secs(1)),
+            [(0, Action::Double)]
+        );
 
         let (hwnd, rx) = install();
         rail::click_test_popover(hwnd, 30, 26);
@@ -1328,11 +1540,10 @@ mod tests {
         assert!(rail::press_dismisses(POINT { x: 10, y: 10 }, card, trigger));
         close(); // Shared Escape and outside-press callback.
         assert!(!open_on(bounds));
-        let mut actions = Vec::new();
-        dispatch_tray_input(rx, Duration::from_secs(1), |index, action| {
-            actions.push((index, action))
-        });
-        assert_eq!(actions, [(0, Action::Single)]);
+        assert_eq!(
+            clicks_from(rx, Duration::from_secs(1)),
+            [(0, Action::Single)]
+        );
     }
 
     #[test]
@@ -1364,6 +1575,7 @@ mod tests {
         let there_bar = bar::create_bar_window(&there, BarEdge::Top, &payload).unwrap();
         let view = Rc::new(RefCell::new(View {
             icons: None,
+            epoch: 0,
             first_row: 0,
             rows: 1,
             footer_height: 24.0,
@@ -1382,19 +1594,29 @@ mod tests {
         );
         OPEN.with(|o| {
             *o.borrow_mut() = Some(Open {
-                generation: 0,
                 window,
                 view,
                 dismiss,
-                monitor_bounds: here.bounds,
+                anchor: ChipAnchor {
+                    chip_rect: here.bounds,
+                    edge: BarEdge::Top,
+                    monitor_bounds: here.bounds,
+                    dpi: 96,
+                },
                 material: theme.palette.material,
             })
         });
         bar::set_bar_shown(there_bar, false, 0);
         bar::hide_bar_window(there_bar);
-        assert!(open_on(here.bounds), "the other monitor's bar closed the drawer");
+        assert!(
+            open_on(here.bounds),
+            "the other monitor's bar closed the drawer"
+        );
         bar::set_bar_shown(here_bar, false, 0);
-        assert!(!open_on(here.bounds), "the drawer must close with its own bar");
+        assert!(
+            !open_on(here.bounds),
+            "the drawer must close with its own bar"
+        );
         bar::destroy_bar_window(here_bar);
         bar::destroy_bar_window(there_bar);
     }
@@ -1496,17 +1718,17 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let when = Instant::now();
         for delta in [Duration::ZERO, Duration::from_millis(90)] {
-            tx.send(Input::Left {
-                index: 0,
+            tx.send(Msg::Input(Input::Left {
+                item: (0, 0),
                 when: when + delta,
-            })
+            }))
             .unwrap();
         }
         drop(tx);
-        dispatch_tray_input(rx, Duration::from_millis(500), |index, action| {
+        for (index, action) in clicks_from(rx, Duration::from_millis(500)) {
             assert_eq!((index, action), (0, Action::Double));
             target.click(action).unwrap();
-        });
+        }
         let expected = if native {
             vec![WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP]
         } else {
