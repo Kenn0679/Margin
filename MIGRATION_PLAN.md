@@ -320,3 +320,8 @@ Locked defaults and guards:
 | N15 | Quick Controls, OSD, Task Manager, Screen Time, Tools, Preview | [x] |
 | N16 | Online wallpaper feeds | [x] |
 | N17 | Dock parity D1-D5, Power, watchdog | [ ] |
+
+## Notification Station checkpoint
+
+- [x] NS0 spike: đăng ký sparse package, xác nhận identity, đọc toast và nhận callback Win32 trên máy thật.
+- [ ] NS0: xác minh hộp thoại từ Unspecified và chạy xong workspace tests. Đợi Ken xác nhận trước NS1.

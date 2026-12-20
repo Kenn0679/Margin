@@ -2,6 +2,13 @@
 
 Branch `native-ui` (every surface is native since N7a; since N8b the app is a pure Rust/Win32 exe with no WebView2 or Tauri; release exe at `target/release/margin-core.exe`). The sections below retain the earlier migration record and live test checklist.
 
+## Notification Station NS0 · 2026-12-20
+
+- Spike Rust Win32 dùng WinRT UserNotificationListener. Trên Windows 11 25H2 build 26200.9974, sparse package đăng ký được, exe xác nhận package identity, API trả Allowed và đọc được toast. Cửa sổ hiển thị nhận một callback Added khớp ID của toast thử. Hộp thoại từ Unspecified chưa được xác minh vì trạng thái ban đầu đã là Allowed.
+- Đăng ký với cert chỉ tin cậy theo tài khoản trả 0x800B0109. Kho Trusted People của máy cho phép đăng ký với đúng cert thử Ken đã chấp thuận. Đã xác nhận gỡ package và cert. Xem [kết quả và cách đăng ký](NOTIFICATION_STATION_PLAN.md#kết-quả-ns0--2026-12-20).
+- Cargo release build và Clippy với warnings denied đạt sau khi sao chép font build có sẵn vào worktree riêng. Workspace tests dừng khi đang biên dịch để tránh ảnh hưởng game. Gallery và kiểm tra hai màn hình thuộc các mốc có UI sản phẩm.
+- Tạm dừng ở NS0 để Ken xác nhận. Kiểm thử cấp ứng dụng của mục 9 và quyết định ký bản phát hành còn mở.
+
 ## Desktop mode S8 legacy cleanup
 
 - **Removed legacy paths.** Deleted `desktop_themes.rs`, the Settings `Themes` page and `Gallery Local` preset UI/save/apply flow, `ThemeRollback` and its 4 `wallpaper.rs` rollback call sites, the `Pure` toggle, the legacy single-card Zen Rail popup (`rail.rs`), and the standalone loose-widget runtime (`NATIVE_WIDGETS` in `ui/widgets.rs`, `margin-widgets` worker thread and per-card placement/drag/resize in `widgets.rs`, `patch_widget_position_toml`/`save_widget_layout` in `config.rs`, and raw desktop-mouse proximity polling in `app.rs`).
