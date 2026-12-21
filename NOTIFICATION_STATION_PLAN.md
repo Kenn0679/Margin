@@ -56,12 +56,13 @@ Tuân `.claude/DESIGN_FROZEN.md`; không blur/gradient riêng của tab; mọi c
 - Trạng thái bắt buộc: **Loading** (chưa có kết quả đầu), **Empty** ("No notifications"), **Permission needed** (nút "Allow access", gọi `RequestAccessAsync`; sau Denied đổi thành "Open Windows settings" mở `ms-settings:privacy-notifications`), **Unavailable** (Windows quá cũ hoặc API từ chối/không hỗ trợ, kèm nút mở Settings > About), **Error** (dòng chữ Ink Red inline).
 - Hành vi: bấm hàng đánh dấu đã đọc và mở chi tiết trong cùng tab. Chi tiết có lối quay lại danh sách, tên app, thời gian, tiêu đề và toàn bộ nội dung được Windows cung cấp trong giới hạn bộ nhớ của feed. Nội dung dài cuộn được. Nút **Mở ứng dụng** (`Open app` trong UI tiếng Anh) kích hoạt app nguồn nếu có AUMID qua `IApplicationActivationManager`. Nếu không mở được, giữ chi tiết và hiện lỗi inline. Quay lại khôi phục focus và vị trí cuộn của hàng. "x" = `RemoveNotification(id)` (xóa cả trong Action Center). "Clear all" hỏi xác nhận inline một lần ("Clear all Windows notifications?"), rồi `ClearNotifications()` (xóa của mọi app).
 - Island: khi có toast mới, tab được bật và `[notifications] island_toast = true` (mặc định true), Island hiện icon app hoặc chữ cái đầu, tên app ngắn và đoạn nội dung một dòng có ellipsis. Hover mở rộng cùng bề mặt như thẻ Music, với thanh tab, icon, app, thời gian, tiêu đề và tối đa ba dòng nội dung. Thẻ giữ mở khi con trỏ ở trong. Bấm toast thu gọn hoặc thẻ hover mở Notifications và đưa đúng hàng vào vùng nhìn thấy và focus, chưa đánh dấu đã đọc. Bấm hàng mới mở chi tiết. Dùng chuyển động và chế độ giảm chuyển động của Island, giữ quy tắc fullscreen hiện có. Phát hiện toast bằng poll 1,5 giây trên thread sở hữu listener, chỉ khi tab được bật.
-- Island toast tuân trạng thái có thể gián đoạn do Windows Shell báo, trạng thái fullscreen của màn Island và Focus session khi API hỗ trợ. Do Not Disturb bật riêng có thể không được các tín hiệu này phản ánh. Windows quản lý banner của hệ thống và loại toast mới từ app đã tắt thông báo.
+- Khi smart-hide đã trượt Island đi, toast mới tạm hiện Island trên màn chủ và nhả giữ khi hết hạn để áp lại điều kiện che/maximize. Fullscreen ở màn chủ và trạng thái busy/presentation của Windows vẫn chặn toast. Mặc định **Show during Do Not Disturb** bật. Nếu tắt, tín hiệu Quiet Hours, Windows Shell hoặc Focus được dùng để chặn. Muốn ẩn banner Windows, bật DND hoặc tắt banner theo app trong Windows Settings → System → Notifications. Windows loại toast mới từ app đã tắt thông báo.
+- Log bỏ card chỉ ghi mã `fullscreen`, `dnd_disabled`, `tab_off`, `island_hidden_unrecoverable`, `blocked_app` hoặc `setting_off`. Nút Open app có nền Ink Line, bo 8 DIP, đặt dưới nội dung chi tiết, hover sáng hơn và có focus ring Ink Red.
 - Phím: Tab chuyển focus, Enter mở mục hoặc kích hoạt nút, Esc từ chi tiết trở về đúng hàng và Esc từ danh sách đóng panel. Dùng cùng hành vi đóng ngoài cửa sổ như các tab khác.
 
 ## 5. Cấu hình và Settings
 - `[island] tabs`: thay `task_manager` bằng `notifications` trong mặc định. File cũ còn `task_manager` thì bỏ qua và log một dòng (không báo lỗi). Nếu người dùng đã bật tab Task Manager, thay bằng Notifications tại đúng vị trí.
-- Mới `[notifications]`: `island_toast = true`, `blocked_apps = []` (danh sách AUMID bị ẩn), `max_entries = 50` (không lộ ra UI).
+- `[notifications]`: `island_toast = true`, `island_toast_in_dnd = true`, `blocked_apps = []` (danh sách AUMID bị ẩn), `max_entries = 50` (không lộ ra UI).
 - Settings > Desktop (phần Island tabs) đổi nhãn "Task Manager" thành "Notifications" (`settings.rs` dòng ~331). Thêm hàng trạng thái "Windows notification access: Allowed/Denied/Not available" với nút mở Windows settings. Không thêm trang mới.
 
 ## 6. Đường chạy portable
@@ -76,7 +77,7 @@ Mỗi mốc kết thúc bằng: `cargo build --release`, `cargo test --release -
 - **NS0 Unpackaged** thử exe Margin có chế độ đo tạm từ baseline không có manifest MSIX. Trên cùng thread UI STA, gọi Current, RequestAccessAsync, GetAccessStatus, đọc toast và thử NotificationChanged một lần. Đo độ trễ poll 1,5 giây, thử Do Not Disturb và app nguồn bị tắt thông báo, ghi Windows build, trạng thái quyền, hộp thoại và HRESULT vào mục 2. Dừng sau NS0 để Ken duyệt.
 - **NS1 Identity** đã bỏ vì NS0 unpackaged đọc được toast. Manifest và kiểm tra identity của triển khai trước được gỡ. Installer giữ quy trình có sẵn.
 - **NS2 Feed core:** `notification_feed.rs` thuần + unit test (mục 9), provider Windows, theo dõi chỉ khi tab bật.
-- **NS3 UI:** `panels/notifications.rs`, `PanelId::Notifications`, toast Island, đủ các trạng thái, Settings, ảnh gallery cho Dark/Light × Frosted/Liquid/Solid. Dừng để Ken duyệt gallery trước NS4.
+- **NS3 UI:** `panels/notifications.rs`, `PanelId::Notifications`, toast Island, đủ các trạng thái, Settings, ảnh gallery cho Dark/Light × Frosted/Liquid/Solid. Phần A sửa smart-hide, thêm công tắc DND và chỉnh nút Open app. Dừng để Ken thử bản sửa trước NS4.
 - **NS4 Gỡ Task Manager:** bỏ `PanelId::TaskManager`, `TIMER` lấy mẫu CPU, `paint_tasks`, phần panel trong `system.rs`; giữ `identify`/`endable`/`end` cho Dock trong module nhỏ (đổi tên `process_end.rs`). Migration config cũ. Cập nhật DESIGN (dòng 120, 130), README (dòng 72), `MIGRATION_PLAN.md` (ghi rõ đảo quyết định bỏ Notifications ở dòng 42).
 - **NS5 QA** chạy mục 9 và đo RAM. Chỉ tương tác UI trên màn phụ theo yêu cầu của Ken. Các bước ảnh hưởng cả phiên Windows hoặc cần màn chính chờ Ken mở lại phạm vi.
 
@@ -100,7 +101,7 @@ Mỗi mốc kết thúc bằng: `cargo build --release`, `cargo test --release -
 
 **Kiểm tra tay trên máy Ken (checklist):**
 1. Bật tab trong Settings, cấp quyền trong hộp thoại Windows → danh sách hiện thông báo thật (gửi từ Teams/Chrome/PowerShell `New-BurntToastNotification` hoặc Settings > Notifications > "Send test"). Thêm bớt tab không cần khởi động lại.
-2. Thông báo mới xuất hiện trong ≤2 giây khi panel mở. Lúc đóng panel, kiểm tra toast thu gọn cắt một dòng, hover mở rộng tối đa ba dòng, giữ khi con trỏ ở trong, và bấm từ cả hai trạng thái đưa đúng hàng vào focus mà chưa đánh dấu đã đọc. Toast không hiện khi đang toàn màn hình.
+2. Thông báo mới xuất hiện trong ≤2 giây khi panel mở. Lúc đóng panel, kiểm tra toast thu gọn cắt một dòng, hover mở rộng tối đa ba dòng, giữ khi con trỏ ở trong, và bấm từ cả hai trạng thái đưa đúng hàng vào focus mà chưa đánh dấu đã đọc. Kiểm tra toast hiện trên Island màn chính khi smart-hide đang ẩn, trả lại trạng thái bị che sau khi hết hạn, và vẫn bị chặn khi fullscreen.
 3. Dismiss "x" xóa cả trong Action Center. Clear all hỏi xác nhận. Bấm hàng đánh dấu đã đọc và mở đủ nội dung, quay lại phục hồi hàng và vị trí cuộn. Nút Mở ứng dụng mở đúng app; trường hợp mở lỗi giữ lại nội dung chi tiết.
 4. Từ chối quyền → trạng thái Permission needed → mở Windows settings; bật lại → danh sách trở lại không cần khởi động lại Margin.
 5. Tắt tab phải hủy poll 1,5 giây, kết thúc thread chuyên dụng và giải phóng cache. Kiểm tra bằng fake provider, log chẩn đoán và Process Explorer.
@@ -111,7 +112,7 @@ Mỗi mốc kết thúc bằng: `cargo build --release`, `cargo test --release -
 10. Không ghi nội dung thông báo vào log hoặc đĩa (grep log sau phiên thử; `app_name` cũng không log ở mức info).
 11. Khóa máy/chuyển người dùng: danh sách xóa khỏi bộ nhớ và không vẽ nội dung.
 12. Truy cập bàn phím và đọc màn hình: Tab/Enter/Esc cho hàng, nút quay lại, Mở ứng dụng và việc trả focus về hàng. Độ tương phản chữ muted đạt mức hiện dùng của dự án.
-13. Gửi toast thật với Do Not Disturb bật và với toàn bộ thông báo của app nguồn bị tắt. Ghi riêng toast có vào danh sách hay không và Windows có hiển thị banner hay không. Khôi phục thiết lập sau khi thử.
+13. Gửi toast thật với Do Not Disturb bật. Kiểm tra card Island hiện với công tắc mặc định và im lặng khi tắt **Show during Do Not Disturb**. Kiểm tra riêng danh sách, banner Windows và trường hợp toàn bộ thông báo của app nguồn bị tắt. Khôi phục thiết lập sau khi thử.
 
 **Ngân sách tài nguyên:** RAM nền khoảng 23–25 MB. Notifications bật thêm tối đa khoảng 3 MB, tắt trả về mức nền. Đo poll 1,5 giây ở trạng thái không thay đổi; bỏ dựng lại khi cặp Id + CreationTime giữ nguyên.
 

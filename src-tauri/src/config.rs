@@ -431,13 +431,19 @@ pub struct IslandConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct NotificationsConfig {
     pub island_toast: bool,
+    pub island_toast_in_dnd: bool,
     pub blocked_apps: Vec<String>,
     pub max_entries: usize,
 }
 
 impl Default for NotificationsConfig {
     fn default() -> Self {
-        Self { island_toast: true, blocked_apps: Vec::new(), max_entries: crate::notification_feed::MAX_ENTRIES }
+        Self {
+            island_toast: true,
+            island_toast_in_dnd: true,
+            blocked_apps: Vec::new(),
+            max_entries: crate::notification_feed::MAX_ENTRIES,
+        }
     }
 }
 
@@ -2646,10 +2652,12 @@ mod tests {
         let initial = parse_and_validate("[island]\ntabs = ['notifications']\n[notifications]\nblocked_apps = ['Example!App']").unwrap();
         assert!(initial.island.tabs.contains(&crate::ui::panel::PanelId::Notifications));
         assert!(initial.notifications.island_toast);
+        assert!(initial.notifications.island_toast_in_dnd);
         assert_eq!(initial.notifications.max_entries, 50);
         assert_eq!(initial.notifications.blocked_apps, ["Example!App"]);
         assert!(parse_and_validate("[notifications]\nmax_entries = 51").unwrap_err().contains("max_entries"));
         assert!(parse_and_validate("[notifications]\nisland_toast = 'bad'").unwrap_err().contains("island_toast"));
+        assert!(!parse_and_validate("[notifications]\nisland_toast_in_dnd = false").unwrap().notifications.island_toast_in_dnd);
     }
 
     #[test]

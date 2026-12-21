@@ -3252,6 +3252,34 @@ pub(crate) fn notification_toast_changed() {
     sync_island_state_on_main_thread();
 }
 
+pub(crate) fn notification_availability(has_bar_host: bool) -> crate::ui::panels::notifications::IslandAvailability {
+    use crate::ui::panels::notifications::IslandAvailability;
+    if crate::app::dispatcher_window().0.is_null() {
+        return IslandAvailability::Unavailable;
+    }
+    ISLAND_HOST.with(|slot| {
+        let host = slot.borrow();
+        let Some(host) = host.as_ref() else { return IslandAvailability::Unavailable; };
+        let state = host.state.borrow();
+        match (state.suspended, state.smart_hide_shown, has_bar_host) {
+            (false, true, _) => IslandAvailability::Shown,
+            (false, false, true) => IslandAvailability::SmartHidden,
+            _ => IslandAvailability::Unavailable,
+        }
+    })
+}
+
+pub(crate) fn notification_toast_visibility_changed() {
+    appbar::evaluate_bar_smart_hide();
+    // When the hold ends behind a maximized window, let the shared slide finish
+    // instead of synchronizing visibility to hidden before its first frame.
+    let shown = ISLAND_HOST.with(|slot| slot.borrow().as_ref()
+        .is_some_and(|host| host.state.borrow().smart_hide_shown));
+    if shown {
+        sync_island_state_on_main_thread();
+    }
+}
+
 fn island_fullscreen() -> bool {
     if tab_active() == Some(crate::ui::panel::PanelId::Notifications) {
         return TAB_SESSION.with(|slot| slot.borrow().as_ref()
@@ -3868,6 +3896,9 @@ fn reposition_inner(force: bool) {
 /// Suspends (hides and stops all animations/timers) while a fullscreen app covers the primary
 /// monitor; restores cleanly on exit. Called on the main UI thread by `appbar.rs`.
 pub fn set_suspended(suspend: bool) {
+    if suspend {
+        crate::ui::panels::notifications::discard_toast_fullscreen();
+    }
     if suspend && tab_active().is_some_and(|id| id != crate::ui::panel::PanelId::Search) {
         close_tab();
     }

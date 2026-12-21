@@ -331,4 +331,6 @@ Locked defaults and guards:
 - [x] NS1 identity đã bỏ theo yêu cầu mới. Chờ Ken xác nhận NS0 unpackaged trước NS2.
 - [x] Ken duyệt kết quả NS0 và chốt đường unpackaged. NS2 bổ sung feed thuần và worker STA. UI chỉ nối worker ở NS3.
 - [x] NS3: tab Notifications, toast và Settings đã có gallery offscreen cho 12 tổ hợp màu, chất liệu và DPI.
-- [ ] Ken duyệt gallery Notifications trước NS4 gỡ Task Manager và chuyển cấu hình cũ.
+- [x] Ken kiểm tra NS3 trên máy thật và xác nhận tab đọc được toast Windows.
+- [x] Phần A: giữ Island khi có toast qua smart-hide, thêm công tắc DND, mã chẩn đoán và nút Open app. Qua ba cổng Cargo, fixture hai màn hình và ma trận gallery đã cập nhật.
+- [ ] Ken thử bản build phần A trước NS4 gỡ Task Manager và chuyển cấu hình cũ.

@@ -2,17 +2,19 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
-use windows::core::{w, PCWSTR, Result};
+use windows::core::{s, w, PCWSTR, Result};
 use windows::UI::Shell::FocusSessionManager;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Accessibility::{
     IAccPropServices, NotifyWinEvent, CLSID_AccPropServices, PROPID_ACC_DESCRIPTION, PROPID_ACC_NAME,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus};
 use windows::Win32::UI::Shell::{
     ApplicationActivationManager, IApplicationActivationManager, SHQueryUserNotificationState,
-    ShellExecuteW, AO_NONE, QUNS_ACCEPTS_NOTIFICATIONS,
+    ShellExecuteW, AO_NONE, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE,
+    QUNS_QUIET_TIME, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, IsWindow, KillTimer, SetForegroundWindow, SetTimer, EVENT_OBJECT_FOCUS,
@@ -27,7 +29,7 @@ use crate::ui::draw::Painter;
 use crate::ui::fonts::{TextAlign, TextOptions};
 use crate::ui::panel::PanelId;
 use crate::ui::surface::ImageData;
-use crate::ui::tokens::{FontWeight, Theme, TypeStyle};
+use crate::ui::tokens::{with_alpha, FontWeight, Theme, TypeStyle};
 use crate::ui::window::{CursorKind, HitMap, PointerEvent};
 use crate::ui::{Point, Rect};
 
@@ -81,6 +83,7 @@ struct Service {
     suspended: bool,
     enabled: bool,
     island_toast: bool,
+    island_toast_in_dnd: bool,
 }
 
 thread_local! {
@@ -100,6 +103,7 @@ pub(crate) fn configure(config: &MarginConfig) {
         let mut service = slot.borrow_mut();
         service.enabled = enabled;
         service.island_toast = config.notifications.island_toast;
+        service.island_toast_in_dnd = config.notifications.island_toast_in_dnd;
         if !enabled || service.suspended {
             service.worker = None;
             service.options = None;
@@ -115,8 +119,15 @@ pub(crate) fn configure(config: &MarginConfig) {
             service.options = Some(options);
         }
     });
-    if !enabled || !config.notifications.island_toast {
-        clear_toast();
+    if TOAST.get().is_some() {
+        let reason = if !enabled { Some(Skip::TabOff) }
+            else if !config.notifications.island_toast { Some(Skip::SettingOff) }
+            else if interrupt_state(config.notifications.island_toast_in_dnd).1 { Some(Skip::DndDisabled) }
+            else { None };
+        if let Some(reason) = reason {
+            log_skip(reason);
+            clear_toast();
+        }
     }
     if enabled && crate::island::tab_active() == Some(PanelId::Notifications) {
         crate::island::redraw_tab();
@@ -223,18 +234,30 @@ pub(crate) fn close_panel() {
 }
 
 fn received() {
-    let (arrival, enabled) = SERVICE.with(|slot| {
+    let ((arrival, blocked), enabled, in_dnd, tab_on) = SERVICE.with(|slot| {
         let service = slot.borrow();
-        (service.worker.as_ref().and_then(Worker::take_arrival), service.island_toast)
+        (service.worker.as_ref().map_or((None, 0), Worker::take_toast_events), service.island_toast,
+            service.island_toast_in_dnd, service.enabled)
     });
+    for _ in 0..blocked {
+        log_skip(Skip::BlockedApp);
+    }
     if TOAST.get().is_some_and(|toast| !read(|view| view.feed.entries().iter().any(|e| e.key() == toast.key))) {
         clear_toast();
     }
     if let Some(key) = arrival {
-        if enabled && crate::island::tab_active().is_none() && can_interrupt() {
-            TOAST.set(Some(Toast { key, expanded: false, hovering: false, arrived: Instant::now() }));
-            arm_toast_timer(4500);
-            crate::island::notification_toast_changed();
+        if crate::island::tab_active().is_none() {
+            let (fullscreen, dnd, available) = interrupt_state(in_dnd);
+            let eligible = decide_toast(ToastPolicy { fullscreen, dnd, in_dnd, enabled, tab_on,
+                island: available, blocked: false });
+            match eligible {
+                Ok(()) => {
+                    TOAST.set(Some(Toast { key, expanded: false, hovering: false, arrived: Instant::now() }));
+                    arm_toast_timer(4500);
+                    crate::island::notification_toast_visibility_changed();
+                }
+                Err(reason) => log_skip(reason),
+            }
         }
     }
     crate::settings::notification_access_changed();
@@ -246,13 +269,79 @@ fn received() {
     }
 }
 
-fn can_interrupt() -> bool {
-    let shell_allows = unsafe { SHQueryUserNotificationState() }.is_ok_and(|state| state == QUNS_ACCEPTS_NOTIFICATIONS);
-    let host_fullscreen = crate::appbar::island_monitor_name()
-        .is_some_and(|monitor| crate::appbar::is_monitor_fullscreen(&monitor));
-    let focus_active = FocusSessionManager::IsSupported().unwrap_or(false)
-        && FocusSessionManager::GetDefault().and_then(|focus| focus.IsFocusActive()).unwrap_or(false);
-    shell_allows && !host_fullscreen && !focus_active
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IslandAvailability { Shown, SmartHidden, Unavailable }
+
+#[derive(Clone, Copy)]
+struct ToastPolicy {
+    fullscreen: bool,
+    dnd: bool,
+    in_dnd: bool,
+    enabled: bool,
+    tab_on: bool,
+    island: IslandAvailability,
+    blocked: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Skip { Fullscreen, DndDisabled, TabOff, IslandUnavailable, BlockedApp, SettingOff }
+
+fn decide_toast(input: ToastPolicy) -> std::result::Result<(), Skip> {
+    if !input.tab_on { return Err(Skip::TabOff); }
+    if input.blocked { return Err(Skip::BlockedApp); }
+    if !input.enabled { return Err(Skip::SettingOff); }
+    if input.fullscreen { return Err(Skip::Fullscreen); }
+    if input.dnd && !input.in_dnd { return Err(Skip::DndDisabled); }
+    if input.island == IslandAvailability::Unavailable { return Err(Skip::IslandUnavailable); }
+    Ok(())
+}
+
+fn log_skip(reason: Skip) {
+    let code = match reason {
+        Skip::Fullscreen => "fullscreen",
+        Skip::DndDisabled => "dnd_disabled",
+        Skip::TabOff => "tab_off",
+        Skip::IslandUnavailable => "island_hidden_unrecoverable",
+        Skip::BlockedApp => "blocked_app",
+        Skip::SettingOff => "setting_off",
+    };
+    crate::logger::info(format!("notification_toast_skipped reason={code}"));
+}
+
+fn interrupt_state(in_dnd: bool) -> (bool, bool, IslandAvailability) {
+    let shell = unsafe { SHQueryUserNotificationState() }.ok();
+    let host = crate::appbar::island_monitor_name();
+    let fullscreen = matches!(shell, Some(QUNS_BUSY | QUNS_PRESENTATION_MODE | QUNS_RUNNING_D3D_FULL_SCREEN))
+        || host.as_deref().is_some_and(crate::appbar::is_monitor_fullscreen);
+    let available = if shell == Some(QUNS_NOT_PRESENT) {
+        IslandAvailability::Unavailable
+    } else {
+        crate::island::notification_availability(host.is_some())
+    };
+    let dnd = !in_dnd && !fullscreen && (shell == Some(QUNS_QUIET_TIME)
+        || quiet_hours_active().unwrap_or(false)
+        || (FocusSessionManager::IsSupported().unwrap_or(false)
+            && FocusSessionManager::GetDefault().and_then(|focus| focus.IsFocusActive()).unwrap_or(false)));
+    (fullscreen, dnd, available)
+}
+
+fn quiet_hours_active() -> Option<bool> {
+    // Windows Shell publishes the active Quiet Hours profile as a 32-bit restriction level.
+    // Resolve this undocumented read-only query at runtime and ignore unsupported payloads.
+    const ACTIVE_PROFILE: [u32; 2] = [0xa3bf1c75, 0x0d83063e];
+    type Query = unsafe extern "system" fn(*const u32, *const c_void, *const c_void,
+        *mut u32, *mut u32, *mut u32) -> i32;
+    let module = unsafe { GetModuleHandleW(w!("ntdll.dll")) }.ok()?;
+    let entry = unsafe { GetProcAddress(module, s!("NtQueryWnfStateData")) }?;
+    let query: Query = unsafe { std::mem::transmute(entry) };
+    let (mut stamp, mut level, mut size) = (0, 0, 4);
+    let status = unsafe { query(ACTIVE_PROFILE.as_ptr(), std::ptr::null(), std::ptr::null(),
+        &mut stamp, &mut level, &mut size) };
+    match (status, size, level) {
+        (0, 4, 0) => Some(false),
+        (0, 4, 1 | 2) => Some(true),
+        _ => None,
+    }
 }
 
 fn arm_toast_timer(delay: u32) {
@@ -272,7 +361,14 @@ fn stop_toast_timer() {
 pub(crate) fn clear_toast() {
     stop_toast_timer();
     if TOAST.replace(None).is_some() {
-        crate::island::notification_toast_changed();
+        crate::island::notification_toast_visibility_changed();
+    }
+}
+
+pub(crate) fn discard_toast_fullscreen() {
+    if TOAST.replace(None).is_some() {
+        stop_toast_timer();
+        log_skip(Skip::Fullscreen);
     }
 }
 
@@ -589,14 +685,20 @@ fn icon(p: &Painter<'_>, theme: &Theme, entry: &Entry, image: Option<&ImageData>
 
 fn button(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme, panel: &Panel,
     id: u32, rect: Rect, text: &str) -> Result<()> {
-    if panel.hover == Some(id) {
-        p.fill_rounded_rect(rect, 6.0, theme.palette.line)?;
+    let open_app = id == OPEN_APP;
+    let hovered = panel.hover == Some(id);
+    let radius = if open_app { 8.0 } else { 6.0 };
+    if hovered || open_app {
+        let line = theme.palette.line;
+        let fill = if open_app && hovered { with_alpha(line, (line.a + 0.08).min(1.0)) } else { line };
+        p.fill_rounded_rect(rect, radius, fill)?;
     }
     if panel.focus == Some(id) {
-        p.draw_focus_ring(rect.inset(1.0, 1.0), 6.0, theme.palette.accent)?;
+        p.draw_focus_ring(rect.inset(1.0, 1.0), radius, theme.palette.accent)?;
     }
-    hits.push_rounded(id, rect, 6.0, CursorKind::Hand);
-    p.draw_text(text, rect.inset(4.0, 0.0), body(12.0), theme.palette.ink,
+    hits.push_rounded(id, rect, radius, CursorKind::Hand);
+    let style = if open_app { heading(12.0) } else { body(12.0) };
+    p.draw_text(text, rect.inset(4.0, 0.0), style, theme.palette.ink,
         TextOptions { align: TextAlign::Center, ..TextOptions::single_line() })
 }
 
@@ -648,11 +750,12 @@ impl Scene<'_> {
                 let y = BODY_Y + (BODY_H - thumb_h) * panel.details_scroll / panel.details_max;
                 p.fill_rounded_rect(Rect::new(WIDTH - 19.0, y, 3.0, thumb_h), 1.5, pal.text_muted)?;
             }
+            let action_y = BODY_Y + height.min(BODY_H) + 12.0;
             if !entry.app_id.is_empty() {
-                self.action(hits, panel, OPEN_APP, Rect::new(16.0, 430.0, 106.0, 28.0), "Open app")?;
+                self.action(hits, panel, OPEN_APP, Rect::new(18.0, action_y, 106.0, 28.0), "Open app")?;
             }
             if panel.launch_failed {
-                self.line("Couldn't open this app.", Rect::new(136.0, 430.0, 350.0, 28.0), pal.accent, 12.0)?;
+                self.line("Couldn't open this app.", Rect::new(136.0, action_y, 350.0, 28.0), pal.accent, 12.0)?;
             }
             return Ok(());
         }
@@ -784,6 +887,23 @@ mod tests {
     use crate::ui::DpiScale;
 
     #[test]
+    fn toast_policy_reveals_smart_hidden_island_and_reports_each_skip() {
+        let input = ToastPolicy {
+            fullscreen: false, dnd: true, in_dnd: true, enabled: true, tab_on: true,
+            island: IslandAvailability::SmartHidden, blocked: false,
+        };
+        assert_eq!(decide_toast(input), Ok(()));
+        assert_eq!(decide_toast(ToastPolicy { island: IslandAvailability::Shown, ..input }), Ok(()));
+        assert_eq!(decide_toast(ToastPolicy { fullscreen: true, ..input }), Err(Skip::Fullscreen));
+        assert_eq!(decide_toast(ToastPolicy { in_dnd: false, ..input }), Err(Skip::DndDisabled));
+        assert_eq!(decide_toast(ToastPolicy { dnd: false, in_dnd: false, ..input }), Ok(()));
+        assert_eq!(decide_toast(ToastPolicy { tab_on: false, ..input }), Err(Skip::TabOff));
+        assert_eq!(decide_toast(ToastPolicy { island: IslandAvailability::Unavailable, ..input }), Err(Skip::IslandUnavailable));
+        assert_eq!(decide_toast(ToastPolicy { blocked: true, ..input }), Err(Skip::BlockedApp));
+        assert_eq!(decide_toast(ToastPolicy { enabled: false, ..input }), Err(Skip::SettingOff));
+    }
+
+    #[test]
     fn paints_separate_row_dismiss_and_detail_actions() {
         let gfx = Graphics::new().unwrap();
         let theme = Theme::new(ColorMode::Dark, Material::Solid, 38);
@@ -803,7 +923,9 @@ mod tests {
             let mut hits = HitMap::default();
             scene.render(&mut hits, &mut panel, &view)?;
             assert_eq!(hits.hit_test_dip(Point::new(45.0, 50.0), scale).unwrap().id, BACK);
-            assert_eq!(hits.hit_test_dip(Point::new(50.0, 443.0), scale).unwrap().id, OPEN_APP);
+            assert!((165..230).any(|y| hits.hit_test_dip(Point::new(50.0, y as f32), scale)
+                .is_some_and(|hit| hit.id == OPEN_APP)));
+            assert!(hits.hit_test_dip(Point::new(50.0, 443.0), scale).is_none());
             Ok(())
         }).unwrap();
     }

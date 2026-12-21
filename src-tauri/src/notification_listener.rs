@@ -63,6 +63,7 @@ pub struct View {
     pub status: Status,
     pub feed: Feed,
     pub arrival: Option<Key>,
+    blocked_arrivals: usize,
     pub action_failed: bool,
     options: Options,
     icons: HashMap<String, Arc<ImageData>>,
@@ -192,8 +193,9 @@ impl Worker {
         guard(&self.view).feed.mark_read(id);
     }
 
-    pub fn take_arrival(&self) -> Option<Key> {
-        guard(&self.view).arrival.take()
+    pub(crate) fn take_toast_events(&self) -> (Option<Key>, usize) {
+        let mut view = guard(&self.view);
+        (view.arrival.take(), std::mem::take(&mut view.blocked_arrivals))
     }
 }
 
@@ -237,6 +239,7 @@ fn status_only(view: &Mutex<View>, wake: &Wake, notify: &impl Fn(), status: Stat
             view.feed = Feed::default();
             view.icons.clear();
             view.arrival = None;
+            view.blocked_arrivals = 0;
             view.action_failed = false;
         });
     }
@@ -323,8 +326,13 @@ fn run<B: Backend>(
                         fingerprint = None;
                         status_only(view, wake, notify, current);
                     } else if fingerprint.as_ref() != Some(&keys) {
+                        let mut blocked_arrivals = 0;
                         let entries: Vec<_> = items.into_iter().filter_map(|(key, item)| {
-                            backend.entry(key, item, &options, wake)
+                            let entry = backend.entry(key, item, &options, wake);
+                            if entry.is_none() && fingerprint.as_ref().is_some_and(|previous| !previous.contains(&key)) {
+                                blocked_arrivals += 1;
+                            }
+                            entry
                         }).take(options.limit()).collect();
                         match backend.access().map(permission_status) {
                             Ok(Status::Ready) => {
@@ -336,6 +344,7 @@ fn run<B: Backend>(
                                     icons.retain(|app_id, _| view.options.allows(app_id));
                                     view.icons = icons;
                                     view.status = Status::Ready;
+                                    view.blocked_arrivals = view.blocked_arrivals.saturating_add(blocked_arrivals);
                                     view.arrival = fingerprint.as_ref().and_then(|previous| {
                                         let key = view.feed.entries().iter().find(|entry| Some(entry.id) == arrival)?.key();
                                         (!previous.contains(&key)).then_some(key)
@@ -631,7 +640,7 @@ mod tests {
         wait_for(|| worker.inspect(|view| view.status == Status::PermissionNeeded { denied: false }));
         worker.command(Command::RequestAccess);
         wait_for(|| worker.inspect(|view| view.status == Status::Ready && view.feed.entries().len() == 1));
-        assert_eq!(worker.take_arrival(), None);
+        assert_eq!(worker.take_toast_events(), (None, 0));
         worker.command(Command::Dismiss(Key { id: 1, created: 2 }));
         worker.command(Command::Clear);
         wait_for(|| trace.lock().unwrap().iter().filter(|(op, _)| *op == "list").count() >= 3);

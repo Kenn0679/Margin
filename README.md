@@ -76,6 +76,8 @@
 
 Enable Notifications under **Settings → Desktop → Island tabs and popups**. Notification Station uses the unpackaged Windows listener and keeps toasts in RAM. An Island toast opens the matching row. Selecting the row reveals its full detail and an **Open app** action. See [the milestone plan](NOTIFICATION_STATION_PLAN.md) for platform behavior and verification.
 
+**Show during Do Not Disturb** is on by default. To hide Windows banners, enable Do Not Disturb or turn banners off for individual apps in Windows Settings → System → Notifications.
+
 ### Floating App Dock
 - **Flexible Layout:** Place on any of the 4 edges (`bottom`, `top`, `left`, `right`), tune height (`32–72px`), icon scale (`100–150%`), edge gap (`0–24px`), and `fit` or `full`-width mode.
 - **Multi-Monitor Ready:** Supports `primary`, `secondary`, `bottom_most`, `active` (follows foreground/cursor with dwell), and `all` (one Dock per monitor).
