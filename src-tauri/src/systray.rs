@@ -62,6 +62,9 @@ static BRIDGE: OnceLock<mpsc::Sender<Msg>> = OnceLock::new();
 /// 1, 2, 4, 8, 16 and 32 seconds, then left until the drawer opens.
 const SCAN_RETRIES: u32 = 6;
 const RESTART_SETTLE: Duration = Duration::from_secs(2);
+/// The drawer draws icons 20 DIP wide, so 40 px covers 200% scaling; larger snapshots are
+/// averaged down before they are cached.
+const ICON_PIXELS: u32 = 40;
 
 /// Unit direction the tray chevron points: away from the bar toward the popover while closed,
 /// turned 180 degrees back toward the bar while open.
@@ -1292,10 +1295,44 @@ fn icon_bitmaps() -> Vec<TrayBitmap> {
         });
         icons.push(TrayBitmap {
             labels,
-            bitmap: Arc::new(bitmap),
+            bitmap: Arc::new(shrink(bitmap, ICON_PIXELS)),
         });
     }
     icons
+}
+
+/// Area-averages premultiplied pixels so that neither side exceeds `max`.
+fn shrink(image: ImageData, max: u32) -> ImageData {
+    let side = image.width.max(image.height);
+    if side <= max {
+        return image;
+    }
+    let (w, h) = (image.width as usize, image.height as usize);
+    let width = (image.width * max / side).max(1) as usize;
+    let height = (image.height * max / side).max(1) as usize;
+    let mut pbgra = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        for x in 0..width {
+            let columns = x * w / width..(x + 1) * w / width;
+            let rows = y * h / height..(y + 1) * h / height;
+            let count = columns.len() * rows.len();
+            let mut sum = [0usize; 4];
+            for source_y in rows {
+                for source_x in columns.clone() {
+                    let at = (source_y * w + source_x) * 4;
+                    for (total, byte) in sum.iter_mut().zip(&image.pbgra[at..at + 4]) {
+                        *total += usize::from(*byte);
+                    }
+                }
+            }
+            pbgra.extend(sum.map(|total| (total / count) as u8));
+        }
+    }
+    ImageData {
+        width: width as u32,
+        height: height as u32,
+        pbgra,
+    }
 }
 
 fn norm(label: &str) -> String {
@@ -1427,6 +1464,25 @@ mod tests {
             targets.replace(vec!["WARP Disconnected".into()], vec![2]),
             epoch
         );
+    }
+
+    #[test]
+    fn large_snapshots_are_averaged_down_and_small_ones_are_untouched() {
+        let image = |width: u32, height: u32, pbgra: Vec<u8>| ImageData {
+            width,
+            height,
+            pbgra,
+        };
+        let small = shrink(image(2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]), 2);
+        assert_eq!((small.width, small.height), (2, 1));
+        assert_eq!(small.pbgra, [1, 2, 3, 4, 5, 6, 7, 8]);
+        let pixels = [[0u8; 4], [100; 4], [200; 4], [100; 4]].concat();
+        let halved = shrink(image(4, 1, pixels), 2);
+        assert_eq!((halved.width, halved.height), (2, 1));
+        assert_eq!(halved.pbgra, [50, 50, 50, 50, 150, 150, 150, 150]);
+        let large = shrink(image(256, 256, vec![255; 256 * 256 * 4]), ICON_PIXELS);
+        assert_eq!((large.width, large.height), (40, 40));
+        assert!(large.pbgra.len() == 40 * 40 * 4 && large.pbgra.iter().all(|b| *b == 255));
     }
 
     #[test]
