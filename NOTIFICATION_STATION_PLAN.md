@@ -87,7 +87,9 @@ Mỗi mốc kết thúc bằng: `cargo build --release`, `cargo test --release -
 2. **Nếu NS0 bị từ chối** thì dừng và báo Ken. Không tự thử sparse package, import cert hoặc đọc wpndatabase.db.
 3. Ken đã chốt gỡ hẳn tab Task Manager ở NS4. Dock giữ End task.
 
-## 9. Test plan (người kiểm thử = Claude review + Ken chạy tay)
+## 9. Test plan
+
+Codex chạy NS5 trên máy Windows theo yêu cầu của Ken. Các ca đã xác minh và các ca cần môi trường Windows khác nằm trong [báo cáo NS5](NATIVE_UI_HANDOVER_REPORT.md#notification-station-ns5--windows-qa).
 **Unit test (không Win32), bắt buộc:**
 - Dedupe: cùng `id` không tăng số lượng, cập nhật nội dung.
 - Sắp xếp mới nhất trước; giới hạn 50 loại mục cũ nhất; không giữ mục đã bị Windows xóa.

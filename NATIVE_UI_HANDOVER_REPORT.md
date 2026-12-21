@@ -670,3 +670,36 @@ The branch exposes the existing OS build query for the listener but adds no unsa
 | Offscreen gallery | All 12 Notifications PNGs rendered at 100% and 125% across Dark/Light and Frosted/Liquid/Solid. The gallery uses the default tab strip. Inspected representative sheets and regenerated System tabs at both DPI scales with Quick Controls, Screen Time, and Tools. |
 
 NS5 awaits Ken's approval of the NS4 build. The real-toast matrix, Windows permission prompt and revocation, desktop Liquid behavior, and RAM measurements were deferred to that milestone.
+
+## Notification Station NS5 — Windows QA
+
+**Build under test:** `ca08639` on Windows 11 Pro 25H2 build 26200.9974, with two attached 1920×1080 monitors at 100% and 125%. The release SHA-256 was `DABA05ADF6636E7A9EA41B6E657689A543A01B2208D6A3911376059E27691163`, matching the NS4 build. Chrome 159.0.8154.110 played the generated H.264 fixture. Margin profiles were disposable. The OS notification tests used identifiable synthetic toasts. The prior Margin process and original DND state were restored.
+
+| NS5 | Result | Evidence and limits |
+|---|---|---|
+| 1. Real-toast regressions | Pass | The card revealed the smart-hidden primary Island, expired back to hidden, and left maximized bounds and focus intact. With a maximized or focused secondary window, the card stayed on the primary. DND showed the card with the default setting and suppressed it when opted out, with a new `dnd_disabled` entry. Windowed playback showed the card. Tab focused **Open app** and added the Ink Red ring. |
+| 2. Real fullscreen | Pass for transitions | Chrome completed 18 enter/exit cycles, three per monitor in each of Solid, Frosted and Liquid, with no crash during the transitions. Topbar, Dock and Island hid and restored on the expected displays. A Windows toast sent during primary fullscreen in each material was suppressed with `fullscreen`. A separate shutdown defect and its retest are recorded below. |
+| 3. Notifications panel | Partial | The gallery and automated tests cover Loading, Empty, Permission needed, Unavailable, Error and populated states. Live Windows verification covered 12 toasts, scrolling to an older entry, clicking into details, Vietnamese and emoji preservation in a long detail, opening the correct sender, and dismissing one entry from Windows history (12 → 11). Clear all showed confirmation and Cancel preserved the list. Full confirmation was not run because the listener found 21 unrelated notifications alongside the 11 fixture items. The Search-to-Notifications flow opened on the secondary display with panel bounds inside its work area. |
+| 4. Windows access | Requires an appropriate Windows session | Windows Settings showed global notification access controls and no identifiable Margin-specific switch. The account was already Allowed. Per-app revoke, the Unspecified prompt and regrant were not verified live. The test left global access intact. Worker tests cover conversion to Permission needed and feed clearing upon revocation. |
+| 5. Lifecycle | Partial | Native Settings disable/re-enable measured one worker → zero → one in the same process. A lock/unlock session-message fixture stopped the worker and hid the panel, then restarted the worker. Real Windows locking and interactive unlock were not run. Although the worker shut down, working set stayed above the original baseline. |
+| 6. RAM and CPU | RAM over budget | The combined Core + Guard working-set median rose 3.660 MiB idle and 3.641 MiB with fixtures, against the approximately 3 MiB target. The working-set median remained 3.574 MiB above baseline after tab disable. CPU was 0.0247% of total machine capacity while enabled idle and 0.0989% after the batch. |
+| 7. Log privacy | Pass for Notifications logging | QA marker scans found zero synthetic titles or bodies in the Core and Guard logs. The notification skip messages carry reason codes. The sender name was absent in the feed-only run. Opening Calculator produces the existing separate foreground-app diagnostic `active_window: process=CalculatorApp`, so an unscoped name substring check can match that event. No private Windows notification data was exported. |
+| 8. Dock and config migration | Pass | An owned test window received the Dock **End task** confirmation. Cancel kept it running, then Yes ended it. A legacy `task_manager` fixture loaded Notifications and emitted one migration line across startup and reload. |
+| 9. Gallery and live Liquid | Pass | Twelve PNGs rendered across Dark/Light × Frosted/Liquid/Solid × 100%/125%, including status, list, detail and toast views. Representative sheets were compared with frozen Ink rules and all twelve dimensions were checked. The live secondary Dock screenshot and capture logs record Liquid on the actual desktop. |
+
+### Resources
+
+Values are medians of 15 Core + Guard working-set samples, 400 ms apart, with Settings closed. CPU is the combined process CPU time divided by elapsed wall time and all 20 logical processors. The fixture first warmed Settings with Notifications disabled, then measured the enabled idle state, the same worker after receiving a batch of 12 Windows toasts, and disabled again before opening the notifications panel. Private memory is shown separately. The budget comparison uses **working set**.
+
+| State | Working set | Delta | Private memory | CPU of machine | STA threads |
+|---|---:|---:|---:|---:|---:|
+| Disabled | 104.473 MiB | — | 67.504 MiB | 0.0000% | 0 |
+| Enabled, idle | 108.133 MiB | +3.660 MiB | 68.492 MiB | 0.0247% | 1 |
+| Enabled, after 12 toasts | 108.113 MiB | +3.641 MiB | 68.426 MiB | 0.0989% | 1 |
+| Disabled again | 108.047 MiB | +3.574 MiB | 68.211 MiB | 0.0000% | 0 |
+
+### Separate exit defect and final gates
+
+A post-transition shutdown issue already seen in the clean main comparison reproduced independently of fullscreen. On the NS5 baseline, Solid exited with `0x0000087A` at `KERNELBASE.dll+0xC569A`; Frosted and Liquid exited with `0xC0000409`. WER stacks reached D2D/DXGI or D3D/Composition release from Rust thread-local destructor execution during process detach. This differs from the fullscreen entry access violation fixed by `8f62647`. The small fix in `a5ab946` releases the UI thread's shared Composition and Graphics caches at the end of normal window cleanup while the graphics DLLs are still active. A direct comparison reproduced the baseline error in all three materials. The patched build then exited with status zero in nine runs, three per material, with no corresponding Windows Application Error event.
+
+On `a5ab946`, `cargo build --release`, `cargo test --release --workspace`, and `cargo clippy --release --workspace -- -D warnings` all passed. Workspace tests counted 426 passed and 6 ignored in Core, plus 7 passed in Guard. The final executable SHA-256 was `778CD59CB5C07081F47D5A792F96A2DB18E3D8A423448FE28CA0E2EDEB90B423`. Evidence and both binaries are in `D:/Margin-NS5-QA/`. The older fullscreen evidence stays in `D:/Margin-fullscreen-qa/`.
