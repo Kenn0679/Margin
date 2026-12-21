@@ -12,8 +12,8 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus};
 use windows::Win32::UI::Shell::{
-    ApplicationActivationManager, IApplicationActivationManager, SHQueryUserNotificationState,
-    ShellExecuteW, AO_NONE, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE,
+    SHQueryUserNotificationState,
+    ShellExecuteW, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE,
     QUNS_QUIET_TIME, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -23,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::app::AppHandle;
 use crate::banners;
+use crate::launcher::{self, Opened};
 use crate::config::MarginConfig;
 use crate::notification_feed::{Entry, Key, Options};
 use crate::notification_listener::{self as listener, Command, Status, View, Worker};
@@ -465,13 +466,33 @@ pub(crate) fn open_windows_settings() {
 fn open_app(key: Key) {
     let app_id = read(|view| view.feed.entries().iter().find(|entry| entry.key() == key)
         .map(|entry| entry.app_id.clone()));
-    let Some(id) = app_id.filter(|id| !id.is_empty() && !id.contains('\0')) else { return; };
-    let id: Vec<_> = id.encode_utf16().chain([0]).collect();
-    let activated = unsafe {
-        CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_INPROC_SERVER)
-            .and_then(|server| server.ActivateApplication(PCWSTR(id.as_ptr()), PCWSTR::null(), AO_NONE))
-    };
-    PANEL.with(|slot| slot.borrow_mut().launch_failed = activated.is_err());
+    let Some(id) = app_id else { return; };
+    // The Shell path covers desktop apps too; ActivateApplication only starts packaged ones.
+    let entry = launcher::resolve_app_id(&id);
+    PANEL.with(|slot| slot.borrow_mut().launch_failed = entry.is_none());
+    if let Some(entry) = entry {
+        launcher::open(std::sync::Arc::new(entry), |opened| {
+            let _ = AppHandle.run_on_main_thread(move || app_opened(opened));
+        });
+    }
+}
+
+fn app_opened(opened: Opened) {
+    if opened == Opened::Launched(false) {
+        PANEL.with(|slot| slot.borrow_mut().launch_failed = true);
+        crate::island::redraw_tab();
+        return;
+    }
+    // The opened app takes the foreground, so closing must not hand it back to the old window.
+    PREVIOUS_FOCUS.set(HWND::default());
+    if crate::island::tab_active() == Some(PanelId::Notifications) {
+        crate::island::close_tab();
+    }
+    if let Opened::Running(hwnd) = opened {
+        if !crate::dock::focus_window(hwnd) {
+            crate::logger::warn("notifications: Windows refused to bring the running app forward");
+        }
+    }
 }
 
 fn activate(id: u32) {

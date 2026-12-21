@@ -713,3 +713,7 @@ Opt-in switch `[notifications] hide_windows_banners` (`src-tauri/src/banners.rs`
 - Live run of the new release build with Ken's approval, installed Margin closed, two stacked 1920 wide displays, generated test sender. Switch off: Windows banner and Island card both showed. Switch on: Island card only, no banner on either display, and the six apps then in the feed with banners on were set to 0; apps already off were not recorded. Quit restored every value, and the next start hid them again. Turning the switch off from the Settings tile restored them, emptied the list and the banner came back. Afterwards the `ShowBanner` snapshot matched the one taken before, `config.toml` was restored byte for byte and the installed Margin was running again.
 - Not checked: the Island on the secondary display (both the banner and the card appear on one display), Windows session lock, and permission revocation.
 - `NotificationsConfig` rejects unknown keys, so an older Margin will not accept a `config.toml` that contains `hide_windows_banners`. Delete the line before going back to an older build.
+
+## Notifications Open app for desktop apps (2026-12-21)
+
+`ActivateApplication` only starts packaged apps, so Open app failed for desktop sources such as Antigravity and Discord. It now resolves the AUMID with `launcher::resolve_app_id` and opens it with `launcher::open`, which raises a running window first. Antigravity, Discord and Claude resolved on Ken's machine; the click itself is for Ken to confirm.
