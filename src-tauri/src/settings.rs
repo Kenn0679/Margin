@@ -175,6 +175,7 @@ pub enum Ctl {
     IslandTab(crate::ui::panel::PanelId),
     NotificationAccess,
     NotificationToastInDnd,
+    NotificationHideBanners,
     IslandLyrics,
     CalendarAlerts,
     IslandOsd,
@@ -333,6 +334,7 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::IslandTab(crate::ui::panel::PanelId::Notifications), "Notifications"),
     (Ctl::NotificationAccess, "Open Windows settings"),
     (Ctl::NotificationToastInDnd, "Show during Do Not Disturb"),
+    (Ctl::NotificationHideBanners, "Hide Windows banners"),
     (Ctl::IslandTab(crate::ui::panel::PanelId::ScreenTime), "Screen Time"),
     (Ctl::IslandTab(crate::ui::panel::PanelId::Tools), "Tools"),
     (Ctl::IslandOsd, "Island popups"),
@@ -363,6 +365,7 @@ pub const fn kind(ctl: Ctl) -> Kind {
         | Ctl::CalendarAlerts
         | Ctl::IslandOsd
         | Ctl::NotificationToastInDnd
+        | Ctl::NotificationHideBanners
         | Ctl::AudioVisualizer
         | Ctl::SettingsAnimations
         | Ctl::HideTaskbar
@@ -435,6 +438,8 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::CalendarAlerts => (cfg.island.calendar_alerts, true),
         Ctl::IslandOsd => (cfg.island.osd, true),
         Ctl::NotificationToastInDnd => (cfg.notifications.island_toast_in_dnd,
+            cfg.island.tabs.contains(&crate::ui::panel::PanelId::Notifications) && cfg.notifications.island_toast),
+        Ctl::NotificationHideBanners => (cfg.notifications.hide_windows_banners,
             cfg.island.tabs.contains(&crate::ui::panel::PanelId::Notifications) && cfg.notifications.island_toast),
         Ctl::AudioVisualizer => (w.audio_visualizer, w.mode != DesktopMode::Off),
         Ctl::Material(m) => (cfg.appearance.material == m, true),
@@ -606,6 +611,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::CalendarAlerts => edit("island", "calendar_alerts", EditValue::Bool(!st.on)),
         Ctl::IslandOsd => edit("island", "osd", EditValue::Bool(!st.on)),
         Ctl::NotificationToastInDnd => edit("notifications", "island_toast_in_dnd", EditValue::Bool(!st.on)),
+        Ctl::NotificationHideBanners => edit("notifications", "hide_windows_banners", EditValue::Bool(!st.on)),
         Ctl::AudioVisualizer => edit("widgets", "audio_visualizer", EditValue::Bool(!st.on)),
         Ctl::SettingsAnimations => edit("settings", "animations", EditValue::Bool(!st.on)),
         Ctl::HideTaskbar => edit("dock", "hide_windows_taskbar", EditValue::Bool(!st.on)),
@@ -1129,7 +1135,7 @@ fn layout_with_sections(
                 let tab_switches: Vec<_> = controls().iter().map(|(ctl, _)| *ctl)
                 .filter(|ctl| matches!(ctl, Ctl::IslandTab(_) | Ctl::IslandLyrics | Ctl::CalendarAlerts | Ctl::IslandOsd)).collect();
                 tiles(&mut out, &mut y, &tab_switches, if width < 700.0 { 2 } else { 3 });
-                tiles(&mut out, &mut y, &[Ctl::NotificationToastInDnd], 1);
+                tiles(&mut out, &mut y, &[Ctl::NotificationToastInDnd, Ctl::NotificationHideBanners], if width < 700.0 { 1 } else { 2 });
                 let button_width = 150.0_f32.min(content_w * 0.46);
                 out.labels.push(("Windows notification access", Rect::new(left, y, (content_w - button_width - 6.0).max(0.0), ROW_H)));
                 out.controls.push((Ctl::NotificationAccess, Rect::new(left + content_w - button_width, y, button_width, ROW_H)));

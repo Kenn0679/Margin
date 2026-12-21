@@ -703,3 +703,12 @@ Values are medians of 15 Core + Guard working-set samples, 400 ms apart, with Se
 A post-transition shutdown issue already seen in the clean main comparison reproduced independently of fullscreen. On the NS5 baseline, Solid exited with `0x0000087A` at `KERNELBASE.dll+0xC569A`; Frosted and Liquid exited with `0xC0000409`. WER stacks reached D2D/DXGI or D3D/Composition release from Rust thread-local destructor execution during process detach. This differs from the fullscreen entry access violation fixed by `8f62647`. The small fix in `a5ab946` releases the UI thread's shared Composition and Graphics caches at the end of normal window cleanup while the graphics DLLs are still active. A direct comparison reproduced the baseline error in all three materials. The patched build then exited with status zero in nine runs, three per material, with no corresponding Windows Application Error event.
 
 On `a5ab946`, `cargo build --release`, `cargo test --release --workspace`, and `cargo clippy --release --workspace -- -D warnings` all passed. Workspace tests counted 426 passed and 6 ignored in Core, plus 7 passed in Guard. The final executable SHA-256 was `778CD59CB5C07081F47D5A792F96A2DB18E3D8A423448FE28CA0E2EDEB90B423`. Evidence and both binaries are in `D:/Margin-NS5-QA/`. The older fullscreen evidence stays in `D:/Margin-fullscreen-qa/`.
+
+## Hide Windows banners (2026-12-21)
+
+Opt-in switch `[notifications] hide_windows_banners` (`src-tauri/src/banners.rs`), default off.
+
+- Spike on Windows 11 build 26200, run outside Margin with a generated test sender: `ShowBanner = 0` (DWORD) in the sender's `Notifications\Settings\<AUMID>` key hid the banner on the next toast without a restart, `UserNotificationListener` still returned that toast, and removing the value brought the banner back.
+- `cargo build --release --workspace`, `cargo test --release --workspace` (427 core and 7 guard passed, 6 ignored) and `cargo clippy --release --workspace --all-targets -- -D warnings` passed.
+- Not done: the switch has not been exercised in a running Margin. Still to check by hand on both monitors: the Settings tile, banner gone with the Island card shown, restore on switch off and on Quit.
+- `NotificationsConfig` rejects unknown keys, so an older Margin will not accept a `config.toml` that contains `hide_windows_banners`. Delete the line before going back to an older build.

@@ -75,7 +75,9 @@
 
 Notifications is enabled by default and can be toggled under **Settings → Desktop → Island tabs and popups**. Margin loads a legacy `task_manager` entry as Notifications in the same position, keeping any Notifications entry already present. The Dock still offers **End task** with confirmation. Notification Station uses the unpackaged Windows listener and keeps toasts in RAM. An Island toast opens the matching row. Selecting the row reveals its full detail and an **Open app** action. See [the milestone plan](NOTIFICATION_STATION_PLAN.md) for platform behavior and verification.
 
-**Known limits.** Margin cannot hide Windows banners. Use Windows Do Not Disturb or turn off banners for individual apps in Windows Settings → System → Notifications. **Show during Do Not Disturb** controls the Island card and defaults to on. First access from Unspecified or Denied, live permission revocation and regrant, and real Windows lock and unlock are still unverified.
+**Hide Windows banners** (off by default) turns off the Windows banner for each app Margin lists, so only the Island card shows; turning the switch off or quitting Margin puts the banners back.
+
+**Known limits.** The first toast from a new app still shows a Windows banner, and if Margin crashes banners stay off until it runs again. **Show during Do Not Disturb** controls the Island card and defaults to on. First access from Unspecified or Denied, live permission revocation and regrant, and real Windows lock and unlock are still unverified.
 
 See the [NS5 verification report](NATIVE_UI_HANDOVER_REPORT.md#notification-station-ns5--windows-qa) for the two-display fullscreen matrix, working-set measurements, and Windows permission checks.
 

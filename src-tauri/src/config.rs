@@ -432,6 +432,8 @@ pub struct IslandConfig {
 pub struct NotificationsConfig {
     pub island_toast: bool,
     pub island_toast_in_dnd: bool,
+    /// Turn off Windows banners for the apps Margin shows.
+    pub hide_windows_banners: bool,
     pub blocked_apps: Vec<String>,
     pub max_entries: usize,
 }
@@ -441,6 +443,7 @@ impl Default for NotificationsConfig {
         Self {
             island_toast: true,
             island_toast_in_dnd: true,
+            hide_windows_banners: false,
             blocked_apps: Vec::new(),
             max_entries: crate::notification_feed::MAX_ENTRIES,
         }
@@ -2718,6 +2721,7 @@ mod tests {
         assert!(initial.notifications.island_toast);
         assert!(initial.notifications.island_toast_in_dnd);
         assert_eq!(initial.notifications.max_entries, 50);
+        assert!(!initial.notifications.hide_windows_banners);
         assert_eq!(initial.notifications.blocked_apps, ["Example!App"]);
         assert!(parse_and_validate("[notifications]\nmax_entries = 51").unwrap_err().contains("max_entries"));
         assert!(parse_and_validate("[notifications]\nisland_toast = 'bad'").unwrap_err().contains("island_toast"));

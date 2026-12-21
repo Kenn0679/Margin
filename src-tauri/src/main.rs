@@ -41,6 +41,7 @@ mod lyrics;
 mod media;
 mod monitor;
 mod notes;
+pub mod banners;
 pub mod notification_feed;
 pub mod notification_listener;
 mod overlay;

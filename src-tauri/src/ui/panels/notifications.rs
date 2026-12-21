@@ -22,6 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::app::AppHandle;
+use crate::banners;
 use crate::config::MarginConfig;
 use crate::notification_feed::{Entry, Key, Options};
 use crate::notification_listener::{self as listener, Command, Status, View, Worker};
@@ -84,6 +85,7 @@ struct Service {
     enabled: bool,
     island_toast: bool,
     island_toast_in_dnd: bool,
+    hide_banners: bool,
 }
 
 thread_local! {
@@ -104,6 +106,7 @@ pub(crate) fn configure(config: &MarginConfig) {
         service.enabled = enabled;
         service.island_toast = config.notifications.island_toast;
         service.island_toast_in_dnd = config.notifications.island_toast_in_dnd;
+        service.hide_banners = config.notifications.hide_windows_banners;
         if !enabled || service.suspended {
             service.worker = None;
             service.options = None;
@@ -119,6 +122,7 @@ pub(crate) fn configure(config: &MarginConfig) {
             service.options = Some(options);
         }
     });
+    sync_banners();
     if TOAST.get().is_some() {
         let reason = if !enabled { Some(Skip::TabOff) }
             else if !config.notifications.island_toast { Some(Skip::SettingOff) }
@@ -151,7 +155,25 @@ pub(crate) fn session_changed(event: usize) {
     }
 }
 
+/// Windows banners are hidden only while Margin can show the toast in their place.
+fn sync_banners() {
+    let (wanted, showing, options) = SERVICE.with(|slot| {
+        let service = slot.borrow();
+        (service.hide_banners, service.enabled && service.island_toast, service.options.clone())
+    });
+    let denied = read(|view| matches!(view.status, Status::PermissionNeeded { .. }));
+    if !wanted || !showing || denied {
+        banners::STORE.restore(!wanted);
+        return;
+    }
+    // No options while the session is locked: keep the apps already hidden.
+    let options = options.unwrap_or_default();
+    let seen = read(|view| view.feed.entries().iter().map(|e| e.app_id.clone()).collect::<Vec<_>>());
+    banners::STORE.hide(&seen, |app| options.allows(app));
+}
+
 pub(crate) fn shutdown() {
+    banners::STORE.restore(false);
     SERVICE.with(|slot| *slot.borrow_mut() = Service::default());
     clear_toast();
 }
@@ -242,6 +264,7 @@ fn received() {
     for _ in 0..blocked {
         log_skip(Skip::BlockedApp);
     }
+    sync_banners();
     if TOAST.get().is_some_and(|toast| !read(|view| view.feed.entries().iter().any(|e| e.key() == toast.key))) {
         clear_toast();
     }

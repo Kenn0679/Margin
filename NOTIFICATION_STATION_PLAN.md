@@ -120,6 +120,14 @@ Codex chạy NS5 trên máy Windows theo yêu cầu của Ken. Các ca đã xác
 
 **Cổng chất lượng:** toàn bộ unit test xanh, clippy `-D warnings`, không còn tham chiếu `TaskManager` ngoài Dock, DESIGN và README đã cập nhật, không có code chết (`TIMER` 0x4e18 đã gỡ khỏi `app.rs`).
 
+## Ẩn banner Windows (2026-12-21)
+
+Công tắc **Hide Windows banners** trong Settings (mặc định tắt). Spike trên Windows 11 25H2 build 26200: `ShowBanner` (DWORD 0) trong `HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\<AUMID>` tắt riêng banner, có hiệu lực ngay, listener vẫn đọc được toast; xóa giá trị thì banner trở lại.
+
+1. `banners.rs`: ghi giá trị cũ vào `HKCU\Software\Margin\HiddenBanners` trước khi ghi `ShowBanner`; chỉ trả lại khi giá trị vẫn là 0; không đụng app người dùng đã tự tắt.
+2. Áp dụng khi công tắc bật, tab Notifications và Island toast bật, quyền không bị từ chối. Trả lại khi tắt công tắc, tắt tab/toast, mất quyền, app vào `blocked_apps`, hoặc Margin thoát.
+3. Không dùng DLL injection, COM không công bố hay CloudStore.
+
 ## 10. Rủi ro
 - NS0 thất bại hoặc `NotificationChanged` không hoạt động (nặng nhất; có cổng).
 - API có thể từ chối exe unpackaged hoặc trả lỗi WinRT trên một số cấu hình Windows. Ghi điều kiện, mã lỗi và trạng thái quyền trước khi quyết định.
