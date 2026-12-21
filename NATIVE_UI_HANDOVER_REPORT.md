@@ -530,3 +530,26 @@ Running the remaining live checklist checks (UIA accessibility tree, Weather cit
 2. **Win32 `BUTTON` UIA/Narrator `&` stripping (`src-tauri/src/settings.rs`):** single `&` characters in `SetWindowTextW` were stripped by Win32's button UIA provider (`Topbar, Dock  Island visibility`, `Shortcuts  Location`, `Show Dock  Topbar shortcut`). Fixed via `escape_button_ampersands()` / `button_window_text()` without altering owner-drawn visuals.
 
 Verified with `cargo clippy --release --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --release --workspace` (388 core + 7 guard passed, 5 ignored, Static GDI and 100%/125% offscreen galleries passed), and a clean re-run of the live DISPLAY1/DISPLAY2 pass. Built and launched `D:\Margin\target\release\margin-core.exe` (5,429,248 bytes, built `2026-12-16 16:26:10`, PID 24120) with `D:\Margin\target\release\margin-guard.exe` (205,824 bytes, built `2026-12-16 16:25:11`, PID 27104) detached in Session 1. Optional human spot-checks (Narrator voice output and physical UniKey Telex keystrokes) remain `[ ]` for Ken.
+
+
+## Layered window fullscreen crash fix (2026-12-21)
+
+Branch `fix/layered-liquid-preload` is based on `main` at `5ec6a01`. The Notification Station fullscreen diagnosis identified an invalid access in the pre-existing edge preload path from `ec8950a7`. The separate heap-corruption report (`0xC0000374`) still has no matching dump that ties it to this defect.
+
+[`prepare_liquid_at_edge`](src-tauri/src/ui/comp_window.rs#L1353) now uses a checked lookup before reading userdata. A null, invalid, or non-Composition HWND exits without reading `GWLP_USERDATA`. Win32's `IsWindow` and the exact registered Composition class name provide the check. The existing preload creation and cleanup for hidden Composition windows are unchanged.
+
+The userdata audit covered both shared-HWND callers and both backend implementations. [Appbar](src-tauri/src/appbar.rs#L3119) passes the Island HWND and [Dock](src-tauri/src/dock.rs#L3299) passes the Dock HWND. Both now reach the checked lookup. The remaining raw `comp_inner_mut` readers belong to typed `CompositionWindow` methods, the registered Composition window procedure, and tests with known Composition HWNDs. The Layered backend [installs](src-tauri/src/ui/window.rs#L709), [reads](src-tauri/src/ui/window.rs#L1061), and [clears](src-tauri/src/ui/window.rs#L1462) its own `WindowInner` in typed methods and its registered procedure. These class-local paths retain their direct lookup.
+
+| Verification | Result |
+|---|---|
+| `cargo build --release` | Passed. |
+| `cargo test --release --workspace` | Passed. 413 core and 7 guard tests passed, with 5 core tests ignored. The native regression calls preload with and without bounds for a hidden Layered HWND and for null. It verifies that the Layered HWND remains valid and hidden, with its userdata and bounds unchanged. |
+| `cargo clippy --release --workspace -- -D warnings` | Passed. |
+| Opt-in Composition native fixture, Frosted and Liquid | Both passed on two displays. Hidden Liquid queued and cleared a preload scene. Hidden Frosted left the preload empty. The existing live visual and recovery assertions passed. |
+| Solid baseline on `main` | First Chrome fullscreen entry reproduced `0xC0000005` at `margin-core.exe+0x39BDC`. |
+| Solid fix, same smart-hide fixture | Passed 3 fullscreen enter/exit cycles on DISPLAY1. |
+| Solid fix, both monitors | Passed 3 cycles on each monitor. |
+| Frosted fix, both monitors | Passed 3 cycles on each monitor. |
+| Liquid fix, both monitors | Passed 3 cycles on each monitor. |
+
+Desktop reproduction used Windows 11 Pro 25H2 build 26200.9974, Chrome 159.0.8154.110 and the same generated H.264 video as the diagnosis. Playback and foreground bounds were verified at 1920×1080 on DISPLAY1 and at 1920×1080 on DISPLAY2. The direct Solid comparison used smart-hide with Dock off. The two-monitor run enabled Topbar and Dock on both displays with Always Show so that each surface could be observed from a visible baseline. During fullscreen the Topbar and Dock on the covered monitor hid, and the primary Island hid only when its own display was covered. The other monitor retained its prior visibility, and the shell windows recovered their prior bounds and visibility on exit. The previous Margin process was relaunched with its original profile. Local logs and stack extracts are in `D:/Margin-fullscreen-qa/`.
