@@ -449,7 +449,7 @@ impl Default for NotificationsConfig {
 
 impl Default for IslandConfig {
     fn default() -> Self {
-        Self { lyrics: false, calendar_alerts: true, osd: true, tabs: vec![crate::ui::panel::PanelId::Music, crate::ui::panel::PanelId::Widgets, crate::ui::panel::PanelId::NotesTodo, crate::ui::panel::PanelId::Calendar, crate::ui::panel::PanelId::FileShelf, crate::ui::panel::PanelId::QuickControls, crate::ui::panel::PanelId::TaskManager, crate::ui::panel::PanelId::Tools] }
+        Self { lyrics: false, calendar_alerts: true, osd: true, tabs: vec![crate::ui::panel::PanelId::Music, crate::ui::panel::PanelId::Widgets, crate::ui::panel::PanelId::NotesTodo, crate::ui::panel::PanelId::Calendar, crate::ui::panel::PanelId::FileShelf, crate::ui::panel::PanelId::QuickControls, crate::ui::panel::PanelId::Notifications, crate::ui::panel::PanelId::Tools] }
     }
 }
 
@@ -1259,6 +1259,7 @@ pub struct ConfigState {
     pub revision: u64,
     pub primary_monitor: Option<String>,
     last_warned_removed: Vec<&'static str>,
+    logged_task_manager_migration: bool,
     last_self_write: Option<SelfWriteRecord>,
 }
 
@@ -1271,6 +1272,7 @@ impl ConfigState {
             revision: 1,
             primary_monitor: None,
             last_warned_removed: Vec::new(),
+            logged_task_manager_migration: false,
             last_self_write: None,
         }
     }
@@ -1344,7 +1346,11 @@ impl ConfigState {
     /// `bar_changed` is true when the bar's geometry or display placement changes.
     pub fn apply_toml(&mut self, raw: &str) -> Result<bool, String> {
         match parse_runtime_config(raw) {
-            Ok((next, removed, mode_error)) => {
+            Ok((next, removed, mode_error, migrated_task_manager)) => {
+                if migrated_task_manager && !self.logged_task_manager_migration {
+                    logger::info("Migrated [island] tabs: task_manager to notifications");
+                    self.logged_task_manager_migration = true;
+                }
                 if !removed.is_empty() {
                     if self.last_warned_removed != removed {
                         logger::warn(format!(
@@ -1396,7 +1402,64 @@ pub fn config_dir() -> PathBuf {
     base.join(".margin")
 }
 
-type RuntimeConfig = (MarginConfig, Vec<&'static str>, Option<String>);
+type RuntimeConfig = (MarginConfig, Vec<&'static str>, Option<String>, bool);
+
+fn migrate_task_manager_tab(table: &mut toml::Table) -> bool {
+    let Some(tabs) = table.get_mut("island")
+        .and_then(toml::Value::as_table_mut)
+        .and_then(|island| island.get_mut("tabs"))
+        .and_then(toml::Value::as_array_mut)
+    else {
+        return false;
+    };
+    let mut has_notifications = tabs.iter().any(|tab| tab.as_str() == Some("notifications"));
+    let mut migrated = false;
+    tabs.retain_mut(|tab| {
+        if tab.as_str() != Some("task_manager") {
+            return true;
+        }
+        migrated = true;
+        if has_notifications {
+            return false;
+        }
+        *tab = "notifications".into();
+        has_notifications = true;
+        true
+    });
+    migrated
+}
+
+#[cfg(test)]
+mod island_tab_migration_tests {
+    use super::*;
+    use crate::ui::panel::PanelId::{Calendar, Notifications, Tools};
+
+    #[test]
+    fn legacy_task_manager_becomes_notifications_at_the_same_position() {
+        let legacy = "[island]\ntabs = ['calendar', 'task_manager', 'tools', 'task_manager']";
+        let mut state = ConfigState::new();
+        assert!(state.current.island.tabs.contains(&Notifications));
+        assert!(!state.logged_task_manager_migration);
+        for _ in 0..2 {
+            state.apply_toml(legacy).expect("legacy tabs load");
+            assert_eq!(state.current.island.tabs, [Calendar, Notifications, Tools]);
+            assert!(state.error.is_none());
+            assert!(state.logged_task_manager_migration);
+        }
+    }
+
+    #[test]
+    fn legacy_task_manager_is_removed_when_notifications_is_already_enabled() {
+        let legacy = "[island]\ntabs = ['task_manager', 'calendar', 'notifications', 'tools']";
+        let (config, _, _, migrated) = parse_runtime_config(legacy).expect("legacy tabs load");
+        assert!(migrated);
+        assert_eq!(config.island.tabs, [Calendar, Notifications, Tools]);
+        let modern = "[island]\ntabs = ['calendar', 'tools']";
+        let (config, _, _, migrated) = parse_runtime_config(modern).expect("modern tabs load");
+        assert!(!migrated);
+        assert_eq!(config.island.tabs, [Calendar, Tools]);
+    }
+}
 
 fn parse_runtime_config(raw: &str) -> Result<RuntimeConfig, String> {
     let mut table: toml::Table =
@@ -1408,15 +1471,16 @@ fn parse_runtime_config(raw: &str) -> Result<RuntimeConfig, String> {
             widgets.insert("mode".into(), DesktopMode::Dashboard.as_str().into());
         }
     }
+    let migrated_task_manager = migrate_task_manager_tab(&mut table);
     let (config, removed) = parse_config_table(table)?;
-    Ok((config, removed, mode_error))
+    Ok((config, removed, mode_error, migrated_task_manager))
 }
 
 /// Strict validation for config edits. The runtime loader can recover an invalid desktop mode.
 pub fn parse_and_validate_with_warnings(
     raw: &str,
 ) -> Result<(MarginConfig, Vec<&'static str>), String> {
-    let (config, removed, error) = parse_runtime_config(raw)?;
+    let (config, removed, error, _) = parse_runtime_config(raw)?;
     if let Some(error) = error {
         return Err(error);
     }

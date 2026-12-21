@@ -69,12 +69,11 @@
 | **Clipboard** | History with kind filters, pin protection, and privacy marker respect |
 | **File Shelf** | Drag-and-drop staging shelf for moving files between windows |
 | **Quick Controls** | Click-to-set volume, brightness, and audio output switching |
-| **Task Manager** | Live CPU/memory meters and safe process termination |
 | **Notifications** | Windows toast inbox, inline details, individual dismiss and confirmed Clear all |
 | **Screen Time** | Daily foreground app usage breakdown |
 | **Tools** | Built-in quick utilities (screen capture, image conversion, calculator) |
 
-Enable Notifications under **Settings → Desktop → Island tabs and popups**. Notification Station uses the unpackaged Windows listener and keeps toasts in RAM. An Island toast opens the matching row. Selecting the row reveals its full detail and an **Open app** action. See [the milestone plan](NOTIFICATION_STATION_PLAN.md) for platform behavior and verification.
+Notifications is enabled by default and can be toggled under **Settings → Desktop → Island tabs and popups**. Margin loads a legacy `task_manager` entry as Notifications in the same position, keeping any Notifications entry already present. The Dock still offers **End task** with confirmation. Notification Station uses the unpackaged Windows listener and keeps toasts in RAM. An Island toast opens the matching row. Selecting the row reveals its full detail and an **Open app** action. See [the milestone plan](NOTIFICATION_STATION_PLAN.md) for platform behavior and verification.
 
 **Show during Do Not Disturb** is on by default. To hide Windows banners, enable Do Not Disturb or turn banners off for individual apps in Windows Settings → System → Notifications.
 

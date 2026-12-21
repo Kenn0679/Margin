@@ -61,7 +61,7 @@ Tuân `.claude/DESIGN_FROZEN.md`; không blur/gradient riêng của tab; mọi c
 - Phím: Tab chuyển focus, Enter mở mục hoặc kích hoạt nút, Esc từ chi tiết trở về đúng hàng và Esc từ danh sách đóng panel. Dùng cùng hành vi đóng ngoài cửa sổ như các tab khác.
 
 ## 5. Cấu hình và Settings
-- `[island] tabs`: thay `task_manager` bằng `notifications` trong mặc định. File cũ còn `task_manager` thì bỏ qua và log một dòng (không báo lỗi). Nếu người dùng đã bật tab Task Manager, thay bằng Notifications tại đúng vị trí.
+- `[island] tabs`: thay `task_manager` bằng `notifications` trong mặc định. Khi nạp cấu hình cũ, thay `task_manager` bằng `notifications` đúng vị trí. Nếu đã có `notifications`, chỉ bỏ `task_manager`. Ghi một dòng log trong phiên đầu tiên gặp mục cũ. Không báo lỗi cấu hình vì mục này.
 - `[notifications]`: `island_toast = true`, `island_toast_in_dnd = true`, `blocked_apps = []` (danh sách AUMID bị ẩn), `max_entries = 50` (không lộ ra UI).
 - Settings > Desktop (phần Island tabs) đổi nhãn "Task Manager" thành "Notifications" (`settings.rs` dòng ~331). Thêm hàng trạng thái "Windows notification access: Allowed/Denied/Not available" với nút mở Windows settings. Không thêm trang mới.
 
@@ -85,7 +85,7 @@ Mỗi mốc kết thúc bằng: `cargo build --release`, `cargo test --release -
 
 1. **Cert** thuộc đối chứng lịch sử. Hướng triển khai unpackaged không cần cert, không đăng ký MSIX, không thay đổi installer và không đổi license.
 2. **Nếu NS0 bị từ chối** thì dừng và báo Ken. Không tự thử sparse package, import cert hoặc đọc wpndatabase.db.
-3. Task Manager: xóa hẳn tab (đề xuất) hay giữ tuỳ chọn tắt mặc định.
+3. Ken đã chốt gỡ hẳn tab Task Manager ở NS4. Dock giữ End task.
 
 ## 9. Test plan (người kiểm thử = Claude review + Ken chạy tay)
 **Unit test (không Win32), bắt buộc:**

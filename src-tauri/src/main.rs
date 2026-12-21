@@ -24,7 +24,7 @@ mod island_osd;
 mod quick_controls;
 mod screen_capture;
 mod screen_time;
-mod task_manager;
+mod process_end;
 mod todo;
 mod dock;
 mod dock_actions;

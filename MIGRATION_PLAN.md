@@ -39,8 +39,7 @@ Settings, launcher, dock, D3D11 wallpaper). See `NATIVE_UI_HANDOVER_REPORT.md`.
    - Code adapted from PixelPerch carries `// Adapted from PixelPerch (MIT, (c) Rover1218)`.
      Each milestone's section in `NATIVE_UI_HANDOVER_REPORT.md` lists what was adapted. Add the
      MIT notice once to a `THIRD_PARTY_NOTICES.md` in N12.
-   - **Notifications was deferred during N12–N17.** The later [Notification Station plan](NOTIFICATION_STATION_PLAN.md)
-     records the validated unpackaged path. The original exclusions also covered an installer,
+   - **Notifications was deferred during N12–N17.** Notification Station reverses that decision after validation of the unpackaged path. NS4 replaces the Island Task Manager tab with Notifications and retains the Dock's confirmed End task action. See the [Notification Station plan](NOTIFICATION_STATION_PLAN.md). The original exclusions also covered an installer,
      signed updater, MSIX, i18n packs and an AI brand-logo tab.
 5. **Milestone checkpoint (definition of done).** A milestone is done only when all of these hold:
    - [ ] unit tests for the new logic (pure logic separated from Win32 so it is testable);
@@ -333,4 +332,6 @@ Locked defaults and guards:
 - [x] NS3: tab Notifications, toast và Settings đã có gallery offscreen cho 12 tổ hợp màu, chất liệu và DPI.
 - [x] Ken kiểm tra NS3 trên máy thật và xác nhận tab đọc được toast Windows.
 - [x] Phần A: giữ Island khi có toast qua smart-hide, thêm công tắc DND, mã chẩn đoán và nút Open app. Qua ba cổng Cargo, fixture hai màn hình và ma trận gallery đã cập nhật.
-- [ ] Ken thử bản build phần A trước NS4 gỡ Task Manager và chuyển cấu hình cũ.
+- [x] Ken duyệt tiếp sau phần A. Bản sửa fullscreen đã vào `main` và nhánh Notifications đã rebase.
+- [x] NS4 gỡ Task Manager, giữ Dock End task và chuyển mục `task_manager` trong cấu hình cũ.
+- [ ] Ken thử bản NS4 trước khi bắt đầu NS5.

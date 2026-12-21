@@ -330,7 +330,6 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::IslandLyrics, "Music lyrics"),
     (Ctl::CalendarAlerts, "Calendar alerts"),
     (Ctl::IslandTab(crate::ui::panel::PanelId::QuickControls), "Quick Controls"),
-    (Ctl::IslandTab(crate::ui::panel::PanelId::TaskManager), "Task Manager"),
     (Ctl::IslandTab(crate::ui::panel::PanelId::Notifications), "Notifications"),
     (Ctl::NotificationAccess, "Open Windows settings"),
     (Ctl::NotificationToastInDnd, "Show during Do Not Disturb"),
