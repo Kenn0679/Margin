@@ -169,4 +169,7 @@ fn on_exit() {
     dock::destroy();
     bar::destroy_all_bars();
     tray::remove();
+    // Release the UI thread's graphics caches while Direct2D and DXGI are still active.
+    ui::comp_window::release_shared_graphics();
+    ui::surface::release_shared_graphics();
 }

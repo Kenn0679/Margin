@@ -443,6 +443,10 @@ thread_local! {
     static SHARED_COMP: RefCell<Option<Rc<CompGraphics>>> = const { RefCell::new(None) };
 }
 
+pub(crate) fn release_shared_graphics() {
+    drop(SHARED_COMP.with(RefCell::take));
+}
+
 fn shared_comp_graphics(shared_d2d: &ID2D1Factory) -> Result<Rc<CompGraphics>> {
     SHARED_COMP.with(|slot| {
         if let Some(cg) = slot.borrow().as_ref() {
