@@ -1871,6 +1871,48 @@ mod tests {
     }
 
     #[test]
+    fn hidden_composition_window_preloads_liquid_and_clears_on_none() {
+        struct Fixture;
+        impl WindowHandler for Fixture {
+            fn supports_liquid_glass(&self) -> bool { true }
+
+            fn paint(&mut self, _: &mut Painter<'_>, _: &mut HitMap, _: &mut WindowCtx<'_>) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        crate::config::TEST_LIQUID_GLASS.set(true);
+        crate::ui::tokens::with_test_transparency(true, || {
+            assert!(liquid_capture::session_state().0);
+            let window = CompositionWindow::create(
+                Graphics::new().expect("graphics"),
+                WindowConfig {
+                    title: "Hidden Composition preload fixture".into(),
+                    position_px: POINT { x: 0, y: 0 },
+                    logical_size: Size::new(64.0, 48.0),
+                    dpi: 96,
+                    mode: WindowMode::Topmost,
+                    visible: false,
+                },
+                Fixture,
+            ).expect("composition window");
+            let hwnd = window.hwnd();
+            let mut bounds = RECT::default();
+            unsafe {
+                assert!(!IsWindowVisible(hwnd).as_bool());
+                GetWindowRect(hwnd, &mut bounds).expect("composition window bounds");
+                assert!(comp_inner_mut(hwnd).unwrap().glass_preload.is_none());
+            }
+            prepare_liquid_at_edge(hwnd, Some(bounds));
+            assert!(unsafe { comp_inner_mut(hwnd).unwrap().glass_preload.is_some() });
+            prepare_liquid_at_edge(hwnd, None);
+            assert!(unsafe { comp_inner_mut(hwnd).unwrap().glass_preload.is_none() });
+            assert!(!unsafe { IsWindowVisible(hwnd).as_bool() });
+        });
+        crate::config::TEST_LIQUID_GLASS.set(false);
+    }
+
+    #[test]
     fn live_liquid_glass_samples_real_windows_on_both_displays() {
         if std::env::var_os("MARGIN_TEST_LIVE_LIQUID_GLASS").is_none() {
             return;
