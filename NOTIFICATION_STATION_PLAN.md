@@ -116,7 +116,7 @@ Codex chạy NS5 trên máy Windows theo yêu cầu của Ken. Các ca đã xác
 12. Truy cập bàn phím và đọc màn hình: Tab/Enter/Esc cho hàng, nút quay lại, Mở ứng dụng và việc trả focus về hàng. Độ tương phản chữ muted đạt mức hiện dùng của dự án.
 13. Gửi toast thật với Do Not Disturb bật. Kiểm tra card Island hiện với công tắc mặc định và im lặng khi tắt **Show during Do Not Disturb**. Kiểm tra riêng danh sách, banner Windows và trường hợp toàn bộ thông báo của app nguồn bị tắt. Khôi phục thiết lập sau khi thử.
 
-**Ngân sách tài nguyên:** RAM nền khoảng 23–25 MB. Notifications bật thêm tối đa khoảng 3 MB, tắt trả về mức nền. Đo poll 1,5 giây ở trạng thái không thay đổi; bỏ dựng lại khi cặp Id + CreationTime giữ nguyên.
+**Mức tài nguyên chấp nhận sau NS5:** working set của Core + Guard tăng khoảng 3,7 MiB khi bật Notifications, còn private memory tăng khoảng 1 MiB. Tắt tab dừng worker và xóa feed cùng cache icon, nhưng working set vẫn cao hơn mức nền ban đầu khoảng 3,6 MiB vì Windows giữ các thành phần WinRT/WIC đã nạp trong tiến trình. Đây là mức chấp nhận được trên máy thử. Poll giữ chu kỳ 1,5 giây và bỏ dựng lại khi cặp Id + CreationTime giữ nguyên.
 
 **Cổng chất lượng:** toàn bộ unit test xanh, clippy `-D warnings`, không còn tham chiếu `TaskManager` ngoài Dock, DESIGN và README đã cập nhật, không có code chết (`TIMER` 0x4e18 đã gỡ khỏi `app.rs`).
 

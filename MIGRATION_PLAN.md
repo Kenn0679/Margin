@@ -326,7 +326,6 @@ Locked defaults and guards:
 - [x] NS0 unpackaged: exe chạy không cert, không admin trên màn phụ, đọc 3/3 toast bằng poll 1,5 giây. Đăng ký sự kiện trả `0x80070490`.
 - [x] NS0: đọc được toast trong Do Not Disturb và xác nhận Windows lọc sender đã tắt thông báo. Đã khôi phục công tắc sender.
 - [x] NS0 unpackaged: release build, workspace tests và Clippy đạt sau khi gỡ identity.
-- [ ] Xác minh hộp thoại cấp quyền từ Unspecified và thu hồi/cấp lại trên cấu hình Windows có công tắc phù hợp.
 - [x] NS1 identity đã bỏ theo yêu cầu mới. Chờ Ken xác nhận NS0 unpackaged trước NS2.
 - [x] Ken duyệt kết quả NS0 và chốt đường unpackaged. NS2 bổ sung feed thuần và worker STA. UI chỉ nối worker ở NS3.
 - [x] NS3: tab Notifications, toast và Settings đã có gallery offscreen cho 12 tổ hợp màu, chất liệu và DPI.
@@ -336,4 +335,6 @@ Locked defaults and guards:
 - [x] NS4 gỡ Task Manager, giữ Dock End task và chuyển mục `task_manager` trong cấu hình cũ.
 - [x] Ken duyệt NS4 qua review và giao Codex chạy NS5.
 - [x] NS5 đã chạy hồi quy toast thật, ma trận fullscreen hai màn hình, kiểm tra Dock, gallery và đo tài nguyên. Kết quả và giới hạn nằm trong [báo cáo NS5](NATIVE_UI_HANDOVER_REPORT.md#notification-station-ns5--windows-qa).
-- [ ] Xác minh khóa/mở khóa Windows thật và Clear all trong một tài khoản chỉ có toast thử. Working set vẫn vượt ngân sách khoảng 3 MiB trong lượt NS5.
+- [x] Ken duyệt merge sau NS5 và chấp nhận mức đo +3,7 MiB working set, +1 MiB private memory khi bật và +3,6 MiB working set còn lại khi tắt. Windows giữ WinRT/WIC đã nạp dù worker và cache feed đã dừng.
+- [ ] Cần kiểm trong môi trường Windows sạch: cấp quyền lần đầu từ Unspecified hoặc Denied, thu hồi/cấp lại và xác nhận Clear all với lịch sử chỉ có toast thử.
+- [ ] Cần kiểm Windows khóa/mở khóa thật. NS5 đã kiểm đường xử lý sự kiện phiên bằng tín hiệu mô phỏng.
