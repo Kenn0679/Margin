@@ -305,6 +305,8 @@ enum Input {
 
 enum Msg {
     Input(Input),
+    /// The pointer moved onto an item: re-read its tooltip.
+    Hover(Item),
     Refresh,
     ExplorerRestarted,
 }
@@ -312,6 +314,7 @@ enum Msg {
 #[derive(Debug, PartialEq, Eq)]
 enum Event {
     Click(Item, Action),
+    Hover(Item),
     Scan,
 }
 
@@ -377,6 +380,10 @@ fn dispatch_tray_input(
         };
         match message {
             Ok(Msg::Input(input)) => clicks.input(input, &mut dispatch),
+            Ok(Msg::Hover(item)) => {
+                handle(Event::Hover(item));
+                continue;
+            }
             Ok(Msg::Refresh) => {
                 retries = 0;
                 scan_at = Some(Instant::now());
@@ -460,6 +467,9 @@ impl WindowHandler for Popup {
         };
         let mut view = self.view.borrow_mut();
         if view.hover != hover {
+            if let Some(index) = hover {
+                let _ = self.inputs.send(Msg::Hover((view.epoch, index)));
+            }
             view.hover = hover;
             ctx.request_redraw();
         }
@@ -831,6 +841,18 @@ impl Target {
     }
 }
 
+/// Main thread: applies one re-read tooltip to the cache and the open drawer.
+fn receive_label((epoch, index): Item, label: String) {
+    let (cached_epoch, icons) = CACHE.with(|cache| cache.borrow().clone());
+    let Some(mut icons) = icons.filter(|_| cached_epoch == epoch) else {
+        return;
+    };
+    if let Some(icon) = icons.get_mut(index) {
+        icon.label = label;
+        receive_icons(epoch, icons);
+    }
+}
+
 /// The worker's UI Automation targets. The previous list is kept so that a click made just
 /// before a refresh still reaches the icon the user saw.
 struct Targets<T> {
@@ -860,6 +882,17 @@ impl<T> Targets<T> {
             self.epoch += 1;
         }
         self.epoch
+    }
+
+    /// Records a re-read tooltip of the current list; true when it changed.
+    fn relabel(&mut self, (epoch, index): Item, label: &str) -> bool {
+        match self.labels.get_mut(index) {
+            Some(old) if epoch == self.epoch && old != label => {
+                *old = label.to_owned();
+                true
+            }
+            _ => false,
+        }
     }
 
     fn get(&self, (epoch, index): Item) -> Option<&T> {
@@ -919,6 +952,14 @@ fn run_bridge(inbox: mpsc::Receiver<Msg>) {
     dispatch_tray_input(inbox, interval, Duration::from_secs(1), |event| {
         match event {
             Event::Scan => return scan(&ui, &mut targets),
+            Event::Hover(item) => {
+                // One element's live name: no tree walk, no event subscription.
+                if let Some(label) = targets.get(item).map(Target::label) {
+                    if targets.relabel(item, &label) {
+                        let _ = AppHandle.run_on_main_thread(move || receive_label(item, label));
+                    }
+                }
+            }
             Event::Click(item, action) => {
                 if let Some(Err(error)) = targets.get(item).map(|target| target.click(action)) {
                     logger::warn(format!(
@@ -1348,6 +1389,44 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         drop(tx);
         assert_eq!(worker.join().unwrap(), 4);
+    }
+
+    #[test]
+    fn hover_reads_one_tooltip_without_breaking_a_pending_click() {
+        let (tx, rx) = mpsc::channel();
+        let when = Instant::now();
+        let left = |when| Msg::Input(Input::Left { item: (0, 1), when });
+        tx.send(left(when)).unwrap();
+        tx.send(Msg::Hover((0, 1))).unwrap();
+        tx.send(left(when + Duration::from_millis(90))).unwrap();
+        drop(tx);
+        let mut events = Vec::new();
+        dispatch_tray_input(
+            rx,
+            Duration::from_millis(500),
+            Duration::from_secs(1),
+            |event| {
+                events.push(event);
+                true
+            },
+        );
+        assert_eq!(
+            events,
+            [Event::Hover((0, 1)), Event::Click((0, 1), Action::Double)]
+        );
+    }
+
+    #[test]
+    fn a_changed_tooltip_is_recorded_once_and_keeps_the_epoch() {
+        let mut targets = Targets::new();
+        let epoch = targets.replace(vec!["WARP Connected".into()], vec![1]);
+        assert!(!targets.relabel((epoch, 0), "WARP Connected"));
+        assert!(targets.relabel((epoch, 0), "WARP Disconnected"));
+        assert!(!targets.relabel((epoch - 1, 0), "stale list"));
+        assert_eq!(
+            targets.replace(vec!["WARP Disconnected".into()], vec![2]),
+            epoch
+        );
     }
 
     #[test]
