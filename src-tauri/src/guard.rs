@@ -79,7 +79,7 @@ pub fn set_dock_appbar(hwnd: isize, reserved: bool) -> bool {
         if reserved && hwnd != 0 {
             s.2.push(hwnd);
         }
-    });
+    })
 }
 
 fn write_state(change: impl FnOnce(&mut WrittenState)) -> bool {
