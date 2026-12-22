@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::io::Read;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::{Interface, Result, VARIANT};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Com::*;
@@ -12,6 +13,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::ui::{draw::Painter, surface::ImageData, tokens::Theme, window::*, Rect, Size};
 
 pub const TIMER: usize = 0x4e1b;
+/// One Explorer query at a time; a busy Explorer must never stall Margin's main thread.
+static BUSY: AtomicBool = AtomicBool::new(false);
 thread_local! {
     static HOOK: Cell<HHOOK> = const { Cell::new(HHOOK(std::ptr::null_mut())) };
     static SELECTED: RefCell<Option<(isize, isize, PathBuf)>> = const { RefCell::new(None) };
@@ -103,9 +106,31 @@ pub fn stop() {
 }
 
 pub fn refresh() {
-    let path = focus().and_then(|(root, control)| selection(root).map(|path| (root.0 as isize, control.0 as isize, path)));
-    if path.is_none() { close(); }
-    SELECTED.with(|s| *s.borrow_mut() = path);
+    let Some((root, control)) = focus() else {
+        SELECTED.with(|s| *s.borrow_mut() = None);
+        close();
+        return;
+    };
+    if BUSY.swap(true, Ordering::SeqCst) { return; }
+    let (root, control) = (root.0 as isize, control.0 as isize);
+    // COM calls into Explorer run on a worker; the result is posted back to the main thread.
+    let spawned = std::thread::Builder::new().name("margin-explorer-selection".into()).spawn(move || {
+        let path = unsafe {
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            let path = selection(HWND(root as *mut std::ffi::c_void));
+            if com { CoUninitialize(); }
+            path
+        };
+        let _ = crate::app::AppHandle.run_on_main_thread(move || {
+            BUSY.store(false, Ordering::SeqCst);
+            // The answer is only valid while the same Explorer control still has focus.
+            let current = focus().map(|(root, control)| (root.0 as isize, control.0 as isize));
+            let path = path.filter(|_| !HOOK.get().is_invalid() && current == Some((root, control))).map(|path| (root, control, path));
+            if path.is_none() { close(); }
+            SELECTED.with(|s| *s.borrow_mut() = path);
+        });
+    });
+    if spawned.is_err() { BUSY.store(false, Ordering::SeqCst); }
 }
 
 unsafe extern "system" fn on_key(code: i32, msg: WPARAM, data: LPARAM) -> LRESULT {
@@ -134,7 +159,9 @@ fn action(key: u32) {
     match (key, current) {
         (0x1b | 0x20, Some(_)) => close(),
         (0x20, None) => {
-            if let Some(path) = focus().and_then(|(root, _)| selection(root)) { show(path); }
+            // The cached selection (at most one poll old) avoids a COM call on the main thread.
+            let cached = SELECTED.with(|s| s.borrow().as_ref().map(|(_, _, path)| path.clone()));
+            if let Some(path) = cached { show(path); }
         }
         (0x25..=0x28, Some(path)) => {
             let Some(parent) = path.parent() else { return };
