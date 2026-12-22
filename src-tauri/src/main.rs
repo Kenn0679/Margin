@@ -35,6 +35,7 @@ mod edit_mode;
 mod guard;
 mod island;
 mod kept;
+mod keyboard_layout;
 mod launcher;
 mod logger;
 mod lyrics;

@@ -59,6 +59,10 @@ const HIT_CLOCK: u32 = 3;
 const HIT_LAUNCHER: u32 = 4;
 const HIT_TRAY: u32 = 5;
 const HIT_AUDIO: u32 = 6;
+/// Keyboard-layout chip: switches to the next installed layout.
+const HIT_KEYBOARD: u32 = 7;
+const KEYBOARD_TIMER_ID: usize = 6203;
+const KEYBOARD_POLL_MS: u32 = 400;
 const TRAY_BUTTON_SIZE: f32 = 24.0;
 
 const SHORT_DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -347,6 +351,7 @@ pub enum ModuleKind {
     Clock,
     Tray,
     Audio,
+    Keyboard,
     ConfigError,
     /// A Zen Rail chip in the end zone, before the clock.
     Chip(RailChip),
@@ -369,6 +374,7 @@ pub struct BarLayoutInput<'a> {
     pub modules_right: &'a [String],
     pub has_active_app: bool,
     pub has_config_error: bool,
+    pub has_keyboard: bool,
     pub clock_content_size: Size,
     /// Zen Rail chips with their main-axis lengths (empty in Canvas).
     pub chips: &'a [(RailChip, f32)],
@@ -411,6 +417,7 @@ pub fn layout_bar(input: &BarLayoutInput<'_>) -> BarLayout {
             ModuleKind::ConfigError | ModuleKind::Launcher => m.module_thickness,
             ModuleKind::Tray => TRAY_BUTTON_SIZE,
             ModuleKind::Audio => if is_side { 57.0 } else { 67.0 },
+            ModuleKind::Keyboard => if is_side { 40.0 } else { 44.0 },
             ModuleKind::Chip(chip) => input
                 .chips
                 .iter()
@@ -448,6 +455,9 @@ pub fn layout_bar(input: &BarLayoutInput<'_>) -> BarLayout {
                 }
                 "clock" => {
                     if !tray_placed {
+                        if input.has_keyboard {
+                            out.push((ModuleKind::Keyboard, module_main_len(ModuleKind::Keyboard)));
+                        }
                         out.push((ModuleKind::Audio, module_main_len(ModuleKind::Audio)));
                         out.push((ModuleKind::Tray, TRAY_BUTTON_SIZE));
                         tray_placed = true;
@@ -476,6 +486,9 @@ pub fn layout_bar(input: &BarLayoutInput<'_>) -> BarLayout {
     let center_items = collect_zone(input.modules_center, false);
     let mut end_items = collect_zone(input.modules_right, true);
     if !tray_placed {
+        if input.has_keyboard {
+            end_items.push((ModuleKind::Keyboard, module_main_len(ModuleKind::Keyboard)));
+        }
         end_items.push((ModuleKind::Audio, module_main_len(ModuleKind::Audio)));
         end_items.push((ModuleKind::Tray, TRAY_BUTTON_SIZE));
     }
@@ -953,6 +966,10 @@ pub fn paint_bar_scene_with_chips(
 ) -> Result<BarLayout> {
     let clock_content_size = measure_clock_content(painter, theme, edge, clock_text);
     let chip_lens = rail::measure_chips(painter, theme, is_side_edge(edge), chips);
+    #[cfg(not(test))]
+    let keyboard = if cfg.bar.keyboard_indicator { crate::keyboard_layout::snapshot() } else { None };
+    #[cfg(test)]
+    let keyboard: Option<crate::keyboard_layout::Snapshot> = None;
     let layout = layout_bar(&BarLayoutInput {
         edge,
         bar_size,
@@ -962,6 +979,7 @@ pub fn paint_bar_scene_with_chips(
         modules_right: &cfg.bar.modules_right,
         has_active_app: app_frame.is_some_and(|f| f.incoming.is_some()),
         has_config_error,
+        has_keyboard: keyboard.is_some(),
         clock_content_size,
         chips: &chip_lens,
     });
@@ -995,6 +1013,18 @@ pub fn paint_bar_scene_with_chips(
                 crate::audio_popup::pill(painter, theme, item.rect, is_side_edge(edge), &audio)?;
                 if let Some(hit_map) = hits.as_deref_mut() {
                     hit_map.push_rounded(HIT_AUDIO, item.rect, item.radius, CursorKind::Hand);
+                }
+            }
+            ModuleKind::Keyboard => {
+                if let Some(kbd) = &keyboard {
+                    let pal = &theme.palette;
+                    painter.fill_rounded_rect(item.rect, 10.0, pal.surface())?;
+                    painter.stroke_rounded_rect(item.rect, 10.0, 1.0, pal.line)?;
+                    let opts = TextOptions { align: TextAlign::Center, ..TextOptions::single_line() };
+                    painter.draw_text(&kbd.label, item.rect, theme.text.widget_mono_stat, pal.ink, opts)?;
+                    if let Some(hit_map) = hits.as_deref_mut() {
+                        hit_map.push_rounded(HIT_KEYBOARD, item.rect, item.radius, CursorKind::Hand);
+                    }
                 }
             }
             ModuleKind::Tray => {
@@ -1249,6 +1279,9 @@ struct BarState {
     last_chip_rects: Vec<(RailChip, Rect)>,
     last_tray_rect: Option<Rect>,
     last_audio_rect: Option<Rect>,
+    last_keyboard_rect: Option<Rect>,
+    /// Last painted layout, to repaint only when it changes.
+    keyboard: Option<crate::keyboard_layout::Snapshot>,
     tooltip_hover: TooltipHoverState,
     /// The button under the pointer.
     hover_hit: Option<u32>,
@@ -1256,6 +1289,14 @@ struct BarState {
 
 impl BarState {
     fn sync_clock_timer(&mut self, hwnd: HWND) {
+        // Idempotent: SetTimer on a live id just resets it.
+        unsafe {
+            if !self.hidden && self.config.bar.keyboard_indicator {
+                SetTimer(hwnd, KEYBOARD_TIMER_ID, KEYBOARD_POLL_MS, None);
+            } else {
+                let _ = KillTimer(hwnd, KEYBOARD_TIMER_ID);
+            }
+        }
         let want = !self.hidden && bar_has_clock(&self.config);
         if !want {
             if self.clock_timer_armed {
@@ -1312,6 +1353,10 @@ impl BarState {
                 (Some(r), Some(err)) if !err.is_empty() => Some((*r, err.clone())),
                 _ => None,
             },
+            HIT_KEYBOARD => {
+                let name = self.keyboard.as_ref().map(|k| k.name.clone()).filter(|n| !n.is_empty())?;
+                self.last_keyboard_rect.map(|r| (r, name))
+            }
             _ => None,
         }
     }
@@ -1381,6 +1426,7 @@ fn button_hit(kind: ModuleKind) -> Option<u32> {
         ModuleKind::Launcher => Some(HIT_LAUNCHER),
         ModuleKind::Clock => Some(HIT_CLOCK),
         ModuleKind::Audio => Some(HIT_AUDIO),
+        ModuleKind::Keyboard => Some(HIT_KEYBOARD),
         ModuleKind::Tray => Some(HIT_TRAY),
         ModuleKind::Chip(chip) => Some(chip.hit_id()),
         ModuleKind::ActiveApp | ModuleKind::ConfigError => None,
@@ -1472,6 +1518,7 @@ impl WindowHandler for BarWindowHandler {
         st.last_app_pill_rect = layout.find(ModuleKind::ActiveApp).map(|m| m.rect);
         st.last_error_pill_rect = layout.find(ModuleKind::ConfigError).map(|m| m.rect);
         st.last_audio_rect = layout.find(ModuleKind::Audio).map(|m| m.rect);
+        st.last_keyboard_rect = layout.find(ModuleKind::Keyboard).map(|m| m.rect);
         st.last_tray_rect = layout.find(ModuleKind::Tray).map(|m| m.rect);
         let chip_rects: Vec<_> = layout
             .items
@@ -1535,6 +1582,11 @@ impl WindowHandler for BarWindowHandler {
                     }
                     return;
                 }
+                PointerEvent::Click { id: HIT_KEYBOARD, .. } => {
+                    drop(st);
+                    crate::keyboard_layout::switch_next();
+                    return;
+                }
                 PointerEvent::Click { id: HIT_LAUNCHER, .. } => {
                     drop(st);
                     crate::launcher::request_open();
@@ -1595,6 +1647,17 @@ impl WindowHandler for BarWindowHandler {
     }
 
     fn on_timer(&mut self, timer_id: usize, ctx: &mut WindowCtx<'_>) {
+        if timer_id == KEYBOARD_TIMER_ID {
+            let mut st = self.state.borrow_mut();
+            let now = crate::keyboard_layout::snapshot();
+            if now != st.keyboard {
+                st.keyboard = now;
+                if !st.hidden {
+                    ctx.request_redraw();
+                }
+            }
+            return;
+        }
         if timer_id == CLOCK_TIMER_ID {
             let mut st = self.state.borrow_mut();
             let changed = st.refresh_clock_text();
@@ -1796,6 +1859,8 @@ pub fn create_bar_window(
         last_chip_rects: Vec::new(),
         last_tray_rect: None,
         last_audio_rect: None,
+        last_keyboard_rect: None,
+        keyboard: None,
         tooltip_hover: TooltipHoverState::default(),
         hover_hit: None,
     }));
@@ -2040,6 +2105,7 @@ pub fn destroy_bar_window(hwnd: HWND) {
         if let Some(handle) = bars.borrow_mut().remove(&key) {
             unsafe {
                 let _ = KillTimer(hwnd, CLOCK_TIMER_ID);
+                let _ = KillTimer(hwnd, KEYBOARD_TIMER_ID);
                 let _ = KillTimer(hwnd, TOOLTIP_DELAY_TIMER_ID);
             }
             drop(handle);
@@ -2064,6 +2130,7 @@ pub fn destroy_all_bars() {
         for (_, handle) in drained {
             unsafe {
                 let _ = KillTimer(handle.window.hwnd(), CLOCK_TIMER_ID);
+                let _ = KillTimer(handle.window.hwnd(), KEYBOARD_TIMER_ID);
                 let _ = KillTimer(handle.window.hwnd(), TOOLTIP_DELAY_TIMER_ID);
             }
             drop(handle);
@@ -2313,6 +2380,32 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_chip_sits_before_audio_only_when_wanted() {
+        let right = vec!["clock".to_string()];
+        let layout = |has_keyboard| {
+            layout_bar(&BarLayoutInput {
+                edge: BarEdge::Top,
+                bar_size: Size::new(1920.0, 38.0),
+                metrics: BarMetrics::from_bar_height(38),
+                modules_left: &[],
+                modules_center: &[],
+                modules_right: &right,
+                has_active_app: false,
+                has_config_error: false,
+                has_keyboard,
+                chips: &[],
+                clock_content_size: Size::new(40.0, 28.0),
+            })
+        };
+        let kinds = |l: &BarLayout| l.items.iter().map(|m| m.kind).collect::<Vec<_>>();
+        assert_eq!(
+            kinds(&layout(true)),
+            [ModuleKind::Keyboard, ModuleKind::Audio, ModuleKind::Tray, ModuleKind::Clock]
+        );
+        assert_eq!(kinds(&layout(false)), [ModuleKind::Audio, ModuleKind::Tray, ModuleKind::Clock]);
+    }
+
+    #[test]
     fn clock_formatting_stacking_and_minute_wake_delay() {
         // Friday 11 Dec 2026 09:05:12.250
         let st = sys_time((2026, 12, 5, 11), (9, 5, 12, 250));
@@ -2373,6 +2466,7 @@ mod tests {
             modules_right: &right,
             has_active_app: true,
             has_config_error: false,
+            has_keyboard: false,
             chips: &[],
             clock_content_size: Size::new(36.0, 13.0),
         });
@@ -2399,6 +2493,7 @@ mod tests {
             modules_right: &right,
             has_active_app: false,
             has_config_error: false,
+            has_keyboard: false,
             chips: &[],
             clock_content_size: Size::new(36.0, 13.0),
         });
@@ -2417,6 +2512,7 @@ mod tests {
                 modules_right: &right,
                 has_active_app: true,
                 has_config_error: true,
+                has_keyboard: false,
                 chips: &[],
                 clock_content_size: Size::new(16.0, 28.0),
             });
@@ -2446,6 +2542,7 @@ mod tests {
             modules_right: &[],
             has_active_app: true,
             has_config_error: false,
+            has_keyboard: false,
             chips: &[],
             clock_content_size: Size::new(36.0, 10.0),
         });
@@ -2462,6 +2559,7 @@ mod tests {
             modules_right: &[],
             has_active_app: true,
             has_config_error: false,
+            has_keyboard: false,
             chips: &[],
             clock_content_size: Size::new(20.0, 30.0),
         });
@@ -2489,6 +2587,7 @@ mod tests {
             modules_right: &right,
             has_active_app: true,
             has_config_error: true,
+            has_keyboard: false,
             chips: &chips,
             clock_content_size: Size::new(36.0, 13.0),
         });
@@ -2529,6 +2628,7 @@ mod tests {
                 modules_right: &right,
                 has_active_app: false,
                 has_config_error: false,
+                has_keyboard: false,
                 chips: &chips[..1],
                 clock_content_size: Size::new(16.0, 28.0),
             });
@@ -2731,6 +2831,7 @@ mod tests {
             modules_right: &[],
             has_active_app: true,
             has_config_error: false,
+            has_keyboard: false,
             clock_content_size: Size::new(40.0, 14.0),
             chips: &[],
         });

@@ -1164,6 +1164,8 @@ pub struct BarConfig {
     pub height: u32,
     /// Button background under the pointer.
     pub hover_effect: BarHover,
+    /// Show the focused window's keyboard layout when two or more layouts are installed.
+    pub keyboard_indicator: bool,
     pub modules_left: Vec<String>,
     pub modules_center: Vec<String>,
     pub modules_right: Vec<String>,
@@ -1207,6 +1209,7 @@ impl Default for BarConfig {
             monitors: BarMonitorsMode::Primary,
             height: 38,
             hover_effect: BarHover::default(),
+            keyboard_indicator: true,
             modules_left: vec!["launcher".to_string(), "active_window".to_string()],
             modules_center: Vec::new(),
             modules_right: vec!["clock".to_string()],
