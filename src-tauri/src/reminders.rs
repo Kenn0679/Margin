@@ -19,6 +19,8 @@ pub struct Reminder {
 struct Store {
     items: Option<Vec<Reminder>>,
     error: Option<&'static str>,
+    /// Delivered or expired flags the disk has not seen yet; saved again on the next poll.
+    dirty: bool,
 }
 
 impl Store {
@@ -55,6 +57,7 @@ impl Store {
             return Err(error);
         }
         self.error = None;
+        self.dirty = false;
         Ok(())
     }
 
@@ -84,8 +87,7 @@ impl Store {
         let Some(list) = self.items.as_mut() else {
             return (None, Vec::new());
         };
-        let before = list.clone();
-        let mut changed = false;
+        let mut changed = self.dirty;
         list.retain(|time| {
             let keep = time.due.saturating_add(WEEK) >= now;
             changed |= !keep;
@@ -97,23 +99,25 @@ impl Store {
             changed = true;
             notices.push(item.title.clone());
         }
+        let mut retry = None;
         if changed {
-            if let Err(err) = crate::kept::save(path, list) {
-                crate::logger::warn(format!("reminders: {err}"));
-                self.error = Some("Could not save reminders");
-                // Unsaved "delivered" flags would repeat the notice after a restart: undo and retry.
-                *list = before;
-                return (Some(now + RETRY), Vec::new());
-            } else {
-                self.error = None;
+            match crate::kept::save(path, list) {
+                Ok(()) => { self.error = None; self.dirty = false; }
+                Err(err) => {
+                    crate::logger::warn(format!("reminders: {err}"));
+                    self.error = Some("Could not save reminders");
+                    // Notices still show on time; a restart before a save succeeds may repeat them.
+                    self.dirty = true;
+                    retry = Some(now + RETRY);
+                }
             }
         }
         let next = list.iter().filter(|item| !item.delivered && item.due > now).map(|item| item.due).min();
-        (next, notices)
+        (next.into_iter().chain(retry).min(), notices)
     }
 }
 
-thread_local! { static REMINDERS: RefCell<Store> = const { RefCell::new(Store { items: None, error: None }) }; }
+thread_local! { static REMINDERS: RefCell<Store> = const { RefCell::new(Store { items: None, error: None, dirty: false }) }; }
 
 pub fn error() -> Option<&'static str> {
     REMINDERS.with(|s| s.borrow().error)
