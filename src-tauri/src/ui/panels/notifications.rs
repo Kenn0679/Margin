@@ -156,14 +156,20 @@ pub(crate) fn session_changed(event: usize) {
     }
 }
 
+/// No toast can come from the listener, so Windows banners must not stay hidden.
+/// `Loading` is not broken: counting it would restore and re-hide on every start.
+fn listener_broken(status: &Status) -> bool {
+    matches!(status, Status::PermissionNeeded { .. } | Status::Unavailable | Status::Error)
+}
+
 /// Windows banners are hidden only while Margin can show the toast in their place.
 fn sync_banners() {
     let (wanted, showing, options) = SERVICE.with(|slot| {
         let service = slot.borrow();
         (service.hide_banners, service.enabled && service.island_toast, service.options.clone())
     });
-    let denied = read(|view| matches!(view.status, Status::PermissionNeeded { .. }));
-    if !wanted || !showing || denied {
+    let broken = read(|view| listener_broken(&view.status));
+    if !wanted || !showing || broken {
         banners::STORE.restore(!wanted);
         return;
     }
@@ -925,6 +931,15 @@ pub(crate) fn gallery_panel(p: &Painter<'_>, theme: &Theme, status: Status, entr
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn banners_come_back_when_the_listener_cannot_deliver() {
+        assert!(listener_broken(&Status::Unavailable));
+        assert!(listener_broken(&Status::Error));
+        assert!(listener_broken(&Status::PermissionNeeded { denied: true }));
+        assert!(!listener_broken(&Status::Ready));
+        assert!(!listener_broken(&Status::Loading));
+    }
+
     use super::*;
     use crate::config::{ColorMode, Material};
     use crate::ui::surface::{DibSurface, Graphics};
