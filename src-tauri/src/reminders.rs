@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub const TIMER: usize = 0x4e15;
+const RETRY: u64 = 30;
 const WEEK: u64 = 604_800;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -76,9 +77,14 @@ impl Store {
     }
 
     fn poll_at(&mut self, path: &Path, now: u64, fullscreen: bool) -> (Option<u64>, Vec<String>) {
+        // A failed first read is retried here; a disabled store has no error and stays idle.
+        if self.items.is_none() && self.error.is_some() && self.load(path).is_err() {
+            return (Some(now + RETRY), Vec::new());
+        }
         let Some(list) = self.items.as_mut() else {
             return (None, Vec::new());
         };
+        let before = list.clone();
         let mut changed = false;
         list.retain(|time| {
             let keep = time.due.saturating_add(WEEK) >= now;
@@ -95,6 +101,9 @@ impl Store {
             if let Err(err) = crate::kept::save(path, list) {
                 crate::logger::warn(format!("reminders: {err}"));
                 self.error = Some("Could not save reminders");
+                // Unsaved "delivered" flags would repeat the notice after a restart: undo and retry.
+                *list = before;
+                return (Some(now + RETRY), Vec::new());
             } else {
                 self.error = None;
             }
@@ -269,6 +278,7 @@ mod tests {
         assert_eq!(on_disk.len(), 1);
         assert_eq!(on_disk[0].title, "old");
 
+        assert_eq!(store.poll_at(&path, 1_000_000, false).0, Some(2_000_000));
         assert!(store.load(&path).is_ok());
         assert_eq!(store.error, None);
         assert_eq!(store.items.as_ref().map(Vec::len), Some(1));
