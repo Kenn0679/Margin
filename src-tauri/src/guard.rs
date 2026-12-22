@@ -2,18 +2,19 @@ use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
 
 use crate::logger;
 
-static GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static GUARD: Mutex<Option<std::process::Child>> = Mutex::new(None);
 
-/// Whether `margin-guard.exe` was spawned for this run (required before hiding the Windows taskbar).
+/// Whether `margin-guard.exe` was spawned and is still running (required before hiding the
+/// Windows taskbar; a guard that was killed later no longer protects anything).
 pub fn is_active() -> bool {
-    GUARD_ACTIVE.load(Ordering::SeqCst)
+    let mut slot = GUARD.lock().unwrap_or_else(|p| p.into_inner());
+    slot.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None)))
 }
 
 /// Last written bar HWNDs and whether Margin hid the Windows taskbar (both go in one file).
@@ -59,8 +60,8 @@ fn format_state(hwnds: &[isize], taskbar_hidden: bool, docks: &[isize]) -> Strin
 
 /// Atomically persists the complete set of active bar HWNDs so `margin-guard` can
 /// clean up ALL reservations if `margin-core` dies, including bars added after startup.
-pub fn update_bar_hwnds(hwnds: &[isize]) {
-    write_state(|s| s.0 = hwnds.to_vec());
+pub fn update_bar_hwnds(hwnds: &[isize]) -> bool {
+    write_state(|s| s.0 = hwnds.to_vec())
 }
 
 /// Records whether Margin has hidden the Windows taskbar (written before hiding it, so a crash
@@ -72,7 +73,7 @@ pub fn set_taskbar_hidden(hidden: bool) -> bool {
 /// Records a Dock AppBar window before it reserves screen space (`reserved`), so margin-guard
 /// removes the reservation if Margin dies, and forgets it once released. With one dock per
 /// monitor each AppBar is listed.
-pub fn set_dock_appbar(hwnd: isize, reserved: bool) {
+pub fn set_dock_appbar(hwnd: isize, reserved: bool) -> bool {
     write_state(|s| {
         s.2.retain(|&h| h != hwnd);
         if reserved && hwnd != 0 {
@@ -197,7 +198,6 @@ pub fn spawn() {
         .spawn()
     {
         Ok(child) => {
-            GUARD_ACTIVE.store(true, Ordering::SeqCst);
             logger::info(format!(
                 "Spawned margin-guard (guard_pid={}, path={}, core_pid={}, state_file={})",
                 child.id(),
@@ -205,6 +205,7 @@ pub fn spawn() {
                 pid,
                 state_path.display()
             ));
+            *GUARD.lock().unwrap_or_else(|p| p.into_inner()) = Some(child);
         }
         Err(e) => {
             logger::warn(format!(

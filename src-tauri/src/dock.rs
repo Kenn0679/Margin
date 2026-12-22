@@ -1429,7 +1429,10 @@ fn sync_reservation(dock: &mut Dock, placement: Option<&Placement>, bounds: Opti
             }
             unsafe {
                 if dock.reserved.is_none() {
-                    crate::guard::set_dock_appbar(hwnd.0 as isize, true);
+                    // Unrecorded reservations would outlive a crash: retry on the next pass.
+                    if !crate::guard::set_dock_appbar(hwnd.0 as isize, true) {
+                        return;
+                    }
                     abd.uCallbackMessage = APPBAR_CALLBACK;
                     SHAppBarMessage(ABM_NEW, &mut abd);
                 }
@@ -4182,6 +4185,8 @@ fn hide_taskbars() {
 fn set_taskbar_suppressed(on: bool) {
     if on {
         if !crate::guard::is_active() {
+            // A guard that died after the taskbar was hidden can no longer restore it.
+            restore_windows_taskbar();
             static WARNED: AtomicBool = AtomicBool::new(false);
             if !WARNED.swap(true, Ordering::Relaxed) {
                 logger::warn("dock: refusing to hide Windows taskbar because margin-guard.exe is not running");

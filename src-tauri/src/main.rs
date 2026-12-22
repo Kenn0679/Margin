@@ -63,6 +63,11 @@ use windows::Win32::Foundation::HWND;
 fn main() {
     logger::init("core.log");
     std::panic::set_hook(Box::new(|info| {
+        // A worker thread panic leaves the app running: restoring now would strip its bars.
+        if !app::is_main_thread() {
+            logger::error(format!("PANIC (worker thread): {info}"));
+            return;
+        }
         // First, before anything that could block: the taskbar must come back.
         dock::restore_windows_taskbar();
         logger::error(format!("PANIC: {info}"));

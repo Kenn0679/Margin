@@ -1826,14 +1826,19 @@ pub fn init_and_load() -> (MarginConfig, bool) {
     }
 
     let config_path = dir.join("config.toml");
-    if !config_path.exists() {
-        match fs::write(&config_path, DEFAULT_CONFIG_TOML) {
-            Ok(()) => logger::info(format!("Created default config at {}", config_path.display())),
-            Err(e) => logger::error(format!(
-                "Failed to write default config {}: {e}",
-                config_path.display()
-            )),
-        }
+    // create_new never truncates: a locked or unreadable config must not be replaced by defaults.
+    let created = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&config_path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, DEFAULT_CONFIG_TOML.as_bytes()));
+    match created {
+        Ok(()) => logger::info(format!("Created default config at {}", config_path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => logger::error(format!(
+            "Failed to write default config {}: {e}",
+            config_path.display()
+        )),
     }
 
     let raw_toml = match read_file_with_retry(&config_path) {

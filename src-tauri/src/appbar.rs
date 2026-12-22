@@ -695,9 +695,9 @@ fn active_bar_hwnds_with_extra(extra: Option<isize>) -> Vec<isize> {
     hwnds
 }
 
-fn sync_guard_state(extra_hwnd: Option<isize>) {
+fn sync_guard_state(extra_hwnd: Option<isize>) -> bool {
     let hwnds = active_bar_hwnds_with_extra(extra_hwnd);
-    guard::update_bar_hwnds(&hwnds);
+    guard::update_bar_hwnds(&hwnds)
 }
 
 fn reconcile_bars(app: &AppHandle, reason: ReconcileReason) {
@@ -817,12 +817,10 @@ fn reconcile_bars(app: &AppHandle, reason: ReconcileReason) {
                 continue;
             }
 
-            let reserve = should_reserve_appbar(initial_payload.config.dock.visibility);
-            if reserve {
-                // Persist the new HWND to margin-guard's state file BEFORE ABM_NEW so even an
-                // immediate crash after registration will be cleaned up.
-                sync_guard_state(Some(raw_hwnd));
-            }
+            // Persist the new HWND to margin-guard's state file BEFORE ABM_NEW so even an
+            // immediate crash after registration will be cleaned up; no record, no reservation.
+            let reserve = should_reserve_appbar(initial_payload.config.dock.visibility)
+                && sync_guard_state(Some(raw_hwnd));
 
             let mon = add.monitor.clone();
             let edge = add.edge;
@@ -1331,7 +1329,9 @@ fn ensure_appbar_registered(hwnd: HWND, edge: BarEdge) {
         return;
     }
     // Recorded-first pattern: persist HWND in margin-guard state before ABM_NEW.
-    sync_guard_state(Some(hwnd.0 as isize));
+    if !sync_guard_state(Some(hwnd.0 as isize)) {
+        return;
+    }
     register_abm_new(hwnd, edge);
 }
 
