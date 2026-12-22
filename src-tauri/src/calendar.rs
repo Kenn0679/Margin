@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::ics::Event;
 
@@ -18,7 +18,7 @@ struct Feed {
 #[derive(Default)]
 struct State {
     generation: u64,
-    feeds: Vec<Feed>,
+    feeds: Option<Vec<Feed>>,
     candidate: Option<Feed>,
     busy: bool,
     message: String,
@@ -28,13 +28,16 @@ thread_local! { static STATE: RefCell<State> = RefCell::new(State::default()); }
 
 fn path() -> PathBuf { crate::config::config_dir().join("calendars.json") }
 pub fn events() -> Vec<Event> {
-    STATE.with(|s| s.borrow().feeds.iter().flat_map(|feed| feed.events.iter().cloned()).collect())
+    STATE.with(|s| s.borrow().feeds.as_deref().unwrap_or_default().iter().flat_map(|feed| feed.events.iter().cloned()).collect())
 }
 pub fn status() -> (String, bool) {
     STATE.with(|s| {
         let s = s.borrow();
         (s.message.clone(), s.candidate.is_some())
     })
+}
+pub fn has_error() -> bool {
+    STATE.with(|s| s.borrow().feeds.is_none() && !s.borrow().message.is_empty())
 }
 
 pub fn open() {
@@ -45,8 +48,15 @@ pub fn open() {
         state.busy = false;
         state.candidate = None;
         match loaded {
-            Ok(feeds) => state.feeds = feeds,
-            Err(message) => state.message = message,
+            Ok(feeds) => {
+                state.feeds = Some(feeds);
+                state.message.clear();
+            }
+            Err(message) => {
+                crate::logger::warn(format!("calendar: {message}"));
+                state.feeds = None;
+                state.message = message;
+            }
         }
     });
     poll();
@@ -59,7 +69,7 @@ pub fn close() {
         state.generation = state.generation.wrapping_add(1);
         state.candidate = None;
         state.busy = false;
-        state.feeds.clear();
+        state.feeds = None;
         state.message.clear();
     });
 }
@@ -115,7 +125,7 @@ fn request(url: String, validation: bool) {
                         s.candidate = Some(feed);
                     }
                     Ok(feed) => {
-                        s.message = if replace_feed(&mut s.feeds, feed).is_ok() {
+                        s.message = if replace_feed_at(&path(), &mut s.feeds, feed).is_ok() {
                             "Calendar refreshed".into()
                         } else {
                             "Could not save calendar".into()
@@ -138,8 +148,9 @@ fn request(url: String, validation: bool) {
     }
 }
 
-fn replace_feed(feeds: &mut Vec<Feed>, entry: Feed) -> Result<(), String> {
-    let mut next = feeds.clone();
+fn replace_feed_at(path: &Path, feeds: &mut Option<Vec<Feed>>, entry: Feed) -> Result<(), String> {
+    let list = feeds.as_mut().ok_or_else(|| "Existing calendars could not be read".to_owned())?;
+    let mut next = list.clone();
     if let Some(old) = next.iter_mut().find(|feed| feed.url == entry.url) {
         *old = entry;
     } else if next.len() < 8 {
@@ -147,8 +158,8 @@ fn replace_feed(feeds: &mut Vec<Feed>, entry: Feed) -> Result<(), String> {
     } else {
         return Err("Calendar limit reached".into());
     }
-    crate::dpapi::save(&path(), &next)?;
-    *feeds = next;
+    crate::dpapi::save(path, &next)?;
+    *list = next;
     Ok(())
 }
 
@@ -156,7 +167,7 @@ pub fn save_candidate() {
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         if let Some(feed) = s.candidate.take() {
-            s.message = match replace_feed(&mut s.feeds, feed) {
+            s.message = match replace_feed_at(&path(), &mut s.feeds, feed) {
                 Ok(()) => "Calendar saved".into(),
                 Err(error) => error,
             };
@@ -171,7 +182,7 @@ pub fn poll() {
     let refresh = STATE.with(|s| {
         let mut s = s.borrow_mut();
         if s.busy { return None; }
-        let url = next_stale(s.feeds.iter().map(|f| (f.url.as_str(), f.fetched)), &s.attempted, now)?.to_owned();
+        let url = next_stale(s.feeds.as_deref().unwrap_or_default().iter().map(|f| (f.url.as_str(), f.fetched)), &s.attempted, now)?.to_owned();
         s.attempted.insert(url.clone(), now);
         Some(url)
     });
@@ -196,9 +207,13 @@ fn next_stale<'a>(
         .map(|(url, _)| url)
 }
 
-pub fn cached_events() -> Vec<Event> {
-    crate::dpapi::load::<Vec<Feed>>(&path(), 16 * 1024 * 1024).unwrap_or_default()
-        .into_iter().flat_map(|feed| feed.events).collect()
+fn cached_events_at(path: &Path) -> Result<Vec<Event>, String> {
+    let feeds = crate::dpapi::load::<Vec<Feed>>(path, 16 * 1024 * 1024)?;
+    Ok(feeds.into_iter().flat_map(|feed| feed.events).collect())
+}
+
+pub fn cached_events() -> Result<Vec<Event>, String> {
+    cached_events_at(&path())
 }
 
 pub fn convert_timezone(seconds: u64, zone: &str) -> Option<u64> {
@@ -256,6 +271,31 @@ mod tests {
         assert!(endpoint("http://calendar.example/feed").is_none());
         assert!(endpoint("https://calendar.example@other.example/feed").is_none());
         assert!(endpoint("https://calendar.example/feed#part").is_none());
+    }
+
+    #[test]
+    fn locked_calendars_block_save_candidate_and_preserve_existing_feeds() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("margin-calendar-a1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("calendars.json");
+        let existing = vec![Feed { url: "https://old.example/a.ics".into(), fetched: 100, events: Vec::new() }];
+        crate::dpapi::save(&file, &existing).unwrap();
+
+        let lock = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&file).unwrap();
+        assert!(crate::dpapi::load::<Vec<Feed>>(&file, 16 * 1024 * 1024).is_err());
+        assert!(cached_events_at(&file).is_err());
+        drop(lock);
+
+        let mut unloaded = None;
+        let new_feed = Feed { url: "https://new.example/b.ics".into(), fetched: 200, events: Vec::new() };
+        assert!(replace_feed_at(&file, &mut unloaded, new_feed).is_err());
+
+        let reloaded: Vec<Feed> = crate::dpapi::load(&file, 16 * 1024 * 1024).unwrap();
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].url, "https://old.example/a.ics");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

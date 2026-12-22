@@ -149,19 +149,20 @@ Margin/
 
 ## Quick Start
 
-### Windows SmartScreen
+### Install from GitHub Releases
 
-Releases are not code-signed yet, so Windows may show "Windows protected your PC" when you run the installer or the executables. Click **More info**, then **Run anyway**.
+Download the `-win64-setup.exe` installer and its matching `.sha256` file from [GitHub Releases](https://github.com/Kenn0679/Margin/releases).
 
-To check a download, compare its hash with the `.sha256` file next to it on the release page:
+> [!IMPORTANT]
+> Windows may show **Windows protected your PC** when you first run the installer. Margin does not currently have a code-signing certificate, so the installer is unsigned.
 
 ```powershell
 Get-FileHash .\Margin-v0.2.0-win64-setup.exe -Algorithm SHA256
 ```
 
-The hash printed must match the one in the `.sha256` file.
+Compare the printed hash with the hash in the matching `.sha256` file. If they match and the installer came from the official release, select **More info → Run anyway** if SmartScreen shows the warning. If the hashes differ, discard the download and download it again from GitHub Releases.
 
-### Prerequisites
+### Build prerequisites
 
 - **Windows 10 or Windows 11** (`x86_64`)
 - **Rust MSVC toolchain** (`x86_64-pc-windows-msvc`)

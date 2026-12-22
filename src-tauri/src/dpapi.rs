@@ -31,15 +31,36 @@ fn transform(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
 pub fn protect(bytes: &[u8]) -> Result<Vec<u8>, String> { transform(bytes, true) }
 pub fn unprotect(bytes: &[u8]) -> Result<Vec<u8>, String> { transform(bytes, false) }
 
-pub fn load<T: Default + DeserializeOwned>(path: &Path, max: u64) -> Result<T, String> {
+fn try_load<T: Default + DeserializeOwned>(path: &Path, max: u64) -> Result<T, (bool, String)> {
     match std::fs::metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
-        Err(_) => return Err("Protected data is unavailable".into()),
-        Ok(info) if info.len() > max => return Err("Protected data exceeds its size limit".into()),
+        Err(_) => return Err((false, "Protected data is unavailable".into())),
+        Ok(info) if info.len() > max => return Err((true, "Protected data exceeds its size limit".into())),
         Ok(_) => {}
     }
-    let bytes = std::fs::read(path).map_err(|_| "Protected data could not be read".to_owned())?;
-    serde_json::from_slice(&unprotect(&bytes)?).map_err(|_| "Protected data could not be decoded".into())
+    let bytes = match crate::notes::read_bytes_with_retry(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(_) => return Err((false, "Protected data could not be read".to_owned())),
+    };
+    let plain = unprotect(&bytes).map_err(|err| (true, err))?;
+    serde_json::from_slice(&plain).map_err(|_| (true, "Protected data could not be decoded".into()))
+}
+
+pub fn load<T: Default + DeserializeOwned>(path: &Path, max: u64) -> Result<T, String> {
+    try_load(path, max).map_err(|(_, error)| error)
+}
+
+pub fn load_or_quarantine<T: Default + DeserializeOwned>(path: &Path, max: u64) -> Result<T, String> {
+    match try_load(path, max) {
+        Ok(value) => Ok(value),
+        Err((true, reason)) => {
+            crate::logger::warn(format!("Quarantining unreadable protected store ({reason})"));
+            crate::kept::quarantine(path)?;
+            Ok(T::default())
+        }
+        Err((false, error)) => Err(error),
+    }
 }
 
 pub fn save(path: &Path, value: &impl Serialize) -> Result<(), String> {

@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::path::Path;
 
 use windows::core::Result;
 use windows::Win32::Foundation::HWND;
@@ -41,9 +42,63 @@ const GLYPH_UNFOLDED: char = '\u{E70D}';
 struct State {
     field: Option<FieldHost>,
     notes_mode: bool,
-    tasks: Vec<crate::todo::Task>,
+    tasks: Option<Vec<crate::todo::Task>>,
     done_open: bool,
-    error: bool,
+    error: Option<&'static str>,
+}
+
+impl State {
+    fn open_tasks(&mut self, path: &Path) {
+        match crate::kept::load(path) {
+            Ok(tasks) => {
+                self.tasks = Some(tasks);
+                self.error = None;
+            }
+            Err(err) => {
+                crate::logger::warn(format!("todo: {err}"));
+                self.tasks = None;
+                self.error = Some("Could not read");
+            }
+        }
+    }
+
+    fn add_task(&mut self, path: &Path, task: crate::todo::Task) -> bool {
+        let Some(tasks) = self.tasks.as_mut() else {
+            self.error = Some("Could not read");
+            return false;
+        };
+        if tasks.len() >= 200 {
+            self.error = Some("Could not save");
+            return false;
+        }
+        tasks.push(task);
+        if let Err(err) = crate::kept::save(path, tasks) {
+            crate::logger::warn(format!("todo: {err}"));
+            tasks.pop();
+            self.error = Some("Could not save");
+            false
+        } else {
+            self.error = None;
+            true
+        }
+    }
+
+    /// Applies a change to the tasks and keeps it only if it reaches the disk.
+    fn change_tasks(&mut self, path: &Path, change: impl FnOnce(&mut Vec<crate::todo::Task>)) {
+        let Some(tasks) = self.tasks.as_ref() else {
+            self.error = Some("Could not read");
+            return;
+        };
+        let mut next = tasks.clone();
+        change(&mut next);
+        if let Err(err) = crate::kept::save(path, &next) {
+            crate::logger::warn(format!("todo: {err}"));
+            self.error = Some("Could not save");
+        } else {
+            self.tasks = Some(next);
+            self.error = None;
+        }
+    }
 }
 
 thread_local! {
@@ -55,9 +110,7 @@ thread_local! {
 
 pub fn open() {
     OFFSET.set(0);
-    STATE.with(|state| {
-        state.borrow_mut().tasks = crate::kept::load(&crate::todo::path()).unwrap_or_default();
-    });
+    STATE.with(|state| state.borrow_mut().open_tasks(&crate::todo::path()));
 }
 
 pub fn close() {
@@ -97,19 +150,13 @@ fn key(action: KeyAction) {
         let mut state = state.borrow_mut();
         let Some(text) = state.field.as_ref().map(|field| field.shared.text()) else { return };
         let saved = if state.notes_mode {
-            crate::notes::add_item(text).is_ok()
+            let ok = crate::notes::add_item(text).is_ok();
+            state.error = (!ok).then_some("Could not save");
+            ok
         } else {
             let Some(task) = crate::todo::parse(&text) else { return };
-            state.tasks.len() < 200 && {
-                state.tasks.push(task);
-                let saved = crate::kept::save(&crate::todo::path(), &state.tasks).is_ok();
-                if !saved {
-                    state.tasks.pop();
-                }
-                saved
-            }
+            state.add_task(&crate::todo::path(), task)
         };
-        state.error = !saved;
         if let Some(field) = state.field.as_ref().filter(|_| saved) {
             field.shared.clear();
         }
@@ -132,7 +179,7 @@ pub struct Input {
     pub rows: Vec<Row>,
     pub done_open: bool,
     pub field_open: bool,
-    pub error: bool,
+    pub error: Option<&'static str>,
     pub offset: usize,
 }
 
@@ -152,7 +199,7 @@ fn rows(state: &State) -> Vec<Row> {
             .collect()
     } else {
         let today = crate::date_input::today();
-        state.tasks.iter().enumerate()
+        state.tasks.as_deref().unwrap_or_default().iter().enumerate()
             .map(|(key, task)| Row {
                 key,
                 text: task.text.clone(),
@@ -168,12 +215,17 @@ fn rows(state: &State) -> Vec<Row> {
 pub fn paint_tab(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme) -> Result<()> {
     let input = STATE.with(|state| {
         let state = state.borrow();
+        let error = if state.notes_mode {
+            state.error.or_else(|| (!crate::notes::current_payload().available).then_some("Could not read"))
+        } else {
+            state.error
+        };
         Input {
             notes_mode: state.notes_mode,
             rows: rows(&state),
             done_open: state.done_open,
             field_open: state.field.is_some(),
-            error: state.error,
+            error,
             offset: OFFSET.get(),
         }
     });
@@ -204,8 +256,8 @@ pub fn paint(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme, input: &Input) -
         p.draw_text(label, tab, inter(FontWeight::SemiBold, 12.0), if on { pal.ink } else { pal.text_muted }, text(TextAlign::Center))?;
         hits.push_rounded(id, tab, 13.0, CursorKind::Hand);
     }
-    if input.error {
-        p.draw_text("Could not save", Rect::new(152.0, 46.0, 372.0, 26.0), inter(FontWeight::Regular, 12.0), pal.accent, text(TextAlign::End))?;
+    if let Some(error) = input.error {
+        p.draw_text(error, Rect::new(152.0, 46.0, 372.0, 26.0), inter(FontWeight::Regular, 12.0), pal.accent, text(TextAlign::End))?;
     }
     p.fill_rounded_rect(PILL, 16.0, pal.line)?;
     p.draw_glyph(GLYPH_ADD, Rect::new(PILL.x + 10.0, PILL.y, 14.0, PILL.height), 10.0, pal.accent)?;
@@ -222,8 +274,14 @@ pub fn paint(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme, input: &Input) -
         .chain(input.rows[open..].iter().filter(|_| input.done_open).map(Line::Item))
         .collect();
     if lines.is_empty() {
-        let empty = if input.notes_mode { "No notes yet" } else { "Nothing to do" };
-        p.draw_text(empty, Rect::new(LIST.x, LIST.y + 8.0, LIST.width, ROW), inter(FontWeight::Regular, 12.5), pal.text_muted, text(TextAlign::Center))?;
+        let empty = match (input.error.is_some(), input.notes_mode) {
+            (true, true) => "Could not read notes",
+            (true, false) => "Could not read tasks",
+            (false, true) => "No notes yet",
+            (false, false) => "Nothing to do",
+        };
+        p.draw_text(empty, Rect::new(LIST.x, LIST.y + 8.0, LIST.width, ROW), inter(FontWeight::Regular, 12.5),
+            if input.error.is_some() { pal.accent } else { pal.text_muted }, text(TextAlign::Center))?;
     }
     let fit = (LIST.height / STEP) as usize;
     let mut shown = Vec::new();
@@ -267,14 +325,7 @@ pub fn paint(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme, input: &Input) -
 
 /// Applies a change to the tasks and keeps it only if it reaches the disk.
 fn change_tasks(change: impl FnOnce(&mut Vec<crate::todo::Task>)) {
-    STATE.with(|state| {
-        let mut state = state.borrow_mut();
-        change(&mut state.tasks);
-        state.error = crate::kept::save(&crate::todo::path(), &state.tasks).is_err();
-        if state.error {
-            state.tasks = crate::kept::load(&crate::todo::path()).unwrap_or_default();
-        }
-    });
+    STATE.with(|state| state.borrow_mut().change_tasks(&crate::todo::path(), change));
 }
 
 fn shown_key(row: u32) -> Option<usize> {
@@ -292,7 +343,7 @@ fn switch(notes_mode: bool) {
         let mut state = state.borrow_mut();
         state.field.take();
         state.notes_mode = notes_mode;
-        state.error = false;
+        state.error = if !notes_mode && state.tasks.is_none() { Some("Could not read") } else { None };
     });
 }
 
@@ -312,14 +363,14 @@ pub fn pointer(event: PointerEvent) {
             HIT_CLEAR_DONE if notes_mode => {
                 for note in crate::notes::current_payload().items.into_iter().filter(|note| note.done) {
                     let failed = crate::notes::remove_item(note.id).is_err();
-                    STATE.with(|state| state.borrow_mut().error = failed);
+                    STATE.with(|state| state.borrow_mut().error = failed.then_some("Could not save"));
                 }
             }
             HIT_CLEAR_DONE => change_tasks(|tasks| tasks.retain(|task| !task.done)),
             HIT_TICK..HIT_REMOVE if notes_mode => {
                 if let Some(note) = note_id(id - HIT_TICK) {
                     let failed = crate::notes::toggle_item(note).is_err();
-                    STATE.with(|state| state.borrow_mut().error = failed);
+                    STATE.with(|state| state.borrow_mut().error = failed.then_some("Could not save"));
                 }
             }
             HIT_TICK..HIT_REMOVE => {
@@ -330,7 +381,7 @@ pub fn pointer(event: PointerEvent) {
             HIT_REMOVE.. if notes_mode => {
                 if let Some(note) = note_id(id - HIT_REMOVE) {
                     let failed = crate::notes::remove_item(note).is_err();
-                    STATE.with(|state| state.borrow_mut().error = failed);
+                    STATE.with(|state| state.borrow_mut().error = failed.then_some("Could not save"));
                 }
             }
             HIT_REMOVE.. => {
@@ -348,4 +399,42 @@ pub fn wheel(delta: i32) {
     let count = STATE.with(|state| rows(&state.borrow()).len());
     OFFSET.set(OFFSET.get().saturating_add_signed(if delta < 0 { 1 } else { -1 }).min(count.saturating_sub(1)));
     island::redraw_tab();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn locked_tasks_are_not_overwritten_and_reload_when_unlocked() {
+        let dir = std::env::temp_dir().join(format!("margin-todo-a1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("todo.json");
+        let existing = vec![crate::todo::Task { text: "keep".into(), due: None, done: false }];
+        crate::kept::save(&path, &existing).unwrap();
+
+        let lock = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&path).unwrap();
+        let mut state = State::default();
+        state.open_tasks(&path);
+        assert!(state.tasks.is_none());
+        assert_eq!(state.error, Some("Could not read"));
+        assert!(!state.add_task(&path, crate::todo::Task { text: "new".into(), due: None, done: false }));
+        state.change_tasks(&path, |tasks| tasks.clear());
+        drop(lock);
+
+        assert_eq!(crate::kept::load::<Vec<crate::todo::Task>>(&path).unwrap(), existing);
+        state.open_tasks(&path);
+        assert_eq!(state.error, None);
+        assert_eq!(state.tasks.as_ref(), Some(&existing));
+
+        let lock = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&path).unwrap();
+        state.change_tasks(&path, |tasks| tasks[0].done = true);
+        assert_eq!(state.error, Some("Could not save"));
+        assert_eq!(state.tasks.as_ref(), Some(&existing));
+        drop(lock);
+        assert_eq!(crate::kept::load::<Vec<crate::todo::Task>>(&path).unwrap(), existing);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

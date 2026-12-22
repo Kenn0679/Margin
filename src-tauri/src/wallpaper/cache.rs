@@ -8,7 +8,7 @@ use crate::config::{WallpaperSection, WallpaperSource};
 use crate::ui::surface::{decode_wic_image, ImageData};
 
 pub(super) const MAX_BYTES: usize = 24 * 1024 * 1024;
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub(super) struct Record {
     pub attempt_day: Option<u64>,
     pub image: Option<String>,
@@ -23,18 +23,42 @@ fn name(display: &str, source: WallpaperSource, section: WallpaperSection) -> St
 fn state_path(display: &str, source: WallpaperSource, section: WallpaperSection) -> PathBuf {
     dir().join(format!("{}.json", name(display, source, section)))
 }
-pub(super) fn load(display: &str, source: WallpaperSource, section: WallpaperSection) -> Record {
-    crate::kept::load(&state_path(display, source, section)).unwrap_or_default()
+pub(super) fn load(display: &str, source: WallpaperSource, section: WallpaperSection) -> std::result::Result<Record, String> {
+    crate::kept::load(&state_path(display, source, section))
 }
 pub(super) fn save(display: &str, source: WallpaperSource, section: WallpaperSection, record: &Record) -> std::result::Result<(), String> {
     crate::kept::save(&state_path(display, source, section), record)
 }
 
-pub(super) fn current(record: &Record) -> Option<PathBuf> {
+fn current_in(dir: &Path, record: &Record) -> Option<PathBuf> {
     let name = record.image.as_deref()?;
     if !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte)) { return None; }
-    let path = dir().join(name);
+    let path = dir.join(name);
     path.is_file().then_some(path)
+}
+
+pub(super) fn current(record: &Record) -> Option<PathBuf> { current_in(&dir(), record) }
+
+fn write_store_at(
+    dir: &Path,
+    state_file: &Path,
+    file: String,
+    bytes: &[u8],
+    caption: String,
+) -> std::result::Result<PathBuf, String> {
+    let record: Record = crate::kept::load(state_file)?;
+    let previous = current_in(dir, &record);
+    let path = dir.join(&file);
+    crate::kept::write_bytes_atomic(&path, bytes)?;
+    let next = Record { image: Some(file), attribution: caption, ..record };
+    if let Err(error) = crate::kept::save(state_file, &next) {
+        let _ = std::fs::remove_file(&path);
+        return Err(error);
+    }
+    if let Some(previous) = previous.filter(|previous| *previous != path) {
+        let _ = std::fs::remove_file(previous);
+    }
+    Ok(path)
 }
 
 pub(super) fn store(display: &str, source: WallpaperSource, section: WallpaperSection, bytes: &[u8], caption: String)
@@ -43,21 +67,9 @@ pub(super) fn store(display: &str, source: WallpaperSource, section: WallpaperSe
     let factory: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
         .map_err(|_| "Image decoding is unavailable".to_owned())?;
     decode_wic_image(&factory, bytes).map_err(|_| "Provider returned an invalid image".to_owned())?;
-    let record = load(display, source, section);
-    let previous = current(&record);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis());
     let file = format!("{}-{now}.img", name(display, source, section));
-    let path = dir().join(&file);
-    crate::kept::write_bytes_atomic(&path, bytes)?;
-    let next = Record { image: Some(file), attribution: caption, ..record };
-    if let Err(error) = save(display, source, section, &next) {
-        let _ = std::fs::remove_file(&path);
-        return Err(error);
-    }
-    if let Some(previous) = previous.filter(|previous| *previous != path) {
-        let _ = std::fs::remove_file(previous);
-    }
-    Ok(path)
+    write_store_at(&dir(), &state_path(display, source, section), file, bytes, caption)
 }
 
 fn crop(source: (u32, u32), display: (u32, u32)) -> WICRect {
@@ -149,5 +161,30 @@ mod tests {
         assert_eq!((portrait.X, portrait.Width, portrait.Height), (656,607,1080));
         let wide = crop((1920,1080), (2560,720));
         assert_eq!((wide.Y, wide.Width, wide.Height), (270,1920,540));
+    }
+
+    #[test]
+    fn locked_cache_record_is_not_overwritten_by_store() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("margin-wp-cache-a1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_file = dir.join("DISPLAY1-wallhaven-daily.json");
+        let existing = Record {
+            attempt_day: Some(5),
+            image: Some("old.img".into()),
+            attribution: "Old".into(),
+        };
+        crate::kept::save(&state_file, &existing).unwrap();
+        std::fs::write(dir.join("old.img"), b"old").unwrap();
+
+        let lock = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&state_file).unwrap();
+        assert!(write_store_at(&dir, &state_file, "new.img".into(), b"new", "New".into()).is_err());
+        assert!(!dir.join("new.img").exists());
+        assert!(dir.join("old.img").exists());
+        drop(lock);
+
+        assert_eq!(crate::kept::load::<Record>(&state_file).unwrap(), existing);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

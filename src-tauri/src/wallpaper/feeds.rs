@@ -18,8 +18,8 @@ fn selected(config: &WallpaperConfig) -> Option<(WallpaperSource, WallpaperSecti
 
 pub fn current(display: &str, config: &WallpaperConfig) -> Option<PathBuf> {
     let (source, section) = selected(config)?;
-    cache::current(&cache::load(display, source, section))
-        .or_else(|| cache::current(&cache::load("", source, section)))
+    cache::load(display, source, section).ok().and_then(|record| cache::current(&record))
+        .or_else(|| cache::load("", source, section).ok().and_then(|record| cache::current(&record)))
 }
 
 /// Fill the cache before committing a newly selected online source or section.
@@ -72,11 +72,25 @@ pub(crate) fn request(display: &str, config: &WallpaperConfig, manual: bool) {
         return;
     }
     let day = crate::date_input::today();
-    let mut record = cache::load(display, source, section);
+    let mut record = match cache::load(display, source, section) {
+        Ok(record) => record,
+        Err(error) => {
+            crate::logger::warn(format!("wallpaper cache read failed: {error}"));
+            if manual {
+                crate::settings::wallpaper_refreshed(display, false);
+                crate::island::announce("Wallpaper cache could not be read".into());
+            }
+            return;
+        }
+    };
     if !manual && record.attempt_day == Some(day) { return; }
     record.attempt_day = Some(day);
-    if cache::save(display, source, section, &record).is_err() {
-        if manual { crate::settings::wallpaper_refreshed(display, false); }
+    if let Err(error) = cache::save(display, source, section, &record) {
+        crate::logger::warn(format!("wallpaper cache save failed: {error}"));
+        if manual {
+            crate::settings::wallpaper_refreshed(display, false);
+            crate::island::announce("Wallpaper cache could not be saved".into());
+        }
         return;
     }
     let target = display.to_owned();
@@ -89,6 +103,9 @@ pub(crate) fn request(display: &str, config: &WallpaperConfig, manual: bool) {
         let _ = crate::app::AppHandle.run_on_main_thread(move || {
             PENDING.with(|pending| pending.borrow_mut().remove(&target));
             let live = crate::config::current_payload().config;
+            if let Err(ref error) = result {
+                crate::logger::warn(format!("wallpaper: {error}"));
+            }
             if manual && selected(live.wallpaper_for(&target)) == Some((source, section)) {
                 crate::settings::wallpaper_refreshed(&target, result.is_ok());
                 crate::island::announce(if result.is_ok() { "Wallpaper updated" } else { "Wallpaper unavailable" }.into());

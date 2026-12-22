@@ -61,6 +61,7 @@ pub struct Input {
     pub offset: usize,
     pub count: usize,
     pub moving: bool,
+    pub error: Option<&'static str>,
 }
 
 pub fn paint_tab(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme) -> Result<()> {
@@ -73,7 +74,7 @@ pub fn paint_tab(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme) -> Result<()
             gone: !file.exists(),
         })
         .collect();
-    paint(p, hits, theme, &Input { tiles, offset, count: files.len(), moving: MOVE.get() })
+    paint(p, hits, theme, &Input { tiles, offset, count: files.len(), moving: MOVE.get(), error: file_shelf::error() })
 }
 
 fn inter(weight: FontWeight, size: f32) -> TypeStyle {
@@ -90,9 +91,15 @@ pub fn paint(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme, input: &Input) -
     if input.count == 0 {
         p.fill_rounded_rect(AREA, 14.0, pal.line)?;
         p.draw_glyph(GLYPH_SHELF, Rect::new(AREA.x, AREA.y + 130.0, AREA.width, 40.0), 30.0, pal.text_muted)?;
-        p.draw_text("Drop files here", Rect::new(AREA.x, AREA.y + 184.0, AREA.width, 20.0), inter(FontWeight::SemiBold, 14.0), pal.ink, text(TextAlign::Center))?;
-        p.draw_text("Then go to another folder or app and drag them out again", Rect::new(AREA.x, AREA.y + 208.0, AREA.width, 18.0),
-            inter(FontWeight::Regular, 12.0), pal.text_muted, text(TextAlign::Center))?;
+        if let Some(err) = input.error {
+            p.draw_text(err, Rect::new(AREA.x, AREA.y + 184.0, AREA.width, 20.0), inter(FontWeight::SemiBold, 14.0), pal.accent, text(TextAlign::Center))?;
+            p.draw_text("Close any program using shelf.json and reopen this tab", Rect::new(AREA.x, AREA.y + 208.0, AREA.width, 18.0),
+                inter(FontWeight::Regular, 12.0), pal.text_muted, text(TextAlign::Center))?;
+        } else {
+            p.draw_text("Drop files here", Rect::new(AREA.x, AREA.y + 184.0, AREA.width, 20.0), inter(FontWeight::SemiBold, 14.0), pal.ink, text(TextAlign::Center))?;
+            p.draw_text("Then go to another folder or app and drag them out again", Rect::new(AREA.x, AREA.y + 208.0, AREA.width, 18.0),
+                inter(FontWeight::Regular, 12.0), pal.text_muted, text(TextAlign::Center))?;
+        }
         return Ok(());
     }
 
@@ -104,8 +111,13 @@ pub fn paint(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme, input: &Input) -
         hits.push_rounded(id, rect, 13.0, CursorKind::Hand);
         Ok(())
     };
-    p.draw_text(&format!("{} on the shelf", input.count), Rect::new(AREA.x + 2.0, 46.0, 180.0, 26.0),
-        inter(FontWeight::SemiBold, 12.5), pal.ink, text(TextAlign::Start))?;
+    if let Some(err) = input.error {
+        p.draw_text(err, Rect::new(AREA.x + 2.0, 46.0, 232.0, 26.0),
+            inter(FontWeight::SemiBold, 12.0), pal.accent, text(TextAlign::Start))?;
+    } else {
+        p.draw_text(&format!("{} on the shelf", input.count), Rect::new(AREA.x + 2.0, 46.0, 180.0, 26.0),
+            inter(FontWeight::SemiBold, 12.5), pal.ink, text(TextAlign::Start))?;
+    }
     let right = AREA.right();
     button(p, hits, HIT_COPY, Rect::new(right - 254.0, 46.0, 52.0, 26.0), "Copy", !input.moving)?;
     button(p, hits, HIT_MOVE, Rect::new(right - 200.0, 46.0, 52.0, 26.0), "Move", input.moving)?;

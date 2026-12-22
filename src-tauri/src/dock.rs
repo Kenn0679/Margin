@@ -4189,7 +4189,9 @@ fn set_taskbar_suppressed(on: bool) {
             return;
         }
         if !TASKBAR_SUPPRESSED.load(Ordering::SeqCst) {
-            crate::guard::set_taskbar_hidden(true);
+            if !crate::guard::set_taskbar_hidden(true) {
+                return;
+            }
             TASKBAR_SUPPRESSED.store(true, Ordering::SeqCst);
             logger::info("dock: hiding the Windows taskbar");
         }

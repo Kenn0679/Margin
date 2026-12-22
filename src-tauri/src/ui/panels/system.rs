@@ -122,7 +122,7 @@ pub fn open(tab: PanelId) {
             quick::request(quick::Action::Read);
         }
         PanelId::TaskManager => { TASK_OFFSET.set(0); task_manager::open(); }
-        PanelId::ScreenTime => WEEK.set(false),
+        PanelId::ScreenTime => { WEEK.set(false); crate::screen_time::configure(); }
         _ => {}
     }
 }
@@ -196,6 +196,7 @@ pub struct Usage {
     pub days: [u32; 7],
     /// Day number of today; day 0 was a Monday.
     pub today: u64,
+    pub error: Option<&'static str>,
 }
 
 pub struct Tools {
@@ -258,6 +259,7 @@ pub fn paint(tab: PanelId, p: &Painter<'_>, hits: &mut HitMap, theme: &Theme) ->
             apps: crate::screen_time::rows(WEEK.get()),
             days: crate::screen_time::days(),
             today: crate::date_input::today(),
+            error: crate::screen_time::error(),
         }),
         PanelId::Tools => {
             let config = crate::config::current_payload().config;
@@ -666,8 +668,16 @@ pub fn paint_usage(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme, input: &Us
     }
 
     if input.apps.is_empty() {
-        p.draw_text("Nothing counted here yet", Rect::new(240.0, 200.0, 284.0, 20.0), inter(FontWeight::SemiBold, 13.5), pal.ink, text(TextAlign::Center))?;
-        p.draw_text("It stays on your PC.", Rect::new(240.0, 222.0, 284.0, 18.0), inter(FontWeight::Regular, 12.0), pal.text_muted, text(TextAlign::Center))?;
+        let (title, sub) = if let Some(err) = input.error {
+            (err, "Close any program using screentime.json and reopen this tab")
+        } else {
+            ("Nothing counted here yet", "It stays on your PC.")
+        };
+        p.draw_text(title, Rect::new(240.0, 200.0, 284.0, 20.0), inter(FontWeight::SemiBold, 13.5),
+            if input.error.is_some() { pal.accent } else { pal.ink }, text(TextAlign::Center))?;
+        p.draw_text(sub, Rect::new(240.0, 222.0, 284.0, 18.0), inter(FontWeight::Regular, 12.0), pal.text_muted, text(TextAlign::Center))?;
+    } else if let Some(err) = input.error {
+        p.draw_text(err, Rect::new(16.0, 326.0, 210.0, 20.0), inter(FontWeight::Regular, 11.5), pal.accent, text(TextAlign::Start))?;
     }
     let first = input.apps.first().map_or(1, |app| app.1.max(1));
     for (i, (name, minutes)) in input.apps.iter().take(10).enumerate() {

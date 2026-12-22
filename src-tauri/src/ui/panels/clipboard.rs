@@ -79,6 +79,7 @@ thread_local! {
 
 pub fn open() {
     OFFSET.set(0);
+    clipboard::configure();
     STATE.with(|s| *s.borrow_mut() = State { former: unsafe { GetForegroundWindow() }.0 as isize, ..State::default() });
 }
 
@@ -114,6 +115,7 @@ pub struct Input {
     pub kind: Kind,
     pub searching: bool,
     pub confirm: bool,
+    pub error: Option<&'static str>,
 }
 
 pub fn paint_tab(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme) -> Result<()> {
@@ -136,6 +138,7 @@ pub fn paint_tab(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme) -> Result<()
             kind: state.kind,
             searching: state.field.is_some(),
             confirm: state.confirm,
+            error: clipboard::error(),
         }
     });
     paint(p, hits, theme, &input)
@@ -176,13 +179,18 @@ pub fn paint(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme, input: &Input) -
     hits.push_rounded(HIT_CLEAR, clear, 13.0, CursorKind::Hand);
 
     if input.cards.is_empty() {
-        let (title, sub) = if input.searching || input.kind != Kind::All {
-            ("No matches", "Try another word, or another kind")
+        let (title, sub, color) = if let Some(err) = input.error {
+            (err, "Close any program using history.bin and reopen this tab", pal.accent)
+        } else if input.searching || input.kind != Kind::All {
+            ("No matches", "Try another word, or another kind", pal.ink)
         } else {
-            ("Nothing copied yet", "Copy text, links or pictures and they show up here")
+            ("Nothing copied yet", "Copy text, links or pictures and they show up here", pal.ink)
         };
-        p.draw_text(title, Rect::new(AREA.x, AREA.y + 160.0, AREA.width, 20.0), inter(FontWeight::SemiBold, 14.0), pal.ink, centred())?;
+        p.draw_text(title, Rect::new(AREA.x, AREA.y + 160.0, AREA.width, 20.0), inter(FontWeight::SemiBold, 14.0), color, centred())?;
         p.draw_text(sub, Rect::new(AREA.x, AREA.y + 184.0, AREA.width, 18.0), inter(FontWeight::Regular, 12.0), pal.text_muted, centred())?;
+    } else if let Some(err) = input.error {
+        p.draw_text(err, Rect::new(228.0, 46.0, 80.0, 26.0), inter(FontWeight::Regular, 11.0), pal.accent,
+            TextOptions { align: TextAlign::Center, valign: VertAlign::Center, ellipsis: true, ..TextOptions::single_line() })?;
     }
     let (w, h) = ((AREA.width - GAP * 3.0) / COLUMNS as f32, (AREA.height - GAP * 2.0) / 3.0);
     for (slot, card) in input.cards.iter().enumerate().take(CARDS) {

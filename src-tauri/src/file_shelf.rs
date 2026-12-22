@@ -1,7 +1,7 @@
 //! OLE drag and drop. Shelf entries are references to paths on disk.
 use std::cell::{Cell, RefCell};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use windows::core::{implement, Error, Result, HRESULT};
 use windows::Win32::Foundation::{BOOL, E_NOTIMPL, HWND, POINTL, S_OK, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS};
 use windows::Win32::System::Com::*;
@@ -10,13 +10,53 @@ use windows::Win32::System::SystemServices::{MODIFIERKEYS_FLAGS, MK_LBUTTON};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 
 const HDROP_FORMAT: u16 = 15;
+#[derive(Default)]
+struct ShelfStore {
+    items: Option<Vec<PathBuf>>,
+    error: Option<&'static str>,
+}
+
+impl ShelfStore {
+    fn open(&mut self, path: &Path) {
+        match crate::kept::load(path) {
+            Ok(items) => {
+                self.items = Some(items);
+                self.error = None;
+            }
+            Err(err) => {
+                crate::logger::warn(format!("file_shelf: {err}"));
+                self.items = None;
+                self.error = Some("Could not read File Shelf");
+            }
+        }
+    }
+
+    fn update(&mut self, path: &Path, change: impl FnOnce(&mut Vec<PathBuf>)) -> bool {
+        let Some(current) = self.items.as_ref() else {
+            self.error = Some("Could not read File Shelf");
+            return false;
+        };
+        let mut next = current.clone();
+        change(&mut next);
+        if let Err(err) = crate::kept::save(path, &next) {
+            crate::logger::warn(format!("file_shelf: {err}"));
+            self.error = Some("Could not save File Shelf");
+            return false;
+        }
+        self.items = Some(next);
+        self.error = None;
+        true
+    }
+}
+
 thread_local! {
-    static SHELF: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    static SHELF: RefCell<ShelfStore> = const { RefCell::new(ShelfStore { items: None, error: None }) };
     static WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static OLE_READY: Cell<bool> = const { Cell::new(false) };
 }
 fn path() -> PathBuf { crate::config::config_dir().join("shelf.json") }
-pub fn items() -> Vec<PathBuf> { SHELF.with(|s| s.borrow().clone()) }
+pub fn items() -> Vec<PathBuf> { SHELF.with(|s| s.borrow().items.clone().unwrap_or_default()) }
+pub fn error() -> Option<&'static str> { SHELF.with(|s| s.borrow().error) }
 
 pub fn init() {
     OLE_READY.set(unsafe { OleInitialize(None) }.is_ok());
@@ -26,8 +66,12 @@ pub fn shutdown() {
     if OLE_READY.replace(false) { unsafe { OleUninitialize(); } }
 }
 
+fn load_from(file: &Path) {
+    SHELF.with(|s| s.borrow_mut().open(file));
+}
+
 pub fn open(hwnd: HWND) {
-    SHELF.with(|s| *s.borrow_mut() = crate::kept::load(&path()).unwrap_or_default());
+    load_from(&path());
     if OLE_READY.get() && WINDOW.get().is_invalid() {
         let target: IDropTarget = ShelfTarget { accept: Cell::new(false) }.into();
         if unsafe { RegisterDragDrop(hwnd, &target) }.is_ok() { WINDOW.set(hwnd); }
@@ -37,7 +81,7 @@ pub fn open(hwnd: HWND) {
 pub fn close() {
     let hwnd = WINDOW.replace(HWND::default());
     if !hwnd.is_invalid() { let _ = unsafe { RevokeDragDrop(hwnd) }; }
-    SHELF.with(|s| s.borrow_mut().clear());
+    SHELF.with(|s| *s.borrow_mut() = ShelfStore::default());
 }
 
 fn format(kind: u16) -> FORMATETC {
@@ -71,7 +115,8 @@ pub fn dropped_paths(data: &IDataObject) -> Vec<PathBuf> {
 struct ShelfTarget { accept: Cell<bool> }
 impl IDropTarget_Impl for ShelfTarget_Impl {
     fn DragEnter(&self, data: Option<&IDataObject>, _: MODIFIERKEYS_FLAGS, _: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
-        self.accept.set(data.is_some_and(|d| unsafe { d.QueryGetData(&format(HDROP_FORMAT)).is_ok() }));
+        let ready = SHELF.with(|s| s.borrow().items.is_some());
+        self.accept.set(ready && data.is_some_and(|d| unsafe { d.QueryGetData(&format(HDROP_FORMAT)).is_ok() }));
         self.DragOver(MODIFIERKEYS_FLAGS(0), &POINTL::default(), effect)
     }
     fn DragOver(&self, _: MODIFIERKEYS_FLAGS, _: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
@@ -98,15 +143,12 @@ impl IDropTarget_Impl for ShelfTarget_Impl {
     }
 }
 
+fn update_at(file: &Path, change: impl FnOnce(&mut Vec<PathBuf>)) -> bool {
+    SHELF.with(|s| s.borrow_mut().update(file, change))
+}
+
 fn update(change: impl FnOnce(&mut Vec<PathBuf>)) -> bool {
-    SHELF.with(|s| {
-        let mut s = s.borrow_mut();
-        let mut next = s.clone();
-        change(&mut next);
-        if crate::kept::save(&path(), &next).is_err() { return false; }
-        *s = next;
-        true
-    })
+    update_at(&path(), change)
 }
 
 pub fn clear() {
@@ -174,4 +216,38 @@ pub fn drag_files(files: &[PathBuf], move_files: bool) {
     }
     bytes.extend([0, 0]);
     drag_bytes(u32::from(HDROP_FORMAT), bytes, move_files);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn transient_read_error_does_not_overwrite_existing_shelf() {
+        let dir = std::env::temp_dir().join(format!("margin-shelf-a1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("shelf.json");
+        let existing = vec![PathBuf::from(r"C:\keep.txt")];
+        crate::kept::save(&file, &existing).unwrap();
+
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        load_from(&file);
+        drop(lock);
+
+        assert_eq!(error(), Some("Could not read File Shelf"));
+        assert!(!update_at(&file, |list| list.push(PathBuf::from(r"C:\new.txt"))));
+        let on_disk: Vec<PathBuf> = crate::kept::load(&file).unwrap();
+        assert_eq!(on_disk, existing);
+
+        load_from(&file);
+        assert_eq!(error(), None);
+        assert_eq!(items(), existing);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

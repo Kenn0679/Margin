@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
@@ -25,12 +25,44 @@ pub struct Item {
 struct History { sequence: u64, entries: Vec<Item> }
 
 #[derive(Default)]
-struct State { listening: bool, self_write: Option<u32>, history: History, epoch: u64, issued: u64 }
+struct State {
+    listening: bool,
+    self_write: Option<u32>,
+    history: History,
+    epoch: u64,
+    issued: u64,
+    error: Option<&'static str>,
+}
 thread_local! { static STATE: RefCell<State> = RefCell::new(State::default()); }
 
 fn dir() -> PathBuf { crate::config::config_dir().join("clipboard") }
 fn manifest() -> PathBuf { dir().join("history.bin") }
 fn data_path(id: u64) -> PathBuf { dir().join(format!("{id:016x}.bin")) }
+
+fn load_history(path: &Path) -> Result<History, String> {
+    let mut history: History = crate::dpapi::load_or_quarantine(path, 16 * 1024 * 1024)?;
+    let Some(parent) = path.parent() else { return Ok(history) };
+    let files = match std::fs::read_dir(parent) {
+        Ok(files) => files,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(history),
+        Err(err) => return Err(format!("clipboard payload scan failed: {err}")),
+    };
+    // Payloads may outlive a quarantined manifest or an interrupted write.
+    for file in files {
+        let name = file.map_err(|err| format!("clipboard payload scan failed: {err}"))?.file_name();
+        let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".bin")) else { continue };
+        if stem.len() == 16 {
+            if let Ok(id) = u64::from_str_radix(stem, 16) {
+                history.sequence = history.sequence.max(id);
+            }
+        }
+    }
+    Ok(history)
+}
+
+pub fn error() -> Option<&'static str> {
+    STATE.with(|slot| slot.borrow().error)
+}
 
 pub fn configure() {
     let wanted = crate::config::current_payload().config.island.tabs.contains(&crate::ui::panel::PanelId::Clipboard);
@@ -39,10 +71,17 @@ pub fn configure() {
         if wanted == state.listening { return; }
         let hwnd = crate::app::dispatcher_window();
         if wanted {
-            if let Ok(history) = crate::dpapi::load::<History>(&manifest(), 16 * 1024 * 1024) {
-                state.history = history;
-                state.history.sequence = state.history.sequence.max(state.issued);
-                state.listening = unsafe { AddClipboardFormatListener(hwnd) }.is_ok();
+            match load_history(&manifest()) {
+                Ok(history) => {
+                    state.history = history;
+                    state.history.sequence = state.history.sequence.max(state.issued);
+                    state.listening = unsafe { AddClipboardFormatListener(hwnd) }.is_ok();
+                    state.error = (!state.listening).then_some("Clipboard unavailable");
+                }
+                Err(err) => {
+                    crate::logger::warn(format!("clipboard: {err}"));
+                    state.error = Some("Could not read history");
+                }
             }
         } else {
             let _ = unsafe { RemoveClipboardFormatListener(hwnd) };
@@ -127,12 +166,12 @@ pub fn on_update() {
     let sequence = unsafe { GetClipboardSequenceNumber() };
     if !STATE.with(|s| { let s = s.borrow(); s.listening && s.self_write != Some(sequence) }) { return; }
     let Some((format, data, caption)) = capture() else { return };
-    let (item, epoch) = STATE.with(|s| {
+    let Some((item, epoch)) = STATE.with(|s| {
         let mut state = s.borrow_mut();
-        state.history.sequence = state.history.sequence.saturating_add(1);
+        state.history.sequence = state.history.sequence.checked_add(1)?;
         state.issued = state.history.sequence;
-        (Item { id: state.history.sequence, caption, format, bytes: data.len(), pinned: false }, state.epoch)
-    });
+        Some((Item { id: state.history.sequence, caption, format, bytes: data.len(), pinned: false }, state.epoch))
+    }) else { return };
     // A large picture takes seconds to encrypt and flush.
     let path = data_path(item.id);
     let _ = std::thread::Builder::new().name("margin-clipboard".into()).spawn(move || {
@@ -149,6 +188,21 @@ fn insert(entries: &mut Vec<Item>, item: Item) {
     entries.insert(at, item);
 }
 
+fn save_history(state: &mut State, next: History) -> bool {
+    match crate::dpapi::save(&manifest(), &next) {
+        Ok(()) => {
+            state.history = next;
+            state.error = None;
+            true
+        }
+        Err(err) => {
+            crate::logger::warn(format!("clipboard: {err}"));
+            state.error = Some("Could not save");
+            false
+        }
+    }
+}
+
 /// Lists a written payload, unless the history was cleared or turned off meanwhile.
 fn keep(item: Item, epoch: u64) {
     let path = data_path(item.id);
@@ -159,8 +213,7 @@ fn keep(item: Item, epoch: u64) {
         insert(&mut next.entries, item);
         let removed = (state.listening && state.epoch == epoch).then(|| fit(&mut next.entries)).flatten();
         match removed {
-            Some(removed) if !removed.contains(&id) && crate::dpapi::save(&manifest(), &next).is_ok() => {
-                state.history = next;
+            Some(removed) if !removed.contains(&id) && save_history(&mut state, next) => {
                 for id in removed { let _ = std::fs::remove_file(data_path(id)); }
             }
             _ => { let _ = std::fs::remove_file(path); }
@@ -175,7 +228,7 @@ pub fn pin(index: usize) {
         let mut next = state.history.clone();
         if let Some(item) = next.entries.get_mut(index) {
             item.pinned = !item.pinned;
-            if crate::dpapi::save(&manifest(), &next).is_ok() { state.history = next; }
+            save_history(&mut state, next);
         }
     });
 }
@@ -190,8 +243,7 @@ fn retain(keep: impl Fn(usize, &Item) -> bool) {
             if keep(index, item) { entries.push(item.clone()); } else { removed.push(item.id); }
         }
         let next = History { sequence: state.history.sequence, entries };
-        if crate::dpapi::save(&manifest(), &next).is_ok() {
-            state.history = next;
+        if save_history(&mut state, next) {
             for id in removed { let _ = std::fs::remove_file(data_path(id)); }
         }
     });
@@ -258,5 +310,58 @@ mod tests {
         let mut entries = vec![item(3), item(1)];
         insert(&mut entries, item(2));
         assert_eq!(entries.iter().map(|item| item.id).collect::<Vec<_>>(), [3, 2, 1]);
+    }
+
+    #[test]
+    fn corrupt_history_is_quarantined_and_new_history_works() {
+        let dir = std::env::temp_dir().join(format!("margin-clip-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.bin");
+        std::fs::write(&path, b"corrupt clipboard history").unwrap();
+        let old_payload = dir.join("000000000000002a.bin");
+        std::fs::write(&old_payload, b"recoverable payload").unwrap();
+
+        let loaded = load_history(&path).unwrap();
+        assert!(loaded.entries.is_empty());
+        assert_eq!(loaded.sequence, 42);
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(dir.join("history.bin.bad")).unwrap(), b"corrupt clipboard history");
+
+        let next = History {
+            sequence: loaded.sequence + 1,
+            entries: vec![Item { id: loaded.sequence + 1, caption: "hello".into(), format: TEXT, bytes: 12, pinned: false }],
+        };
+        crate::dpapi::save(&path, &next).unwrap();
+        let reloaded = load_history(&path).unwrap();
+        assert_eq!(reloaded.entries.len(), 1);
+        assert_eq!(reloaded.entries[0].id, 43);
+        assert_eq!(reloaded.entries[0].caption, "hello");
+        assert_eq!(std::fs::read(old_payload).unwrap(), b"recoverable payload");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locked_history_is_not_quarantined_and_preserves_existing_data() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("margin-clip-locked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("history.bin");
+        let initial = History {
+            sequence: 1,
+            entries: vec![Item { id: 1, caption: "keep".into(), format: TEXT, bytes: 10, pinned: false }],
+        };
+        crate::dpapi::save(&path, &initial).unwrap();
+
+        let lock = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&path).unwrap();
+        assert!(load_history(&path).is_err());
+        assert!(!dir.join("history.bin.bad").exists());
+        drop(lock);
+
+        let reloaded = load_history(&path).unwrap();
+        assert_eq!(reloaded.entries.len(), 1);
+        assert_eq!(reloaded.entries[0].caption, "keep");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

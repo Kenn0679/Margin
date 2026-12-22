@@ -98,6 +98,7 @@ fn distance(day: u64, today: u64) -> String {
 pub fn open() {
     let (year, month, _) = parts(date_input::today());
     STATE.with(|state| *state.borrow_mut() = State { year, month, ..State::default() });
+    reminders::configure();
     calendar::open();
 }
 
@@ -161,12 +162,26 @@ pub fn paint_tab(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme) -> Result<()
     let events = calendar::events();
     let reminders = reminders::items();
     let (status, save_feed) = calendar::status();
+    let reminder_error = reminders::error();
+    let calendar_error = calendar::has_error();
     STATE.with(|s| {
         let s = s.borrow();
         let preview = s.field.as_ref().filter(|_| !s.feed_mode)
             .and_then(|f| reminders::summarize(&f.shared.text(), date_input::local_seconds()))
             .map(|(_, due)| format!("{}  {:02}:{:02}  ·  Enter", date_input::label(due / 86_400), due / 3600 % 24, due / 60 % 60));
-        let note = preview.as_deref().unwrap_or(if s.feed_mode { &status } else { &s.message });
+        let note = preview.as_deref().unwrap_or_else(|| {
+            if s.feed_mode {
+                &status
+            } else if !s.message.is_empty() {
+                &s.message
+            } else if let Some(err) = reminder_error {
+                err
+            } else if calendar_error {
+                &status
+            } else {
+                ""
+            }
+        });
         let today = date_input::today();
         paint(p, hits, theme, &Input {
             today,

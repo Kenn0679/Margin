@@ -65,8 +65,8 @@ pub fn update_bar_hwnds(hwnds: &[isize]) {
 
 /// Records whether Margin has hidden the Windows taskbar (written before hiding it, so a crash
 /// right after still lets margin-guard show it).
-pub fn set_taskbar_hidden(hidden: bool) {
-    write_state(|s| s.1 = hidden);
+pub fn set_taskbar_hidden(hidden: bool) -> bool {
+    write_state(|s| s.1 = hidden)
 }
 
 /// Records a Dock AppBar window before it reserves screen space (`reserved`), so margin-guard
@@ -81,43 +81,28 @@ pub fn set_dock_appbar(hwnd: isize, reserved: bool) {
     });
 }
 
-fn write_state(change: impl FnOnce(&mut (Vec<isize>, bool, Vec<isize>))) {
+fn write_state(change: impl FnOnce(&mut WrittenState)) -> bool {
     let lock = WRITE_LOCK.get_or_init(|| Mutex::new((Vec::new(), false, Vec::new())));
     let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let was_hidden = state.1;
     change(&mut state);
 
     let path = state_file_path();
-    if let Some(parent) = path.parent() {
-        if let Err(e) = fs::create_dir_all(parent) {
-            logger::warn(format!(
-                "guard: failed to create state dir {}: {e}",
-                parent.display()
-            ));
-            return;
-        }
-    }
-
     let content = format_state(&state.0, state.1, &state.2);
     let tmp_path = path.with_extension("txt.tmp");
-    match fs::write(&tmp_path, &content) {
-        Ok(()) => {
-            if let Err(rename_err) = fs::rename(&tmp_path, &path) {
-                let _ = fs::remove_file(&tmp_path);
-                if let Err(write_err) = fs::write(&path, &content) {
-                    logger::warn(format!(
-                        "guard: failed to update state file {} (rename={rename_err}, write={write_err})",
-                        path.display()
-                    ));
-                }
-            }
+    let result = path.parent().map_or(Ok(()), fs::create_dir_all)
+        .and_then(|()| fs::write(&tmp_path, &content))
+        .and_then(|()| fs::rename(&tmp_path, &path));
+    if let Err(e) = result {
+        // A failed hide request leaves the taskbar visible. Keep pending restores in memory.
+        if !was_hidden {
+            state.1 = false;
         }
-        Err(e) => {
-            logger::warn(format!(
-                "guard: failed to write temp state file {}: {e}",
-                tmp_path.display()
-            ));
-        }
+        let _ = fs::remove_file(&tmp_path);
+        logger::warn(format!("guard: failed to persist state file {}: {e}", path.display()));
+        return false;
     }
+    true
 }
 
 /// What a state file left by a core that is gone asks us to undo.

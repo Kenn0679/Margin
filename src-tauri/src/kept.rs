@@ -115,7 +115,7 @@ pub fn save<T: Serialize>(path: &Path, data: &T) -> Result<(), String> {
     write_bytes_atomic(path, &bytes)
 }
 
-fn quarantine(path: &Path) -> Result<(), String> {
+pub(crate) fn quarantine(path: &Path) -> Result<(), String> {
     let wide = |path: &Path| {
         path.as_os_str()
             .encode_wide()

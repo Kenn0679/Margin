@@ -2665,7 +2665,7 @@ fn draw_todo_tab_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) 
         ],
         done_open: true,
         field_open: false,
-        error: false,
+        error: None,
         offset: 0,
     };
     DibSurface::render_to_png(gfx.clone(), 1100.0, 480.0, dpi, rgb(0x1E, 0x20, 0x24), &out_path, |p| {
@@ -2697,6 +2697,7 @@ fn draw_keep_tabs_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str)
         kind: clipboard::Kind::All,
         searching: false,
         confirm: false,
+        error: None,
     };
     let tile = |name: &str, folder, gone| shelf::Tile { name: name.into(), folder, gone };
     let files = shelf::Input {
@@ -2704,6 +2705,7 @@ fn draw_keep_tabs_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str)
         offset: 0,
         count: 3,
         moving: false,
+        error: None,
     };
     DibSurface::render_to_png(gfx.clone(), 1100.0, 960.0, dpi, rgb(0x1E, 0x20, 0x24), &out_path, |p| {
         for (column, mode) in [ColorMode::Dark, ColorMode::Light].into_iter().enumerate() {
@@ -2746,6 +2748,7 @@ fn draw_system_tabs_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &st
         apps: vec![("Code".into(), 205), ("chrome".into(), 126), ("WindowsTerminal".into(), 48), ("Spotify".into(), 9)],
         days: [320, 410, 280, 0, 150, 90, 388],
         today: crate::date_input::from_parts(2026, 12, 14, 0, 0).unwrap() / 86_400,
+        error: None,
     };
     let tools = system::Tools { hotkey: "Ctrl+Alt+F9".into(), editing: false, preview: true, status: "Shortcut saved".into() };
     DibSurface::render_to_png(gfx.clone(), 1100.0, 1916.0, dpi, rgb(0x1E, 0x20, 0x24), &out_path, |p| {

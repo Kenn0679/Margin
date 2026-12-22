@@ -1,6 +1,6 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, KillTimer, SetTimer};
 
@@ -14,9 +14,13 @@ struct State {
     active: Option<(String, u64)>,
     locked: bool,
 }
-thread_local! { static STATE: RefCell<Option<State>> = const { RefCell::new(None) }; }
+thread_local! {
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    static ERROR: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
 
 fn path() -> PathBuf { crate::config::config_dir().join("screentime.json") }
+pub fn error() -> Option<&'static str> { ERROR.get() }
 
 fn app_name(hwnd: HWND) -> Option<String> {
     if hwnd.is_invalid() || crate::active_window::is_desktop_or_shell_surface(&crate::active_window::window_class_name(hwnd)) { return None; }
@@ -50,25 +54,54 @@ fn retain(totals: &mut Totals, day: u64) {
     totals.retain(|&date, _| (day.saturating_sub(13)..=day).contains(&date));
 }
 
+fn load_into(slot: &mut Option<State>, path: &Path) -> Result<(), &'static str> {
+    if slot.is_some() {
+        return Ok(());
+    }
+    match crate::kept::load(path) {
+        Ok(totals) => {
+            *slot = Some(State { totals, ..State::default() });
+            Ok(())
+        }
+        Err(err) => {
+            crate::logger::warn(format!("screen_time: {err}"));
+            Err("Could not read screen time")
+        }
+    }
+}
+
+fn record_foreground(
+    slot: &mut Option<State>,
+    path: &Path,
+    app: Option<String>,
+    now: u64,
+) -> Option<Result<(), &'static str>> {
+    let s = slot.as_mut()?;
+    let mut changed = match s.active.take() {
+        Some((current, started)) => add(s, &current, started, now.min(started + 65)),
+        None => false,
+    };
+    if !s.locked { s.active = app.map(|name| (name, now)); }
+    let day = now / 86_400;
+    let days = s.totals.len();
+    retain(&mut s.totals, day);
+    changed |= s.totals.len() != days;
+    s.remainder.retain(|(date, _), _| *date >= day.saturating_sub(13));
+    changed.then(|| {
+        crate::kept::save(path, &s.totals).map_err(|err| {
+            crate::logger::warn(format!("screen_time: {err}"));
+            "Could not save screen time"
+        })
+    })
+}
+
 pub fn foreground(hwnd: HWND) {
     if !STATE.with(|s| s.borrow().is_some()) { return; }
     let now = crate::date_input::local_seconds();
     let app = app_name(hwnd);
-    STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        let Some(s) = s.as_mut() else { return };
-        let mut changed = match s.active.take() {
-            Some((current, started)) => add(s, &current, started, now.min(started + 65)),
-            None => false,
-        };
-        if !s.locked { s.active = app.map(|name| (name, now)); }
-        let day = now / 86_400;
-        let days = s.totals.len();
-        retain(&mut s.totals, day);
-        changed |= s.totals.len() != days;
-        s.remainder.retain(|(date, _), _| *date >= day.saturating_sub(13));
-        if changed { let _ = crate::kept::save(&path(), &s.totals); }
-    });
+    if let Some(res) = STATE.with(|s| record_foreground(&mut s.borrow_mut(), &path(), app, now)) {
+        ERROR.set(res.err());
+    }
     if crate::island::tab_active() == Some(crate::ui::panel::PanelId::ScreenTime) {
         crate::island::redraw_tab();
     }
@@ -80,11 +113,15 @@ pub fn configure() {
     if active == wanted { return; }
     let hwnd = crate::app::dispatcher_window();
     if wanted {
-        STATE.with(|s| *s.borrow_mut() = Some(State { totals: crate::kept::load(&path()).unwrap_or_default(), ..State::default() }));
-        unsafe { SetTimer(hwnd, TIMER, 60_000, None); }
-        tick();
+        let res = STATE.with(|s| load_into(&mut s.borrow_mut(), &path()));
+        ERROR.set(res.err());
+        if res.is_ok() {
+            unsafe { SetTimer(hwnd, TIMER, 60_000, None); }
+            tick();
+        }
     } else {
         shutdown();
+        ERROR.set(None);
     }
 }
 
@@ -136,5 +173,30 @@ mod tests {
         retain(&mut state.totals, 14);
         assert!(!state.totals.contains_key(&0));
         assert!(state.totals.contains_key(&1));
+    }
+
+    #[test]
+    fn locked_screentime_is_not_overwritten_and_reloads_when_unlocked() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("margin-screentime-a1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("screentime.json");
+        let mut existing = Totals::new();
+        existing.entry(10).or_default().insert("Editor".into(), 42);
+        crate::kept::save(&path, &existing).unwrap();
+
+        let lock = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&path).unwrap();
+        let mut slot = None;
+        assert_eq!(load_into(&mut slot, &path).err(), Some("Could not read screen time"));
+        assert!(slot.is_none());
+        assert!(record_foreground(&mut slot, &path, Some("Browser".into()), 10 * 86_400).is_none());
+        assert!(record_foreground(&mut slot, &path, None, 10 * 86_400 + 65).is_none());
+        drop(lock);
+
+        assert_eq!(crate::kept::load::<Totals>(&path).unwrap(), existing);
+        assert!(load_into(&mut slot, &path).is_ok());
+        assert_eq!(slot.as_ref().map(|s| &s.totals), Some(&existing));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

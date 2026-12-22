@@ -1903,14 +1903,14 @@ pub fn update_config_key(
     key: &str,
     value: impl Into<toml_edit::Value>,
 ) -> Result<(), String> {
-    edit_config_file(|raw| patch_setting(raw, section, key, value.into()), false)
+    edit_config_file(|raw| patch_setting(raw, section, key, value.into()))
 }
 
 pub(crate) fn save_wallpaper(
     displays: &[(String, WallpaperConfig)],
     next: &WallpaperConfig,
 ) -> Result<(), String> {
-    edit_config_file(|raw| patch_wallpapers(raw, displays, next), true)
+    edit_config_file(|raw| patch_wallpapers(raw, displays, next))
 }
 
 fn patch_wallpapers(raw: &str, displays: &[(String, WallpaperConfig)], next: &WallpaperConfig) -> Result<String, String> {
@@ -2014,7 +2014,6 @@ pub(crate) fn save_dashboard_placement(placement: &DashboardPlacement) -> Result
             parse_and_validate(&updated)?;
             Ok(updated)
         },
-        true,
         |_, updated| {
             let mut state = state_lock().lock().unwrap_or_else(|p| p.into_inner());
             state.record_self_write(updated, Instant::now());
@@ -2061,16 +2060,12 @@ fn canonicalize_desktop_config(raw: &str) -> Result<String, String> {
     Ok(result)
 }
 
-fn edit_config_file(
-    patch: impl FnOnce(&str) -> Result<String, String>,
-    atomic: bool,
-) -> Result<(), String> {
-    edit_config_file_then(patch, atomic, |_, _| {})
+fn edit_config_file(patch: impl FnOnce(&str) -> Result<String, String>) -> Result<(), String> {
+    edit_config_file_then(patch, |_, _| {})
 }
 
 fn edit_config_file_then(
     patch: impl FnOnce(&str) -> Result<String, String>,
-    atomic: bool,
     committed: impl FnOnce(String, String),
 ) -> Result<(), String> {
     let _io_guard = config_io_lock().lock().unwrap_or_else(|p| p.into_inner());
@@ -2097,13 +2092,8 @@ fn edit_config_file_then(
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         guard.clear_self_write();
     }
-    if atomic {
-        if updated != raw {
-            crate::kept::write_bytes_atomic(&path, updated.as_bytes())?;
-            committed(raw, updated);
-        }
-    } else {
-        fs::write(&path, &updated).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    if updated != raw {
+        crate::kept::write_bytes_atomic(&path, updated.as_bytes())?;
         committed(raw, updated);
     }
     Ok(())
@@ -2200,7 +2190,7 @@ pub fn save_weather_city_if_unset(city: &str) -> Result<SaveWeatherCityOutcome, 
         guard.record_self_write(updated.clone(), Instant::now());
     }
 
-    if let Err(e) = fs::write(&path, &updated) {
+    if let Err(e) = crate::kept::write_bytes_atomic(&path, updated.as_bytes()) {
         let mut guard = state_lock().lock().unwrap_or_else(|p| p.into_inner());
         guard.clear_self_write();
         return Err(format!("failed to write config.toml: {e}"));
@@ -3890,5 +3880,37 @@ fps_cap = 30
         let after = parse_and_validate(&migrated).unwrap();
         assert_eq!(after.wallpaper, parsed.wallpaper);
         assert_eq!(after.wallpaper_displays, parsed.wallpaper_displays);
+    }
+
+    #[test]
+    fn atomic_config_write_ignores_temp_files_and_suppresses_self_reload() {
+        use notify::event::{CreateKind, DataChange, ModifyKind};
+        use std::io::{Error, ErrorKind};
+
+        let dir = std::env::temp_dir().join(format!("margin-config-a2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        let create_tmp = Event::new(EventKind::Create(CreateKind::Any))
+            .add_path(dir.join("config.toml.tmp.123.1"));
+        assert!(!is_relevant_event(&create_tmp));
+        let rename_cfg = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+            .add_path(path.clone());
+        assert!(is_relevant_event(&rename_cfg));
+
+        let updated = "[widgets.weather]\ncity = \"Hanoi\"\n".to_owned();
+        let now = Instant::now();
+        let mut state = ConfigState::new();
+        state.record_self_write(updated.clone(), now);
+        crate::kept::write_bytes_atomic(&path, updated.as_bytes()).unwrap();
+
+        let disk = read_file_with_retry(&path).unwrap();
+        assert_eq!(disk, updated);
+        let no_css: std::io::Result<String> = Err(Error::from(ErrorKind::NotFound));
+        assert!(state.should_suppress_self_reload(&disk, &no_css, now + Duration::from_millis(150)));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
