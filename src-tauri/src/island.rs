@@ -2399,6 +2399,30 @@ impl WindowHandler for IslandWindowHandler {
         let top_y = island_top_offset(flat_top) as f32;
         let slide_y = -slide_off * (top_y + pill_geom.height);
         let interactive = st.smart_hide_shown && slide_off < 0.5;
+        if notification_geometry().is_some() {
+            let geom = st.size_ease.current(anim_enabled, eased_size_prog);
+            let rect = Rect::new((ctx.logical_size.width - geom.width) * 0.5,
+                top_y - slide_off * (top_y + geom.height), geom.width, geom.height);
+            if comp_blur {
+                if flat_top {
+                    ctx.set_backdrop_shape_flat_top(rect, geom.radius);
+                    if interactive {
+                        ctx.set_region_spec(rect, geom.radius, Some(Rect::new(rect.x, rect.y,
+                            rect.width, geom.radius.min(rect.height))));
+                    }
+                } else {
+                    ctx.set_backdrop_shape(rect, geom.radius);
+                    if interactive { ctx.set_region_spec(rect, geom.radius, None); }
+                }
+            }
+            let tabs = active_tabs();
+            return crate::ui::panels::notifications::with_toast(|toast| {
+                let Some((entry, image, expanded)) = toast else { return Ok(()); };
+                paint_notification_island(painter, hits, &st.theme, entry, image, NotificationPaint {
+                    rect, radius: geom.radius, expanded, flat_top, comp_blur, interactive,
+                }, &tabs)
+            });
+        }
         painter.with_offset_scale(Point::new(0.0, slide_y), 1.0, |p| {
             paint_island_scene_inner(
                 p,
@@ -2503,11 +2527,26 @@ impl WindowHandler for IslandWindowHandler {
     }
 
     fn on_pointer(&mut self, event: PointerEvent, ctx: &mut WindowCtx<'_>) {
+        use crate::ui::panels::notifications;
+        if let PointerEvent::Click { id: notifications::TOAST_HIT, .. } = event {
+            let _ = AppHandle.run_on_main_thread(notifications::activate_toast);
+            return;
+        }
         if let PointerEvent::Click { id, .. } = event {
             if let Some(target) = tab_target_for_click(id) {
                 let _ = AppHandle.run_on_main_thread(move || activate_tab(target));
                 return;
             }
+        }
+        if tab_active().is_none() && notifications::toast_expanded().is_some() {
+            match event {
+                PointerEvent::HoverEnter { id, .. } if id == notifications::TOAST_HIT || tab_from_hit(id).is_some() => {
+                    if !is_lbutton_down() { notifications::toast_hover(true); }
+                }
+                PointerEvent::HoverLeave { .. } => notifications::toast_hover(false),
+                _ => {}
+            }
+            return;
         }
         if tab_active().is_some() || self.state.borrow().music_panel.open {
             let next_hover = match event {
@@ -2811,7 +2850,7 @@ fn sync_island_state_on_main_thread() {
     let now_ms = monotonic_now_ms();
     let now_inst = Instant::now();
     let summoned = tab_active() == Some(crate::ui::panel::PanelId::Search);
-    let fullscreen = !summoned && appbar::primary_is_fullscreen();
+    let fullscreen = !summoned && island_fullscreen();
 
     let (
         hwnd,
@@ -2866,7 +2905,8 @@ fn sync_island_state_on_main_thread() {
         } else {
             st.music_panel.close();
         }
-        let content_visible = tab_active().is_some() || TOAST.with(|toast| toast.borrow().is_some()) || view.kind != IslandViewKind::Hidden;
+        let notice = notification_geometry();
+        let content_visible = tab_active().is_some() || notice.is_some() || TOAST.with(|toast| toast.borrow().is_some()) || view.kind != IslandViewKind::Hidden;
         let allow_smart = tab_active().is_some() || st.smart_hide_shown;
         let want_visible = allow_smart && should_island_be_visible(st.suspended && !summoned, fullscreen, content_visible);
         let was_visible = st.visible;
@@ -2886,7 +2926,7 @@ fn sync_island_state_on_main_thread() {
             st.refresh_short_date();
         }
 
-        let target_geom = PillGeometry::for_view(view.kind, bar_height);
+        let target_geom = notice.unwrap_or_else(|| PillGeometry::for_view(view.kind, bar_height));
         let start_size_anim = if !was_visible {
             st.size_ease.snap(target_geom);
             false
@@ -3197,6 +3237,57 @@ pub(crate) fn clear_toast() {
     sync_island_state_on_main_thread();
 }
 
+fn notification_geometry() -> Option<PillGeometry> {
+    if tab_active().is_some() { return None; }
+    crate::ui::panels::notifications::toast_expanded().map(|expanded| {
+        if expanded {
+            PillGeometry { width: 360.0, height: 160.0, radius: 22.0 }
+        } else {
+            PillGeometry { width: 270.0, height: 34.0, radius: 13.0 }
+        }
+    })
+}
+
+pub(crate) fn notification_toast_changed() {
+    sync_island_state_on_main_thread();
+}
+
+pub(crate) fn notification_availability(has_bar_host: bool) -> crate::ui::panels::notifications::IslandAvailability {
+    use crate::ui::panels::notifications::IslandAvailability;
+    if crate::app::dispatcher_window().0.is_null() {
+        return IslandAvailability::Unavailable;
+    }
+    ISLAND_HOST.with(|slot| {
+        let host = slot.borrow();
+        let Some(host) = host.as_ref() else { return IslandAvailability::Unavailable; };
+        let state = host.state.borrow();
+        match (state.suspended, state.smart_hide_shown, has_bar_host) {
+            (false, true, _) => IslandAvailability::Shown,
+            (false, false, true) => IslandAvailability::SmartHidden,
+            _ => IslandAvailability::Unavailable,
+        }
+    })
+}
+
+pub(crate) fn notification_toast_visibility_changed() {
+    appbar::evaluate_bar_smart_hide();
+    // When the hold ends behind a maximized window, let the shared slide finish
+    // instead of synchronizing visibility to hidden before its first frame.
+    let shown = ISLAND_HOST.with(|slot| slot.borrow().as_ref()
+        .is_some_and(|host| host.state.borrow().smart_hide_shown));
+    if shown {
+        sync_island_state_on_main_thread();
+    }
+}
+
+fn island_fullscreen() -> bool {
+    if tab_active() == Some(crate::ui::panel::PanelId::Notifications) {
+        return TAB_SESSION.with(|slot| slot.borrow().as_ref()
+            .is_some_and(|tab| appbar::is_monitor_fullscreen(&tab.monitor)));
+    }
+    appbar::primary_is_fullscreen()
+}
+
 pub(crate) const TAB_HEADER: f32 = 34.0;
 const TAB_ID: u32 = 1000;
 const TAB_OPEN: u32 = 1098;
@@ -3273,9 +3364,10 @@ pub(crate) fn show_tab(id: crate::ui::panel::PanelId, mon: &monitor::MonitorInfo
     TAB_SESSION.with(|s| *s.borrow_mut() = Some(TabSession {
         id, monitor: mon.name.clone(), dismiss: None,
     }));
+    crate::ui::panels::notifications::clear_toast();
     reposition_inner(true);
     if let Some(rect) = get_window_rect(HWND(hwnd() as *mut c_void)) {
-        let dismiss = if matches!(id, PanelId::Search | PanelId::NotesTodo | PanelId::Calendar | PanelId::Clipboard | PanelId::Tools) {
+        let dismiss = if matches!(id, PanelId::Search | PanelId::NotesTodo | PanelId::Calendar | PanelId::Clipboard | PanelId::Tools | PanelId::Notifications) {
             crate::rail::DismissHooks::pointer_only(rect, close_tab)
         } else {
             crate::rail::DismissHooks::new(rect, rect, close_tab)
@@ -3461,6 +3553,63 @@ fn tab_cell_in(slot: usize, count: usize, width: f32) -> Rect {
     Rect::new((width - step * count as f32) / 2.0 + step * slot as f32, 4.0, step, 30.0)
 }
 
+pub(crate) struct NotificationPaint {
+    pub rect: Rect,
+    pub radius: f32,
+    pub expanded: bool,
+    pub flat_top: bool,
+    pub comp_blur: bool,
+    pub interactive: bool,
+}
+
+pub(crate) fn paint_notification_island(
+    p: &Painter<'_>, hits: &mut HitMap, theme: &Theme, entry: &crate::notification_feed::Entry,
+    image: Option<&crate::ui::surface::ImageData>, paint: NotificationPaint, tabs: &[crate::ui::panel::PanelId],
+) -> Result<()> {
+    use crate::ui::panel::PanelId;
+    use crate::ui::panels::notifications;
+    let rect = paint.rect;
+    let pal = &theme.palette;
+    let fill = pal.glass_surface(paint.comp_blur);
+    if paint.flat_top { p.fill_bottom_rounded_rect(rect, paint.radius, fill)?; }
+    else { p.fill_rounded_rect(rect, paint.radius, fill)?; }
+    if paint.interactive {
+        hits.push_rounded(notifications::TOAST_HIT, rect, paint.radius, CursorKind::Hand);
+        if paint.flat_top {
+            hits.push_rect(notifications::TOAST_HIT, Rect::new(rect.x, rect.y, rect.width,
+                paint.radius.min(rect.height)), CursorKind::Hand);
+        }
+    }
+    let interior = |p: &Painter<'_>| -> Result<()> {
+        if paint.expanded {
+            for (slot, tab) in tabs.iter().enumerate() {
+                let cell = tab_cell_in(slot, tabs.len(), rect.width);
+                let cell = Rect::new(rect.x + cell.x, rect.y + cell.y, cell.width, cell.height);
+                let selected = *tab == PanelId::Notifications;
+                p.draw_glyph(tab.glyph(), Rect::new(cell.x, cell.y, cell.width, 24.0), 15.0,
+                    if selected { pal.ink } else { pal.text_muted })?;
+                if selected {
+                    p.fill_rounded_rect(Rect::new(cell.x + cell.width / 2.0 - 2.0,
+                        cell.bottom() - 4.0, 4.0, 4.0), 2.0, pal.accent)?;
+                }
+                if paint.interactive && cell.bottom() <= rect.bottom() && !selected {
+                    if let Some(index) = PanelId::ALL.iter().position(|candidate| candidate == tab) {
+                        hits.push_rect(TAB_ID + index as u32, cell, CursorKind::Hand);
+                    }
+                }
+            }
+        }
+        notifications::paint_toast_content(p, theme, entry, image, rect, paint.expanded)
+    };
+    if paint.flat_top {
+        p.with_bottom_rounded_clip(rect, paint.radius, interior)?;
+        p.stroke_bottom_rounded_rect(rect, paint.radius, 1.0, pal.line)
+    } else {
+        p.with_rounded_clip(rect, paint.radius, interior)?;
+        p.stroke_rounded_rect(rect, paint.radius, 1.0, pal.line)
+    }
+}
+
 /// The tab one wheel notch away, stopping at both ends.
 fn step_tab(active: usize, count: usize, down: bool) -> usize {
     if down { (active + 1).min(count.saturating_sub(1)) } else { active.saturating_sub(1) }
@@ -3519,6 +3668,10 @@ fn paint_tab(
             )?;
             if selected {
                 painter.fill_rounded_rect(Rect::new(cell.x + cell.width / 2.0 - 2.0, cell.bottom() - 4.0, 4.0, 4.0), 2.0, theme.palette.accent)?;
+            }
+            if *tab == crate::ui::panel::PanelId::Notifications && crate::ui::panels::notifications::unread() {
+                painter.fill_rounded_rect(Rect::new(cell.x + cell.width * 0.5 + 7.0, cell.y + 4.0,
+                    4.0, 4.0), 2.0, theme.palette.accent)?;
             }
         }
         Ok(())
@@ -3608,7 +3761,7 @@ fn reposition_inner(force: bool) {
 
     let now_ms = monotonic_now_ms();
     let summoned = tab_active() == Some(crate::ui::panel::PanelId::Search);
-    let fullscreen = !summoned && appbar::primary_is_fullscreen();
+    let fullscreen = !summoned && island_fullscreen();
 
     let (prev_rect, prev_dpi, prev_visible, want_visible) = ISLAND_HOST.with(|slot| {
         let borrow = slot.borrow();
@@ -3619,7 +3772,7 @@ fn reposition_inner(force: bool) {
         let was_vis = st.visible;
         st.controller = advance_island_timers(st.controller.clone(), now_ms);
         let view = st.current_view(now_ms);
-        let content_visible = tab_active().is_some() || TOAST.with(|toast| toast.borrow().is_some()) || view.kind != IslandViewKind::Hidden;
+        let content_visible = tab_active().is_some() || notification_geometry().is_some() || TOAST.with(|toast| toast.borrow().is_some()) || view.kind != IslandViewKind::Hidden;
         let want = should_island_be_visible(st.suspended && !summoned, fullscreen, content_visible);
         st.visible = want;
         (st.window_rect, st.dpi, was_vis, want)
@@ -3648,8 +3801,15 @@ fn reposition_inner(force: bool) {
         let scale = crate::ui::DpiScale::from_dpi(mon.dpi);
         let width = scale.dip_to_px(TAB_W);
         let left = mon.bounds.left + (mon.bounds.right - mon.bounds.left - width) / 2;
-        RECT { left, top: mon.bounds.top + scale.dip_to_px(5.0), right: left + width,
-            bottom: mon.bounds.top + scale.dip_to_px(tab_active().map_or(470.0, crate::ui::panels::height) + 5.0) }
+        let top = mon.bounds.top + scale.dip_to_px(5.0);
+        let height = tab_height_px(tab_active().map_or(470.0, crate::ui::panels::height), mon.dpi);
+        if tab_active() == Some(crate::ui::panel::PanelId::Notifications) {
+            let left = left.clamp(mon.work.left, (mon.work.right - width).max(mon.work.left));
+            let top = top.clamp(mon.work.top, (mon.work.bottom - height).max(mon.work.top));
+            RECT { left, top, right: left + width, bottom: top + height }
+        } else {
+            RECT { left, top, right: left + width, bottom: top + height }
+        }
     } else {
         compute_island_rect(&mon)
     };
@@ -3736,6 +3896,9 @@ fn reposition_inner(force: bool) {
 /// Suspends (hides and stops all animations/timers) while a fullscreen app covers the primary
 /// monitor; restores cleanly on exit. Called on the main UI thread by `appbar.rs`.
 pub fn set_suspended(suspend: bool) {
+    if suspend {
+        crate::ui::panels::notifications::discard_toast_fullscreen();
+    }
     if suspend && tab_active().is_some_and(|id| id != crate::ui::panel::PanelId::Search) {
         close_tab();
     }

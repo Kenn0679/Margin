@@ -173,8 +173,12 @@ pub enum Ctl {
     DockHotkey,
     SettingsHotkey,
     IslandTab(crate::ui::panel::PanelId),
+    NotificationAccess,
+    NotificationToastInDnd,
+    NotificationHideBanners,
     IslandLyrics,
     CalendarAlerts,
+    KeyboardChip,
     IslandOsd,
     City,
     AutoLocation,
@@ -327,8 +331,12 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::IslandTab(crate::ui::panel::PanelId::FileShelf), "File Shelf"),
     (Ctl::IslandLyrics, "Music lyrics"),
     (Ctl::CalendarAlerts, "Calendar alerts"),
+    (Ctl::KeyboardChip, "Keyboard layout chip"),
     (Ctl::IslandTab(crate::ui::panel::PanelId::QuickControls), "Quick Controls"),
-    (Ctl::IslandTab(crate::ui::panel::PanelId::TaskManager), "Task Manager"),
+    (Ctl::IslandTab(crate::ui::panel::PanelId::Notifications), "Notifications"),
+    (Ctl::NotificationAccess, "Open Windows settings"),
+    (Ctl::NotificationToastInDnd, "Show during Do Not Disturb"),
+    (Ctl::NotificationHideBanners, "Hide Windows banners"),
     (Ctl::IslandTab(crate::ui::panel::PanelId::ScreenTime), "Screen Time"),
     (Ctl::IslandTab(crate::ui::panel::PanelId::Tools), "Tools"),
     (Ctl::IslandOsd, "Island popups"),
@@ -344,7 +352,7 @@ pub fn controls() -> &'static [(Ctl, &'static str)] {
 pub const fn kind(ctl: Ctl) -> Kind {
     match ctl {
         Ctl::ClockDigits(_) => Kind::Segment,
-        Ctl::Section(_) | Ctl::OpenConfig | Ctl::OpenLogs | Ctl::OpenUserCss | Ctl::ReloadConfig => Kind::Button,
+        Ctl::Section(_) | Ctl::OpenConfig | Ctl::OpenLogs | Ctl::OpenUserCss | Ctl::ReloadConfig | Ctl::NotificationAccess => Kind::Button,
         Ctl::DesktopMode(_) | Ctl::DashboardTab(_) | Ctl::Material(_) | Ctl::GlassEffect(_) | Ctl::Mode(_) | Ctl::Edge(_) | Ctl::DockVisibility(_) | Ctl::DockMonitor(_) | Ctl::BarMonitors(_) | Ctl::DockEdge(_) | Ctl::DockWidth(_) | Ctl::DockHeight(_) | Ctl::DockIcons(_) | Ctl::DockGap(_) | Ctl::DockSpeed(_) | Ctl::DockHover(_) | Ctl::TopbarHover(_) | Ctl::WallpaperMode(_) | Ctl::WallpaperPreset(_) | Ctl::WallpaperSource(_) | Ctl::WallpaperSection(_) => {
             Kind::Segment
         }
@@ -357,7 +365,10 @@ pub const fn kind(ctl: Ctl) -> Kind {
         | Ctl::IslandTab(_)
         | Ctl::IslandLyrics
         | Ctl::CalendarAlerts
+        | Ctl::KeyboardChip
         | Ctl::IslandOsd
+        | Ctl::NotificationToastInDnd
+        | Ctl::NotificationHideBanners
         | Ctl::AudioVisualizer
         | Ctl::SettingsAnimations
         | Ctl::HideTaskbar
@@ -403,7 +414,7 @@ fn online_wallpaper(w: &crate::config::WallpaperConfig) -> bool {
 pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
     let w = &cfg.widgets;
     let (on, enabled) = match ctl {
-        Ctl::Section(_) | Ctl::OpenConfig | Ctl::OpenLogs | Ctl::OpenUserCss | Ctl::ReloadConfig => (false, true),
+        Ctl::Section(_) | Ctl::OpenConfig | Ctl::OpenLogs | Ctl::OpenUserCss | Ctl::ReloadConfig | Ctl::NotificationAccess => (false, true),
         Ctl::ClockDigits(digits) => (cfg.modules.clock.digits == digits, true),
         Ctl::Page(_) => (false, true),
         Ctl::DesktopMode(m) => (w.mode == m, true),
@@ -428,7 +439,12 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::IslandTab(tab) => (cfg.island.tabs.contains(&tab), true),
         Ctl::IslandLyrics => (cfg.island.lyrics, true),
         Ctl::CalendarAlerts => (cfg.island.calendar_alerts, true),
+        Ctl::KeyboardChip => (cfg.bar.keyboard_indicator, true),
         Ctl::IslandOsd => (cfg.island.osd, true),
+        Ctl::NotificationToastInDnd => (cfg.notifications.island_toast_in_dnd,
+            cfg.island.tabs.contains(&crate::ui::panel::PanelId::Notifications) && cfg.notifications.island_toast),
+        Ctl::NotificationHideBanners => (cfg.notifications.hide_windows_banners,
+            cfg.island.tabs.contains(&crate::ui::panel::PanelId::Notifications) && cfg.notifications.island_toast),
         Ctl::AudioVisualizer => (w.audio_visualizer, w.mode != DesktopMode::Off),
         Ctl::Material(m) => (cfg.appearance.material == m, true),
         Ctl::GlassEffect(effect) => (
@@ -597,7 +613,10 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         }
         Ctl::IslandLyrics => edit("island", "lyrics", EditValue::Bool(!st.on)),
         Ctl::CalendarAlerts => edit("island", "calendar_alerts", EditValue::Bool(!st.on)),
+        Ctl::KeyboardChip => edit("bar", "keyboard_indicator", EditValue::Bool(!st.on)),
         Ctl::IslandOsd => edit("island", "osd", EditValue::Bool(!st.on)),
+        Ctl::NotificationToastInDnd => edit("notifications", "island_toast_in_dnd", EditValue::Bool(!st.on)),
+        Ctl::NotificationHideBanners => edit("notifications", "hide_windows_banners", EditValue::Bool(!st.on)),
         Ctl::AudioVisualizer => edit("widgets", "audio_visualizer", EditValue::Bool(!st.on)),
         Ctl::SettingsAnimations => edit("settings", "animations", EditValue::Bool(!st.on)),
         Ctl::HideTaskbar => edit("dock", "hide_windows_taskbar", EditValue::Bool(!st.on)),
@@ -608,7 +627,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         Ctl::AutoLocation => edit("weather", "auto_location", EditValue::Bool(!st.on)),
         Ctl::ClockDigits(ClockDigits::Inter) => edit("modules.clock", "digits", s("inter")),
         Ctl::ClockDigits(ClockDigits::Dot) => edit("modules.clock", "digits", s("dot")),
-        Ctl::Section(_) | Ctl::OpenConfig | Ctl::OpenLogs | Ctl::OpenUserCss | Ctl::ReloadConfig => None,
+        Ctl::Section(_) | Ctl::OpenConfig | Ctl::OpenLogs | Ctl::OpenUserCss | Ctl::ReloadConfig | Ctl::NotificationAccess => None,
         Ctl::Page(_) | Ctl::EditWidgets | Ctl::DashboardDisplay | Ctl::EditHotkey | Ctl::LauncherHotkey | Ctl::DockHotkey | Ctl::SettingsHotkey | Ctl::GlassClarity | Ctl::City | Ctl::WallpaperDisplay | Ctl::WallpaperVideo | Ctl::WallpaperAudio | Ctl::WallpaperVolume | Ctl::WallpaperRefresh | Ctl::WallpaperApply | Ctl::WallpaperDiscard | Ctl::WallpaperWindowsSettings | Ctl::DockImportPins => None,
     }
 }
@@ -924,6 +943,7 @@ fn layout_with_sections(
                     Ctl::Edge(BarEdge::Right),
                 ],
             );
+            tiles(&mut out, &mut y, &[Ctl::KeyboardChip], 1);
             y += 10.0;
             heading(&mut out, &mut y, "Motion");
             tiles(&mut out, &mut y, &[Ctl::SettingsAnimations], 1);
@@ -1121,6 +1141,11 @@ fn layout_with_sections(
                 let tab_switches: Vec<_> = controls().iter().map(|(ctl, _)| *ctl)
                 .filter(|ctl| matches!(ctl, Ctl::IslandTab(_) | Ctl::IslandLyrics | Ctl::CalendarAlerts | Ctl::IslandOsd)).collect();
                 tiles(&mut out, &mut y, &tab_switches, if width < 700.0 { 2 } else { 3 });
+                tiles(&mut out, &mut y, &[Ctl::NotificationToastInDnd, Ctl::NotificationHideBanners], if width < 700.0 { 1 } else { 2 });
+                let button_width = 150.0_f32.min(content_w * 0.46);
+                out.labels.push(("Windows notification access", Rect::new(left, y, (content_w - button_width - 6.0).max(0.0), ROW_H)));
+                out.controls.push((Ctl::NotificationAccess, Rect::new(left + content_w - button_width, y, button_width, ROW_H)));
+                y += ROW_H + 6.0;
             }
         }
         Page::Shortcuts => {
@@ -1252,6 +1277,9 @@ pub fn paint_backdrop(
         )?;
     }
     for (text, r) in layout.labels.iter().filter(|(_, r)| layout.body_fits(*r)) {
+        let text = if *text == "Windows notification access" {
+            crate::ui::panels::notifications::settings_status()
+        } else { text };
         p.draw_text(text, *r, body(), pal.muted, one)?;
     }
     for (text, r) in layout.descriptions.iter().filter(|(_, r)| layout.body_fits(*r)) {
@@ -2336,6 +2364,21 @@ pub fn request_open() {
     }
 }
 
+pub(crate) fn request_about() {
+    if let Some(app) = APP.get() {
+        let _ = app.run_on_main_thread(|| {
+            open();
+            on_click(Ctl::Page(Page::About));
+        });
+    }
+}
+
+pub(crate) fn notification_access_changed() {
+    if let Some(Some(hwnd)) = with_win(|win| (win.layout.page == Page::Widgets).then_some(win.hwnd)) {
+        unsafe { let _ = InvalidateRect(hwnd, None, BOOL(0)); }
+    }
+}
+
 pub(crate) fn configure_shortcut(cfg: &MarginConfig) {
     if RECORDING_SHORTCUT.get() { return; }
     let Ok((mods, key)) = parse_hotkey(&cfg.general.settings_hotkey) else { return; };
@@ -3241,6 +3284,7 @@ fn on_click(ctl: Ctl) {
             return;
         }
         Ctl::ReloadConfig => { config::reload_now(); set_status("Config reload requested.".into()); return; }
+        Ctl::NotificationAccess => { crate::ui::panels::notifications::open_windows_settings(); return; }
         _ => {}
     }
     if ctl == Ctl::WallpaperVideo {

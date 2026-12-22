@@ -427,9 +427,32 @@ pub struct IslandConfig {
     pub tabs: Vec<crate::ui::panel::PanelId>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotificationsConfig {
+    pub island_toast: bool,
+    pub island_toast_in_dnd: bool,
+    /// Turn off Windows banners for the apps Margin shows.
+    pub hide_windows_banners: bool,
+    pub blocked_apps: Vec<String>,
+    pub max_entries: usize,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self {
+            island_toast: true,
+            island_toast_in_dnd: true,
+            hide_windows_banners: false,
+            blocked_apps: Vec::new(),
+            max_entries: crate::notification_feed::MAX_ENTRIES,
+        }
+    }
+}
+
 impl Default for IslandConfig {
     fn default() -> Self {
-        Self { lyrics: false, calendar_alerts: true, osd: true, tabs: vec![crate::ui::panel::PanelId::Music, crate::ui::panel::PanelId::Widgets, crate::ui::panel::PanelId::NotesTodo, crate::ui::panel::PanelId::Calendar, crate::ui::panel::PanelId::FileShelf, crate::ui::panel::PanelId::QuickControls, crate::ui::panel::PanelId::TaskManager, crate::ui::panel::PanelId::Tools] }
+        Self { lyrics: false, calendar_alerts: true, osd: true, tabs: vec![crate::ui::panel::PanelId::Music, crate::ui::panel::PanelId::Widgets, crate::ui::panel::PanelId::NotesTodo, crate::ui::panel::PanelId::Calendar, crate::ui::panel::PanelId::FileShelf, crate::ui::panel::PanelId::QuickControls, crate::ui::panel::PanelId::Notifications, crate::ui::panel::PanelId::Tools] }
     }
 }
 
@@ -457,6 +480,7 @@ pub struct MarginConfig {
     pub dock: DockConfig,
     pub overlay: OverlayConfig,
     pub island: IslandConfig,
+    pub notifications: NotificationsConfig,
     pub tools: ToolsConfig,
     pub weather: WeatherConfig,
     pub wallpaper: WallpaperConfig,
@@ -1140,6 +1164,8 @@ pub struct BarConfig {
     pub height: u32,
     /// Button background under the pointer.
     pub hover_effect: BarHover,
+    /// Show the focused window's keyboard layout when two or more layouts are installed.
+    pub keyboard_indicator: bool,
     pub modules_left: Vec<String>,
     pub modules_center: Vec<String>,
     pub modules_right: Vec<String>,
@@ -1183,6 +1209,7 @@ impl Default for BarConfig {
             monitors: BarMonitorsMode::Primary,
             height: 38,
             hover_effect: BarHover::default(),
+            keyboard_indicator: true,
             modules_left: vec!["launcher".to_string(), "active_window".to_string()],
             modules_center: Vec::new(),
             modules_right: vec!["clock".to_string()],
@@ -1238,6 +1265,7 @@ pub struct ConfigState {
     pub revision: u64,
     pub primary_monitor: Option<String>,
     last_warned_removed: Vec<&'static str>,
+    logged_task_manager_migration: bool,
     last_self_write: Option<SelfWriteRecord>,
 }
 
@@ -1250,6 +1278,7 @@ impl ConfigState {
             revision: 1,
             primary_monitor: None,
             last_warned_removed: Vec::new(),
+            logged_task_manager_migration: false,
             last_self_write: None,
         }
     }
@@ -1323,7 +1352,11 @@ impl ConfigState {
     /// `bar_changed` is true when the bar's geometry or display placement changes.
     pub fn apply_toml(&mut self, raw: &str) -> Result<bool, String> {
         match parse_runtime_config(raw) {
-            Ok((next, removed, mode_error)) => {
+            Ok((next, removed, mode_error, migrated_task_manager)) => {
+                if migrated_task_manager && !self.logged_task_manager_migration {
+                    logger::info("Migrated [island] tabs: task_manager to notifications");
+                    self.logged_task_manager_migration = true;
+                }
                 if !removed.is_empty() {
                     if self.last_warned_removed != removed {
                         logger::warn(format!(
@@ -1375,7 +1408,64 @@ pub fn config_dir() -> PathBuf {
     base.join(".margin")
 }
 
-type RuntimeConfig = (MarginConfig, Vec<&'static str>, Option<String>);
+type RuntimeConfig = (MarginConfig, Vec<&'static str>, Option<String>, bool);
+
+fn migrate_task_manager_tab(table: &mut toml::Table) -> bool {
+    let Some(tabs) = table.get_mut("island")
+        .and_then(toml::Value::as_table_mut)
+        .and_then(|island| island.get_mut("tabs"))
+        .and_then(toml::Value::as_array_mut)
+    else {
+        return false;
+    };
+    let mut has_notifications = tabs.iter().any(|tab| tab.as_str() == Some("notifications"));
+    let mut migrated = false;
+    tabs.retain_mut(|tab| {
+        if tab.as_str() != Some("task_manager") {
+            return true;
+        }
+        migrated = true;
+        if has_notifications {
+            return false;
+        }
+        *tab = "notifications".into();
+        has_notifications = true;
+        true
+    });
+    migrated
+}
+
+#[cfg(test)]
+mod island_tab_migration_tests {
+    use super::*;
+    use crate::ui::panel::PanelId::{Calendar, Notifications, Tools};
+
+    #[test]
+    fn legacy_task_manager_becomes_notifications_at_the_same_position() {
+        let legacy = "[island]\ntabs = ['calendar', 'task_manager', 'tools', 'task_manager']";
+        let mut state = ConfigState::new();
+        assert!(state.current.island.tabs.contains(&Notifications));
+        assert!(!state.logged_task_manager_migration);
+        for _ in 0..2 {
+            state.apply_toml(legacy).expect("legacy tabs load");
+            assert_eq!(state.current.island.tabs, [Calendar, Notifications, Tools]);
+            assert!(state.error.is_none());
+            assert!(state.logged_task_manager_migration);
+        }
+    }
+
+    #[test]
+    fn legacy_task_manager_is_removed_when_notifications_is_already_enabled() {
+        let legacy = "[island]\ntabs = ['task_manager', 'calendar', 'notifications', 'tools']";
+        let (config, _, _, migrated) = parse_runtime_config(legacy).expect("legacy tabs load");
+        assert!(migrated);
+        assert_eq!(config.island.tabs, [Calendar, Notifications, Tools]);
+        let modern = "[island]\ntabs = ['calendar', 'tools']";
+        let (config, _, _, migrated) = parse_runtime_config(modern).expect("modern tabs load");
+        assert!(!migrated);
+        assert_eq!(config.island.tabs, [Calendar, Tools]);
+    }
+}
 
 fn parse_runtime_config(raw: &str) -> Result<RuntimeConfig, String> {
     let mut table: toml::Table =
@@ -1387,15 +1477,16 @@ fn parse_runtime_config(raw: &str) -> Result<RuntimeConfig, String> {
             widgets.insert("mode".into(), DesktopMode::Dashboard.as_str().into());
         }
     }
+    let migrated_task_manager = migrate_task_manager_tab(&mut table);
     let (config, removed) = parse_config_table(table)?;
-    Ok((config, removed, mode_error))
+    Ok((config, removed, mode_error, migrated_task_manager))
 }
 
 /// Strict validation for config edits. The runtime loader can recover an invalid desktop mode.
 pub fn parse_and_validate_with_warnings(
     raw: &str,
 ) -> Result<(MarginConfig, Vec<&'static str>), String> {
-    let (config, removed, error) = parse_runtime_config(raw)?;
+    let (config, removed, error, _) = parse_runtime_config(raw)?;
     if let Some(error) = error {
         return Err(error);
     }
@@ -1548,6 +1639,9 @@ fn parse_config_table(mut table: toml::Table) -> Result<(MarginConfig, Vec<&'sta
         parse_hotkey(hotkey).map_err(|e| format!("overlay.summon_hotkey: {e}"))?;
     }
     parse_hotkey(&cfg.general.settings_hotkey).map_err(|e| format!("general.settings_hotkey: {e}"))?;
+    if !(1..=crate::notification_feed::MAX_ENTRIES).contains(&cfg.notifications.max_entries) {
+        return Err("notifications.max_entries must be in 1..=50".into());
+    }
     if !(32..=72).contains(&cfg.dock.height) {
         return Err(format!("dock.height must be in 32..=72 (got {})", cfg.dock.height));
     }
@@ -2281,6 +2375,7 @@ fn reload_from_disk(dir: &Path, started_at: Instant, allow_suppress: bool) {
         crate::appbar::apply_visibility_config(payload_for_main.config.dock.visibility);
         crate::island::apply_config(&payload_for_main);
         crate::clipboard::configure();
+        crate::ui::panels::notifications::configure(&payload_for_main.config);
         crate::reminders::configure();
         crate::screen_time::configure();
         crate::screen_capture::configure();
@@ -2610,6 +2705,20 @@ mod tests {
         assert_eq!(state.user_css, ".bar {}");
         state.apply_user_css(Err(Error::from(ErrorKind::NotFound)));
         assert_eq!(state.user_css, "");
+    }
+
+    #[test]
+    fn notifications_config_defaults_and_validates() {
+        let initial = parse_and_validate("[island]\ntabs = ['notifications']\n[notifications]\nblocked_apps = ['Example!App']").unwrap();
+        assert!(initial.island.tabs.contains(&crate::ui::panel::PanelId::Notifications));
+        assert!(initial.notifications.island_toast);
+        assert!(initial.notifications.island_toast_in_dnd);
+        assert_eq!(initial.notifications.max_entries, 50);
+        assert!(!initial.notifications.hide_windows_banners);
+        assert_eq!(initial.notifications.blocked_apps, ["Example!App"]);
+        assert!(parse_and_validate("[notifications]\nmax_entries = 51").unwrap_err().contains("max_entries"));
+        assert!(parse_and_validate("[notifications]\nisland_toast = 'bad'").unwrap_err().contains("island_toast"));
+        assert!(!parse_and_validate("[notifications]\nisland_toast_in_dnd = false").unwrap().notifications.island_toast_in_dnd);
     }
 
     #[test]

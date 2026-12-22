@@ -2,6 +2,50 @@
 
 Branch `native-ui` (every surface is native since N7a; since N8b the app is a pure Rust/Win32 exe with no WebView2 or Tauri; release exe at `target/release/margin-core.exe`). The sections below retain the earlier migration record and live test checklist.
 
+## Notification Station NS0 · 2026-12-20
+
+- Spike Rust Win32 dùng WinRT UserNotificationListener. Trên Windows 11 25H2 build 26200.9974, sparse package đăng ký được, exe xác nhận package identity, API trả Allowed và đọc được toast. Cửa sổ hiển thị nhận một callback Added khớp ID của toast thử. Hộp thoại từ Unspecified chưa được xác minh vì trạng thái ban đầu đã là Allowed.
+- Đăng ký với cert chỉ tin cậy theo tài khoản trả 0x800B0109. Kho Trusted People của máy cho phép đăng ký với đúng cert thử Ken đã chấp thuận. Đã xác nhận gỡ package và cert. Xem [kết quả và cách đăng ký](NOTIFICATION_STATION_PLAN.md#kết-quả-ns0--2026-12-20).
+- Cargo release build và Clippy với warnings denied đạt sau khi sao chép font build có sẵn vào worktree riêng. Lượt workspace tests ban đầu dừng khi đang biên dịch để tránh ảnh hưởng game. Lượt chạy lại đạt 412 core, 7 guard và bỏ qua 5 bài opt-in.
+- Ken đã chốt cho tiếp tục, duyệt luồng toast → hover → danh sách → chi tiết và yêu cầu chỉ dùng màn phụ khi thử tương tác. Hộp thoại từ Unspecified và quyết định ký bản phát hành còn mở.
+
+## Notification Station NS1 · 2026-12-20
+
+- Thêm AppxManifest.xml cho sparse package. Build lấy Name, Publisher và Application ID từ manifest này để nhúng vào exe. `MakeAppx` dựng được gói chưa ký. `mt.exe` đọc resource #1 từ exe release, xác nhận identity khớp và kiểm Common Controls v6 cùng PerMonitorV2.
+- Kiểm tra identity trên process hiện tại để nhận biết đường portable và trả Unavailable. NS1 chưa đăng ký package sản phẩm hoặc thay đổi installer. Kiểm tra đăng ký lặp cần gói đã ký được duyệt theo mục 8 của plan.
+- Release build, workspace tests (414 core, 7 guard, bỏ qua 5 bài opt-in) và Clippy `-D warnings` đều đạt. Bài portable trả Unavailable trong process test không có package. NS1 chưa có UI mới để chạy trên màn phụ.
+
+## Notification Station NS0 unpackaged · 2026-12-20
+
+- Thay quyết định identity ở trên. Trên Windows 11 Pro 25H2 build 26200.9974, exe Margin chưa package chạy trên `DISPLAY2` với token người dùng thường, một thread WinRT STA. `RequestAccessAsync` và `GetAccessStatus` trả `Allowed`; trạng thái đầu đã là `Allowed` nên chưa thử được hộp thoại từ `Unspecified`.
+- Đọc được 3/3 toast Windows qua poll 1,5 giây, độ trễ 426–1.457 ms từ CreationTime. Đăng ký `NotificationChanged` trả `0x80070490`. Exe trả 15700 khi hỏi package identity. Xem [bảng HRESULT và điều kiện thử](NOTIFICATION_STATION_PLAN.md#kết-quả-ns0-unpackaged--2026-12-20).
+- Windows Settings được đặt trên màn phụ trước khi thao tác. Khi Do Not Disturb đang bật, listener nhận 2/2 toast gửi với yêu cầu banner bình thường. Khi tắt thông báo của sender thử, không có toast tương ứng trong 16 snapshot. Sau khi bật lại, nhận được toast mới. DND giữ nguyên và công tắc sender đã khôi phục.
+- Gỡ phần manifest và kiểm tra identity đã thêm ở NS1. Mã spike nằm ngoài nhánh sản phẩm. Dừng ở NS0 để Ken xác nhận trước NS2.
+- Sau khi gỡ identity, release build, workspace tests (412 core, 7 guard, 5 bài opt-in được bỏ qua) và release Clippy `-D warnings` đều đạt. Spike chỉ xác nhận tích hợp WinRT trên máy hiện tại. Các ca thu hồi quyền, vòng đời feed, UI và ngân sách tài nguyên thuộc các mốc tiếp theo.
+
+
+## Notification Station NS2 · 2026-12-20
+
+- Feed tách biệt WinRT, giữ tối đa 50 mục trong RAM. Snapshot thay thế mục bị Windows xóa, khớp ID và CreationTime, giữ cờ đã đọc và bỏ dựng lại khi khóa snapshot giữ nguyên.
+- Worker STA unpackaged sở hữu mọi thao tác listener. Poll 1,5 giây, hủy phép chờ và join khi drop; cấp quyền chỉ theo lệnh UI. Phân biệt Unspecified, Denied, Unavailable và lỗi timeout. Kiểm tra lại quyền trước khi công bố snapshot.
+- Unit test kiểm tra feed, lọc, Unicode, thời gian, quyền, thao tác cùng thread qua provider giả và xóa dữ liệu khi thu hồi quyền. Build release, Clippy -D warnings và workspace tests đạt (418 core, 7 guard, 5 opt-in bỏ qua). Chưa thử hộp thoại cấp quyền hoặc thu hồi quyền bằng Windows Settings. UI và config được nối ở NS3.
+
+## Notification Station NS3 · 2026-12-20
+
+- Desktop settings bật tab Notifications và hiện trạng thái Windows notification access. Từ toast thu gọn hoặc thẻ hover, bấm để focus đúng hàng. Bấm hàng đọc chi tiết và đánh dấu đã đọc. Open app dùng Application Activation Manager, với lỗi inline nếu app nguồn không mở được.
+- Worker dùng app logo Windows/WIC có giới hạn. Feed, logo và trạng thái chi tiết được dọn khi tắt tab, khóa hoặc ngắt phiên. Clear all cần xác nhận. Windows quản lý việc lọc sender bị tắt thông báo.
+- Toast dùng tín hiệu Shell, fullscreen trên màn chứa Island và Focus session khi API có hỗ trợ. Do Not Disturb bật riêng có thể nằm ngoài các tín hiệu này. Chưa kiểm tay hộp thoại từ Unspecified hay thao tác thu hồi quyền trên máy Ken.
+- ui-gallery dùng dữ liệu giả và renderer Direct2D/DirectWrite thật. Ảnh offscreen kiểm tra Ink và bố cục theo từng chất liệu. Khúc xạ Liquid từ desktop, hai màn hình, quyền Windows và ngân sách RAM thuộc lượt kiểm thực tế.
+- Ma trận nằm trong `target/ui-gallery/notifications-{dark,light}-{frosted,liquid,solid}-{100,125}.png`. Đã kiểm đủ 12 ảnh, cả 100% và 125% DPI. Release build và Clippy `-D warnings` đạt. Workspace tests qua 421 core và 7 guard, bỏ qua 5 bài opt-in. Bài tự động kiểm cấu hình, hit targets của xem chi tiết và xóa riêng, cùng việc dựng ma trận ảnh.
+- Dừng sau NS3 để Ken duyệt gallery. Việc gỡ Task Manager khỏi Island và chuyển `task_manager` trong cấu hình thuộc NS4.
+## Notification Station · Sửa NS3 phần A
+
+- Toast mới giữ Island trên màn chủ qua nhánh smart-hide khi có cửa sổ che hoặc maximize. Giữ trong vòng đời toast rồi trao quyền hiển thị lại cho quy tắc bình thường. Topbar dùng kết quả smart-hide riêng như trước. Fullscreen/busy/presentation vẫn chặn card.
+- Công tắc **Show during Do Not Disturb** mặc định bật ở Settings → Desktop → Island tabs and popups. Khi tắt, kết hợp tín hiệu Quiet Hours đọc theo yêu cầu, Windows Shell và Focus session. Trên màn phụ, đối chiếu công tắc Windows Settings với Quiet Hours khi Off → On → Off, nhận mức 0 → 1 → 0 và đã khôi phục trạng thái gốc. Đây là phép kiểm tín hiệu hệ thống. Luồng toast thật với cả hai giá trị của công tắc Margin vẫn chờ Ken thử build.
+- Log bỏ toast chỉ có mã lý do. Open app nằm dưới nội dung, dùng nền Ink Line, bo 8 DIP, Inter 12 SemiBold, hover và focus ring Ink Red. Gallery tái tạo đủ 12 tổ hợp, gồm tám ảnh Dark/Light × Frosted/Solid × 100%/125% kiểm tra nút.
+- Release build, workspace tests và Clippy `-D warnings` đều đạt. Workspace có 422 bài core và 7 guard đạt, với sáu bài opt-in bỏ qua ở lượt chạy mặc định. Lượt riêng cho fixture Win32 qua trên hai màn hình đang gắn: mô phỏng che lần lượt từng màn, xác nhận cửa sổ toast chỉ hiện ở màn chính, trả về quyết định cũ sau khi nhả giữ, giữ focus của app hiện tại và bị chặn khi fullscreen. Fixture dùng dữ liệu giả. Phiên Margin đang chạy được giữ nguyên để Ken thử binary phần A riêng trong `target/a-release/release/`.
+- Dừng trước NS4 để Ken thử bản sửa. Quyền `Unspecified`, thu hồi quyền thật, Liquid trên desktop và ngân sách RAM vẫn thuộc kiểm thử trực tiếp.
+
 ## Desktop mode S8 legacy cleanup
 
 - **Removed legacy paths.** Deleted `desktop_themes.rs`, the Settings `Themes` page and `Gallery Local` preset UI/save/apply flow, `ThemeRollback` and its 4 `wallpaper.rs` rollback call sites, the `Pure` toggle, the legacy single-card Zen Rail popup (`rail.rs`), and the standalone loose-widget runtime (`NATIVE_WIDGETS` in `ui/widgets.rs`, `margin-widgets` worker thread and per-card placement/drag/resize in `widgets.rs`, `patch_widget_position_toml`/`save_widget_layout` in `config.rs`, and raw desktop-mouse proximity polling in `app.rs`).
@@ -534,3 +578,146 @@ Running the remaining live checklist checks (UIA accessibility tree, Weather cit
 2. **Win32 `BUTTON` UIA/Narrator `&` stripping (`src-tauri/src/settings.rs`):** single `&` characters in `SetWindowTextW` were stripped by Win32's button UIA provider (`Topbar, Dock  Island visibility`, `Shortcuts  Location`, `Show Dock  Topbar shortcut`). Fixed via `escape_button_ampersands()` / `button_window_text()` without altering owner-drawn visuals.
 
 Verified with `cargo clippy --release --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --release --workspace` (388 core + 7 guard passed, 5 ignored, Static GDI and 100%/125% offscreen galleries passed), and a clean re-run of the live DISPLAY1/DISPLAY2 pass. Built and launched `D:\Margin\target\release\margin-core.exe` (5,429,248 bytes, built `2026-12-16 16:26:10`, PID 24120) with `D:\Margin\target\release\margin-guard.exe` (205,824 bytes, built `2026-12-16 16:25:11`, PID 27104) detached in Session 1. Optional human spot-checks (Narrator voice output and physical UniKey Telex keystrokes) remain `[ ]` for Ken.
+
+
+## Layered window fullscreen crash fix (2026-12-21)
+
+Branch `fix/layered-liquid-preload` is based on `main` at `5ec6a01`. The Notification Station fullscreen diagnosis identified an invalid access in the pre-existing edge preload path from `ec8950a7`. The separate heap-corruption report (`0xC0000374`) still has no matching dump that ties it to this defect.
+
+[`prepare_liquid_at_edge`](src-tauri/src/ui/comp_window.rs#L1353) now uses a checked lookup before reading userdata. A null, invalid, or non-Composition HWND exits without reading `GWLP_USERDATA`. Win32's `IsWindow` and the exact registered Composition class name provide the check. The existing preload creation and cleanup for hidden Composition windows are unchanged.
+
+The userdata audit covered both shared-HWND callers and both backend implementations. [Appbar](src-tauri/src/appbar.rs#L3119) passes the Island HWND and [Dock](src-tauri/src/dock.rs#L3299) passes the Dock HWND. Both now reach the checked lookup. The remaining raw `comp_inner_mut` readers belong to typed `CompositionWindow` methods, the registered Composition window procedure, and tests with known Composition HWNDs. The Layered backend [installs](src-tauri/src/ui/window.rs#L709), [reads](src-tauri/src/ui/window.rs#L1061), and [clears](src-tauri/src/ui/window.rs#L1462) its own `WindowInner` in typed methods and its registered procedure. These class-local paths retain their direct lookup.
+
+| Verification | Result |
+|---|---|
+| `cargo build --release` | Passed. |
+| `cargo test --release --workspace` | Passed. 413 core and 7 guard tests passed, with 5 core tests ignored. The native regression calls preload with and without bounds for a hidden Layered HWND and for null. It verifies that the Layered HWND remains valid and hidden, with its userdata and bounds unchanged. |
+| `cargo clippy --release --workspace -- -D warnings` | Passed. |
+| Opt-in Composition native fixture, Frosted and Liquid | Both passed on two displays. Hidden Liquid queued and cleared a preload scene. Hidden Frosted left the preload empty. The existing live visual and recovery assertions passed. |
+| Solid baseline on `main` | First Chrome fullscreen entry reproduced `0xC0000005` at `margin-core.exe+0x39BDC`. |
+| Solid fix, same smart-hide fixture | Passed 3 fullscreen enter/exit cycles on DISPLAY1. |
+| Solid fix, both monitors | Passed 3 cycles on each monitor. |
+| Frosted fix, both monitors | Passed 3 cycles on each monitor. |
+| Liquid fix, both monitors | Passed 3 cycles on each monitor. |
+
+Desktop reproduction used Windows 11 Pro 25H2 build 26200.9974, Chrome 159.0.8154.110 and the same generated H.264 video as the diagnosis. Playback and foreground bounds were verified at 1920×1080 on DISPLAY1 and at 1920×1080 on DISPLAY2. The direct Solid comparison used smart-hide with Dock off. The two-monitor run enabled Topbar and Dock on both displays with Always Show so that each surface could be observed from a visible baseline. During fullscreen the Topbar and Dock on the covered monitor hid, and the primary Island hid only when its own display was covered. The other monitor retained its prior visibility, and the shell windows recovered their prior bounds and visibility on exit. The previous Margin process was relaunched with its original profile. Local logs and stack extracts are in `D:/Margin-fullscreen-qa/`.
+
+## Notification Station Part A — fullscreen crash diagnosis (2026-12-21)
+
+**The crash is present on `main` before Notification Station.** A clean, locked release build of `5ec6a01` crashed on the first fullscreen transition. A second build of the same source with debug symbols reproduced it and identified an existing window-backend type mismatch in `prepare_liquid_at_edge`. No source fix was made. The underlying window-surface bug belongs in a separate issue before NS4.
+
+### Live comparison
+
+Windows 11 Pro 25H2 build 26200.9974, DISPLAY1 at 1920×1080 and 96 DPI. Every row uses Google Chrome 159.0.8154.110 and the same local, generated H.264 test-pattern video. The video was playing before entry, then the fixture requested HTML video fullscreen and verified both the fullscreen element and the physical foreground window bounds. Each surviving row completed three enter/exit cycles, observing at least 4.4 seconds in fullscreen per cycle. Test runs used disposable Margin and Chrome profiles, a Topbar on both displays, smart-hide, and no deliberately generated notifications. Solid provides the original reproduction, followed by separate Glass comparisons. The builds used `cargo build --release --locked` in an isolated worktree. The existing font assets were copied to its ignored dependency directory.
+
+| Case | Commit | Appearance | Notifications | Result and Event Log |
+|---|---|---|---|---|
+| a | `5ec6a01` (main) | Solid | Feature absent | Crash on entry. `margin-core.exe+0x39BDC`, `0xC0000005`. |
+| b | `ed3709c` (NS2) | Solid | Worker exists in the source, UI startup is unwired at this commit | Crash on entry. `margin-core.exe+0x2ED4C`, `0xC0000005`. |
+| b | `773960f` (NS3) | Solid | Tab on, toast on | Crash on entry. `margin-core.exe+0x2FC1C`, `0xC0000005`. |
+| c | `63969a3` (Part A) | Solid | Tab off | Crash on entry. `margin-core.exe+0x2FC1C`, `0xC0000005`. No Notifications worker in the dump. |
+| d | `63969a3` | Solid | Tab on, toast off | Crash on entry in the clean build and in the original `a-release`. Both show `margin-core.exe+0x2FC1C`, `0xC0000005`. The Notifications worker is present in both dumps. |
+| e.a | `5ec6a01` | Glass / Frosted | Feature absent | 3 cycles passed. Composition window confirmed. |
+| e.a | `5ec6a01` | Glass / Liquid | Feature absent | 3 cycles passed. Composition window and Liquid frame submission confirmed. |
+| e.c | `63969a3` | Glass / Frosted | Tab off | 3 cycles passed. Composition window confirmed. |
+| e.c | `63969a3` | Glass / Liquid | Tab off | 3 cycles passed. Composition window and Liquid frame submission confirmed. |
+| Control | `63969a3` | Solid | Tab on, toast on | Crash on entry. `margin-core.exe+0x2FC1C`, `0xC0000005`. The Notifications worker is present in the dump. |
+| Symbols | `5ec6a01` (diagnostic build) | Solid | Feature absent | Crash on entry. `margin-core.exe+0x39AFC`, `0xC0000005`. |
+
+Evidence is local to `D:/Margin-fullscreen-qa/`. The `browser-*.log` files record the results and generated paths. The `matrix-*/` directories contain allowlisted Margin lifecycle and rendering logs and symbolized or module-relative WER stack extracts. The live thread-name probe missed the worker, so the worker observations in the table come from the dump thread lists. Original WER dumps stayed in Windows' local CrashDumps directory. No notification payload or app label was written into the report or the captured logs. The older ffplay reproduction on the original `a-release` executable also faulted at `margin-core.exe+0x2FC1C`, reading address `0x18`, followed by `0xC000041D`. The 07:55 heap-corruption entry on 2026-12-21 was `0xC0000374` at `ntdll.dll+0x112FC5` from `target/release/margin-core.exe`. No matching PID 7468 dump was found. Its relationship to this crash remains unverified.
+
+### Confirmed crash path and source
+
+The diagnostic main dump identifies the UI thread through `app::run_message_loop` and `DispatchMessageW`. The native callback entered `appbar::host_subclass_proc → evaluate_foreground → set_bar_fullscreen → evaluate_bar_smart_hide → comp_window::prepare_liquid_at_edge`. It failed in `Scene` drop glue while dropping an `Rc<RefCell<Capture>>` from a vector, attempting to read address `0x19`. The affected HWND was a `MarginNativeUiLayeredWindow`.
+
+- [appbar.rs](src-tauri/src/appbar.rs#L3119) passes the Island HWND to `prepare_liquid_at_edge` regardless of the backend. This call predates Notification Station.
+- [window.rs](src-tauri/src/ui/window.rs#L690) stores a boxed `WindowInner` in the layered window's `GWLP_USERDATA`. [Backend selection](src-tauri/src/ui/window.rs#L934) uses that window for Solid and as a fallback when Composition is unavailable.
+- [comp_window.rs](src-tauri/src/ui/comp_window.rs#L1353) reads the userdata through [`comp_inner_mut`](src-tauri/src/ui/comp_window.rs#L1374) as a `CompWindowInner` without validating the window class or backend. After fullscreen hides the native window, the helper reaches `inner.glass_preload = None`, which drops a supposed `Scene` from the wrong struct layout. The frame and faulting read match this code path. The helper and untyped appbar call are present in `ec8950a7` on `main`.
+- The appropriate follow-up is a separate main-branch issue to make preload dispatch backend-aware. Its regression should exercise a hidden layered Island and verify the Composition preload path still works. Config selection alone would miss a Glass surface that falls back to the layered backend.
+
+### Branch audit
+
+**Fullscreen and Island.** Existing WinEvent location and foreground hooks, shell messages, and rechecks route to the appbar on the UI thread. The stack above confirms the thread for this reproduction. Notification Station's separate [`interrupt_state`](src-tauri/src/ui/panels/notifications.rs#L311) runs from the UI's dispatched arrival handling or an applicable configuration change. It queries `SHQueryUserNotificationState` for busy, presentation and D3D fullscreen, consults tracked monitor fullscreen state, and conditionally queries Quiet Hours. It does not subscribe to a shell notification callback. The worker callback posts a Rust closure to the dispatcher, whose existing Win32 implementation transports a boxed task and executes it on the owning thread. It carries no listener, WinRT operation, D2D or Composition object.
+
+Part A adds a pure visibility decision and applies it through the existing smart-hide transition. Its new fullscreen discard path clears a thread-local toast value and its timer. The new notification rendering path changes geometry and draws through the existing SurfaceWindow. No new window or surface creation/destruction, raw pointer, or fullscreen FFI is introduced by that decision. Existing fullscreen calls can hide the window and reach the faulty shared preload helper even with notification code absent. The audit found no cross-thread UI or WinRT object use in the observed path.
+
+**Listener lifetime.** [`Worker::spawn`](src-tauri/src/notification_listener.rs#L145) constructs and uses `WindowsBackend` inside `margin-notifications`. [The backend](src-tauri/src/notification_listener.rs#L379) owns the listener and declares its STA guard last, so the COM fields are dropped on the worker before `RoUninitialize`. The worker pumps messages while polling the async operation and cancels it on stop or timeout. There is no `NotificationChanged` subscription or completion closure. [`Worker::drop`](src-tauri/src/notification_listener.rs#L202) sets the stop flag, clears the view, signals the event and joins. The event allocation is shared by `Arc`. Only the last owner closes it. The release build dispatches the permission request to that STA as well.
+
+| New `unsafe` in `main..63969a3` | Size and lifetime review |
+|---|---|
+| `appbar.rs` native test: `GetForegroundWindow`, `IsWindowVisible`, and both `MonitorFromWindow` calls | Passes live fixture HWNDs or reads the foreground HWND, with no caller-owned output buffer. The test owns the two windows across each call. |
+| `notification_listener.rs`: `CreateEventW`, `SetEvent`, `MsgWaitForMultipleObjectsEx`, `PeekMessageW`, `TranslateMessage`, `DispatchMessageW`, `CloseHandle` | Wait receives one HANDLE by slice, and WM functions use a Win32-sized stack `MSG`. The waiter retains its `Arc` throughout the wait and pump. `CloseHandle` is issued only by the final owner. |
+| `notification_listener.rs`: `RoInitialize`, `RoUninitialize`, and WIC `CoCreateInstance` | The STA is balanced on successful initialization, with COM values scoped to its worker. WIC returns a typed COM interface. The icon wrapper caps the encoded input and binds the read slice length to the returned WinRT buffer length. It does not hand a raw output buffer to WIC. |
+| `notifications.rs`: `InvalidateRect`, `GetForegroundWindow`, `SetForegroundWindow`, `SetFocus`, `IsWindow` | Runs on the UI thread. Invalidation passes a null optional rect. The saved foreground HWND is checked before restore, though validity alone cannot rule out HWND reuse. There is no user-memory pointer or write. |
+| `notifications.rs`: `SHQueryUserNotificationState` | The generated binding supplies an enum-sized output. No local struct layout or cast is involved. |
+| `notifications.rs`: `GetModuleHandleW`, `GetProcAddress`, function-pointer `transmute` and `NtQueryWnfStateData` invocation | Reads a two-`u32` state name and supplies live four-byte stamp, level and capacity variables. Capacity starts at four and the result requires a four-byte payload. The function pointer lives inside loaded ntdll. The ABI is undocumented, so these local buffer checks are not a platform guarantee. This new block cannot run on the crashing main build. |
+| `notifications.rs`: `SetTimer`, `KillTimer`, `GetKeyState` | The UI dispatcher owns the timer, with no callback pointer passed. Key-state query takes a virtual key and has no output buffer. |
+| `notifications.rs`: `ShellExecuteW`, `CoCreateInstance` for `IApplicationActivationManager`, `ActivateApplication` | Static URI and verb storage live for the shell call. The app ID is a locally owned UTF-16 vector with a terminator and no interior NUL, retained through the synchronous activation call. The COM interface is typed and released in the UI call scope. |
+| `notifications.rs`: both `IAccPropServices` creations, `ClearHwndProps`, `SetHwndPropStr`, `NotifyWinEvent` | Accessibility property slices use the generated length-aware binding. Name and description are NUL-terminated local vectors alive through the synchronous calls. The event receives only HWND and integer IDs. These blocks serve the open notification panel. |
+
+The branch exposes the existing OS build query for the listener but adds no unsafe instructions to that query. The heap-corruption event alone does not show a write overflow or a double free in any of the branch additions. The proven main defect can operate on a wrong memory layout, which makes a heap error possible without identifying the historical event's cause.
+
+## Notification Station NS4 — Task Manager removal
+
+**Main integration.** Local `main` fast-forwarded to `8f62647`. Release build, workspace tests (413 core and 7 guard passed, 5 ignored), and Clippy with warnings denied passed after the merge. Rebase of Notification Station applied all six commits without conflicts or patch changes. Its three release gates passed (423 core and 7 guard tests passed, 6 ignored). The separate main test commit `2e31d5e` added an unconditionally run native regression for a hidden Composition window. With Liquid enabled, `Some(bounds)` prepares a scene and `None` clears it, with the window staying hidden. The main workspace suite then passed 414 core and 7 guard tests, with 5 ignored. The subsequent rebase carried that test into NS4 and preserved the earlier notification diagnosis.
+
+**NS4.** Removed the Island Task Manager tab, Settings switch, sampling timer, process list, and its gallery fixture. The Dock retains its confirmed **End task** action. `process_end.rs` retains process identification and eligibility checks, reopens the process after confirmation, and verifies creation time plus critical/protected status before requesting termination. The process guard test verifies that the action refuses this process and known protected executable names. No user process was terminated during testing.
+
+**Legacy configuration.** A legacy `task_manager` tab becomes `notifications` at its first position on load. If Notifications is present already, the reader keeps that entry in its original position and removes Task Manager. Other tab entries keep their order. The runtime logs migration once per process. Loading migrates the in-memory configuration. Saving the Island tab list through Settings writes the current keys.
+
+| NS4 check | Result |
+|---|---|
+| `cargo build --release` | Passed. Local test executable and guard are together under `target/ns4-build/`. |
+| `cargo test --release --workspace` | Passed. 426 core and 7 guard tests passed, with 6 core tests ignored. Covers legacy order, an already-enabled Notifications tab, a modern list with Notifications disabled, the Dock process guard, and the hidden Composition preload. |
+| `cargo clippy --release --workspace -- -D warnings` | Passed. |
+| Native Settings with legacy config on DISPLAY1 and DISPLAY2 | Passed. Notifications was enabled and Task Manager was absent on both displays. A subsequent config reload kept the migration to one log line. The previous Margin process was restored. |
+| Offscreen gallery | All 12 Notifications PNGs rendered at 100% and 125% across Dark/Light and Frosted/Liquid/Solid. The gallery uses the default tab strip. Inspected representative sheets and regenerated System tabs at both DPI scales with Quick Controls, Screen Time, and Tools. |
+
+NS5 awaits Ken's approval of the NS4 build. The real-toast matrix, Windows permission prompt and revocation, desktop Liquid behavior, and RAM measurements were deferred to that milestone.
+
+## Notification Station NS5 — Windows QA
+
+**Build under test:** `ca08639` on Windows 11 Pro 25H2 build 26200.9974, with two attached 1920×1080 monitors at 100% and 125%. The release SHA-256 was `DABA05ADF6636E7A9EA41B6E657689A543A01B2208D6A3911376059E27691163`, matching the NS4 build. Chrome 159.0.8154.110 played the generated H.264 fixture. Margin profiles were disposable. The OS notification tests used identifiable synthetic toasts. The prior Margin process and original DND state were restored.
+
+| NS5 | Result | Evidence and limits |
+|---|---|---|
+| 1. Real-toast regressions | Pass | The card revealed the smart-hidden primary Island, expired back to hidden, and left maximized bounds and focus intact. With a maximized or focused secondary window, the card stayed on the primary. DND showed the card with the default setting and suppressed it when opted out, with a new `dnd_disabled` entry. Windowed playback showed the card. Tab focused **Open app** and added the Ink Red ring. |
+| 2. Real fullscreen | Pass for transitions | Chrome completed 18 enter/exit cycles, three per monitor in each of Solid, Frosted and Liquid, with no crash during the transitions. Topbar, Dock and Island hid and restored on the expected displays. A Windows toast sent during primary fullscreen in each material was suppressed with `fullscreen`. A separate shutdown defect and its retest are recorded below. |
+| 3. Notifications panel | Partial | The gallery and automated tests cover Loading, Empty, Permission needed, Unavailable, Error and populated states. Live Windows verification covered 12 toasts, scrolling to an older entry, clicking into details, Vietnamese and emoji preservation in a long detail, opening the correct sender, and dismissing one entry from Windows history (12 → 11). Clear all showed confirmation and Cancel preserved the list. Full confirmation was not run because the listener found 21 unrelated notifications alongside the 11 fixture items. The Search-to-Notifications flow opened on the secondary display with panel bounds inside its work area. |
+| 4. Windows access | Requires an appropriate Windows session | Windows Settings showed global notification access controls and no identifiable Margin-specific switch. The account was already Allowed. Per-app revoke, the Unspecified prompt and regrant were not verified live. The test left global access intact. Worker tests cover conversion to Permission needed and feed clearing upon revocation. |
+| 5. Lifecycle | Partial | Native Settings disable/re-enable measured one worker → zero → one in the same process. A lock/unlock session-message fixture stopped the worker and hid the panel, then restarted the worker. Real Windows locking and interactive unlock were not run. Although the worker shut down, working set stayed above the original baseline. |
+| 6. RAM and CPU | Accepted after review | Core + Guard working set rose about 3.7 MiB and private memory about 1 MiB with the tab enabled. Working set stayed about 3.6 MiB above baseline after disable. CPU was 0.0247% of total machine capacity while enabled idle and 0.0989% after the batch. |
+| 7. Log privacy | Pass for Notifications logging | QA marker scans found zero synthetic titles or bodies in the Core and Guard logs. The notification skip messages carry reason codes. The sender name was absent in the feed-only run. Opening Calculator produces the existing separate foreground-app diagnostic `active_window: process=CalculatorApp`, so an unscoped name substring check can match that event. No private Windows notification data was exported. |
+| 8. Dock and config migration | Pass | An owned test window received the Dock **End task** confirmation. Cancel kept it running, then Yes ended it. A legacy `task_manager` fixture loaded Notifications and emitted one migration line across startup and reload. |
+| 9. Gallery and live Liquid | Pass | Twelve PNGs rendered across Dark/Light × Frosted/Liquid/Solid × 100%/125%, including status, list, detail and toast views. Representative sheets were compared with frozen Ink rules and all twelve dimensions were checked. The live secondary Dock screenshot and capture logs record Liquid on the actual desktop. |
+
+### Resources
+
+Values are medians of 15 Core + Guard working-set samples, 400 ms apart, with Settings closed. CPU is the combined process CPU time divided by elapsed wall time and all 20 logical processors. The fixture first warmed Settings with Notifications disabled, then measured the enabled idle state, the same worker after receiving a batch of 12 Windows toasts, and disabled again before opening the notifications panel. Ken accepted the measured working-set and private-memory deltas. Disabling stops the worker and clears the feed and icon cache. The working set does not return to the initial baseline because loaded WinRT and WIC components remain resident in the process.
+
+| State | Working set | Delta | Private memory | CPU of machine | STA threads |
+|---|---:|---:|---:|---:|---:|
+| Disabled | 104.473 MiB | — | 67.504 MiB | 0.0000% | 0 |
+| Enabled, idle | 108.133 MiB | +3.660 MiB | 68.492 MiB | 0.0247% | 1 |
+| Enabled, after 12 toasts | 108.113 MiB | +3.641 MiB | 68.426 MiB | 0.0989% | 1 |
+| Disabled again | 108.047 MiB | +3.574 MiB | 68.211 MiB | 0.0000% | 0 |
+
+### Separate exit defect and final gates
+
+A post-transition shutdown issue already seen in the clean main comparison reproduced independently of fullscreen. On the NS5 baseline, Solid exited with `0x0000087A` at `KERNELBASE.dll+0xC569A`; Frosted and Liquid exited with `0xC0000409`. WER stacks reached D2D/DXGI or D3D/Composition release from Rust thread-local destructor execution during process detach. This differs from the fullscreen entry access violation fixed by `8f62647`. The small fix in `a5ab946` releases the UI thread's shared Composition and Graphics caches at the end of normal window cleanup while the graphics DLLs are still active. A direct comparison reproduced the baseline error in all three materials. The patched build then exited with status zero in nine runs, three per material, with no corresponding Windows Application Error event.
+
+On `a5ab946`, `cargo build --release`, `cargo test --release --workspace`, and `cargo clippy --release --workspace -- -D warnings` all passed. Workspace tests counted 426 passed and 6 ignored in Core, plus 7 passed in Guard. The final executable SHA-256 was `778CD59CB5C07081F47D5A792F96A2DB18E3D8A423448FE28CA0E2EDEB90B423`. Evidence and both binaries are in `D:/Margin-NS5-QA/`. The older fullscreen evidence stays in `D:/Margin-fullscreen-qa/`.
+
+## Hide Windows banners (2026-12-21)
+
+Opt-in switch `[notifications] hide_windows_banners` (`src-tauri/src/banners.rs`), default off.
+
+- Spike on Windows 11 build 26200, run outside Margin with a generated test sender: `ShowBanner = 0` (DWORD) in the sender's `Notifications\Settings\<AUMID>` key hid the banner on the next toast without a restart, `UserNotificationListener` still returned that toast, and removing the value brought the banner back.
+- `cargo build --release --workspace`, `cargo test --release --workspace` (427 core and 7 guard passed, 6 ignored) and `cargo clippy --release --workspace --all-targets -- -D warnings` passed.
+- Live run of the new release build with Ken's approval, installed Margin closed, two stacked 1920 wide displays, generated test sender. Switch off: Windows banner and Island card both showed. Switch on: Island card only, no banner on either display, and the six apps then in the feed with banners on were set to 0; apps already off were not recorded. Quit restored every value, and the next start hid them again. Turning the switch off from the Settings tile restored them, emptied the list and the banner came back. Afterwards the `ShowBanner` snapshot matched the one taken before, `config.toml` was restored byte for byte and the installed Margin was running again.
+- Not checked: the Island on the secondary display (both the banner and the card appear on one display), Windows session lock, and permission revocation.
+- `NotificationsConfig` rejects unknown keys, so an older Margin will not accept a `config.toml` that contains `hide_windows_banners`. Delete the line before going back to an older build.
+
+## Notifications Open app for desktop apps (2026-12-21)
+
+`ActivateApplication` only starts packaged apps, so Open app failed for desktop sources such as Antigravity and Discord. It now resolves the AUMID with `launcher::resolve_app_id` and opens it with `launcher::open`, which raises a running window first. Antigravity, Discord and Claude resolved on Ken's machine; the click itself is for Ken to confirm.

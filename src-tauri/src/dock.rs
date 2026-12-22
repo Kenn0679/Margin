@@ -4060,14 +4060,14 @@ fn show_power_menu(id: u32) {
 }
 
 /// The distinct processes behind `windows` that Margin may end (never itself or Explorer).
-fn end_candidates(windows: &[isize]) -> Vec<crate::task_manager::Row> {
+fn end_candidates(windows: &[isize]) -> Vec<crate::process_end::ProcessIdentity> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for &h in windows {
         let mut pid = 0u32;
         unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(HWND(h as *mut c_void), Some(&mut pid)) };
         if pid != 0 && seen.insert(pid) {
-            if let Some(row) = crate::task_manager::identify(pid).filter(crate::task_manager::endable) {
+            if let Some(row) = crate::process_end::identify(pid).filter(crate::process_end::endable) {
                 out.push(row);
             }
         }
@@ -4076,7 +4076,7 @@ fn end_candidates(windows: &[isize]) -> Vec<crate::task_manager::Row> {
 }
 
 /// End task: confirmed first; each process is re-checked by id and creation time when it is ended.
-fn end_task(name: &str, rows: &[crate::task_manager::Row]) {
+fn end_task(name: &str, rows: &[crate::process_end::ProcessIdentity]) {
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_TOPMOST, MB_YESNO};
     if rows.is_empty() {
         return;
@@ -4087,7 +4087,7 @@ fn end_task(name: &str, rows: &[crate::task_manager::Row]) {
     };
     if answer == IDYES {
         rows.iter().for_each(|row| {
-            crate::task_manager::end(row);
+            crate::process_end::end(row);
         });
         request_refresh();
     }

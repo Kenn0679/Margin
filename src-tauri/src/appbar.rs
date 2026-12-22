@@ -675,6 +675,10 @@ pub fn decide_monitor_bar_and_island_visibility(
     }
 }
 
+fn notification_holds_island(shown: bool, hosts_island: bool, fullscreen: bool, toast_open: bool) -> bool {
+    shown || (hosts_island && !fullscreen && toast_open)
+}
+
 fn active_bar_hwnds_with_extra(extra: Option<isize>) -> Vec<isize> {
     let guard = bars_lock().lock().unwrap_or_else(|p| p.into_inner());
     let mut hwnds: Vec<isize> = guard
@@ -3042,6 +3046,7 @@ pub fn evaluate_bar_smart_hide() {
 
     let island_mon = island_monitor_name();
     let island_hold = crate::island::has_open_popover_or_panel();
+    let toast_open = crate::ui::panels::notifications::toast_expanded().is_some();
     let mut min_poll: Option<u32> = None;
     let mut actions: Vec<(HWND, bool, bool)> = Vec::new();
     let mut island_action: Option<(bool, bool)> = None;
@@ -3097,7 +3102,8 @@ pub fn evaluate_bar_smart_hide() {
                 instant_fs_hide,
             ));
             if hosts_island {
-                island_action = Some((decision.island_shown, instant_fs_hide));
+                island_action = Some((notification_holds_island(decision.island_shown, hosts_island,
+                    entry.fullscreen, toast_open), instant_fs_hide));
                 let in_strip = cursor.is_some_and(|pt| {
                     pt.x >= sample.strip.left && pt.x < sample.strip.right
                         && pt.y >= sample.strip.top && pt.y < sample.strip.bottom
@@ -5008,6 +5014,88 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "opens a no-activate Island toast fixture on the attached primary display"]
+    fn native_notification_toast_stays_on_primary_across_two_attached_displays() {
+        use std::time::Instant;
+        use super::{bar_smart_hide_zones, decide_monitor_bar_and_island_visibility, notification_holds_island};
+        use crate::config::DockVisibility;
+        use crate::island::{paint_notification_island, NotificationPaint};
+        use crate::monitor;
+        use crate::notification_feed::Entry;
+        use crate::ui::{draw::Painter, panel::PanelId, surface::Graphics, tokens::Theme, Rect, Size};
+        use crate::ui::window::{HitMap, SurfaceWindow, WindowConfig, WindowCtx, WindowHandler, WindowMode};
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindowVisible};
+
+        struct ToastFixture { theme: Theme, notification: Entry }
+        impl WindowHandler for ToastFixture {
+            fn paint(&mut self, p: &mut Painter<'_>, hits: &mut HitMap, _: &mut WindowCtx<'_>) -> windows::core::Result<()> {
+                paint_notification_island(p, hits, &self.theme, &self.notification, None,
+                    NotificationPaint { rect: Rect::new(0.0, 0.0, 270.0, 34.0), radius: 13.0,
+                        expanded: false, flat_top: true, comp_blur: false, interactive: false },
+                    &[PanelId::Notifications])
+            }
+        }
+
+        let displays = monitor::enumerate_monitors();
+        let primary = displays.iter().position(|display| display.is_primary).expect("primary display");
+        let secondary = displays.iter().position(|display| !display.is_primary).expect("secondary display");
+        let mut windows = Vec::new();
+        for index in [primary, secondary] {
+            let display = &displays[index];
+            let width = display.scale_logical(270.0);
+            let window = SurfaceWindow::create_layered(Graphics::new().expect("graphics"),
+                WindowConfig {
+                    title: "Margin notification fixture".into(), mode: WindowMode::Topmost,
+                    position_px: POINT { x: (display.bounds.left + display.bounds.right - width) / 2,
+                        y: display.bounds.top },
+                    logical_size: Size::new(270.0, 34.0), dpi: display.dpi, visible: false,
+                }, ToastFixture { theme: Theme::from_config(&crate::config::MarginConfig::default()),
+                    notification: Entry::new(1, String::new(), "Margin test", "Smart hide", "Two-display fixture", 0) })
+                .expect("create toast fixture");
+            windows.push(window);
+        }
+        let foreground = unsafe { GetForegroundWindow() };
+        for covered in [primary, secondary] {
+            let now = Instant::now();
+            let mut hide = [crate::dock::AutoHide::default(), crate::dock::AutoHide::default()];
+            for (toast, fullscreen) in [(false, false), (true, false), (false, false), (true, true)] {
+                for (slot, index) in [primary, secondary].into_iter().enumerate() {
+                    let display = &displays[index];
+                    let hosts_island = index == primary;
+                    let overlap = covered == index;
+                    let edge = propose_bar_rect(display.bounds, BarEdge::Top, display.bar_height_px());
+                    let zones = bar_smart_hide_zones(&displays, index, edge, BarEdge::Top);
+                    let sample = crate::dock::Sample {
+                        mode: DockVisibility::SmartHide, fullscreen, overlapped: overlap,
+                        cursor: None, strip: zones.strip, hot: zones.hot, needs_dwell: zones.needs_dwell,
+                        was_shown: false,
+                    };
+                    let base = decide_monitor_bar_and_island_visibility(&mut hide[slot], &sample, now,
+                        false, false, hosts_island, false);
+                    let shown = notification_holds_island(base.island_shown, hosts_island, fullscreen, toast);
+                    windows[slot].set_visible(shown);
+                    let expected = hosts_island && !fullscreen && (toast || !overlap);
+                    assert_eq!(unsafe { IsWindowVisible(windows[slot].hwnd()).as_bool() }, expected);
+                    assert_eq!(base.topbar_shown, !overlap && !fullscreen);
+                    if expected {
+                        let actual = unsafe { MonitorFromWindow(windows[slot].hwnd(), MONITOR_DEFAULTTONULL) };
+                        let expected = unsafe {
+                            windows::Win32::Graphics::Gdi::MonitorFromPoint(
+                                POINT { x: (display.bounds.left + display.bounds.right) / 2, y: display.bounds.top },
+                                MONITOR_DEFAULTTONULL,
+                            )
+                        };
+                        assert_eq!(actual, expected);
+                    }
+                }
+                assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+            }
+        }
+    }
+
+    #[test]
     fn island_follows_topbar_smart_hide_with_one_shared_decision_per_monitor() {
         use std::time::{Duration, Instant};
         use windows::Win32::Foundation::POINT;
@@ -5115,6 +5203,9 @@ mod tests {
             &mut ah1, &s1, ms(420), false, false, true, false,
         );
         assert!(!released.topbar_shown && !released.island_shown);
+        assert!(super::notification_holds_island(released.island_shown, true, false, true));
+        assert!(!super::notification_holds_island(released.island_shown, true, false, false));
+        assert!(!super::notification_holds_island(d2_still_hidden.island_shown, false, false, true));
 
         // 5. Fullscreen hides BOTH (even with hover/popover); Alt+B summons BOTH over fullscreen.
         s1.fullscreen = true;
@@ -5123,6 +5214,7 @@ mod tests {
             &mut ah1, &s1, ms(500), false, true, true, true,
         );
         assert!(!fs.topbar_shown && !fs.island_shown);
+        assert!(!super::notification_holds_island(fs.island_shown, true, true, true));
         let alt_b = super::decide_monitor_bar_and_island_visibility(
             &mut ah1, &s1, ms(510), true, false, true, false,
         );

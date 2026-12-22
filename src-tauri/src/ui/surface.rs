@@ -298,6 +298,10 @@ thread_local! {
     static SHARED_GFX: RefCell<Option<Rc<Graphics>>> = const { RefCell::new(None) };
 }
 
+pub(crate) fn release_shared_graphics() {
+    drop(SHARED_GFX.with(RefCell::take));
+}
+
 /// Returns the main-thread-local shared Direct2D/DirectWrite/WIC `Graphics` context,
 /// initializing it once across all native UI surfaces (bar, tooltip, island).
 pub(crate) fn shared_graphics() -> Option<Rc<Graphics>> {

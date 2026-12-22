@@ -39,9 +39,8 @@ Settings, launcher, dock, D3D11 wallpaper). See `NATIVE_UI_HANDOVER_REPORT.md`.
    - Code adapted from PixelPerch carries `// Adapted from PixelPerch (MIT, (c) Rover1218)`.
      Each milestone's section in `NATIVE_UI_HANDOVER_REPORT.md` lists what was adapted. Add the
      MIT notice once to a `THIRD_PARTY_NOTICES.md` in N12.
-   - **The Notifications tab is skipped** (needs signed MSIX package identity and an admin-trusted
-     certificate). Not planned. Also not planned: installer, signed updater, MSIX, i18n packs, AI
-     brand-logo tab.
+   - **Notifications was deferred during N12–N17.** Notification Station reverses that decision after validation of the unpackaged path. NS4 replaces the Island Task Manager tab with Notifications and retains the Dock's confirmed End task action. See the [Notification Station plan](NOTIFICATION_STATION_PLAN.md). The original exclusions also covered an installer,
+     signed updater, MSIX, i18n packs and an AI brand-logo tab.
 5. **Milestone checkpoint (definition of done).** A milestone is done only when all of these hold:
    - [ ] unit tests for the new logic (pure logic separated from Win32 so it is testable);
    - [ ] `cargo build --release`;
@@ -320,3 +319,22 @@ Locked defaults and guards:
 | N15 | Quick Controls, OSD, Task Manager, Screen Time, Tools, Preview | [x] |
 | N16 | Online wallpaper feeds | [x] |
 | N17 | Dock parity D1-D5, Power, watchdog | [ ] |
+
+## Notification Station checkpoint
+
+- [x] NS0 đối chứng lịch sử: sparse package xác nhận identity, đọc toast và nhận callback Win32 trên máy thật.
+- [x] NS0 unpackaged: exe chạy không cert, không admin trên màn phụ, đọc 3/3 toast bằng poll 1,5 giây. Đăng ký sự kiện trả `0x80070490`.
+- [x] NS0: đọc được toast trong Do Not Disturb và xác nhận Windows lọc sender đã tắt thông báo. Đã khôi phục công tắc sender.
+- [x] NS0 unpackaged: release build, workspace tests và Clippy đạt sau khi gỡ identity.
+- [x] NS1 identity đã bỏ theo yêu cầu mới. Chờ Ken xác nhận NS0 unpackaged trước NS2.
+- [x] Ken duyệt kết quả NS0 và chốt đường unpackaged. NS2 bổ sung feed thuần và worker STA. UI chỉ nối worker ở NS3.
+- [x] NS3: tab Notifications, toast và Settings đã có gallery offscreen cho 12 tổ hợp màu, chất liệu và DPI.
+- [x] Ken kiểm tra NS3 trên máy thật và xác nhận tab đọc được toast Windows.
+- [x] Phần A: giữ Island khi có toast qua smart-hide, thêm công tắc DND, mã chẩn đoán và nút Open app. Qua ba cổng Cargo, fixture hai màn hình và ma trận gallery đã cập nhật.
+- [x] Ken duyệt tiếp sau phần A. Bản sửa fullscreen đã vào `main` và nhánh Notifications đã rebase.
+- [x] NS4 gỡ Task Manager, giữ Dock End task và chuyển mục `task_manager` trong cấu hình cũ.
+- [x] Ken duyệt NS4 qua review và giao Codex chạy NS5.
+- [x] NS5 đã chạy hồi quy toast thật, ma trận fullscreen hai màn hình, kiểm tra Dock, gallery và đo tài nguyên. Kết quả và giới hạn nằm trong [báo cáo NS5](NATIVE_UI_HANDOVER_REPORT.md#notification-station-ns5--windows-qa).
+- [x] Ken duyệt merge sau NS5 và chấp nhận mức đo +3,7 MiB working set, +1 MiB private memory khi bật và +3,6 MiB working set còn lại khi tắt. Windows giữ WinRT/WIC đã nạp dù worker và cache feed đã dừng.
+- [ ] Cần kiểm trong môi trường Windows sạch: cấp quyền lần đầu từ Unspecified hoặc Denied, thu hồi/cấp lại và xác nhận Clear all với lịch sử chỉ có toast thử.
+- [ ] Cần kiểm Windows khóa/mở khóa thật. NS5 đã kiểm đường xử lý sự kiện phiên bằng tín hiệu mô phỏng.

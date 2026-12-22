@@ -2727,21 +2727,13 @@ fn draw_keep_tabs_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str)
     Ok(out_path)
 }
 
-/// Quick Controls, Task Manager, Screen Time and Tools tabs with content.
+/// Quick Controls, Screen Time and Tools tabs with content.
 fn draw_system_tabs_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &str) -> Result<PathBuf> {
     use crate::ui::panels::system;
     let out_path = gallery_dir().join(filename);
     let controls = system::Controls {
         volume: Some(0.62), muted: false, output: "Speakers (Realtek Audio)".into(), brightness: Some(80),
         radios: [Some(true), Some(false), Some(true)],
-    };
-    let task = |name: &str, cpu, mb: usize, terminable| system::Task { name: name.into(), cpu, ram: mb * 1_048_576, terminable };
-    let tasks = system::Tasks {
-        cpu: 23.0,
-        memory: (9 << 30, 16 << 30),
-        rows: vec![task("chrome.exe", 11.2, 1840, true), task("Code.exe", 6.4, 920, true), task("System", 1.1, 12, false), task("Spotify.exe", 0.4, 310, true)],
-        confirm: Some("Code.exe (8124)".into()),
-        status: String::new(),
     };
     let usage = system::Usage {
         week: false,
@@ -2751,18 +2743,17 @@ fn draw_system_tabs_gallery(gfx: &std::rc::Rc<Graphics>, dpi: u32, filename: &st
         error: None,
     };
     let tools = system::Tools { hotkey: "Ctrl+Alt+F9".into(), editing: false, preview: true, status: "Shortcut saved".into() };
-    DibSurface::render_to_png(gfx.clone(), 1100.0, 1916.0, dpi, rgb(0x1E, 0x20, 0x24), &out_path, |p| {
+    DibSurface::render_to_png(gfx.clone(), 1100.0, 1440.0, dpi, rgb(0x1E, 0x20, 0x24), &out_path, |p| {
         for (column, mode) in [ColorMode::Dark, ColorMode::Light].into_iter().enumerate() {
             let theme = Theme::new(mode, Material::Solid, 38);
-            for row in 0..4 {
+            for row in 0..3 {
                 p.with_offset_scale(Point::new(5.0 + 550.0 * column as f32, 5.0 + 478.0 * row as f32), 1.0, |p| {
                     // The fitted heights of `system::height`; the tools sample shows a status line.
-                    p.fill_rounded_rect(Rect::new(0.0, 0.0, 540.0, [380.0, 470.0, 470.0, 408.0][row]), 14.0, theme.palette.solid)?;
+                    p.fill_rounded_rect(Rect::new(0.0, 0.0, 540.0, [380.0, 470.0, 408.0][row]), 14.0, theme.palette.solid)?;
                     let mut hits = crate::ui::window::HitMap::default();
                     match row {
                         0 => system::paint_controls(p, &mut hits, &theme, &controls),
-                        1 => system::paint_tasks(p, &mut hits, &theme, &tasks),
-                        2 => system::paint_usage(p, &mut hits, &theme, &usage),
+                        1 => system::paint_usage(p, &mut hits, &theme, &usage),
                         _ => system::paint_tools(p, &mut hits, &theme, &tools),
                     }
                 })?;
@@ -3082,6 +3073,134 @@ fn offscreen_gallery_writes_dashboard_at_100_and_125_dpi() {
         let bytes = std::fs::read(path).expect("read Dashboard gallery");
         let image = gfx.decode_image(&bytes).expect("decode Dashboard gallery PNG");
         assert_eq!((image.width, image.height), (width, height));
+    }
+}
+
+#[test]
+fn offscreen_gallery_writes_notification_station_matrix() {
+    use crate::config::GlassEffect;
+    use crate::island::{paint_notification_island, NotificationPaint};
+    use crate::notification_feed::{Entry, TICKS_PER_SECOND};
+    use crate::notification_listener::{now_seconds, Status};
+    use crate::ui::panel::PanelId;
+    use crate::ui::panels::notifications::gallery_panel;
+    use crate::ui::tokens::with_test_transparency;
+    use crate::ui::window::HitMap;
+
+    let gfx = Graphics::new().expect("notification gallery graphics");
+    let now = now_seconds();
+    let sample = |id, source: &str, title: &str, content: &str, minutes: i64| {
+        let mut entry = Entry::new(id, format!("Gallery.App{id}"), source, title, content,
+            (now - minutes * 60) * TICKS_PER_SECOND);
+        entry.unread = id <= 2;
+        entry
+    };
+    let examples = [
+        sample(1, "Example Chat", "Minh Anh · Margin Design",
+            "Mình vừa cập nhật bản Ink cho Notifications. Rê chuột để đọc thêm vài dòng rồi mở nội dung đầy đủ trong Island.\n\nKen xem giúp preview ở chế độ Frosted và Solid để chốt bản thử trên màn phụ.", 0),
+        sample(2, "Example Browser", "Bản review đã sẵn sàng", "Có bản xem trước mới cho màn phụ.", 5),
+        sample(3, "Calendar", "Review giao diện Margin", "Cuộc hẹn bắt đầu lúc 18:00.", 38),
+        sample(4, "Mail", "Ghi chú về bản Ink", "Có đề xuất cho nền sáng và lựa chọn chất liệu.", 120),
+        sample(5, "Example Chat", "Kiểm tra trên màn phụ", "Thử cuộn danh sách và quay lại hàng đã mở.", 121),
+        sample(6, "Calendar", "Demo cuối ngày", "Xem lại các thay đổi đã duyệt trước buổi demo.", 1440),
+        sample(7, "Mail", "Một dòng tiêu đề dài để kiểm tra dấu ba chấm", "Mục này nằm dưới vùng nhìn thấy ban đầu.", 1560),
+    ];
+    let variants = [
+        ("frosted", Material::Glass, GlassEffect::Frosted),
+        ("liquid", Material::Glass, GlassEffect::Liquid),
+        ("solid", Material::Solid, GlassEffect::Frosted),
+    ];
+    let enabled = MarginConfig::default().island.tabs;
+    let tabs: Vec<_> = PanelId::ALL.iter().copied()
+        .filter(|tab| *tab == PanelId::Search || enabled.contains(tab)).collect();
+    let tab_start = (540.0 - tabs.len() as f32 * 36.0) * 0.5;
+
+    for (dpi, scale) in [(96, "100"), (120, "125")] {
+        for (mode, mode_name) in [(ColorMode::Dark, "dark"), (ColorMode::Light, "light")] {
+            for (material_name, material, glass) in variants {
+                let mut cfg = MarginConfig::default();
+                cfg.appearance.material = material;
+                cfg.appearance.mode = mode;
+                cfg.appearance.glass_effect = glass;
+                let theme = Theme::from_config(&cfg);
+                let file = gallery_dir().join(format!("notifications-{mode_name}-{material_name}-{scale}.png"));
+                with_test_transparency(true, || {
+                    DibSurface::render_to_png(gfx.clone(), 1692.0, 1564.0, dpi,
+                        theme.palette.solid_layer(), &file, |p| {
+                        p.draw_text(&format!("Island Notifications  /  {mode_name} · {material_name} · {scale}%"),
+                            Rect::new(18.0, 7.0, 650.0, 22.0), theme.text.widget_body, theme.palette.ink,
+                            TextOptions::single_line())?;
+                        let cells = [
+                            ("Loading", Status::Loading, false, false),
+                            ("Empty", Status::Ready, false, false),
+                            ("Permission needed", Status::PermissionNeeded { denied: false }, false, false),
+                            ("Access denied", Status::PermissionNeeded { denied: true }, false, false),
+                            ("Unavailable", Status::Unavailable, false, false),
+                            ("Error", Status::Error, false, false),
+                            ("Notifications list", Status::Ready, true, false),
+                            ("Notification details", Status::Ready, true, true),
+                        ];
+                        let backdrop = |p: &Painter<'_>| -> Result<()> {
+                            // Offscreen Ink tint proof. Live backdrop sampling is exercised by the composition tests.
+                            p.fill_rect(Rect::new(0.0, 0.0, 540.0, 470.0), theme.palette.solid_layer())?;
+                            for i in 0..8 {
+                                p.fill_rect(Rect::new(i as f32 * 90.0, 74.0 + i as f32 * 18.0, 88.0, 470.0),
+                                    theme.palette.line)?;
+                            }
+                            Ok(())
+                        };
+                        let caption = |p: &Painter<'_>, title: &str, x: f32, y: f32| {
+                            p.draw_text(title, Rect::new(x, y, 530.0, 21.0), theme.text.widget_mono_detail,
+                                theme.palette.text_muted, TextOptions::single_line())
+                        };
+                        for (index, (label, status, populated, detail)) in cells.into_iter().enumerate() {
+                            let x = 18.0 + (index % 3) as f32 * 558.0;
+                            let y = 33.0 + (index / 3) as f32 * 507.0;
+                            caption(p, label, x, y)?;
+                            p.with_offset_scale(Point::new(x, y + 22.0), 1.0, |p| {
+                                p.with_clip(Rect::new(0.0, 0.0, 540.0, 470.0), |p| {
+                                    backdrop(p)?;
+                                    let rect = Rect::new(0.0, 0.0, 540.0, 470.0);
+                                    p.fill_rounded_rect(rect, 14.0, theme.palette.glass_panel_surface(material == Material::Glass))?;
+                                    p.stroke_rounded_rect(rect, 14.0, 1.0, theme.palette.line)?;
+                                    for (i, tab) in tabs.iter().enumerate() {
+                                        p.draw_glyph(tab.glyph(), Rect::new(tab_start + i as f32 * 36.0, 4.0, 36.0, 24.0),
+                                            15.0, if *tab == PanelId::Notifications { theme.palette.ink } else { theme.palette.text_muted })?;
+                                        if *tab == PanelId::Notifications {
+                                            p.fill_rounded_rect(Rect::new(tab_start + i as f32 * 36.0 + 16.0, 29.0, 4.0, 4.0),
+                                                2.0, theme.palette.accent)?;
+                                        }
+                                    }
+                                    gallery_panel(p, &theme, status, if populated { examples.to_vec() } else { vec![] }, detail)
+                                })
+                            })?;
+                        }
+                        let x = 18.0 + 2.0 * 558.0;
+                        let y = 33.0 + 2.0 * 507.0;
+                        caption(p, "Island toast and hover", x, y)?;
+                        p.with_offset_scale(Point::new(x, y + 22.0), 1.0, |p| {
+                            p.with_clip(Rect::new(0.0, 0.0, 540.0, 470.0), |p| {
+                                backdrop(p)?;
+                                for (expanded, rect, radius) in [
+                                    (false, Rect::new(135.0, 16.0, 270.0, 34.0), 13.0),
+                                    (true, Rect::new(90.0, 99.0, 360.0, 160.0), 22.0),
+                                ] {
+                                    paint_notification_island(p, &mut HitMap::default(), &theme, &examples[0], None,
+                                        NotificationPaint {
+                                            rect, radius, expanded, flat_top: true,
+                                            comp_blur: material == Material::Glass, interactive: false,
+                                        }, &tabs)?;
+                                }
+                                Ok(())
+                            })
+                        })
+                    })
+                }).expect("write notification gallery PNG");
+                let bytes = std::fs::read(&file).expect("read notification gallery PNG");
+                let image = gfx.decode_image(&bytes).expect("decode notification gallery PNG");
+                assert_eq!((image.width, image.height), (1692 * dpi / 96, 1564 * dpi / 96));
+            }
+        }
     }
 }
 

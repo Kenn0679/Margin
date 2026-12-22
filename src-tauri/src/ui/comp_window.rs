@@ -54,7 +54,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowTextW, IsWindow, KillTimer,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClassNameW, GetWindowLongPtrW, GetWindowTextW, IsWindow, KillTimer,
     LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, IsWindowVisible, SetTimer, GWL_EXSTYLE, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_BOTTOM, HWND_TOPMOST,
     IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENWSE, PBT_APMRESUMEAUTOMATIC,
@@ -147,7 +147,7 @@ fn log_fallback_once(reason: impl std::fmt::Display) {
 }
 
 /// Queries the real OS build number via `ntdll!RtlGetVersion` (unaffected by compatibility shims).
-fn os_build_number() -> Option<u32> {
+pub(crate) fn os_build_number() -> Option<u32> {
     unsafe {
         let ntdll = GetModuleHandleW(w!("ntdll.dll")).ok()?;
         let proc = GetProcAddress(ntdll, s!("RtlGetVersion"))?;
@@ -441,6 +441,10 @@ impl CompGraphics {
 
 thread_local! {
     static SHARED_COMP: RefCell<Option<Rc<CompGraphics>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn release_shared_graphics() {
+    drop(SHARED_COMP.with(RefCell::take));
 }
 
 fn shared_comp_graphics(shared_d2d: &ID2D1Factory) -> Result<Rc<CompGraphics>> {
@@ -1352,10 +1356,10 @@ impl Drop for CompositionWindow {
 /// starts only when the visible pane polls its first frame.
 pub(crate) fn prepare_liquid_at_edge(hwnd: HWND, bounds: Option<RECT>) {
     unsafe {
-        let Some(inner) = comp_inner_mut(hwnd) else { return; };
         if IsWindowVisible(hwnd).as_bool() {
             return;
         }
+        let Some(inner) = comp_inner_checked(hwnd) else { return; };
         if let Some(bounds) = bounds.filter(|_| {
             inner.handler.supports_liquid_glass() && crate::config::liquid_glass_selected()
                 && transparency_enabled() && liquid_capture::session_state().0
@@ -1371,6 +1375,21 @@ pub(crate) fn prepare_liquid_at_edge(hwnd: HWND, bounds: Option<RECT>) {
     }
 }
 
+/// Call on the window's UI thread. Preload also receives layered HWNDs from Island and Dock.
+unsafe fn comp_inner_checked<'a>(hwnd: HWND) -> Option<&'a mut CompWindowInner> {
+    if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() {
+        return None;
+    }
+    let mut class = [0u16; 64];
+    let len = GetClassNameW(hwnd, &mut class) as usize;
+    if class[..len] != *COMP_WINDOW_CLASS.as_wide() {
+        return None;
+    }
+    comp_inner_mut(hwnd)
+}
+
+/// The caller must know the backend and own access on the UI thread. The window
+/// procedure and `CompositionWindow` methods already know the class.
 unsafe fn comp_inner_mut<'a>(hwnd: HWND) -> Option<&'a mut CompWindowInner> {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CompWindowInner;
     if ptr.is_null() {
@@ -1807,6 +1826,95 @@ unsafe extern "system" fn comp_wnd_proc(
 mod tests {
     use super::*;
     use crate::ui::Rect;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    #[test]
+    fn liquid_preload_ignores_hidden_layered_and_null_windows() {
+        use crate::ui::window::LayeredWindow;
+
+        struct Fixture;
+        impl WindowHandler for Fixture {
+            fn paint(&mut self, _: &mut Painter<'_>, _: &mut HitMap, _: &mut WindowCtx<'_>) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let layered = LayeredWindow::create(
+            Graphics::new().expect("graphics"),
+            WindowConfig {
+                title: "Layered preload fixture".into(),
+                position_px: POINT { x: 0, y: 0 },
+                logical_size: Size::new(64.0, 48.0),
+                dpi: 96,
+                mode: WindowMode::Topmost,
+                visible: false,
+            },
+            Fixture,
+        ).expect("layered window");
+        let hwnd = layered.hwnd();
+        let mut original = RECT::default();
+        let userdata = unsafe {
+            assert!(!IsWindowVisible(hwnd).as_bool());
+            GetWindowRect(hwnd, &mut original).expect("initial window bounds");
+            GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+        };
+        assert_ne!(userdata, 0);
+
+        for bounds in [None, Some(original)] {
+            prepare_liquid_at_edge(HWND::default(), bounds);
+            prepare_liquid_at_edge(hwnd, bounds);
+            unsafe {
+                assert!(IsWindow(hwnd).as_bool());
+                assert!(!IsWindowVisible(hwnd).as_bool());
+                assert_eq!(GetWindowLongPtrW(hwnd, GWLP_USERDATA), userdata);
+                let mut actual = RECT::default();
+                GetWindowRect(hwnd, &mut actual).expect("window bounds after preload");
+                assert_eq!(actual, original);
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_composition_window_preloads_liquid_and_clears_on_none() {
+        struct Fixture;
+        impl WindowHandler for Fixture {
+            fn supports_liquid_glass(&self) -> bool { true }
+
+            fn paint(&mut self, _: &mut Painter<'_>, _: &mut HitMap, _: &mut WindowCtx<'_>) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        crate::config::TEST_LIQUID_GLASS.set(true);
+        crate::ui::tokens::with_test_transparency(true, || {
+            assert!(liquid_capture::session_state().0);
+            let window = CompositionWindow::create(
+                Graphics::new().expect("graphics"),
+                WindowConfig {
+                    title: "Hidden Composition preload fixture".into(),
+                    position_px: POINT { x: 0, y: 0 },
+                    logical_size: Size::new(64.0, 48.0),
+                    dpi: 96,
+                    mode: WindowMode::Topmost,
+                    visible: false,
+                },
+                Fixture,
+            ).expect("composition window");
+            let hwnd = window.hwnd();
+            let mut bounds = RECT::default();
+            unsafe {
+                assert!(!IsWindowVisible(hwnd).as_bool());
+                GetWindowRect(hwnd, &mut bounds).expect("composition window bounds");
+                assert!(comp_inner_mut(hwnd).unwrap().glass_preload.is_none());
+            }
+            prepare_liquid_at_edge(hwnd, Some(bounds));
+            assert!(unsafe { comp_inner_mut(hwnd).unwrap().glass_preload.is_some() });
+            prepare_liquid_at_edge(hwnd, None);
+            assert!(unsafe { comp_inner_mut(hwnd).unwrap().glass_preload.is_none() });
+            assert!(!unsafe { IsWindowVisible(hwnd).as_bool() });
+        });
+        crate::config::TEST_LIQUID_GLASS.set(false);
+    }
 
     #[test]
     fn live_liquid_glass_samples_real_windows_on_both_displays() {
@@ -1895,8 +2003,18 @@ mod tests {
                 dpi: monitor.dpi,
                 logical_size: Size::new(300.0, 54.0),
                 mode: WindowMode::Topmost,
-                visible: true,
+                visible: false,
             }, Fixture).unwrap();
+            let hwnd = lens.hwnd();
+            let mut bounds = RECT::default();
+            unsafe { GetWindowRect(hwnd, &mut bounds).unwrap(); }
+            crate::ui::tokens::with_test_transparency(true, || {
+                prepare_liquid_at_edge(hwnd, Some(bounds));
+                assert_eq!(unsafe { comp_inner_mut(hwnd).unwrap().glass_preload.is_some() }, !frosted);
+                prepare_liquid_at_edge(hwnd, None);
+                assert!(unsafe { comp_inner_mut(hwnd).unwrap().glass_preload.is_none() });
+            });
+            lens.set_visible(true);
             fixtures.push((source, lens));
         }
 

@@ -1,12 +1,11 @@
 // Adapted from PixelPerch (MIT, (c) Rover1218)
-//! The Island Panel's Quick Controls, Task Manager, Screen Time and Tools tabs.
+//! The Island Panel's Quick Controls, Screen Time and Tools tabs.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 
 use windows::core::Result;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 use crate::ui::draw::Painter;
 use crate::ui::edit_host::{FieldHost, KeyAction};
@@ -15,7 +14,7 @@ use crate::ui::panel::PanelId;
 use crate::ui::tokens::{FontWeight, Theme, TypeStyle};
 use crate::ui::window::{CursorKind, HitMap, PointerEvent};
 use crate::ui::{Point, Rect};
-use crate::{island, quick_controls as quick, task_manager};
+use crate::{island, quick_controls as quick};
 
 const HIT_MUTE: u32 = 804;
 const HIT_VOLUME: u32 = 805;
@@ -31,9 +30,6 @@ const HIT_OPEN_LOCATION: u32 = 819;
 const HIT_OPEN_WIFI_SETTINGS: u32 = 820;
 const HIT_OPEN_BT_SETTINGS: u32 = 821;
 const HIT_WIFI_ROW: u32 = 830;
-const HIT_CONFIRM: u32 = 850;
-const HIT_CANCEL: u32 = 851;
-const HIT_END: u32 = 860;
 const HIT_TODAY: u32 = 880;
 const HIT_WEEK: u32 = 881;
 const HIT_SHOT: u32 = 890;
@@ -44,14 +40,12 @@ const HIT_PREVIEW: u32 = 896;
 const VOLUME_BAR: Rect = Rect::new(30.0, 118.0, 188.0, 16.0);
 const BRIGHTNESS_BAR: Rect = Rect::new(30.0, 236.0, 188.0, 16.0);
 const HOTKEY: Rect = Rect::new(30.0, 260.0, 216.0, 30.0);
-const TASK_ROWS: usize = 10;
 const SUB_ROWS: usize = 6;
 
 const GLYPH_VOLUME: char = '\u{E995}';
 const GLYPH_MUTE: char = '\u{E74F}';
 const GLYPH_SUN: char = '\u{E706}';
 const GLYPH_SPEAKERS: char = '\u{E7F5}';
-const GLYPH_CLOSE: char = '\u{E711}';
 const GLYPH_AREA: char = '\u{EF20}';
 const GLYPH_WINDOW: char = '\u{E737}';
 const GLYPH_SCREEN: char = '\u{E7F4}';
@@ -74,12 +68,9 @@ pub enum ControlsView {
 }
 
 thread_local! {
-    static VISIBLE: RefCell<Vec<task_manager::Row>> = const { RefCell::new(Vec::new()) };
-    static CONFIRM: RefCell<Option<task_manager::Row>> = const { RefCell::new(None) };
     static FIELD: RefCell<Option<FieldHost>> = const { RefCell::new(None) };
     static STATUS: RefCell<String> = const { RefCell::new(String::new()) };
     static WEEK: Cell<bool> = const { Cell::new(false) };
-    static TASK_OFFSET: Cell<usize> = const { Cell::new(0) };
     static CONTROLS_VIEW: Cell<ControlsView> = const { Cell::new(ControlsView::Main) };
     static SUB_OFFSET: Cell<usize> = const { Cell::new(0) };
     static VISIBLE_WIFI: RefCell<Vec<quick::WifiNetwork>> = const { RefCell::new(Vec::new()) };
@@ -121,7 +112,6 @@ pub fn open(tab: PanelId) {
             quick::close_subview();
             quick::request(quick::Action::Read);
         }
-        PanelId::TaskManager => { TASK_OFFSET.set(0); task_manager::open(); }
         PanelId::ScreenTime => { WEEK.set(false); crate::screen_time::configure(); }
         _ => {}
     }
@@ -134,11 +124,6 @@ pub fn close(tab: PanelId) {
             SUB_OFFSET.set(0);
             VISIBLE_WIFI.with(|v| v.borrow_mut().clear());
             quick::close();
-        }
-        PanelId::TaskManager => {
-            CONFIRM.with(|s| s.borrow_mut().take());
-            VISIBLE.with(|s| s.borrow_mut().clear());
-            task_manager::close();
         }
         PanelId::Tools => { FIELD.with(|s| s.borrow_mut().take()); }
         _ => {}
@@ -168,24 +153,6 @@ pub struct Controls {
     pub brightness: Option<u32>,
     /// Wi-Fi, Bluetooth and the microphone; none when this PC cannot tell.
     pub radios: [Option<bool>; 3],
-}
-
-pub struct Task {
-    pub name: String,
-    pub cpu: f32,
-    pub ram: usize,
-    pub terminable: bool,
-}
-
-pub struct Tasks {
-    pub cpu: f32,
-    /// Bytes in use and installed.
-    pub memory: (u64, u64),
-    /// The rows on screen, busiest first.
-    pub rows: Vec<Task>,
-    /// The process waiting for "End task" to be confirmed, as "name (id)".
-    pub confirm: Option<String>,
-    pub status: String,
 }
 
 pub struct Usage {
@@ -237,22 +204,6 @@ pub fn paint(tab: PanelId, p: &Painter<'_>, hits: &mut HitMap, theme: &Theme) ->
                     paint_bt_subview(p, hits, theme, quick.bluetooth, &state, SUB_OFFSET.get())
                 }
             }
-        }
-        PanelId::TaskManager => {
-            let all = task_manager::rows();
-            let mut memory = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..MEMORYSTATUSEX::default() };
-            let _ = unsafe { GlobalMemoryStatusEx(&mut memory) };
-            let cpu = all.iter().map(|row| row.cpu).sum::<f32>().min(100.0);
-            let rows: Vec<_> = all.into_iter().skip(TASK_OFFSET.get()).take(TASK_ROWS).collect();
-            let input = Tasks {
-                cpu,
-                memory: (memory.ullTotalPhys - memory.ullAvailPhys.min(memory.ullTotalPhys), memory.ullTotalPhys),
-                rows: rows.iter().map(|r| Task { name: r.name.clone(), cpu: r.cpu, ram: r.ram, terminable: r.terminable }).collect(),
-                confirm: CONFIRM.with(|slot| slot.borrow().as_ref().map(|row| format!("{} ({})", row.name, row.pid))),
-                status: STATUS.with(|s| s.borrow().clone()),
-            };
-            VISIBLE.with(|visible| *visible.borrow_mut() = rows);
-            paint_tasks(p, hits, theme, &input)
         }
         PanelId::ScreenTime => paint_usage(p, hits, theme, &Usage {
             week: WEEK.get(),
@@ -586,59 +537,6 @@ pub fn paint_bt_subview(
     Ok(())
 }
 
-fn memory_text(bytes: u64) -> String {
-    let mib = bytes as f64 / 1_048_576.0;
-    if mib >= 1024.0 { format!("{:.1} GB", mib / 1024.0) } else { format!("{mib:.0} MB") }
-}
-
-pub fn paint_tasks(p: &Painter<'_>, hits: &mut HitMap, theme: &Theme, input: &Tasks) -> Result<()> {
-    let pal = &theme.palette;
-    let (used, total) = input.memory;
-    let tiles = [
-        ("CPU", format!("{:.0}%", input.cpu), input.cpu / 100.0),
-        ("Memory", format!("{} of {}", memory_text(used), memory_text(total)), used as f32 / total.max(1) as f32),
-    ];
-    for (i, (name, value, fraction)) in tiles.into_iter().enumerate() {
-        let tile = Rect::new(16.0 + i as f32 * 258.0, 44.0, 250.0, 58.0);
-        p.fill_rounded_rect(tile, 10.0, pal.line)?;
-        let head = Rect::new(tile.x + 12.0, tile.y + 8.0, tile.width - 24.0, 18.0);
-        p.draw_text(name, head, inter(FontWeight::Regular, 11.0), pal.text_muted, text(TextAlign::Start))?;
-        p.draw_text(&value, head, inter(FontWeight::SemiBold, 12.0), pal.ink, text(TextAlign::End))?;
-        p.draw_progress_line(Rect::new(tile.x + 12.0, tile.y + 38.0, tile.width - 24.0, 6.0), fraction, pal.line, pal.accent)?;
-    }
-    // The question takes the column heads' line, so it stays put while the rows re-sort.
-    if let Some(process) = &input.confirm {
-        p.draw_text(&format!("End {process}?"), Rect::new(20.0, 107.0, 320.0, 24.0),
-            inter(FontWeight::SemiBold, 12.5), pal.accent, text(TextAlign::Start))?;
-        pill(p, hits, theme, HIT_CONFIRM, Rect::new(356.0, 107.0, 88.0, 24.0), "End task")?;
-        pill(p, hits, theme, HIT_CANCEL, Rect::new(454.0, 107.0, 70.0, 24.0), "Cancel")?;
-    } else {
-        let muted = inter(FontWeight::Regular, 11.0);
-        let status = if input.status.is_empty() { "App" } else { &input.status };
-        p.draw_text(status, Rect::new(20.0, 110.0, 280.0, 18.0), muted, pal.text_muted, text(TextAlign::Start))?;
-        p.draw_text("CPU", Rect::new(320.0, 110.0, 60.0, 18.0), muted, pal.text_muted, text(TextAlign::End))?;
-        p.draw_text("Memory", Rect::new(390.0, 110.0, 80.0, 18.0), muted, pal.text_muted, text(TextAlign::End))?;
-    }
-    if input.rows.is_empty() {
-        p.draw_text("Measuring…", Rect::new(16.0, 150.0, 508.0, 30.0), inter(FontWeight::Regular, 13.0), pal.text_muted, text(TextAlign::Center))?;
-    }
-    for (i, row) in input.rows.iter().enumerate().take(TASK_ROWS) {
-        let line = Rect::new(16.0, 132.0 + i as f32 * 32.0, 508.0, 30.0);
-        p.draw_text(&row.name, Rect::new(line.x + 8.0, line.y, 290.0, 30.0), inter(FontWeight::Regular, 12.5), pal.ink, text(TextAlign::Start))?;
-        p.draw_text(&format!("{:.1}%", row.cpu), Rect::new(320.0, line.y, 60.0, 30.0), inter(FontWeight::Regular, 12.0),
-            if row.cpu >= 50.0 { pal.accent } else { pal.ink }, text(TextAlign::End))?;
-        p.draw_text(&memory_text(row.ram as u64), Rect::new(390.0, line.y, 80.0, 30.0), inter(FontWeight::Regular, 12.0),
-            pal.text_muted, text(TextAlign::End))?;
-        if row.terminable {
-            let end = Rect::new(line.right() - 34.0, line.y + 3.0, 30.0, 24.0);
-            p.fill_rounded_rect(end, 7.0, pal.line)?;
-            p.draw_glyph(GLYPH_CLOSE, end, 9.0, pal.ink)?;
-            hits.push_rounded(HIT_END + i as u32, end, 7.0, CursorKind::Hand);
-        }
-    }
-    Ok(())
-}
-
 fn time_text(minutes: u32) -> String {
     if minutes >= 60 { format!("{}h {}m", minutes / 60, minutes % 60) } else { format!("{minutes}m") }
 }
@@ -803,18 +701,6 @@ pub fn pointer(tab: PanelId, event: PointerEvent) {
                     }
                 }
             }
-            HIT_CONFIRM => {
-                if let Some(selected) = CONFIRM.with(|slot| slot.borrow_mut().take()) {
-                    STATUS.with(|s| *s.borrow_mut() = if task_manager::end(&selected) { "Task ended" } else { "Unable to end this task" }.into());
-                    task_manager::sample();
-                }
-            }
-            HIT_CANCEL => { CONFIRM.with(|s| s.borrow_mut().take()); }
-            HIT_END..=869 => {
-                let selected = VISIBLE.with(|s| s.borrow().get((id - HIT_END) as usize).cloned());
-                STATUS.with(|s| s.borrow_mut().clear());
-                CONFIRM.with(|s| *s.borrow_mut() = selected);
-            }
             HIT_TODAY => WEEK.set(false),
             HIT_WEEK => WEEK.set(true),
             HIT_SHOT => crate::screen_capture::start_region(),
@@ -855,11 +741,7 @@ fn next_output() {
 }
 
 pub fn wheel(tab: PanelId, delta: i32) {
-    if tab == PanelId::TaskManager {
-        TASK_OFFSET.set(TASK_OFFSET.get().saturating_add_signed(if delta < 0 { 3 } else { -3 })
-            .min(task_manager::rows().len().saturating_sub(TASK_ROWS)));
-        island::redraw_tab();
-    } else if tab == PanelId::QuickControls {
+    if tab == PanelId::QuickControls {
         let max_offset = match CONTROLS_VIEW.get() {
             ControlsView::Wifi => match quick::wifi_list_state() {
                 quick::WifiListState::Ready { networks, .. } => networks.len().saturating_sub(SUB_ROWS),

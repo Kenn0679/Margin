@@ -24,7 +24,7 @@ mod island_osd;
 mod quick_controls;
 mod screen_capture;
 mod screen_time;
-mod task_manager;
+mod process_end;
 mod todo;
 mod dock;
 mod dock_actions;
@@ -35,12 +35,16 @@ mod edit_mode;
 mod guard;
 mod island;
 mod kept;
+mod keyboard_layout;
 mod launcher;
 mod logger;
 mod lyrics;
 mod media;
 mod monitor;
 mod notes;
+pub mod banners;
+pub mod notification_feed;
+pub mod notification_listener;
 mod overlay;
 mod pomodoro;
 mod rail;
@@ -110,6 +114,7 @@ fn main() {
     dock::init(&initial_cfg.dock);
     systray::init();
     clipboard::configure();
+    ui::panels::notifications::configure(&initial_cfg);
     reminders::configure();
     screen_time::configure();
     screen_capture::configure();
@@ -136,6 +141,7 @@ fn main() {
 
 /// Exit cleanup: after the message loop ends, and when Windows ends the session.
 fn on_exit() {
+    ui::panels::notifications::shutdown();
     dock::restore_windows_taskbar();
     logger::info("App exiting; removing AppBars");
     overlay::dismiss();
@@ -166,4 +172,7 @@ fn on_exit() {
     dock::destroy();
     bar::destroy_all_bars();
     tray::remove();
+    // Release the UI thread's graphics caches while Direct2D and DXGI are still active.
+    ui::comp_window::release_shared_graphics();
+    ui::surface::release_shared_graphics();
 }
