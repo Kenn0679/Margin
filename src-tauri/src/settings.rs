@@ -178,6 +178,7 @@ pub enum Ctl {
     NotificationHideBanners,
     IslandLyrics,
     CalendarAlerts,
+    KeyboardChip,
     IslandOsd,
     City,
     AutoLocation,
@@ -330,6 +331,7 @@ const CONTROLS: &[(Ctl, &str)] = &[
     (Ctl::IslandTab(crate::ui::panel::PanelId::FileShelf), "File Shelf"),
     (Ctl::IslandLyrics, "Music lyrics"),
     (Ctl::CalendarAlerts, "Calendar alerts"),
+    (Ctl::KeyboardChip, "Keyboard layout chip"),
     (Ctl::IslandTab(crate::ui::panel::PanelId::QuickControls), "Quick Controls"),
     (Ctl::IslandTab(crate::ui::panel::PanelId::Notifications), "Notifications"),
     (Ctl::NotificationAccess, "Open Windows settings"),
@@ -363,6 +365,7 @@ pub const fn kind(ctl: Ctl) -> Kind {
         | Ctl::IslandTab(_)
         | Ctl::IslandLyrics
         | Ctl::CalendarAlerts
+        | Ctl::KeyboardChip
         | Ctl::IslandOsd
         | Ctl::NotificationToastInDnd
         | Ctl::NotificationHideBanners
@@ -436,6 +439,7 @@ pub fn ctl_state(ctl: Ctl, cfg: &MarginConfig, editing: bool) -> CtlState {
         Ctl::IslandTab(tab) => (cfg.island.tabs.contains(&tab), true),
         Ctl::IslandLyrics => (cfg.island.lyrics, true),
         Ctl::CalendarAlerts => (cfg.island.calendar_alerts, true),
+        Ctl::KeyboardChip => (cfg.bar.keyboard_indicator, true),
         Ctl::IslandOsd => (cfg.island.osd, true),
         Ctl::NotificationToastInDnd => (cfg.notifications.island_toast_in_dnd,
             cfg.island.tabs.contains(&crate::ui::panel::PanelId::Notifications) && cfg.notifications.island_toast),
@@ -609,6 +613,7 @@ pub fn click_edit(ctl: Ctl, cfg: &MarginConfig) -> Option<ConfigEdit> {
         }
         Ctl::IslandLyrics => edit("island", "lyrics", EditValue::Bool(!st.on)),
         Ctl::CalendarAlerts => edit("island", "calendar_alerts", EditValue::Bool(!st.on)),
+        Ctl::KeyboardChip => edit("bar", "keyboard_indicator", EditValue::Bool(!st.on)),
         Ctl::IslandOsd => edit("island", "osd", EditValue::Bool(!st.on)),
         Ctl::NotificationToastInDnd => edit("notifications", "island_toast_in_dnd", EditValue::Bool(!st.on)),
         Ctl::NotificationHideBanners => edit("notifications", "hide_windows_banners", EditValue::Bool(!st.on)),
@@ -938,6 +943,7 @@ fn layout_with_sections(
                     Ctl::Edge(BarEdge::Right),
                 ],
             );
+            tiles(&mut out, &mut y, &[Ctl::KeyboardChip], 1);
             y += 10.0;
             heading(&mut out, &mut y, "Motion");
             tiles(&mut out, &mut y, &[Ctl::SettingsAnimations], 1);
